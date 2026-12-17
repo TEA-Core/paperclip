@@ -206,30 +206,19 @@ describe("chat and execution identity migration reconciliation", () => {
     // order: the restamp shifted upstream's block, it did not reorder or
     // interleave it.
     expect(chatStart - identityEnd - 1).toBe(9);
-    // Fork divergence (sparse snapshot retention, slice 2c): upstream keeps one
-    // meta/NNNN_snapshot.json per migration and its test (6abeb6733, #13100)
-    // walks a checkpoint per chat migration. The fork retains them sparsely
-    // and a fold emits only the journal's newest idx
-    // (fold-restamp-migrations.ts step 2), so those
-    // fourteen per-migration checkpoints do not exist here. Assert the same
-    // invariants on the checkpoint the fold did regenerate: not chained onto an
-    // older retained snapshot, still carrying the whole execution-identity
-    // chain, and carrying the end state of every chat feature the per-step walk
-    // pinned.
+    // The original per-chat checkpoints are no longer retained. Check the
+    // identity and chat features on the merged checkpoint instead. Its
+    // filename follows the restamped migration tag, not the journal position.
     const metaDirectory = new URL("./migrations/meta/", import.meta.url);
     const snapshots = (await readdir(metaDirectory))
       .filter((name) => name.endsWith("_snapshot.json"))
       .sort();
-    const newest = `${String(entries.at(-1)!.idx).padStart(4, "0")}_snapshot.json`;
+    const newest = `${entries.at(-1)!.tag.split("_", 1)[0]}_snapshot.json`;
     expect(snapshots.at(-1)).toBe(newest);
     const current = JSON.parse(
       await readFile(new URL(newest, metaDirectory), "utf8"),
     );
-    // The fold restamp removes the snapshot its regenerated checkpoint
-    // supersedes (fold-restamp-migrations.ts step 2, SUP-20528), so that parent
-    // is normally no longer on disk. When the parent is still retained it must
-    // be the snapshot immediately before the newest; the checkpoint must never
-    // chain onto an older retained snapshot.
+    // A retained parent must be the immediate predecessor, not an older snapshot.
     expect(typeof current.prevId, newest).toBe("string");
     expect(current.prevId, newest).not.toBe(current.id);
     const retainedIds = new Map<string, string>();

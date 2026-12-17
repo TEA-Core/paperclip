@@ -16,10 +16,12 @@ emits them under `ui/dist/fonts/`. The server package copies the same output int
 
 ## Recent task ordering
 
-The streamlined sidebar keeps recent task candidates per company and account in browser
-storage. A task appears only after the authenticated navigation summary confirms
-personal participation using the same rule as Mine: manual creation, human assignment,
-a direct comment, a meaningful audited action, or a live request addressed to the viewer.
+The server keeps each person's recent task IDs and timestamps per company.
+The browser mirrors that list in memory, sends optimistic changes, and imports
+older browser storage once. A task appears only after the authenticated navigation
+summary confirms personal participation using the same rule as Mine: manual
+creation, human assignment, a direct comment, a meaningful audited action,
+or a live request addressed to the viewer.
 Routine ownership, connected-account provenance and read-only visits do not qualify.
 Inbox archive is independent of this personal history. Readable children remain
 contextual navigation beneath a qualifying parent.
@@ -32,7 +34,7 @@ Activity-only reorderings wait for one second without further activity changes;
 new and removed tasks appear immediately. Titles, status, and live indicators stay
 current during that delay.
 
-The sidebar validates saved candidates with company/account-scoped summary queries,
+The sidebar validates recent candidates with company/account-scoped summary queries,
 using bounded parallel chunks for long histories. Viewer participation and unread
 facts are session data and are never trusted from browser storage. Passive refreshes do not fetch
 full task details or inspect workspaces. Successful omissions remove unavailable
@@ -186,3 +188,9 @@ A restored task shows its header and properties while uncached history is still 
 Query-cache cleanup snapshots storage keys before deletion because native storage can reorder them as records are removed. Flush cleanup affects only its owning account and yields if another account becomes active.
 
 Run `pnpm exec playwright test -c tests/e2e/playwright.config.ts tests/e2e/disconnect-resilience.spec.ts` for the built-UI outage regressions. The suite uses fresh isolated local data, 20-second API interceptions, and a controlled sign-out session response. It covers retained tasks, comment and document recovery, queued-comment reloads, cached settings/sidebar/task reads, legacy Inbox reloads, real error status handling and sign-out clearing across several company records. The existing CI e2e shards discover it automatically. A real hosted restart or deploy remains a separate acceptance check.
+
+## Task Files panel navigation
+
+The task Files panel reports browse state only when its values change. File and
+folder URL updates apply only on the current task path; a stale panel must not
+undo a sidebar navigation.

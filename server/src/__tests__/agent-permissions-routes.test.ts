@@ -3,6 +3,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_OPENCODE_LOCAL_MODEL } from "@paperclipai/adapter-opencode-local";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import type * as WorkspaceOperations from "../services/workspace-operations.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 
@@ -207,7 +208,8 @@ function registerModuleMocks() {
     syncInstructionsBundleConfigFromFilePath: mockSyncInstructionsBundleConfigFromFilePath,
   }));
 
-  vi.doMock("../services/workspace-operations.js", () => ({
+  vi.doMock("../services/workspace-operations.js", async (importOriginal) => ({
+    ...await importOriginal<typeof WorkspaceOperations>(),
     workspaceOperationService: () => mockWorkspaceOperationService,
   }));
 

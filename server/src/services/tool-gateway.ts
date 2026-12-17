@@ -1805,10 +1805,15 @@ export function createToolGatewayService(
     await connectionManagementService(database).authorize(actor, "connections:gateway", resource, { mutation: false });
     await connectionManagementService(database).authorize(actor, "connections:test", resource, { mutation: false });
   }
-  async function recordToolInvocation(input: ToolAccessDecisionInput, decision: ToolAccessDecision,
-    options: { allowExecutingMcpTaskReplay?: boolean; claimIdempotencyKey?: boolean } = {}) {
+
+  async function recordToolInvocation(
+    input: ToolAccessDecisionInput,
+    decision: ToolAccessDecision,
+    recordOptions: { allowExecutingMcpTaskReplay?: boolean; claimIdempotencyKey?: boolean } = {},
+  ) {
+    await assertRecordableAccessDecision(input, decision);
     try {
-      return await policyService.recordInvocation(input, decision, options);
+      return await policyService.recordInvocation(input, decision, recordOptions);
     } catch (error) {
       const details = error instanceof HttpError ? asRecord(error.details) : null;
       if (error instanceof HttpError && error.status === 409
@@ -2557,7 +2562,7 @@ export function createToolGatewayService(
           "run_context_mismatch",
         );
       }
-      if (projectId && issue.projectId && projectId !== issue.projectId) {
+      if (projectId && projectId !== issue.projectId) {
         throw new ToolGatewayHttpError(
           403,
           "Project context does not match issue context",
@@ -3712,17 +3717,18 @@ export function createToolGatewayService(
    * caller sees the reasonCode and explanation instead of the generic
    * invalid-context error, which the route would surface as a 500.
    */
-  function assertRecordableAccessDecision(
+  async function assertRecordableAccessDecision(
+    input: ToolAccessDecisionInput,
     accessDecision: ToolAccessDecision,
-    details: { tool: string },
-  ): void {
+  ): Promise<void> {
     if (!isInvalidToolAccessContextDecision(accessDecision)) return;
+    await policyService.writeAudit(input, accessDecision);
     throw new ToolGatewayHttpError(
       policyErrorStatus(accessDecision),
       accessDecision.explanation,
       accessDecision.reasonCode,
       {
-        tool: details.tool,
+        tool: input.request.toolName,
         decision: accessDecision.decision,
         matchedPolicyIds: accessDecision.matchedPolicyIds,
       },
@@ -13009,9 +13015,9 @@ export function createToolGatewayService(
       const callerSession = delegatedTestCallerSession(session);
       const callerDecisionInput = callerSession ? policyInputForTool({ session: callerSession, tool, parameters: requestedParameters, consumeRateLimit: true }) : null;
       const callerDecision = callerDecisionInput ? await policyService.decide(callerDecisionInput) : null;
-      if (callerDecision) assertRecordableAccessDecision(callerDecision, { tool: tool.name });
+      if (callerDecisionInput && callerDecision) await assertRecordableAccessDecision(callerDecisionInput, callerDecision);
       const targetDecision = await policyService.decide(decisionInput, { sharedRateDecision: callerDecision ?? undefined });
-      assertRecordableAccessDecision(targetDecision, { tool: tool.name });
+      await assertRecordableAccessDecision(decisionInput, targetDecision);
       // Both principals' action controls apply. Either denial wins; either
       // Ask first decision creates the ordinary human approval request.
       const chosenDecision = callerDecision && !callerDecision.allowed && callerDecision.decision !== "require_approval" ? callerDecision
@@ -14494,7 +14500,6 @@ export function createToolGatewayService(
             explanation: unreachableGitHubTarget.message,
           };
         }
-        assertRecordableAccessDecision(accessDecision, { tool: tool.name });
         const allowExecutingMcpTaskReplay = accessDecision.allowed && tool.providerType === "mcp_remote_http" && Boolean(input.idempotencyKey);
         const recorded = await recordToolInvocation(
           decisionInput,
@@ -14676,15 +14681,30 @@ export function createToolGatewayService(
         // before their HTTP request or process call. A credential failure
         // before that boundary remains retryable.
         const remoteDispatch = tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest" || tool.providerType === "mcp_local_stdio";
-        await db
+        const [started] = await db
           .update(toolInvocations)
           .set({
             status: "executing",
             ...(remoteDispatch ? {} : { startedAt: new Date() }),
             ...(retryingGitHubPublication || retryingMcpTask ? { errorCode: null, errorMessage: null, completedAt: null } : {}),
+            executionRunId: session.runId ?? null,
             updatedAt: new Date(),
           })
-          .where(eq(toolInvocations.id, invocationId));
+          .where(and(
+            eq(toolInvocations.id, invocationId),
+            recorded.replayed
+              ? sql`coalesce(${toolInvocations.resultSummary}->>'contentDeletedAt', ${toolInvocations.argumentsSummary}->>'contentDeletedAt') is null`
+              : undefined,
+          ))
+          .returning({ id: toolInvocations.id });
+        if (!started) {
+          throw new ToolGatewayHttpError(
+            409,
+            "The saved data of this call was deleted, so it cannot continue. Call the tool again with a new idempotency key to start over.",
+            "tool_call_content_deleted",
+            { invocationId, tool: tool.name },
+          );
+        }
       }
 
       await writeAudit({
@@ -15134,7 +15154,6 @@ export function createToolGatewayService(
         consumeRateLimit: true,
       });
       const accessDecision = await policyService.decide(decisionInput);
-      assertRecordableAccessDecision(accessDecision, { tool: tool.name });
       const recorded = await recordToolInvocation(
         decisionInput,
         accessDecision,

@@ -1,5 +1,5 @@
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
-import { WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
+import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
@@ -33,6 +33,11 @@ import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
+import {
+  CLAUDE_CODE_VERSION_FAILURE,
+  describeClaudeCodeVersionFailure,
+  isClaudeCodeVersionFailure,
+} from "../claude-code-version-failure.js";
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "../workspace-source-restriction.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
@@ -716,6 +721,7 @@ function resolveStrandedRecoveryCause(
   explicitCause?: StrandedRecoveryCause,
 ): StrandedRecoveryCause {
   if (explicitCause) return explicitCause;
+  if (isClaudeCodeVersionFailure(latestRun)) return "configuration_incomplete";
   if (isProviderQuotaRecovery(latestRun)) return "provider_quota";
   if (isPreDispatchEnvironmentProviderFailure(latestRun)) return ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
   if (latestRun?.errorCode === "process_lost") return "process_lost";
@@ -927,6 +933,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "provider_tool_definition_invalid",
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",
+  CLAUDE_CODE_VERSION_FAILURE,
   "agent_not_invokable",
   "agent_not_found",
   "budget_blocked",
@@ -968,6 +975,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   REMOTE_WORKSPACE_RESTORE_FAILED_CODE,
   PLUGIN_WORKER_UNAVAILABLE_CODE,
   WORKSPACE_STORAGE_PENDING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
   "low_trust_isolation_unavailable",
@@ -991,11 +1000,14 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 // item. Treat an accepted interaction as stranded only once its accept-time
 // wake has had time to appear.
 const INTERACTION_CONTINUATION_RECOVERY_GRACE_MS = 2 * 60_000;
+const SOURCE_BLOCK_UPDATE_RETRY_MS = 5 * 60_000;
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS;
+
+export const ISSUE_TERMINAL_MIN_RUN_AGE_MS = 60_000;
 
 const PROVIDER_QUOTA_ERROR_RE =
   /(?:you(?:'|’)ve hit your (?:\w+ )?limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
@@ -1017,7 +1029,8 @@ export function classifyAdapterFailureForRecovery(
   if (isProviderQuotaActionRequired(latestRun, now)) return null;
   // An engine prerequisite cannot be repaired by asking the same unavailable
   // engine to retry. Use the existing configuration-blocker path.
-  if (latestRun.errorCode === "adapter_engine_unavailable" || latestRun.errorCode === "provider_tool_definition_invalid" || latestRun.errorCode === "native_provider_model_rejected") {
+  if (latestRun.errorCode === "adapter_engine_unavailable" || latestRun.errorCode === "provider_tool_definition_invalid"
+      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE) {
     return { kind: "configuration_incomplete" };
   }
   if (
@@ -4822,8 +4835,13 @@ export function recoveryService(
     // agent-owner reroute would wake the owner again, which is one more
     // automatic run after the budget said stop, so those callers pass
     // `boardEscalation` and the action parks on the board as upstream does.
+    // The Claude Code version preflight also needs the failed run's assignee
+    // to remain on the issue: retry eligibility rechecks that same agent's
+    // adapter configuration. Its recovery policy already requires manual
+    // repair, so routing to a manager cannot start a useful run.
     const ownerAgentId =
       input.boardEscalation ||
+      isClaudeCodeVersionFailure(input.latestRun) ||
       (recoveryCause === "configuration_incomplete" &&
         readConfigurationIncompletePayload(input.latestRun)?.reason ===
           SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON)
@@ -4878,8 +4896,10 @@ export function recoveryService(
         ? { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY }
         : {},
       nextAction:
-        recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
-          ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work. Choose and record a valid issue disposition without copying transcript content."
+        isClaudeCodeVersionFailure(input.latestRun)
+          ? describeClaudeCodeVersionFailure(input.latestRun)
+          : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
+            ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work. Choose and record a valid issue disposition without copying transcript content."
           : recoveryCause === "process_lost"
             ? "Retry the original assignee from durable progress without redoing completed steps."
             : recoveryCause === "dispatch_unlaunched"
@@ -6126,6 +6146,7 @@ export function recoveryService(
       .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
         opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : undefined));
 
+    let sourceBlockRetryAt: number | null = null;
     const result = {
       requeued: 0,
       escalated: 0,
@@ -6249,6 +6270,13 @@ export function recoveryService(
               ],
             });
             return true;
+          }).catch((err) => {
+            logger.warn(
+              { err, issueId: issue.id, actionId: action.id },
+              "recovery: cannot block source on its children, skipping",
+            );
+            sourceBlockRetryAt ??= Date.now() + SOURCE_BLOCK_UPDATE_RETRY_MS;
+            return false;
           });
           if (!blockerWriteAllowed) {
             result.skipped += 1;
@@ -6329,7 +6357,7 @@ export function recoveryService(
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
@@ -7108,8 +7136,11 @@ export function recoveryService(
           input.successfulRunHandoffEvidence.missingDisposition,
       });
     }
+    const versionFailure = isClaudeCodeVersionFailure(input.latestRun) ? describeClaudeCodeVersionFailure(input.latestRun) : null;
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
-      seed: input.notice,
+      seed: versionFailure
+        ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
+        : input.notice,
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
@@ -7314,7 +7345,7 @@ export function recoveryService(
             providerQuotaRetryNotBefore: classification.retryAt.toISOString(),
           }
         : { errorFamily: "configuration_incomplete" };
-    const errorCode = classification.kind;
+    const errorCode = isClaudeCodeVersionFailure(latestRun) ? latestRun.errorCode : classification.kind;
 
     return {
       ...latestRun,
@@ -7322,7 +7353,7 @@ export function recoveryService(
       resultJson: {
         ...resultJson,
         ...providerQuotaMetadata,
-        recoveryClassification: errorCode,
+        recoveryClassification: classification.kind,
       },
     };
   }
@@ -10861,6 +10892,24 @@ export function recoveryService(
         .then((rows) => rows[0]?.status ?? null);
       if (issueStatus === "done") issueTerminalStatus = "succeeded";
       else if (issueStatus === "cancelled") issueTerminalStatus = "cancelled";
+    }
+
+    if (issueTerminalStatus) {
+      const startedMs = (run.startedAt ?? run.createdAt).getTime();
+      const ageMs = Number.isFinite(startedMs) ? Date.now() - startedMs : null;
+      if (ageMs !== null && ageMs < ISSUE_TERMINAL_MIN_RUN_AGE_MS) {
+        logger.warn(
+          {
+            runId: run.id,
+            issueId,
+            ageMs,
+            minAgeMs: ISSUE_TERMINAL_MIN_RUN_AGE_MS,
+          },
+          "skipped issue-terminal terminalization: run is younger than the grace period and is most likely a fresh reassignment hand-off",
+        );
+        options?.onDeferredDeadline?.(startedMs + ISSUE_TERMINAL_MIN_RUN_AGE_MS);
+        issueTerminalStatus = null;
+      }
     }
 
     // Process-death authority. The run is live while either its adapter process

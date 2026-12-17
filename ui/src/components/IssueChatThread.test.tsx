@@ -4567,12 +4567,14 @@ describe("IssueAssigneePausedNotice", () => {
 
     act(() => {
       root.render(
-        <IssueAssigneePausedNotice
-          agent={pausedAgent("budget")}
-          issueStatus="in_progress"
-          onResume={vi.fn()}
-          resuming={false}
-        />,
+        <MemoryRouter initialEntries={["/ONB/issues/ONB-1"]}>
+          <IssueAssigneePausedNotice
+            agent={pausedAgent("budget")}
+            issueStatus="in_progress"
+            onResume={vi.fn()}
+            resuming={false}
+          />
+        </MemoryRouter>,
       );
     });
 

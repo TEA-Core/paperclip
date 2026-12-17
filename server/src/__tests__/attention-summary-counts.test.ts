@@ -78,24 +78,23 @@ describeEmbeddedPostgres("attention summary: the counts of the full feed", () =>
     await tempDb?.cleanup();
   });
 
-  it("counts what the feed shows before any feed was read, and seeds what the feed seeds", async () => {
+  it("counts what the feed shows without materializing feed state", async () => {
     const owner = reader("board owner");
-    // The first read of this database is a summary: it has no state of an earlier feed read to lean on.
-    const summary = await attentionService(db).summary(fixture.companyId, owner);
     const stored = async () => ({
       retention: (await db.select({ id: decisionRetention.id }).from(decisionRetention)
         .where(eq(decisionRetention.companyId, fixture.companyId))).length,
       queueItems: (await db.select({ id: decisionQueueItems.id }).from(decisionQueueItems)
         .where(eq(decisionQueueItems.companyId, fixture.companyId))).length,
     });
-    const afterSummary = await stored();
+    const beforeSummary = await stored();
+    const summary = await attentionService(db).summary(fixture.companyId, owner);
+    expect(await stored()).toEqual(beforeSummary);
     const { feed, counted } = await countsFromFeed(db, fixture.companyId, owner);
     expect(counts(summary)).toEqual(counted);
     expect(counts(feed)).toEqual(counted);
-    // The feed found every retention state and every queue member it writes.
-    expect(await stored()).toEqual(afterSummary);
-    expect(afterSummary.retention).toBeGreaterThanOrEqual(feed.items.length);
-    expect(afterSummary.queueItems).toBeGreaterThan(0);
+    const afterFeed = await stored();
+    expect(afterFeed.retention).toBeGreaterThanOrEqual(feed.items.length);
+    expect(afterFeed.queueItems).toBeGreaterThan(0);
 
     // The fixture reaches every source, every view and cards that join into one obligation.
     for (const kind of ATTENTION_SOURCE_KINDS) {
@@ -333,7 +332,7 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       rows: after.rows - before.rows, bytes: after.bytesReceived - before.bytesReceived,
     };
   }
-  /** One summary request after an earlier one has written the retention states and seeded the queues. */
+  /** Measure a warm summary read without relying on feed materialization. */
   async function summaryCost(company: ReviewAttentionFixture) {
     const options = { userId: company.userId, actor: actorOf(company) };
     await attentionService(db).summary(company.companyId, options);
@@ -345,7 +344,12 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       .where(and(eq(issues.companyId, company.companyId), eq(issues.status, status)));
     const [blocked, reviews] = [await rowsOf("blocked"), await rowsOf("in_review")];
     const blocker = await metered(() => issueService(db).listBlockerAttention(company.companyId, blocked));
-    const review = await metered(() => issueService(db).listReviewAttention(company.companyId, reviews));
+    // The summary lane already has the review rows. Counting a second
+    // 500-row fetch here would subtract a batch the summary never issued.
+    const reviewIssues = reviews.map(row => ({ ...row, conversationState: null, externalConversationState: null }));
+    const review = await metered(() => issueService(db).listReviewAttention(company.companyId, reviews, db, {
+      preloaded: { reviewIssues },
+    }));
     return { statements: blocker.statements + review.statements, rows: blocker.rows + review.rows };
   }
 
@@ -416,16 +420,16 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
   it("pins the exact statement counts of the public list and the summary", async () => {
     const company = companies.plain!;
     const options = { userId: company.userId, actor: actorOf(company) };
-    // Warm the retention and queue writes so the measured reads are pure.
+    // The fork keeps summary reads free of queue writes. Warm the list once
+    // to materialize seeded queue items before pinning steady-state reads.
     await attentionService(db).summary(company.companyId, options);
+    await attentionService(db).list(company.companyId, options);
     const list = await metered(() => attentionService(db).list(company.companyId, options));
     const summary = await metered(() => attentionService(db).summary(company.companyId, options));
-    // Exact operation-count pins: the blocked-root monitor fields and the
-    // one company roster read for blocked roots are part of these totals,
-    // so any extra per-card query breaks the pin instead of passing as a
-    // growth-only comparison.
-    expect(list.statements).toBe(107);
-    expect(summary.statements).toBe(83);
+    // Exact operation-count pins include the blocked-root monitor fields and
+    // one company roster read; a per-card query breaks the pin.
+    expect(list.statements).toBe(63);
+    expect(summary.statements).toBe(50);
 
     meter.startLog();
     const roster = await listBlockedAttentionAgentRoster(db, company.companyId);
@@ -437,6 +441,7 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       id: agents.id,
       companyId: agents.companyId,
       name: agents.name,
+      role: agents.role,
       reportsTo: agents.reportsTo,
       status: agents.status,
     }).from(agents).where(eq(agents.companyId, company.companyId));
@@ -504,7 +509,7 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     const userId = REVIEW_ATTENTION_FIXTURE_USER;
     const actor: AuthorizationActor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false };
     const service = attentionService(db);
-    const compactRoster = /^select "id", "company_id", "name", "reports_to", "status" from "agents" where /;
+    const compactRoster = /^select "id", "company_id", "name", "role", "reports_to", "status" from "agents" where /;
     const read = async () => {
       let feed: AttentionFeed;
       let statements: MeteredStatement[];
@@ -617,11 +622,16 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     const [plain, budgets] = [await summaryCost(companies.plain!), await summaryCost(companies.budgets!)];
     expect(counts(budgets.result)).toEqual(counts(plain.result));
     expect(budgets.statements).toBe(plain.statements);
-    // Both companies have cards that seed the decision queues, so the request
-    // also made the writes of the feed: the queues hold those cards.
+    // Even when enough cards exist to seed a queue, only the feed writes it.
     expect(budgets.result.countsBySourceKind.issue_thread_interaction).toBeGreaterThanOrEqual(30);
     const seeded = await db.select({ id: decisionQueueItems.id }).from(decisionQueueItems)
       .where(eq(decisionQueueItems.companyId, companies.budgets!.companyId));
-    expect(seeded.length).toBeGreaterThanOrEqual(30);
+    expect(seeded).toEqual([]);
+    await attentionService(db).list(companies.budgets!.companyId, {
+      all: true, allowUnscopedAll: true, userId: companies.budgets!.userId, actor: actorOf(companies.budgets!),
+    });
+    const afterFeed = await db.select({ id: decisionQueueItems.id }).from(decisionQueueItems)
+      .where(eq(decisionQueueItems.companyId, companies.budgets!.companyId));
+    expect(afterFeed.length).toBeGreaterThanOrEqual(30);
   }, 120_000);
 });

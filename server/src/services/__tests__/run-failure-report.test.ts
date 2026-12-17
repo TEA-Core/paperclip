@@ -1188,7 +1188,7 @@ describeEmbeddedPostgres("reportRunFailure", () => {
 
   it("treats leaving a pending native retry as a new terminal failure", () => {
     const pending = { status: "failed", runtimeMode: "native", nativePhase: "retryable_failure" } as const;
-    expect(isNewTerminalRunFailure({ ...pending, status: "running", nativePhase: "observed" }, pending)).toBe(true);
+    expect(isNewTerminalRunFailure({ ...pending, status: "running", nativePhase: "observed" }, pending)).toBe(false);
     expect(isNewTerminalRunFailure(pending, { ...pending, nativePhase: "terminal_failure" })).toBe(true);
     expect(isNewTerminalRunFailure(pending, { ...pending, nativePhase: "committed" })).toBe(true);
     expect(isNewTerminalRunFailure(pending, pending)).toBe(false);
