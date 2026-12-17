@@ -50,10 +50,14 @@ export function DecisionModelSettingsView({ settings, choices, saving, testing, 
     </div>
     <p className="text-sm text-muted-foreground">Choose the shared connection Paperclip uses for optional decision features. API usage is charged to this connection.</p>
     <ConnectionChoiceList selectedId={draft.grantId ?? undefined} disabled={saving || testing}
-      choices={choices.map(row => ({ id: row.grantId, name: row.name,
-        description: `${row.decisionModel} · ${row.status === "connected" ? "Connected" : "Needs attention"}`,
-        icon: <AppLogo name={row.provider === "openai" ? "OpenAI" : "OpenRouter"} brandKey={row.provider} size={24} />,
-      }))}
+      choices={choices.map(row => {
+        const savedModel = row.id === settings.connectionId && row.grantId === settings.grantId ? settings.model : null;
+        return {
+          id: row.grantId, name: row.name,
+          description: `${savedModel ?? row.decisionModel} · ${row.status === "connected" ? "Connected" : "Needs attention"}`,
+          icon: <AppLogo name={row.provider === "openai" ? "OpenAI" : "OpenRouter"} brandKey={row.provider} size={24} />,
+        };
+      })}
       onSelect={grantId => { const row = choices.find(choice => choice.grantId === grantId)!; setDraft(value => ({ ...value, connectionId: row.id, grantId, enabled: value.connectionId ? value.enabled : true })); }} />
     {choices.length === 0 && <p className="text-sm text-muted-foreground">Add a shared OpenAI or OpenRouter API connection to get started.</p>}
     {draft.connectionId && !selected && <p role="status" className="text-sm text-muted-foreground">The saved connection is unavailable to you. Disable decisions or choose another connection.</p>}
