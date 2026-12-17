@@ -1,23 +1,24 @@
+import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  approvals, companies, createDb, decisionQueueItems, decisionRetention, inboxDismissals, issues, type Db,
+  agents, approvals, companies, createDb, decisionQueueItems, decisionRetention, inboxDismissals, issueThreadInteractions, issues, type Db,
 } from "@paperclipai/db";
 import { ATTENTION_SOURCE_KINDS, type AttentionFeed, type AttentionItem, type AttentionSummary } from "@paperclipai/shared";
 import {
   ATTENTION_SUMMARY_BOARD_ACTORS, seedAttentionSummaryFixture, seedAttentionSummaryVolume, type AttentionSummaryFixture,
 } from "./helpers/attention-summary-fixture.js";
-import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { seedReviewAttentionFixture, type ReviewAttentionFixture } from "./helpers/review-attention-fixture.js";
+import { REVIEW_ATTENTION_FIXTURE_USER, seedReviewAttentionFixture, type ReviewAttentionFixture } from "./helpers/review-attention-fixture.js";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
-import { attentionService } from "../services/attention.js";
+import { attentionService, listBlockedAttentionAgentRoster } from "../services/attention.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
 import { issueService } from "../services/issues.js";
 
@@ -348,13 +349,249 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     return { statements: blocker.statements + review.statements, rows: blocker.rows + review.rows };
   }
 
+  it("pins the blocker-attention root read to one statement, its monitor projection, and an index plan", async () => {
+    const company = companies.plain!;
+    const projectedRoot = (await db.select({
+      id: issues.id,
+      monitorNextCheckAt: issues.monitorNextCheckAt,
+      monitorAttemptCount: issues.monitorAttemptCount,
+      executionPolicy: issues.executionPolicy,
+    }).from(issues).where(and(eq(issues.companyId, company.companyId), eq(issues.status, "blocked"))).limit(1))[0]!;
+    const projectedId = projectedRoot.id;
+    const projectedMonitorAt = new Date("2027-01-02T03:04:05.000Z");
+    const projectedPolicy = { monitor: { nextCheckAt: projectedMonitorAt.toISOString(), maxAttempts: 7 } };
+    await db.update(issues).set({
+      monitorNextCheckAt: projectedMonitorAt,
+      monitorAttemptCount: 3,
+      executionPolicy: projectedPolicy,
+    }).where(eq(issues.id, projectedId));
+    await db.$client.unsafe("ANALYZE issues");
+    meter.startLog();
+    const roots = await issueService(db).listBlockerAttentionRoots(company.companyId, {
+      status: "blocked", readCondition: sql<boolean>`true`,
+    });
+    const recorded = meter.stopLog();
+    await db.update(issues).set({
+      monitorNextCheckAt: projectedRoot.monitorNextCheckAt,
+      monitorAttemptCount: projectedRoot.monitorAttemptCount,
+      executionPolicy: projectedRoot.executionPolicy,
+    }).where(eq(issues.id, projectedId));
+    // Exact operation count for the new root read: one set-based statement,
+    // however many blocked tasks the company holds.
+    expect(roots.length).toBeGreaterThan(0);
+    expect(recorded).toHaveLength(1);
+    expect(roots.find((root) => root.id === projectedId)).toMatchObject({
+      monitorNextCheckAt: projectedMonitorAt,
+      monitorAttemptCount: 3,
+      executionPolicy: projectedPolicy,
+    });
+
+    const rootSql = recorded[0]!.sql;
+    const plan = await db.$client.begin(async (tx) => {
+      await tx.unsafe(`PREPARE attention_roots_pin AS ${rootSql}`);
+      const explained = await tx.unsafe(
+        `EXPLAIN (FORMAT JSON) EXECUTE attention_roots_pin('${company.companyId}'::uuid, 'chat', 'channel', 'blocked', 'plugin:paperclipai.content-machine:case', 'plugin:paperclipai.content-machine:evaluation', 'plugin:paperclipai.content-machine:source-sync')`,
+      );
+      await tx.unsafe("DEALLOCATE attention_roots_pin");
+      return explained;
+    });
+    // Plan pin: the root read must reach the company issues through an
+    // index, never a sequential scan of the issues table.
+    const planNodes: Array<Record<string, unknown>> = [];
+    const collect = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      const record = node as Record<string, unknown>;
+      planNodes.push(record);
+      for (const value of Object.values(record)) {
+        if (Array.isArray(value)) value.forEach(collect);
+        else collect(value);
+      }
+    };
+    collect((plan as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
+    const rootIndexNames = [...new Set(planNodes.map((node) => node["Index Name"]).filter(Boolean))];
+    expect(rootIndexNames).toContain("issues_company_status_idx");
+    expect(planNodes.some((node) => node["Relation Name"] === "issues" && node["Node Type"] === "Seq Scan")).toBe(false);
+  }, 120_000);
+
+  it("pins the exact statement counts of the public list and the summary", async () => {
+    const company = companies.plain!;
+    const options = { userId: company.userId, actor: actorOf(company) };
+    // Warm the retention and queue writes so the measured reads are pure.
+    await attentionService(db).summary(company.companyId, options);
+    const list = await metered(() => attentionService(db).list(company.companyId, options));
+    const summary = await metered(() => attentionService(db).summary(company.companyId, options));
+    // Exact operation-count pins: the blocked-root monitor fields and the
+    // one company roster read for blocked roots are part of these totals,
+    // so any extra per-card query breaks the pin instead of passing as a
+    // growth-only comparison.
+    expect(list.statements).toBe(107);
+    expect(summary.statements).toBe(83);
+
+    meter.startLog();
+    const roster = await listBlockedAttentionAgentRoster(db, company.companyId);
+    const rosterStatements = meter.stopLog();
+    expect(rosterStatements).toHaveLength(1);
+    expect(roster.length).toBeGreaterThan(0);
+    expect(roster.every((agent) => agent.companyId === company.companyId)).toBe(true);
+    const expectedRoster = await db.select({
+      id: agents.id,
+      companyId: agents.companyId,
+      name: agents.name,
+      reportsTo: agents.reportsTo,
+      status: agents.status,
+    }).from(agents).where(eq(agents.companyId, company.companyId));
+    expect(roster.sort((left, right) => left.id.localeCompare(right.id)))
+      .toEqual(expectedRoster.sort((left, right) => left.id.localeCompare(right.id)));
+    const rosterSql = rosterStatements[0]!.sql;
+    // Prove the plan on a populated agents table inside a transaction that
+    // rolls back, so the shared fixture keeps its size for the other pins.
+    let rosterPlan: unknown;
+    await db.$client.begin(async (tx) => {
+      await tx.unsafe(`
+        insert into agents (id, company_id, name, role, status, adapter_type, adapter_config, runtime_config, permissions, created_at, updated_at)
+        select gen_random_uuid(), company_id, name || '-' || g, role, status, adapter_type, adapter_config, runtime_config, permissions, now(), now()
+        from agents, generate_series(1, 2000) as g
+        where company_id <> '${company.companyId}'::uuid
+        limit 2000`);
+      await tx.unsafe("ANALYZE agents");
+      await tx.unsafe(`PREPARE attention_roster_pin AS ${rosterSql}`);
+      rosterPlan = await tx.unsafe(`EXPLAIN (FORMAT JSON) EXECUTE attention_roster_pin('${company.companyId}'::uuid)`);
+      await tx.unsafe("DEALLOCATE attention_roster_pin");
+      throw new Error("rollback roster plan fixture");
+    }).catch((error: unknown) => {
+      if (!(error instanceof Error) || error.message !== "rollback roster plan fixture") throw error;
+    });
+    expect(rosterPlan, "roster plan captured before rollback").toBeTruthy();
+    const rosterNodes: Array<Record<string, unknown>> = [];
+    const collectRoster = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      const record = node as Record<string, unknown>;
+      rosterNodes.push(record);
+      for (const value of Object.values(record)) {
+        if (Array.isArray(value)) value.forEach(collectRoster);
+        else collectRoster(value);
+      }
+    };
+    collectRoster((rosterPlan as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
+    expect(rosterNodes.map((node) => node["Index Name"])).toContain("agents_company_id_uq");
+    expect(rosterNodes.some((node) => node["Relation Name"] === "agents" && node["Node Type"] === "Seq Scan")).toBe(false);
+  }, 120_000);
+
+  it("loads the company roster once when interaction and monitor consumers both need it", async () => {
+    const companyId = randomUUID();
+    await db.$client.unsafe(
+      "insert into companies (id, name, issue_prefix, require_board_approval_for_new_agents) values ($1, $2, $3, false)",
+      [companyId, "RST roster reuse", "RST"],
+    );
+    const workerId = randomUUID();
+    const reviewerId = randomUUID();
+    await db.insert(agents).values([
+      { id: workerId, companyId, name: "RST Worker", role: "engineer", status: "idle", adapterType: "process" },
+      { id: reviewerId, companyId, name: "RST Reviewer", role: "qa", status: "paused", adapterType: "process" },
+    ]);
+    const chatId = randomUUID();
+    await db.insert(issues).values({
+      id: chatId, companyId, title: "Chat with worker", status: "in_progress", priority: "medium",
+      assigneeAgentId: workerId,
+    });
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId, companyId, issueId: chatId, kind: "ask_user_questions", status: "pending",
+      title: "Choose the screen", createdByAgentId: workerId, addresseeAgentId: reviewerId,
+      payload: { version: 1, questions: [{ id: "screen", prompt: "Which screen?", options: [], selectionMode: "single", required: true, allowOther: true }] },
+    });
+
+    const userId = REVIEW_ATTENTION_FIXTURE_USER;
+    const actor: AuthorizationActor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false };
+    const service = attentionService(db);
+    const compactRoster = /^select "id", "company_id", "name", "reports_to", "status" from "agents" where /;
+    const read = async () => {
+      let feed: AttentionFeed;
+      let statements: MeteredStatement[];
+      meter.startLog();
+      try {
+        feed = await service.list(companyId, { userId, actor });
+      } finally {
+        statements = meter.stopLog();
+      }
+      return { feed, rosterReads: statements.filter((statement) => compactRoster.test(statement.sql)) };
+    };
+    const onlyInteraction = await read();
+    expect(onlyInteraction.feed.items.some((item) => item.dedupKey === `interaction:${interactionId}`)).toBe(true);
+    expect(onlyInteraction.rosterReads, "interaction only").toHaveLength(1);
+
+    const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const blockedId = randomUUID();
+    await db.insert(issues).values({
+      id: blockedId, companyId, title: "Monitor-armed parked card", status: "blocked", priority: "medium",
+      assigneeAgentId: workerId,
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+    });
+
+    const both = await read();
+    expect(both.feed.items.some((item) => item.dedupKey === `interaction:${interactionId}`)).toBe(true);
+    expect(both.feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
+    expect(both.rosterReads, "interaction and monitor").toHaveLength(1);
+  }, 120_000);
+
+  it("keeps the feed statement count constant across card counts and a five-deep manager chain", async () => {
+    const counts: number[] = [];
+    for (const [index, cards] of [1, 10, 100].entries()) {
+      const prefix = `CF${index}`;
+      const companyId = randomUUID();
+      await db.$client.unsafe(
+        "insert into companies (id, name, issue_prefix, require_board_approval_for_new_agents) values ($1, $2, $3, false)",
+        [companyId, `${prefix} cold feed`, prefix],
+      );
+      // A five-deep reporting chain; the deepest agent owns the parked cards.
+      let parentId: string | null = null;
+      let deepestId = "";
+      for (let depth = 0; depth < 6; depth += 1) {
+        deepestId = randomUUID();
+        await db.insert(agents).values({
+          id: deepestId, companyId, name: `${prefix} agent ${depth}`, role: "engineer", status: "idle",
+          reportsTo: parentId, adapterType: "process",
+        });
+        parentId = deepestId;
+      }
+      for (let card = 0; card < cards; card += 1) {
+        await db.insert(issues).values({
+          companyId, title: `${prefix} parked card ${card}`, status: "blocked", priority: "medium",
+          assigneeAgentId: deepestId,
+          unblockDescriptor: { owner: "board", action: "Approve the exception" },
+          blockedTransitionAt: new Date("2026-07-23T18:30:00.000Z"),
+        });
+      }
+      const options = { userId: REVIEW_ATTENTION_FIXTURE_USER, actor: actorOf({ companyId, userId: REVIEW_ATTENTION_FIXTURE_USER } as ReviewAttentionFixture) };
+      // Measured cold: the first feed build this company ever sees, through
+      // a fresh database client and meter, retention and queue writes
+      // included.
+      const coldDb = createDb(tempDb!.connectionString);
+      const coldMeter = meterDatabaseStatements(coldDb, tempDb!.connectionString);
+      const coldBefore = coldMeter.read();
+      await attentionService(coldDb).list(companyId, options);
+      counts.push(coldMeter.read().statements - coldBefore.statements);
+      await coldDb.$client.end({ timeout: 1 });
+    }
+    // Cold-feed bound: one roster load and set-based reads make the build
+    // constant in the number of parked cards and in chain depth.
+    expect(counts[1]).toBe(counts[0]);
+    expect(counts[2]).toBe(counts[0]);
+  }, 120_000);
+
   it("issues a fixed number of statements of its own, whatever the number of cards", async () => {
     const [small, large] = [await summaryCost(companies.small!), await summaryCost(companies.large!)];
     const [smallClassification, largeClassification] = [
       await classificationCost(companies.small!), await classificationCost(companies.large!),
     ];
     expect(large.result.totalCount).toBeGreaterThan(small.result.totalCount * 2.5);
-    expect(large.result.countsBySourceKind.blocker_attention).toBeGreaterThan(150);
+    // Only monitor-armed seat-parked cards drop out of this total; cards
+    // parked behind live blockers without a monitor stay visible.
+    expect(large.result.countsBySourceKind.blocker_attention).toBeGreaterThan(100);
     expect(large.result.countsBySourceKind.review).toBeGreaterThan(250);
     // The classifications read their related rows in batches, so their
     // statements grow with the tasks. Nothing else in the request does.

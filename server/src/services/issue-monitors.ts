@@ -1,4 +1,8 @@
-import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
+import {
+  issueExecutionMonitorPolicySchema,
+  issueExecutionPolicySchema,
+  PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
+} from "@paperclipai/shared";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
 import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -196,6 +200,27 @@ export function eligibleIssueMonitorWait(
   if ((monitor.timeoutAt && Date.parse(monitor.timeoutAt) <= now.getTime()) ||
       (monitor.maxAttempts != null && issue.monitorAttemptCount >= monitor.maxAttempts)) return null;
   return nextCheckAt;
+}
+
+export function eligibleScheduledIssueMonitor(
+  issue: Pick<typeof issues.$inferSelect,
+    "assigneeAgentId" | "assigneeUserId" | "status" | "monitorNextCheckAt" | "monitorAttemptCount" | "executionPolicy">,
+  now = new Date(),
+  proof: { assigneeViable?: boolean } = {},
+): string | null {
+  if (issue.assigneeUserId || !issue.monitorNextCheckAt ||
+      !["in_progress", "in_review", "blocked"].includes(issue.status)) return null;
+  // A monitor is a live wait only when the caller proves the assignee is a
+  // viable principal in the issue's own company (present, not paused or
+  // terminated). Missing, unproven, or foreign assignees fail closed.
+  if (!issue.assigneeAgentId || proof.assigneeViable !== true) return null;
+  const parsedPolicy = issueExecutionPolicySchema.safeParse(issue.executionPolicy);
+  const monitor = parsedPolicy.success ? parsedPolicy.data.monitor : null;
+  if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
+      Date.parse(monitor.nextCheckAt) !== issue.monitorNextCheckAt.getTime()) return null;
+  if ((monitor.timeoutAt && Date.parse(monitor.timeoutAt) <= now.getTime()) ||
+      (monitor.maxAttempts != null && issue.monitorAttemptCount >= monitor.maxAttempts)) return null;
+  return issue.monitorNextCheckAt.toISOString();
 }
 
 export async function verifyIssueMonitorWake(

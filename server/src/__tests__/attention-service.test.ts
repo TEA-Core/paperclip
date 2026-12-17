@@ -17,6 +17,7 @@ import {
   decisionQueues,
   decisions,
   decisionTriage,
+  agentWakeupRequests,
   documents,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -33,6 +34,7 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
+import { AGENT_STATUSES, type AgentStatus } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { attentionService } from "../services/attention.js";
@@ -1823,6 +1825,549 @@ describeAttentionEmbeddedPostgres("attention service", () => {
 
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ sourceKind: "blocker_attention", whyNow: "Approve the exception" });
+  });
+
+  it("keeps a seat-parked unblock descriptor visible while its blocker is actively progressing (removed hiding path)", async () => {
+    const { companyId } = await seedCompany("ATD");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ATD-1",
+      title: "Parked on the board seat",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "ATD-2",
+      title: "Actively progressing blocker",
+      status: "in_progress",
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: blockedId,
+      type: "blocks",
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention ?? 0).toBeGreaterThan(0);
+  });
+
+  it("keeps a self-terminal blocker visible while suppressing its seat-parked descriptor", async () => {
+    const { companyId, workerId } = await seedCompany("ATM2");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ATM2-1",
+      title: "Parked on the board seat with a monitor",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+      assigneeAgentId: workerId,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const summary = await attentionService(db).summary(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
+    expect(feed.items.some((item) => item.dedupKey === `blocker:${blockedId}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention).toBe(1);
+    expect(summary.countsBySourceKind.blocker_attention).toBe(1);
+  });
+
+  it("keeps a seat-parked descriptor visible for an unassigned wake-owner monitor", async () => {
+    const fixedNow = new Date("2026-07-23T18:30:00.000Z");
+    const nextCheckAt = new Date(fixedNow.getTime() + 60 * 60 * 1000);
+    const { companyId } = await seedCompany("ATM4");
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ATM4-1",
+      title: "Parked on the board seat with an unassigned monitor",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: fixedNow,
+      assigneeAgentId: null,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString(), recoveryPolicy: "wake_owner" } },
+    });
+
+    const service = attentionService(db, { now: () => fixedNow.getTime() });
+    const feed = await service.list(companyId, { userId: "board-user" });
+    const summary = await service.summary(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${fixedNow.toISOString()}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention).toBe(2);
+    expect(summary.countsBySourceKind.blocker_attention).toBe(2);
+  });
+
+  it("keeps a terminal blocker visible when its root is not seat-parked", async () => {
+    const { companyId } = await seedCompany("ATM3");
+    const blockedId = await insertIssue({
+      companyId, identifier: "ATM3-1", title: "Blocked without an operator seat", status: "blocked",
+      monitorNextCheckAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+    const blockerId = await insertIssue({
+      companyId, identifier: "ATM3-2", title: "Terminal blocker", status: "todo",
+    });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks" });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocker:${blockerId}`)).toBe(true);
+  });
+
+  it("keeps a seat-parked unblock descriptor when its blocker owner is dead and no monitor is armed", async () => {
+    const { companyId } = await seedCompany("ATK");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ATK-1",
+      title: "Parked on the board seat with a dead blocker",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+      monitorNextCheckAt: new Date(Date.now() - 60 * 60 * 1000),
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "ATK-2",
+      title: "Stopped blocker with no owner",
+      status: "todo",
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: blockedId,
+      type: "blocks",
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+  });
+
+  it("keeps a seat-parked descriptor visible when its in-progress blocker belongs to a terminated agent", async () => {
+    const { companyId } = await seedCompany("ADP");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const terminatedId = randomUUID();
+    await db.insert(agents).values({
+      id: terminatedId, companyId, name: "Terminated Worker", role: "engineer", status: "terminated",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ADP-1",
+      title: "Parked on the board seat with a dead blocker",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "ADP-2",
+      title: "In progress but its owner is terminated",
+      status: "in_progress",
+      assigneeAgentId: terminatedId,
+    });
+    await db.insert(issueRelations).values({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention ?? 0).toBeGreaterThan(0);
+  });
+
+  it("keeps a seat-parked descriptor visible when its in-progress blocker's owner reports to a terminated manager", async () => {
+    const { companyId } = await seedCompany("AMG");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const managerId = randomUUID();
+    const workerId = randomUUID();
+    await db.insert(agents).values({
+      id: managerId, companyId, name: "Terminated Manager", role: "manager", status: "terminated",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    await db.insert(agents).values({
+      id: workerId, companyId, name: "Worker Under Terminated Manager", role: "engineer", status: "idle",
+      reportsTo: managerId,
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "AMG-1",
+      title: "Parked on the board seat behind a manager-terminated worker",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "AMG-2",
+      title: "In progress but its owner cannot run",
+      status: "in_progress",
+      assigneeAgentId: workerId,
+    });
+    await db.insert(issueRelations).values({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention ?? 0).toBeGreaterThan(0);
+  });
+
+  it("keeps a seat-parked descriptor visible behind fresh and stale queued wakes (removed hiding path)", async () => {
+    const { companyId, workerId } = await seedCompany("AWK");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "AWK-1",
+      title: "Parked behind a queued wake",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "AWK-2",
+      title: "Blocker with a queued wake",
+      status: "todo",
+    });
+    await db.insert(issueRelations).values({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
+    });
+    const wakeAt = async (at: Date) => {
+      await db.update(agentWakeupRequests).set({ updatedAt: at }).where(eq(agentWakeupRequests.companyId, companyId));
+    };
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId: workerId, source: "assignment", status: "queued", payload: { issueId: blockerId },
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+
+    const fresh = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(fresh.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+
+    await wakeAt(new Date(Date.now() - 6 * 60 * 60 * 1000 + 60_000));
+    const insideWindow = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(insideWindow.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+
+    await wakeAt(new Date(Date.now() - 6 * 60 * 60 * 1000 - 60_000));
+    const stale = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(stale.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+  });
+
+  it("keeps a seat-parked descriptor visible when its monitor agent is paused, terminated, or from another company", async () => {
+    const other = await seedCompany("AFR");
+    for (const [index, status] of ["paused", "terminated"].entries()) {
+      const { companyId } = await seedCompany(index === 0 ? "APM" : "ATM9");
+      const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+      const agentId = randomUUID();
+      await db.insert(agents).values({
+        id: agentId, companyId, name: `${status} Worker`, role: "engineer", status,
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+      const blockedId = await insertIssue({
+        companyId,
+        identifier: `${index === 0 ? "APM" : "ATM9"}-1`,
+        title: `Parked with a ${status} monitor agent`,
+        status: "blocked",
+        unblockDescriptor: { owner: "board", action: "Approve the exception" },
+        blockedTransitionAt: transitionAt,
+        assigneeAgentId: agentId,
+        monitorNextCheckAt: nextCheckAt,
+        executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+      });
+
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+      expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`), status).toBe(true);
+    }
+
+    const { companyId } = await seedCompany("AFC");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "AFC-1",
+      title: "Parked with a foreign monitor agent",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+      assigneeAgentId: other.workerId,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+  });
+
+  it("keeps a seat-parked descriptor visible when its monitor worker reports to a terminated manager, awaits approval, or was deleted", async () => {
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const monitorIssue = async (input: {
+      companyId: string; identifier: string; title: string; assigneeAgentId: string;
+    }) => {
+      const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+      return insertIssue({
+        companyId: input.companyId,
+        identifier: input.identifier,
+        title: input.title,
+        status: "blocked",
+        unblockDescriptor: { owner: "board", action: "Approve the exception" },
+        blockedTransitionAt: transitionAt,
+        assigneeAgentId: input.assigneeAgentId,
+        monitorNextCheckAt: nextCheckAt,
+        executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+      });
+    };
+    const dedupFor = (blockedId: string) => `blocked-owner:${blockedId}:${transitionAt.toISOString()}`;
+
+    // Monitor worker under a terminated manager.
+    {
+      const { companyId } = await seedCompany("AMT");
+      const managerId = randomUUID();
+      const workerId = randomUUID();
+      await db.insert(agents).values({
+        id: managerId, companyId, name: "Terminated Manager", role: "manager", status: "terminated",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      await db.insert(agents).values({
+        id: workerId, companyId, name: "Monitor Worker", role: "engineer", status: "idle",
+        reportsTo: managerId,
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const blockedId = await monitorIssue({ companyId, identifier: "AMT-1", title: "Monitor under terminated manager", assigneeAgentId: workerId });
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+      expect(feed.items.some((item) => item.dedupKey === dedupFor(blockedId))).toBe(true);
+    }
+
+    // Monitor worker awaiting approval.
+    {
+      const { companyId } = await seedCompany("APA");
+      const pendingId = randomUUID();
+      await db.insert(agents).values({
+        id: pendingId, companyId, name: "Pending Worker", role: "engineer", status: "pending_approval",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const blockedId = await monitorIssue({ companyId, identifier: "APA-1", title: "Monitor awaiting approval", assigneeAgentId: pendingId });
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+      expect(feed.items.some((item) => item.dedupKey === dedupFor(blockedId))).toBe(true);
+    }
+
+    // Monitor worker deleted after assignment (dangling assignee).
+    {
+      const { companyId } = await seedCompany("ADL");
+      const deletedId = randomUUID();
+      await db.insert(agents).values({
+        id: deletedId, companyId, name: "Deleted Worker", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const blockedId = await monitorIssue({ companyId, identifier: "ADL-1", title: "Monitor of a deleted worker", assigneeAgentId: deletedId });
+      await db.$client.begin(async (tx) => {
+        await tx.unsafe("set session_replication_role = replica");
+        await tx.unsafe(`delete from agents where id = '${deletedId}'`);
+        await tx.unsafe("set session_replication_role = origin");
+      });
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+      expect(feed.items.some((item) => item.dedupKey === dedupFor(blockedId))).toBe(true);
+    }
+  });
+
+  type ParkedMonitorCase = {
+    name: string; prefix: string; hidden: boolean;
+    principalStatus?: AgentStatus; managerStatus?: AgentStatus; attempts?: number;
+    foreign?: boolean; removed?: boolean; ownerUser?: boolean; unassigned?: boolean;
+  };
+  const retainedPrincipalCases = [
+    { name: "active principal", prefix: "PTA", principalStatus: "idle", hidden: true },
+    { name: "paused principal", prefix: "PTC", principalStatus: "paused", hidden: false },
+    { name: "terminated principal", prefix: "PTD", principalStatus: "terminated", hidden: false },
+    { name: "pending-approval principal", prefix: "PTE", principalStatus: "pending_approval", hidden: false },
+    { name: "deleted-status retained principal", prefix: "PTF", principalStatus: "deleted", hidden: false },
+    { name: "principal with active status", prefix: "PTO", principalStatus: "active", hidden: true },
+    { name: "principal with running status", prefix: "PTP", principalStatus: "running", hidden: true },
+    { name: "principal with error status", prefix: "PTQ", principalStatus: "error", hidden: true },
+  ] satisfies Array<ParkedMonitorCase & { principalStatus: AgentStatus }>;
+
+  it("covers every agent status for a retained monitor principal", () => {
+    expect(retainedPrincipalCases.map((row) => row.principalStatus).sort()).toEqual([...AGENT_STATUSES].sort());
+  });
+
+  const parkedMonitorCases: ParkedMonitorCase[] = [
+    ...retainedPrincipalCases,
+    { name: "active principal under an active manager", prefix: "PTB", principalStatus: "idle", managerStatus: "idle", hidden: true },
+    { name: "removed principal row", prefix: "PTG", removed: true, hidden: false },
+    { name: "foreign-company principal", prefix: "PTH", foreign: true, hidden: false },
+    { name: "principal under a terminated manager", prefix: "PTI", principalStatus: "idle", managerStatus: "terminated", hidden: false },
+    { name: "exhausted monitor", prefix: "PTJ", principalStatus: "idle", attempts: 3, hidden: false },
+    { name: "current-user seat with an active principal", prefix: "PTK", principalStatus: "idle", ownerUser: true, hidden: true },
+    { name: "unassigned monitor", prefix: "PTL", unassigned: true, hidden: false },
+    { name: "current-user seat with a terminated principal", prefix: "PTM", principalStatus: "terminated", ownerUser: true, hidden: false },
+    { name: "monitor one attempt below its limit", prefix: "PTN", principalStatus: "idle", attempts: 2, hidden: true },
+  ];
+
+  it.each(parkedMonitorCases)("shows a seat-parked descriptor only when needed: $name", async (row) => {
+    const { companyId } = await seedCompany(row.prefix);
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const now = transitionAt.getTime() + 60 * 60 * 1000;
+    const nextCheckAt = new Date(now + 60 * 60 * 1000);
+    const principalId = row.unassigned ? null : randomUUID();
+    const managerId = row.managerStatus ? randomUUID() : null;
+    if (managerId) {
+      await db.insert(agents).values({
+        id: managerId, companyId, name: `${row.prefix} Manager`, role: "manager", status: row.managerStatus,
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+    }
+    if (principalId) {
+      const principalCompanyId = row.foreign ? (await seedCompany(`${row.prefix}F`)).companyId : companyId;
+      await db.insert(agents).values({
+        id: principalId, companyId: principalCompanyId, name: `${row.prefix} Principal`, role: "engineer",
+        status: row.principalStatus ?? "idle", reportsTo: managerId,
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+    }
+    const userId = "board-user";
+    const unblockDescriptor = row.ownerUser
+      ? { owner: { userId }, action: "Approve the exception" } as const
+      : { owner: "board", action: "Approve the exception" } as const;
+    const monitor = { nextCheckAt: nextCheckAt.toISOString(), maxAttempts: 3 };
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: `${row.prefix}-1`,
+      title: `Parked card: ${row.name}`,
+      status: "blocked",
+      unblockDescriptor,
+      blockedTransitionAt: transitionAt,
+      assigneeAgentId: principalId,
+      monitorNextCheckAt: nextCheckAt,
+      monitorAttemptCount: row.attempts ?? 0,
+      executionPolicy: { monitor },
+    });
+    if (row.removed && principalId) {
+      await db.$client.begin(async (tx) => {
+        await tx.unsafe("set session_replication_role = replica");
+        await tx.unsafe(`delete from agents where id = '${principalId}'`);
+        await tx.unsafe("set session_replication_role = origin");
+      });
+    }
+    const [seededIssue] = await db.select().from(issues).where(eq(issues.id, blockedId));
+    expect(seededIssue).toMatchObject({
+      assigneeAgentId: principalId,
+      unblockDescriptor,
+      monitorNextCheckAt: nextCheckAt,
+      monitorAttemptCount: row.attempts ?? 0,
+      executionPolicy: { monitor },
+    });
+    if (principalId) {
+      const [seededPrincipal] = await db.select().from(agents).where(eq(agents.id, principalId));
+      if (row.removed) {
+        expect(seededPrincipal).toBeUndefined();
+      } else {
+        expect(seededPrincipal).toMatchObject({ status: row.principalStatus ?? "idle", reportsTo: managerId });
+        expect(seededPrincipal!.companyId === companyId).toBe(!row.foreign);
+      }
+    }
+    if (managerId) {
+      const [seededManager] = await db.select().from(agents).where(eq(agents.id, managerId));
+      expect(seededManager).toMatchObject({ companyId, status: row.managerStatus });
+    }
+
+    const service = attentionService(db, { now: () => now });
+    const feed = await service.list(companyId, { userId });
+    const summary = await service.summary(companyId, { userId });
+    const descriptorVisible = feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`);
+    expect(descriptorVisible).toBe(!row.hidden);
+    expect(feed.countsBySourceKind.blocker_attention).toBe(row.hidden ? 1 : 2);
+    expect(summary.countsBySourceKind.blocker_attention).toBe(row.hidden ? 1 : 2);
+  });
+
+  it("keeps a seat-parked descriptor visible behind a running blocker record (removed hiding path)", async () => {
+    const { companyId, workerId } = await seedCompany("ARN");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const runId = randomUUID();
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ARN-1",
+      title: "Parked behind a running blocker",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "ARN-2",
+      title: "Blocker with a running record",
+      status: "todo",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId: workerId, issueId: blockerId, status: "running",
+      startedAt: new Date(), createdAt: new Date(), updatedAt: new Date(),
+    });
+    await db.insert(issueRelations).values({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
+    });
+    const service = attentionService(db);
+    const descriptorKey = `blocked-owner:${blockedId}:${transitionAt.toISOString()}`;
+    const unlinked = await service.list(companyId, { userId: "board-user" });
+    expect(unlinked.items.some((item) => item.dedupKey === descriptorKey), "unlinked run").toBe(true);
+
+    const [seededBlocker] = await db.update(issues).set({ executionRunId: runId })
+      .where(eq(issues.id, blockerId)).returning({ executionRunId: issues.executionRunId, status: issues.status });
+    expect(seededBlocker).toEqual({ executionRunId: runId, status: "todo" });
+
+    const feed = await service.list(companyId, { userId: "board-user" });
+    expect(feed.items.some((item) => item.dedupKey === descriptorKey), "linked running record").toBe(true);
+  });
+
+  it("keeps a seat-parked descriptor visible for a reserved provider monitor, a non-wake-owner monitor, and a deadline due exactly now", async () => {
+    const fixedNow = new Date("2026-07-23T18:30:00.000Z");
+    const cases = [
+      {
+        prefix: "ARQ", title: "Reserved provider monitor",
+        patch: { executionPolicy: { monitor: { nextCheckAt: new Date(fixedNow.getTime() + 3_600_000).toISOString(), serviceName: "AI provider quota" } } },
+        at: new Date(fixedNow.getTime() + 3_600_000),
+      },
+      {
+        prefix: "ANW", title: "Non-wake-owner monitor", assignee: null,
+        patch: { executionPolicy: { monitor: { nextCheckAt: new Date(fixedNow.getTime() + 3_600_000).toISOString(), recoveryPolicy: "create_recovery_issue" } } },
+        at: new Date(fixedNow.getTime() + 3_600_000),
+      },
+      {
+        prefix: "ADE", title: "Monitor due exactly now",
+        patch: { executionPolicy: { monitor: { nextCheckAt: fixedNow.toISOString() } } },
+        at: fixedNow,
+      },
+    ] as const;
+    for (const testCase of cases) {
+      const { companyId, workerId } = await seedCompany(testCase.prefix);
+      const blockedId = await insertIssue({
+        companyId,
+        identifier: `${testCase.prefix}-1`,
+        title: testCase.title,
+        status: "blocked",
+        unblockDescriptor: { owner: "board", action: "Approve the exception" },
+        blockedTransitionAt: fixedNow,
+        assigneeAgentId: "assignee" in testCase && testCase.assignee === null ? null : workerId,
+        monitorNextCheckAt: testCase.at,
+        ...testCase.patch,
+      });
+
+      const feed = await attentionService(db, { now: () => fixedNow.getTime() }).list(companyId, { userId: "board-user" });
+
+      expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${fixedNow.toISOString()}`), testCase.title).toBe(true);
+    }
   });
 
   it("keeps legacy blocker attention visible for pre-rollout blocked issues", async () => {

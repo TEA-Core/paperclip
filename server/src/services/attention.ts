@@ -1,5 +1,5 @@
 import { attachProviderRetryChains, groupProviderLimits, providerHoldRuns, providerLimitForHold, recoveredProviderRuns, scheduledProviderWaits } from "./attention-provider-limits.js";
-import { recoveryActionAttentionCondition, WORKSPACE_VALIDATION_RECOVERY_CAUSE, MANUAL_REPAIR_REQUIRED_WAKE_POLICY, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, readRunIssueId, listFailedRunsWithNewerRun, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
+import { recoveryActionAttentionCondition, WORKSPACE_VALIDATION_RECOVERY_CAUSE, MANUAL_REPAIR_REQUIRED_WAKE_POLICY, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, readRunIssueId, listFailedRunsWithNewerRun, parkedUnblockHasLiveWait, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { approvalExecutionIssueCondition, firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -148,6 +148,19 @@ const OPEN_DECISION_DEFAULT_LIMIT = 500;
 const OPEN_DECISION_MAX_LIMIT = 1_000;
 const ATTENTION_PAGE_DEFAULT_LIMIT = 50;
 const ATTENTION_PAGE_MAX_LIMIT = 100;
+
+export async function listBlockedAttentionAgentRoster(db: Db, companyId: string): Promise<AgentOrgRow[]> {
+  return db
+    .select({
+      id: agents.id,
+      companyId: agents.companyId,
+      name: agents.name,
+      reportsTo: agents.reportsTo,
+      status: agents.status,
+    })
+    .from(agents)
+    .where(eq(agents.companyId, companyId));
+}
 const ATTENTION_GRAPH_QUERY_CHUNK_SIZE = 500;
 
 function chunkValues<T>(values: T[], size: number): T[][] {
@@ -1765,6 +1778,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const loadIssues = (issueIds: Array<string | null | undefined>, includeConversations = false) =>
         issueSummaryMap(db, companyId, issueIds, readCondition, includeConversations, !summaryOnly);
       const view: AttentionFeedView = options.view ?? "all";
+      // One company roster load per feed build, shared by every viability
+      // judgment below (interaction addressees, blocked monitor principals).
+      // Loaded lazily and memoized: a build that needs no agent judgment
+      // issues no roster statement at all.
+      let companyRosterPromise: Promise<AgentOrgRow[]> | null = null;
+      const loadCompanyRoster = (): Promise<AgentOrgRow[]> => {
+        companyRosterPromise ??= listBlockedAttentionAgentRoster(db, companyId);
+        return companyRosterPromise;
+      };
       const collected: AttentionItem[] = [];
       // Raw audience inputs and important-change facts captured per item during
       // collection, keyed by dedup key, then resolved once after dedup (PAP-749
@@ -1908,18 +1930,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         row.addresseeAgentId !== null
         || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"
       );
-      const companyAgentRows: AgentOrgRow[] = needsCompanyAgents
-        ? await db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            name: agents.name,
-            reportsTo: agents.reportsTo,
-            status: agents.status,
-          })
-          .from(agents)
-          .where(eq(agents.companyId, companyId))
-        : [];
+      const companyAgentRows: AgentOrgRow[] = needsCompanyAgents ? await loadCompanyRoster() : [];
       const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
       const boardInteractionRows = interactionRows.filter((row) =>
         row.addresseeAgentId === null ||
@@ -2277,6 +2288,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const blockedIssues = summaryOnly
         ? await issueService(db).listBlockerAttentionRoots(companyId, { status: "blocked", readCondition })
         : await issueService(db).list(companyId, { status: "blocked", includeBlockedBy: true, readCondition });
+      const blockedMonitorRoots = summaryOnly
+        ? null
+        : new Map(
+            (await issueService(db).listBlockerAttentionRoots(companyId, { status: "blocked", readCondition }))
+              .map((issue) => [issue.id, issue]),
+          );
       const countedBlockerAttention = summaryOnly
         ? await issueService(db).listBlockerAttention(companyId, blockedIssues)
         : null;
@@ -2290,8 +2307,21 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         } | null;
         unblockDescriptor?: { owner: { userId: string } | { agentId: string } | "board"; action: string } | null;
         blockedTransitionAt?: Date | null;
+        monitorNextCheckAt?: Date | string | null;
+        monitorAttemptCount: number;
+        executionPolicy: Record<string, unknown> | null;
       };
-      const typedBlockedIssues = blockedIssues as BlockedAttentionIssue[];
+      const typedBlockedIssues = blockedIssues.map((issue) => {
+        const monitorRoot = blockedMonitorRoots?.get(issue.id);
+        return monitorRoot
+          ? {
+              ...issue,
+              monitorNextCheckAt: monitorRoot.monitorNextCheckAt,
+              monitorAttemptCount: monitorRoot.monitorAttemptCount,
+              executionPolicy: monitorRoot.executionPolicy,
+            }
+          : issue;
+      }) as BlockedAttentionIssue[];
       const blockerAttentionOf = (issue: BlockedAttentionIssue) => countedBlockerAttention
         ? countedBlockerAttention.get(issue.id)
         : issue.blockerAttention;
@@ -2324,11 +2354,40 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         state: "stalled" | "needs_attention";
       }>();
 
+      // A monitor wait counts as live only for a viable agent principal in
+      // this company; the roster comes from the one shared feed-build load
+      // above (the same invokability rule the interaction branch uses).
+      const blockedAgentRows: AgentOrgRow[] = typedBlockedIssues.some((issue) => issue.assigneeAgentId)
+        ? await loadCompanyRoster()
+        : [];
+      const blockedAgentMap = new Map(blockedAgentRows.map((agent) => [agent.id, agent]));
+      const blockedAssigneeViable = (issue: BlockedAttentionIssue) =>
+        issue.assigneeAgentId
+          ? evaluateAgentInvokability(blockedAgentMap.get(issue.assigneeAgentId), blockedAgentRows).invokable
+          : false;
+
       for (const issue of typedBlockedIssues) {
         const descriptor = issue.unblockDescriptor;
         const humanOwnerMatches = descriptor?.owner === "board"
           || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
-        if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
+        const parkedWithLiveWait = Boolean(descriptor && humanOwnerMatches && parkedUnblockHasLiveWait({
+          issue: {
+            assigneeAgentId: issue.assigneeAgentId,
+            assigneeUserId: issue.assigneeUserId,
+            status: issue.status,
+            monitorNextCheckAt: issue.monitorNextCheckAt ? new Date(issue.monitorNextCheckAt) : null,
+            monitorAttemptCount: issue.monitorAttemptCount,
+            executionPolicy: issue.executionPolicy,
+          },
+          assigneeViable: blockedAssigneeViable(issue),
+          now,
+        }));
+        // A card parked on a board/user (operator) seat by its unblock
+        // descriptor is waiting by design only while an eligible scheduled
+        // monitor is backed by an invokable agent principal. Blocker trees,
+        // queued wakes, and running records leave the descriptor visible.
+        if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)
+          && !parkedWithLiveWait) {
           const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
           add(createItem({
             companyId,

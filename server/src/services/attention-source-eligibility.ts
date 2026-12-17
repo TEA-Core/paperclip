@@ -1,6 +1,7 @@
 import { and, eq, gt, inArray, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { TIMER_DISPATCH_PARK_RECOVERY_CAUSE, TIMER_DISPATCH_PARK_RECOVERY_KIND } from "./recovery/stranded-notice.js";
+import { eligibleScheduledIssueMonitor } from "./issue-monitors.js";
 
 export const HUMAN_RECOVERY_OWNER_TYPES = ["user", "board"] as const;
 const OPEN_RECOVERY_ATTENTION_STATUSES = ["active", "escalated"] as const;
@@ -186,4 +187,25 @@ export function terminalBlockerRequiresAttention<T extends { state?: string; blo
   attention: T | null | undefined,
 ): attention is T & { state: "stalled" | "needs_attention" } {
   return Boolean(attention && !attention.blockingTreeLive && ["stalled", "needs_attention"].includes(attention.state ?? ""));
+}
+
+/**
+ * A blocked card parked by an unblock descriptor on a board/user (operator)
+ * seat is waiting by design only while it is monitor-armed: a scheduled
+ * monitor on the card itself is eligible (its schedule matches, it is not
+ * exhausted or expired, and it is not a reserved provider monitor) and its
+ * principal passes the shared invokability check. Queued wakes, running
+ * records, and blocker trees do not hide the card: those cases stay visible
+ * exactly as they did before this rule.
+ */
+export function parkedUnblockHasLiveWait(input: {
+  issue?: Parameters<typeof eligibleScheduledIssueMonitor>[0] | null;
+  /** Proven viability of the monitor issue's agent assignee, in its company. */
+  assigneeViable?: boolean;
+  now: number;
+}) {
+  const monitorAt = input.issue
+    ? eligibleScheduledIssueMonitor(input.issue, new Date(input.now), { assigneeViable: input.assigneeViable })
+    : null;
+  return Boolean(monitorAt && Date.parse(monitorAt) > input.now);
 }

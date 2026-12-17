@@ -113,6 +113,9 @@ export function createAttentionServiceHarness() {
     createdAt?: Date;
     unblockDescriptor?: { owner: { userId: string } | "board"; action: string } | null;
     blockedTransitionAt?: Date | null;
+    monitorNextCheckAt?: Date | null;
+    monitorAttemptCount?: number;
+    executionPolicy?: Record<string, unknown> | null;
     visibility?: "open" | "private";
     privacyRootIssueId?: string | null;
     responsibleUserId?: string | null;
@@ -139,6 +142,9 @@ export function createAttentionServiceHarness() {
       executionState: input.executionState ?? null,
       unblockDescriptor: input.unblockDescriptor ?? null,
       blockedTransitionAt: input.blockedTransitionAt ?? null,
+      monitorNextCheckAt: input.monitorNextCheckAt ?? null,
+      monitorAttemptCount: input.monitorAttemptCount ?? 0,
+      executionPolicy: input.executionPolicy ?? null,
       visibility: input.visibility ?? "open",
       privacyRootIssueId: input.privacyRootIssueId ?? null,
       responsibleUserId: input.responsibleUserId ?? null,
