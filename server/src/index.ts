@@ -148,6 +148,7 @@ import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
+import { recoverySweepErrorLogSummary } from "./lib/recovery-sweep-isolation.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
@@ -340,6 +341,13 @@ function initializeRuntimeConfigConsumers(config: ReturnType<typeof loadConfig>)
   if (process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE === undefined) {
     process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = config.secretsMasterKeyFilePath;
   }
+}
+
+export function logStartupHostRestartSweepFailure(err: unknown): void {
+  logger.error(
+    recoverySweepErrorLogSummary(err),
+    "startup host-restart strand sweep failed - it runs again on the next startup",
+  );
 }
 
 export async function startServer(): Promise<StartedServer> {
@@ -2198,10 +2206,7 @@ async function startServerWithDatabaseTeardown(
             );
           }
         } catch (err) {
-          logger.error(
-            { err },
-            "startup host-restart strand sweep failed - it runs again on the next startup",
-          );
+          logStartupHostRestartSweepFailure(err);
         }
 
         // SUP-13949: the startup pass is the one that matters most. A server

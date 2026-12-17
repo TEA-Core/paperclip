@@ -2311,7 +2311,11 @@ describe("persistent agent directories", () => {
       },
     };
     const executionTarget = { kind: "remote" as const, transport: "sandbox" as const, environmentId: randomUUID(), leaseId: "", remoteCwd, runner };
-    await db.insert(environments).values({ id: executionTarget.environmentId, name: "Warm fixture sandbox", driver: "sandbox" });
+    await db.insert(environments).values({
+      id: executionTarget.environmentId,
+      name: `Warm fixture sandbox ${executionTarget.environmentId}`,
+      driver: "sandbox",
+    });
     const prepare = async (reuseRunId?: string) => {
       const runId = randomUUID();
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", responsibleUserId: userId });

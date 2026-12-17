@@ -57,8 +57,10 @@ describe("recovery card isolation and exact Wiki refusal classification", () => 
     }
     expect(processed).toEqual(["ordinary"]);
     expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ err, issueId: CARD.id, sweep: SWEEP }), expect.stringContaining("skipped a card"),
+      expect.objectContaining({ issueId: CARD.id, sweep: SWEEP }), expect.stringContaining("skipped a card"),
     );
+    expect(errorSpy.mock.calls[0][0]).not.toHaveProperty("err");
+    expect(errorSpy.mock.calls[0][0]).not.toHaveProperty("errorMessage");
     expect(errorSpy.mock.calls[0][0]).not.toHaveProperty("refusalReason");
   });
 

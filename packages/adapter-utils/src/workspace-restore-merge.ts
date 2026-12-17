@@ -670,6 +670,12 @@ async function copySnapshotEntry(
     await fs.copyFile(sourcePath, temporary, fsConstants.COPYFILE_FICLONE).catch(async () => {
       await fs.copyFile(sourcePath, temporary);
     });
+    if (await hashFile(temporary) !== entry.hash) {
+      throw Object.assign(new Error(`Workspace source changed while applying ${relative}`), {
+        code: "DIRECTORY_MERGE_SOURCE_CHANGED",
+        path: relative,
+      });
+    }
     // Atomic replacement must retain the destination's group, not inherit the
     // incoming tree's group or the canonical parent directory's default. A new
     // file takes the target parent's group.

@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "description": "Router agents whose instruction entry writes must match routers-manifest.json. Each entry identifies one deployment-local router by immutable companyId and agentId UUIDs, may include a human label that is never used for matching, and names the repo-relative sourcePath whose main-tip bytes are approved. The routers-manifest workflow hashes each sourcePath into routers-manifest.json. This list is intentionally empty: deployments add their own agent UUIDs and matching approved source files when enforcement is required.",
+  "routers": []
+}

@@ -23,15 +23,97 @@ export const RECOVERY_SWEEP_NAMES = [
 
 export type RecoverySweepName = (typeof RECOVERY_SWEEP_NAMES)[number];
 
+function safeRead(value: unknown, key: string): unknown {
+  try {
+    if (value === null || (typeof value !== "object" && typeof value !== "function")) return undefined;
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
 function isCanonicalWikiHandoffRefusal(error: unknown): boolean {
-  if (!(error instanceof HttpError) || error.status !== 422) return false;
-  const details = error.details;
-  return (
-    details !== null &&
-    typeof details === "object" &&
-    "subGuard" in details && details.subGuard === "wiki_handoff" &&
-    "reason" in details && details.reason === "wiki_handoff_non_canonical_assignee"
-  );
+  try {
+    if (!(error instanceof HttpError)) return false;
+    if (safeRead(error, "status") !== 422) return false;
+    const details = safeRead(error, "details");
+    return (
+      details !== null &&
+      typeof details === "object" &&
+      safeRead(details, "subGuard") === "wiki_handoff" &&
+      safeRead(details, "reason") === "wiki_handoff_non_canonical_assignee"
+    );
+  } catch {
+    return false;
+  }
+}
+
+const ALLOWED_ERROR_CLASSES = new Set([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+  "EvalError",
+  "URIError",
+  "AggregateError",
+  "HttpError",
+  "DrizzleQueryError",
+  "PostgresError",
+]);
+
+const ALLOWED_DRIVER_CODES = new Set([
+  "CONNECT_TIMEOUT",
+  "CONNECTION_CLOSED",
+  "CONNECTION_ENDED",
+  "CONNECTION_DESTROYED",
+  "23505",
+]);
+
+const MAX_ERROR_CAUSE_DEPTH = 32;
+
+function safeErrorClass(err: unknown): string {
+  let isError = false;
+  try {
+    isError = err instanceof Error;
+  } catch {
+    isError = false;
+  }
+  if (!isError) return "other";
+  const constructor = safeRead(err, "constructor");
+  const name = typeof constructor === "function" ? safeRead(constructor, "name") : undefined;
+  return typeof name === "string" && ALLOWED_ERROR_CLASSES.has(name) ? name : "other";
+}
+
+function safeErrorCode(err: unknown): string {
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  let depth = 0;
+  while (
+    depth < MAX_ERROR_CAUSE_DEPTH &&
+    typeof current === "object" &&
+    current !== null &&
+    !seen.has(current)
+  ) {
+    seen.add(current);
+    depth += 1;
+    const code = safeRead(current, "code");
+    if (typeof code === "string") {
+      if (ALLOWED_DRIVER_CODES.has(code)) return code;
+    }
+    current = safeRead(current, "cause");
+  }
+  return "other";
+}
+
+export function recoverySweepErrorLogSummary(err: unknown): {
+  errorClass: string;
+  errorCode: string;
+} {
+  return {
+    errorClass: safeErrorClass(err),
+    errorCode: safeErrorCode(err),
+  };
 }
 
 export function handleRecoverySweepIssueError(
@@ -39,12 +121,18 @@ export function handleRecoverySweepIssueError(
   sweep: RecoverySweepName,
   err: unknown,
 ): false {
-  if (isTransientDbConnectionError(err)) throw err;
+  let transient = false;
+  try {
+    transient = isTransientDbConnectionError(err);
+  } catch {
+    transient = false;
+  }
+  if (transient) throw err;
+  const { errorClass, errorCode } = recoverySweepErrorLogSummary(err);
   logger.error(
     {
-      err,
-      errorClass: err instanceof Error ? err.constructor.name : typeof err,
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorClass,
+      errorCode,
       issueId: issue.id,
       identifier: issue.identifier ?? null,
       sweep,

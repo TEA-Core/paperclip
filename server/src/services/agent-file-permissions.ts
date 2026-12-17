@@ -10,7 +10,7 @@ export const stagedMode = (mode: number) => (mode & ~0o7777) | (mode & 0o700) |
 
 const LINK_REFUSAL = "Agent directories support regular files and directories, without links or special files";
 
-export async function workingCopyPermissions(filename: string, gid: number | null, recursive = true, parentFd?: number): Promise<void> {
+export async function workingCopyPermissions(filename: string, gid: number | null, recursive = true, parentFd?: number, setgid = true): Promise<void> {
   // Windows has no POSIX modes or groups to stage.
   if (process.platform === "win32") return;
   // Linux pins each parent through /proc/self/fd while walking. Other POSIX
@@ -35,12 +35,12 @@ export async function workingCopyPermissions(filename: string, gid: number | nul
     // chmod must follow chown (which can clear setgid) and bypass mkdir's umask.
     const owner = stat.mode & 0o700;
     const mode = gid === null ? owner : stat.isDirectory()
-      ? owner | ((owner >> 3) & 0o050) | (recursive ? 0o2000 : 0)
+      ? owner | ((owner >> 3) & 0o050) | (recursive && setgid ? 0o2000 : 0)
       : stagedMode(stat.mode) & 0o7777;
     if (gid !== null || mode !== (stat.mode & 0o7777)) await handle.chmod(mode);
     if (recursive && stat.isDirectory()) {
       for (const entry of await fs.readdir(pinned ? fdPath(handle.fd) : filename)) {
-        await workingCopyPermissions(path.join(filename, entry), gid, true, pinned ? handle.fd : undefined);
+        await workingCopyPermissions(path.join(filename, entry), gid, true, pinned ? handle.fd : undefined, setgid);
       }
     }
   } finally { await handle.close(); }

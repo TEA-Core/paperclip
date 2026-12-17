@@ -38,6 +38,29 @@ export async function cachedAgentFileManifest(root: string): Promise<AgentFileMa
   return manifest;
 }
 
+export async function captureAgentFileSnapshot(root: string): Promise<{
+  root: string;
+  manifest: AgentFileManifest;
+  cleanup: () => Promise<void>;
+}> {
+  const directory = path.join(path.dirname(root), `.agent-files-snapshot-${randomUUID()}`);
+  const snapshotRoot = path.join(directory, "files");
+  try {
+    const { manifest } = await captureAgentFiles(root, { version: 1, entries: [] }, directory, false);
+    for (const [relative, entry] of manifest.entries) {
+      if (entry.kind === "dir") await fs.mkdir(path.join(snapshotRoot, relative), { recursive: true });
+    }
+    return {
+      root: snapshotRoot,
+      manifest,
+      cleanup: () => fs.rm(directory, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    await fs.rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 /** Host validation does not trust remote hashes, paths, claimed sizes or quotas.
  * A missing payload must match the last committed manifest exactly. */
 export async function validateAgentFileCheckpoint(directory: string, previous: AgentFileManifest): Promise<AgentFileManifest> {

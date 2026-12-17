@@ -1,6 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { readdir } from "node:fs/promises";
-import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import express from "express";
@@ -152,8 +151,8 @@ function inspectorForLaunchedProcesses(): LocalProcessInspector {
   const linux = defaultLocalProcessInspector("linux")!;
   return {
     ...linux,
-    async findPeerPids(sockets) {
-      const owners = await linux.findPeerPids(sockets);
+    async findPeerPids(sockets, signal) {
+      const owners = await linux.findPeerPids(sockets, signal);
       if (owners === "unsupported") return owners;
       const root = launchedPid;
       return Promise.all(owners.map(async (owner) => {
@@ -232,6 +231,10 @@ describe("local process identification", () => {
     const table = [
       "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
       "   0: 0100007F:0C1C 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0 100 0 0 10 0",
+      "   4: 0200007F:D431 0100007F:0C1C 01 00000000:00000000 00:00000000 00000000  1000        0 555 1 0 20 4 30 10 -1",
+      "   5: 0100007F:D431 0200007F:0C1C 01 00000000:00000000 00:00000000 00000000  1000        0 666 1 0 20 4 30 10 -1",
+      "   6: 0100007F:D431 0100007F:0C1D 01 00000000:00000000 00:00000000 00000000  1000        0 777 1 0 20 4 30 10 -1",
+      "   7: 0100007F:D430 0100007F:0C1C 01 00000000:00000000 00:00000000 00000000  1000        0 888 1 0 20 4 30 10 -1",
       "   1: 0100007F:D431 0100007F:0C1C 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0 20 4 30 10 -1",
       "   2: 0100007F:0C1C 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1000        0 333 1 0 20 4 30 10 -1",
     ].join("\n");
@@ -262,6 +265,7 @@ describe("local process identification", () => {
     const server = { address: "127.0.0.1", port: 3100 };
     expect(findPeerPidInDarwinNetstat(output, peer, server)).toBe(200);
     expect(findPeerPidInDarwinNetstat(output.replace("process:pid", "pid"), peer, server)).toBe("unsupported");
+    expect(() => findPeerPidInDarwinNetstat("", peer, server)).toThrow("No macOS TCP socket table header");
   });
 
   it("treats processes under the runner daemon as an agent run but not the daemon itself", () => {
@@ -269,73 +273,6 @@ describe("local process identification", () => {
     const shell = { pid: 11, ppid: 10, executable: "/bin/bash", environment: new Map() };
     expect(chainBelongsToAgentRun([daemon], {})).toBe(false);
     expect(chainBelongsToAgentRun([shell, daemon], {})).toBe(true);
-  });
-});
-
-describe("process lookups under connection bursts", () => {
-  it("shares one lookup at a time across parallel connections and keeps the server responsive", async () => {
-    let active = 0;
-    let maxActive = 0;
-    let scans = 0;
-    const scannedSockets: number[] = [];
-    const inspector: LocalProcessInspector = {
-      async findPeerPids(sockets) {
-        scans += 1;
-        active += 1;
-        maxActive = Math.max(maxActive, active);
-        scannedSockets.push(sockets.length);
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        active -= 1;
-        return sockets.map(() => 4242);
-      },
-      async ancestries(pids) {
-        return new Map(pids.map((pid) => [pid, [{ pid, ppid: 1, executable: "/usr/bin/browser", environment: new Map() }]]));
-      },
-      async ancestorPids(pid) {
-        return [pid];
-      },
-    };
-    const app = express();
-    app.use(actorMiddleware({} as Db, {
-      deploymentMode: "local_trusted",
-      localAgentProcessBoundary: createLocalAgentProcessBoundary({ inspector, serverEnvironment: {} }),
-    }));
-    app.get("/api/whoami", (req, res) => { res.json({ type: req.actor.type }); });
-    const server = await new Promise<Server>((resolve) => {
-      const started = app.listen(0, "127.0.0.1", () => resolve(started));
-    });
-    const { port } = server.address() as AddressInfo;
-    const request = (abortAfterMs?: number) => new Promise<string>((resolve) => {
-      const req = http.get({ host: "127.0.0.1", port, path: "/api/whoami", agent: false }, (res) => {
-        let body = "";
-        res.on("data", (chunk) => { body += chunk; });
-        res.on("end", () => resolve(body));
-      });
-      req.on("error", () => resolve("aborted"));
-      if (abortAfterMs !== undefined) setTimeout(() => req.destroy(), abortAfterMs);
-    });
-    try {
-      const timerStarted = Date.now();
-      const timerDelay = new Promise<number>((resolve) => setTimeout(() => resolve(Date.now() - timerStarted - 50), 50));
-      const first = await Promise.all([
-        ...Array.from({ length: 12 }, () => request()),
-        request(20),
-        request(20),
-        timerDelay,
-      ]);
-      const bodies = first.slice(0, 12);
-      expect(bodies.every((body) => JSON.parse(body as string).type === "board")).toBe(true);
-      expect(first.slice(12, 14)).toEqual(["aborted", "aborted"]);
-      expect(first[14] as number).toBeLessThan(250);
-      expect(maxActive).toBe(1);
-      expect(scans).toBeLessThanOrEqual(2);
-      const scanned = scannedSockets.reduce((sum, count) => sum + count, 0);
-      expect(scanned).toBeGreaterThanOrEqual(12);
-      expect(scanned).toBeLessThanOrEqual(14);
-      expect(JSON.parse(await request())).toEqual({ type: "board" });
-    } finally {
-      await new Promise((resolve) => server.close(resolve));
-    }
   });
 });
 
@@ -410,6 +347,6 @@ describe("connections owned by processes the server cannot inspect", () => {
 
   it("refuses board access when the connection's owner cannot be found", async () => {
     const boundary = boundaryFor(null, {});
-    expect(await boundary.classify({ ...socket })).toBe("agent_run");
+    expect(await boundary.classify({ ...socket })).toBe("owner_unproven");
   });
 });

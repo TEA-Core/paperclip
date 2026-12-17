@@ -150,7 +150,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     }).sweepStaleIssueLocks();
     expect(settleLostRunProcess).toHaveBeenCalledOnce();
     // The sweep reads the outcome back and never clears the retry's lock.
-    expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [runningRunId] });
+    expect(result).toEqual({ cleared: 0, skipped: 0, issueIds: [], terminalizedRunIds: [runningRunId] });
     expect(settleExplicitContinuationRetry).toHaveBeenCalledTimes(withSettler ? 1 : 0);
     if (withSettler) expect(settleExplicitContinuationRetry).toHaveBeenCalledWith(expect.objectContaining({
       id: runningRunId, status: "timed_out",
@@ -380,7 +380,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
       liveRunExecutions: new Set([runningRunId]),
     }).sweepStaleIssueLocks();
 
-    expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
+    expect(result).toEqual({ cleared: 0, skipped: 0, issueIds: [], terminalizedRunIds: [] });
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId)))[0]?.status).toBe("running");
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({
       status: "done", checkoutRunId: runningRunId, executionRunId: runningRunId,
@@ -589,7 +589,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
       assigneeAgentId: agentId, executionRunId: runningRunId, checkoutRunId: runningRunId,
     });
     const result = await recoveryService(db, { enqueueWakeup: vi.fn() }).sweepStaleIssueLocks();
-    expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
+    expect(result).toEqual({ cleared: 0, skipped: 0, issueIds: [], terminalizedRunIds: [] });
     expect(await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runningRunId))).toEqual([{ status: "running" }]);
     expect(await db.select({ executionRunId: issues.executionRunId }).from(issues)
@@ -618,7 +618,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
         }).where(eq(heartbeatRuns.id, runningRunId));
       },
     }).sweepStaleIssueLocks();
-    expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
+    expect(result).toEqual({ cleared: 0, skipped: 0, issueIds: [], terminalizedRunIds: [] });
     expect(await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runningRunId))).toEqual([{ status: "running" }]);
     expect(mockTelemetryClient.track).not.toHaveBeenCalled();
@@ -658,7 +658,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
 
     const result = await heartbeatService(db).sweepStaleIssueLocks();
 
-    expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
+    expect(result).toEqual({ cleared: 0, skipped: 0, issueIds: [], terminalizedRunIds: [] });
     await expect(db.select({ status: heartbeatRuns.status })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runningRunId)))
@@ -713,7 +713,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
       try {
         const recovery = recoveryService(db, { enqueueWakeup: vi.fn() });
         for (let pass = 0; pass < 3; pass++) {
-          expect(await recovery.sweepStaleIssueLocks()).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
+          expect(await recovery.sweepStaleIssueLocks()).toEqual({ cleared: 0, skipped: 0, issueIds: [], terminalizedRunIds: [] });
         }
         expect(events).toEqual([]);
       } finally { unsubscribe(); }
@@ -780,6 +780,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
 
     expect(result).toEqual({
       cleared: 0,
+      skipped: 0,
       issueIds: [],
       terminalizedRunIds: [],
     });
@@ -1072,6 +1073,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
 
     await expect(sweep).resolves.toEqual({
       cleared: 0,
+      skipped: 0,
       issueIds: [],
       terminalizedRunIds: [],
     });

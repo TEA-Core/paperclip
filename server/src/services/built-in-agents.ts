@@ -16,6 +16,7 @@ import { adoptAgentFiles, agentFilePath, fileHash, readAgentFile, snapshotAgentF
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { assertInstructionPathSafe, instructionBytes, materializeInstructionBytes, resolveAgentsGid } from "./agent-instruction-files.js";
 import { agentInstructionRevisionService } from "./agent-instruction-revisions.js";
+import { checkedRoutersManifestBytes } from "./routers-manifest-guard.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { agentInstructionsBundleMode, agentInstructionsService } from "./agent-instructions.js";
 import { agentService } from "./agents.js";
@@ -955,6 +956,13 @@ export function builtInAgentService(db: Db) {
         eq(builtInManagedResources.resourceKey, "AGENTS.md"));
       const incoming = Object.fromEntries(Object.entries(bundle.instructions.files)
         .map(([file, content]) => [agentFilePath(file), instructionBytes(content)]));
+      const entryFile = agentFilePath(bundle.instructions.entryFile);
+      incoming[entryFile] = checkedRoutersManifestBytes({
+        companyId: agent.companyId,
+        agentId: agent.id,
+        entryFile,
+        content: incoming[entryFile] ?? Buffer.alloc(0),
+      });
       // Persist only the pending operation's baseline hashes before touching
       // files. If a write or DB commit fails, the next reconciliation can accept
       // already-applied bytes and retry. This is not instruction revision history.

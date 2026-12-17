@@ -315,22 +315,181 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
     );
   });
 
+  async function seedStaleRetryClaim(seeded: Seed) {
+    const issueId = await drive("recovery.sweep_stale_issue_locks", seeded, "Retry claim", 1);
+    const [card] = await db.select({ runId: issues.checkoutRunId }).from(issues).where(eq(issues.id, issueId));
+    if (!card?.runId) throw new Error("Expected a persisted checkout lock for the retry claim");
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy", contextSnapshot: { issueId, explicitUserContinuation: true },
+    }).where(eq(heartbeatRuns.id, card.runId));
+    await db.update(issues).set({ executionRunId: card.runId }).where(eq(issues.id, issueId));
+    return { issueId, runId: card.runId };
+  }
+
   it("isolates explicit retry settlement failure before stale-lock cleanup and still clears the ordinary lock", async () => {
     const seeded = await seedCompany();
-    const failing = await drive("recovery.sweep_stale_issue_locks", seeded, "Retry claim", 1);
+    const { issueId: failing } = await seedStaleRetryClaim(seeded);
     const ordinary = await drive("recovery.sweep_stale_issue_locks", seeded, "Ordinary", 2);
-    const [card] = await db.select().from(issues).where(eq(issues.id, failing));
-    await db.update(heartbeatRuns).set({
-      runtimeMode: "legacy", contextSnapshot: { issueId: failing, explicitUserContinuation: true },
-    }).where(eq(heartbeatRuns.id, card.checkoutRunId!));
-    await db.update(issues).set({ executionRunId: card.checkoutRunId }).where(eq(issues.id, failing));
     const svc = recoveryService(db, {
       enqueueWakeup: vi.fn(async () => null),
       settleExplicitContinuationRetry: async () => { throw new Error("retry settlement failed"); },
     });
-    await assertSkipped("recovery.sweep_stale_issue_locks", failing, () => svc.sweepStaleIssueLocks());
+    const staleResult = await assertSkipped("recovery.sweep_stale_issue_locks", failing, () => svc.sweepStaleIssueLocks());
+    expect(staleResult).toMatchObject({ cleared: 1, skipped: 1 });
     expect(await sweepEffectApplied("recovery.sweep_stale_issue_locks", failing, seeded)).toBe(false);
     expect(await sweepEffectApplied("recovery.sweep_stale_issue_locks", ordinary, seeded)).toBe(true);
+  });
+
+  it.each(["all-trap proxy", "throwing-prototype proxy"] as const)(
+    "isolates a stale-lock retry settlement failure shaped as %s",
+    async (shape) => {
+      const seeded = await seedCompany();
+      const { issueId, runId } = await seedStaleRetryClaim(seeded);
+      const ordinary = await drive("recovery.sweep_stale_issue_locks", seeded, "Ordinary", 2);
+      const trap = () => { throw new Error("private retry settlement details"); };
+      const failure = new Proxy({}, shape === "all-trap proxy"
+        ? { get: trap, getPrototypeOf: trap, has: trap }
+        : { getPrototypeOf: trap });
+      const settle = vi.fn(async () => { throw failure; });
+      const svc = recoveryService(db, {
+        enqueueWakeup: vi.fn(async () => null),
+        settleExplicitContinuationRetry: settle,
+      });
+      const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+      try {
+        await expect(svc.sweepStaleIssueLocks({ companyId: seeded.companyId })).resolves.toEqual({
+          cleared: 1, skipped: 1, issueIds: [ordinary], terminalizedRunIds: [],
+        });
+        expect(settle).toHaveBeenCalledOnce();
+        expect(await sweepEffectApplied("recovery.sweep_stale_issue_locks", ordinary, seeded)).toBe(true);
+        const [retained] = await db.select({ runId: issues.checkoutRunId }).from(issues).where(eq(issues.id, issueId));
+        expect(retained?.runId).toBe(runId);
+        expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+          {
+            issueId, identifier: null, sweep: "recovery.sweep_stale_issue_locks",
+            errorClass: "other", errorCode: "other",
+          },
+          expect.stringContaining("skipped a card"),
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+    },
+  );
+
+  // The per-card path keeps walking below a non-Error cause node, where the transient classifier stops.
+  // Every read of `cause` yields an Error the walk has never seen that carries the same getter, so only
+  // the depth bound can end the walk. A transient-looking driver code sits far down the chain: a walk that
+  // runs past the bound reaches it.
+  const EXPANDING_CAUSE_DRIVER_CODE_READ = 10_000;
+
+  class DriverCodeError extends Error {
+    code = "CONNECTION_CLOSED";
+  }
+
+  function expandingCauseFailure(driverCodeAtRead: number): { failure: Error; causeReads: () => number } {
+    let reads = 0;
+    const readCause = (): Error => {
+      reads += 1;
+      if (reads === driverCodeAtRead) return new DriverCodeError();
+      const next = new Error("private retry settlement details");
+      Object.defineProperty(next, "cause", { get: readCause });
+      return next;
+    };
+    const expanding: Record<string, unknown> = { get cause() { return readCause(); } };
+    return {
+      failure: new Error("private retry settlement details", { cause: expanding }),
+      causeReads: () => reads,
+    };
+  }
+
+  async function sweepWithSettlementFailure(failure: Error) {
+    const seeded = await seedCompany();
+    const { issueId, runId } = await seedStaleRetryClaim(seeded);
+    const ordinary = await drive("recovery.sweep_stale_issue_locks", seeded, "Ordinary", 2);
+    const settle = vi.fn(async () => { throw failure; });
+    const svc = recoveryService(db, {
+      enqueueWakeup: vi.fn(async () => null),
+      settleExplicitContinuationRetry: settle,
+    });
+    const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+    try {
+      await expect(svc.sweepStaleIssueLocks({ companyId: seeded.companyId })).resolves.toEqual({
+        cleared: 1, skipped: 1, issueIds: [ordinary], terminalizedRunIds: [],
+      });
+      expect(settle).toHaveBeenCalledOnce();
+      expect(await sweepEffectApplied("recovery.sweep_stale_issue_locks", ordinary, seeded)).toBe(true);
+      const [retained] = await db.select({ runId: issues.checkoutRunId }).from(issues).where(eq(issues.id, issueId));
+      expect(retained?.runId).toBe(runId);
+      // The caller checks the logged payload, then restores the spy.
+      return { issueId, errorSpy };
+    } catch (err) {
+      errorSpy.mockRestore();
+      throw err;
+    }
+  }
+
+  it("stops the cause walk of a stale-lock retry settlement failure at the depth bound", async () => {
+    const { failure, causeReads } = expandingCauseFailure(EXPANDING_CAUSE_DRIVER_CODE_READ);
+    const { issueId, errorSpy } = await sweepWithSettlementFailure(failure);
+    try {
+      expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+        {
+          issueId, identifier: null, sweep: "recovery.sweep_stale_issue_locks",
+          errorClass: "Error", errorCode: "other",
+        },
+        expect.stringContaining("skipped a card"),
+      );
+      expect(causeReads()).toBeLessThan(EXPANDING_CAUSE_DRIVER_CODE_READ);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("still reports a driver code that the cause walk of a stale-lock retry settlement failure reaches within the depth bound", async () => {
+    const { failure, causeReads } = expandingCauseFailure(1);
+    const { issueId, errorSpy } = await sweepWithSettlementFailure(failure);
+    try {
+      expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+        {
+          issueId, identifier: null, sweep: "recovery.sweep_stale_issue_locks",
+          errorClass: "Error", errorCode: "CONNECTION_CLOSED",
+        },
+        expect.stringContaining("skipped a card"),
+      );
+      expect(causeReads()).toBe(1);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("warns once with the skipped count when no stale lock was cleared", async () => {
+    const seeded = await seedCompany();
+    const warning = "swept stale issue lock columns";
+    const svc = recovery();
+    const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
+    try {
+      const emptyResult = await svc.sweepStaleIssueLocks({ companyId: seeded.companyId });
+      expect(emptyResult).toEqual({ cleared: 0, skipped: 0, issueIds: [], terminalizedRunIds: [] });
+      expect(warnSpy.mock.calls.filter(([, message]) => message === warning)).toEqual([]);
+
+      const issueId = await drive("recovery.sweep_stale_issue_locks", seeded, REFUSE_TITLE, 1);
+      const [card] = await db.select({ runId: issues.checkoutRunId }).from(issues).where(eq(issues.id, issueId));
+      if (!card?.runId) throw new Error("Expected a persisted checkout lock before the refused write");
+      const result = await assertSkipped("recovery.sweep_stale_issue_locks", issueId, () =>
+        svc.sweepStaleIssueLocks({ companyId: seeded.companyId }),
+      );
+      expect(result).toEqual({ cleared: 0, skipped: 1, issueIds: [], terminalizedRunIds: [] });
+      const [retained] = await db.select({ runId: issues.checkoutRunId }).from(issues).where(eq(issues.id, issueId));
+      expect(retained?.runId).toBe(card.runId);
+      const summaries = warnSpy.mock.calls.filter(([, message]) => message === warning);
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]?.[0]).toEqual({
+        cleared: 0, skipped: 1, issueIds: [], terminalizedRunIds: [],
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it("counts a null review wake once while two later cards still re-arm", async () => {

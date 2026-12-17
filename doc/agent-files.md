@@ -99,6 +99,36 @@ secrets (API keys, tokens, passwords, credentials) in instruction files or
 doctrine; give agents secrets through secret references in their environment
 variables instead.
 
+## Router entry approval
+
+`routers-manifest.sources.json` identifies deployment-local router agents by
+company and agent UUID and maps each one to the repository file containing its
+approved instruction entry. `routers-manifest.json` records the SHA-256 digest
+of those entry bytes. Managed materialization, revision saves, file writes,
+renames, workspace sync, and entry selection through the bundle API apply
+that digest to listed routers. `routers_manifest_digest_mismatch` means the
+entry bytes do not match. `routers_manifest_unavailable` means the approval
+data is missing, unreadable, malformed, or out of sync. With a valid empty
+sources file, no agent needs an entry digest.
+
+The fork workflow runs the manifest generator after a merge to
+`fold/tea-patches-v2026.722.0` and opens a pull request when the version or
+router rows change; it never pushes the protected branch directly. Generation
+is convergent: provenance metadata changes only with that stable content, so a
+merge that leaves the approved router rows unchanged also leaves the checked-in
+manifest unchanged. Maintainers add routers to the sources file and can check
+or regenerate the derived manifest with
+`node scripts/update-routers-manifest.mjs --check` or
+`node scripts/update-routers-manifest.mjs`. A source must be a regular file
+whose resolved path stays inside the repository. The manifest covers only
+the configured entry file, not supporting files in the bundle. It does not
+attest to external files at runtime or to direct adapter configuration
+changes outside the bundle API. Adoption of a listed router also checks
+the existing entry. When its bytes no longer match the packaged digest,
+the operation can refuse even before it reaches a replacement write.
+Rollback requires reverting the manifest-enforcement change and its
+workflow; there is no data migration to reverse.
+
 When the agents group resolves as described above, the fork stages live directories with modes derived from owner bits:
 at most `02750` (setgid, group read/traverse), owned by that group.
 The `file-sync/`, `runs/`, and run directories have at most `0750`, without
