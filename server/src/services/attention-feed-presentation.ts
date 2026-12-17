@@ -175,6 +175,9 @@ export type FastBlockedAttentionRoot = {
   executionRunId: string | null;
   unblockDescriptor: { owner: { userId: string } | { agentId: string } | "board"; action: string } | null;
   blockedTransitionAt: Date | null;
+  monitorNextCheckAt: Date | null;
+  monitorAttemptCount: number;
+  executionPolicy: Record<string, unknown> | null;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -222,6 +225,9 @@ export async function loadBlockedAttentionRootsFast(
       executionRunId: issues.executionRunId,
       unblockDescriptor: issues.unblockDescriptor,
       blockedTransitionAt: issues.blockedTransitionAt,
+      monitorNextCheckAt: issues.monitorNextCheckAt,
+      monitorAttemptCount: issues.monitorAttemptCount,
+      executionPolicy: issues.executionPolicy,
       createdAt: issues.createdAt,
       updatedAt: issues.updatedAt,
     })

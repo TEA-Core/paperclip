@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Db } from "@paperclipai/db";
-import { collapsePendingConfirmationsToNewest } from "../services/attention-source-eligibility.js";
+import { collapsePendingConfirmationsToNewest, parkedUnblockHasLiveWait } from "../services/attention-source-eligibility.js";
 import {
   ATTENTION_READ_CONCURRENCY,
   REVIEW_MONITOR_PREFILTER_MARGIN_MS,
@@ -433,5 +433,80 @@ describe("attention summary enrichment helpers", () => {
     // Passes through gracefully when no Drizzle session is present.
     const plain = {} as Db;
     expect(createStatementLimitedDb(plain, ATTENTION_READ_CONCURRENCY)).toBe(plain);
+  });
+});
+describe("seat-parked unblock live wait", () => {
+  const now = Date.parse("2026-07-23T18:30:00.000Z");
+  const monitorIssue = (patch: Record<string, unknown> = {}) => ({
+    assigneeAgentId: "agent-1", assigneeUserId: null, status: "blocked",
+    monitorNextCheckAt: new Date(now + 60_000), monitorAttemptCount: 0,
+    executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString() } },
+    ...patch,
+  });
+
+  it("treats a still-due monitor as a live wait", () => {
+    expect(parkedUnblockHasLiveWait({
+      issue: monitorIssue(),
+      assigneeViable: true,
+      now,
+    })).toBe(true);
+  });
+
+  it("keeps the card visible when the monitor deadline is exactly now", () => {
+    expect(parkedUnblockHasLiveWait({
+      issue: monitorIssue({
+        monitorNextCheckAt: new Date(now),
+        executionPolicy: { monitor: { nextCheckAt: new Date(now).toISOString() } },
+      }),
+      assigneeViable: true,
+      now,
+    })).toBe(false);
+  });
+
+  it("keeps the card visible when the monitor assignee is not proven viable", () => {
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(), now })).toBe(false);
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(), assigneeViable: false, now })).toBe(false);
+  });
+
+  it.each([
+    { name: "a non-dispatchable issue status", patch: { status: "todo" } },
+    { name: "a reserved provider quota monitor", patch: { executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), serviceName: "AI provider quota" } } } },
+    { name: "an unassigned monitor without a wake-owner recovery policy", patch: { assigneeAgentId: null, executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), recoveryPolicy: "create_recovery_issue" } } } },
+  ])("keeps the card visible for $name", ({ patch }) => {
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(patch), assigneeViable: true, now })).toBe(false);
+  });
+
+  it("keeps the card visible for an unassigned wake-owner monitor", () => {
+    expect(parkedUnblockHasLiveWait({
+      issue: monitorIssue({
+        assigneeAgentId: null,
+        executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), recoveryPolicy: "wake_owner" } },
+      }),
+      now,
+    })).toBe(false);
+  });
+
+  it("keeps the card visible when its monitor is past due or absent", () => {
+    expect(parkedUnblockHasLiveWait({
+      issue: monitorIssue({
+        monitorNextCheckAt: new Date(now - 60_000),
+        executionPolicy: { monitor: { nextCheckAt: new Date(now - 60_000).toISOString() } },
+      }),
+      assigneeViable: true,
+      now,
+    })).toBe(false);
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue({ executionPolicy: null }), assigneeViable: true, now })).toBe(false);
+    expect(parkedUnblockHasLiveWait({ now })).toBe(false);
+  });
+
+  it.each([
+    { name: "human owner", patch: { assigneeAgentId: null, assigneeUserId: "user-1" } },
+    { name: "mismatched schedule", patch: { executionPolicy: { monitor: { nextCheckAt: new Date(now + 120_000).toISOString() } } } },
+    { name: "exhausted attempts", patch: { monitorAttemptCount: 1, executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), maxAttempts: 1 } } } },
+    { name: "expired timeout", patch: { executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), timeoutAt: new Date(now).toISOString() } } } },
+  ])("keeps the card visible for a $name monitor", ({ patch }) => {
+    // Positive assignee proof, so each case reaches the guard it names
+    // instead of failing closed at the viability proof.
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(patch), assigneeViable: true, now })).toBe(false);
   });
 });

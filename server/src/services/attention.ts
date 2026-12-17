@@ -1,5 +1,5 @@
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { ATTENTION_BUDGET_WARNING_PERCENT, MANUAL_REPAIR_REQUIRED_WAKE_POLICY, WORKSPACE_VALIDATION_RECOVERY_CAUSE, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
+import { ATTENTION_BUDGET_WARNING_PERCENT, MANUAL_REPAIR_REQUIRED_WAKE_POLICY, WORKSPACE_VALIDATION_RECOVERY_CAUSE, parkedUnblockHasLiveWait, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, eq, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -1526,6 +1526,17 @@ async function lockAttentionRoutingSource(db: Db, companyId: string, sourceId: s
   return { issue, interaction, observed };
 }
 
+export async function listBlockedAttentionAgentRoster(db: Db, companyId: string): Promise<Array<AgentOrgRow & { role: string }>> {
+  return db.select({
+    id: agents.id,
+    companyId: agents.companyId,
+    name: agents.name,
+    role: agents.role,
+    reportsTo: agents.reportsTo,
+    status: agents.status,
+  }).from(agents).where(eq(agents.companyId, companyId));
+}
+
 export function attentionService(db: Db, serviceOptions: AttentionServiceOptions = {}) {
   const openDecisionLimit = Math.min(
     Math.max(Math.trunc(serviceOptions.openDecisionLimit ?? OPEN_DECISION_DEFAULT_LIMIT), 1),
@@ -1610,6 +1621,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           recoveryRows,
           reviewRows,
           companyAgentMap,
+          preloadedAgents,
           visibleInteractionRows,
           pendingApprovalByIssueId,
           holdRuns,
@@ -1994,11 +2006,27 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           state: "stalled" | "needs_attention";
         }>>();
 
+        // Reuse the interaction/review roster when available. The blocked
+        // lane needs at most one company roster read for monitor viability.
+        const blockedAgentRows = blockedIssues.some((issue) => issue.assigneeAgentId)
+          ? preloadedAgents ?? await listBlockedAttentionAgentRoster(readDb, companyId)
+          : [];
+        const blockedAgentMap = preloadedAgents
+          ? companyAgentMap
+          : new Map(blockedAgentRows.map((agent) => [agent.id, agent]));
+
         for (const issue of blockedIssues) {
           const descriptor = issue.unblockDescriptor;
           const humanOwnerMatches = descriptor?.owner === "board"
             || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
-          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
+          const parkedWithLiveWait = descriptor && humanOwnerMatches && parkedUnblockHasLiveWait({
+            issue,
+            assigneeViable: issue.assigneeAgentId
+              ? evaluateAgentInvokability(blockedAgentMap.get(issue.assigneeAgentId), blockedAgentRows).invokable
+              : false,
+            now,
+          });
+          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue) && !parkedWithLiveWait) {
             const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
             const ownerDedupKey = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;
             if (!summaryOnly) {

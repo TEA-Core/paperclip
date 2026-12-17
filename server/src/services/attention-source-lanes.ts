@@ -63,6 +63,9 @@ export type BlockedAttentionIssue = IssueSubjectRow & {
   } | null;
   unblockDescriptor?: { owner: { userId: string } | { agentId: string } | "board"; action: string } | null;
   blockedTransitionAt?: Date | null;
+  monitorNextCheckAt: Date | null;
+  monitorAttemptCount: number;
+  executionPolicy: Record<string, unknown> | null;
 };
 
 export function readRecord(value: unknown): Record<string, unknown> {

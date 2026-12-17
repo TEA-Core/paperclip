@@ -55,6 +55,32 @@ describe("agent invokability", () => {
     });
   });
 
+  it("blocks subjects that cannot run and admits an active subject under an active manager", () => {
+    for (const [status, reason] of [
+      ["paused", "paused"],
+      ["terminated", "terminated"],
+      ["pending_approval", "pending_approval"],
+      ["deleted", "terminated"],
+    ] as const) {
+      const subject = agent({ id: "subject", status });
+      expect(evaluateAgentInvokability(subject, [subject]), status)
+        .toMatchObject({ invokable: false, reason });
+    }
+
+    expect(evaluateAgentInvokability(null, [])).toMatchObject({ invokable: false, reason: "missing" });
+    expect(evaluateAgentInvokability(undefined, [])).toMatchObject({ invokable: false, reason: "missing" });
+
+    const manager = agent({ id: "manager" });
+    const subject = agent({ id: "subject", reportsTo: "manager" });
+    expect(evaluateAgentInvokability(subject, [manager, subject])).toEqual({ invokable: true });
+  });
+
+  it("blocks a subject whose manager belongs to another company", () => {
+    const foreignManager = agent({ id: "manager", companyId: "company-2" });
+    const subject = agent({ id: "subject", reportsTo: "manager" });
+    expect(evaluateAgentInvokability(subject, [foreignManager, subject]).invokable).toBe(false);
+  });
+
   it("lists non-terminated descendants made invalid by a terminated root", () => {
     const rows = [
       agent({ id: "ceo", status: "terminated" }),
