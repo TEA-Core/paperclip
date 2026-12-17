@@ -793,6 +793,56 @@ describeEmbeddedPostgres("issue review attention", () => {
         expect(row?.reviewAttention, status).toEqual({ state: "none", paths: [], reason: null });
       }
     });
+
+    it("excludes terminal cards from a preloaded review-liveness pass", async () => {
+      const { companyId, leadId, participantId } = await seedCompanyWithTwoAgents();
+      const activeId = await insertActiveCard({
+        companyId,
+        status: "in_progress",
+        identifier: "RVA-PRELOADED-ACTIVE",
+        assigneeAgentId: leadId,
+        executionState: pendingReviewStage(participantId, fiveMinAgoIso()),
+      });
+      const terminalIds: string[] = [];
+      for (const status of ["done", "cancelled"]) {
+        terminalIds.push(await insertActiveCard({
+          companyId,
+          status,
+          identifier: `RVA-PRELOADED-${status}`,
+          assigneeAgentId: leadId,
+          executionState: pendingReviewStage(participantId, fiveMinAgoIso()),
+        }));
+      }
+
+      const stored = await db.select().from(issues).where(eq(issues.companyId, companyId));
+      const activeReviewCounts: number[] = [];
+      const attention = await svc.listReviewAttention(
+        companyId,
+        stored.map((row) => ({ id: row.id, companyId: row.companyId, status: row.status })),
+        db,
+        {
+          preloaded: {
+            reviewIssues: stored.map((row) => ({ ...row, externalConversationState: null })),
+          },
+          traceSubPhase: async (phase, work, attributes) => {
+            if (phase === "load_issues") {
+              const count = attributes?.["attention.read.review_liveness.active_review_count"];
+              if (count !== undefined) activeReviewCounts.push(count);
+            }
+            return work(() => undefined);
+          },
+        },
+      );
+
+      expect(activeReviewCounts).toEqual([1]);
+      expect(attention.get(activeId)).toMatchObject({
+        state: "covered",
+        paths: [expect.objectContaining({ kind: "execution_participant" })],
+      });
+      for (const id of terminalIds) {
+        expect(attention.get(id)).toEqual({ state: "none", paths: [], reason: null });
+      }
+    });
   });
 
   it("classifies tool-action review continuations across undelivered, queued, run-linked, and deduplicated paths", async () => {
