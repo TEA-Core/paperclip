@@ -192,6 +192,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
     const createQuestion = (issue: { companyId: string; issueId: string }) =>
       interactionsSvc.create({ id: issue.issueId, companyId: issue.companyId }, {
         kind: "request_confirmation",
+        addresseeUserId: "local-board",
         payload: { version: 1, prompt: "Proceed?" },
       }, { userId: "local-board" });
 
@@ -232,6 +233,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
     await db.update(issues).set({ createdByUserId: "creator-1", responsibleUserId: "owner-1" }).where(eq(issues.id, owned.issueId));
     await interactionsSvc.create({ id: owned.issueId, companyId: owned.companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: { version: 1, prompt: "Proceed?" },
     }, { userId: "local-board" });
 

@@ -660,17 +660,18 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
 
   it("PATCH: an agent key cannot seat itself as reviewer of the card it holds", async () => {
     const { companyId, executorId, reviewerId } = await seed();
+    const stageId = randomUUID();
     const issue = await insertIssue({
       companyId,
       assigneeAgentId: executorId,
       createdByUserId: BOARD_USER,
       status: "in_progress",
-      executionPolicy: policy(agentStage("review", reviewerId)),
+      executionPolicy: policy({ id: stageId, ...agentStage("review", reviewerId) }),
     });
     currentActor = agentKeyActor(companyId, executorId, await seedRun(companyId, executorId, issue.id));
     const res = await request(app())
       .patch(`/api/issues/${issue.id}`)
-      .send({ executionPolicy: policy(agentStage("review", reviewerId, executorId)) });
+      .send({ executionPolicy: policy({ id: stageId, ...agentStage("review", reviewerId, executorId) }) });
     expectSeatConflict(res, { seat: "reviewer", participantId: executorId, conflictingRole: "assignee" });
     const [after] = await db.select().from(issues).where(eq(issues.id, issue.id));
     expect((after.executionPolicy as { stages: unknown[] }).stages).toHaveLength(1);

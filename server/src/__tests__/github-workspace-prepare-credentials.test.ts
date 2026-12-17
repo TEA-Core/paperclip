@@ -373,6 +373,7 @@ const support = external
         heartbeatRunId: fixture.runId,
         issueId: fixture.issueId,
         purpose: "workspace_prepare",
+        environmentDriver: "sandbox",
       });
       const invocation = await prepareProvider(`${fixture.repoUrl}.git`);
       expect(invocation?.env.PAPERCLIP_GIT_TOKEN).toBe("gho_managed_oauth_token");
@@ -403,6 +404,7 @@ const support = external
         heartbeatRunId: fixture.runId,
         issueId: fixture.issueId,
         purpose: "workspace_prepare",
+        environmentDriver: "sandbox",
       });
       const sshInvocation = await sshProvider(
         "ssh://git@github.com/acme/ssh-private-repo.git",
@@ -618,6 +620,7 @@ const support = external
           heartbeatRunId: fixture.runId,
           issueId: fixture.issueId,
           purpose: "workspace_prepare",
+          environmentDriver: "sandbox",
         },
         {
           env: { GITHUB_TOKEN: "ghp_server_env_must_not_leak" },
@@ -693,6 +696,7 @@ const support = external
           heartbeatRunId: fixture.runId,
           issueId: fixture.issueId,
           purpose: "workspace_prepare",
+          environmentDriver: "sandbox",
         });
 
         let observedTokenDuringPrepare: string | undefined;

@@ -2,6 +2,7 @@ import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SETTINGS_OPERATOR_MANAGED_ERROR_CODE } from "@paperclipai/shared";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const COMPANY_ID = "11111111-2222-4333-8444-555555555555";
 const OTHER_COMPANY_ID = "22222222-3333-4444-8555-666666666666";
@@ -52,7 +53,9 @@ function createApp(actor: Record<string, unknown>) {
     (req as any).actor = actor;
     next();
   });
-  app.use("/api", fastResponseRoutes({} as any));
+  // The service is mocked; routes only need the shared query-builder stub.
+  const db = makeRouteDbStub() as unknown as Parameters<typeof fastResponseRoutes>[0];
+  app.use("/api", fastResponseRoutes(db));
   app.use(errorHandler);
   return app;
 }

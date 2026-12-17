@@ -84,7 +84,7 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     expect(runRowsExamined).toBeLessThanOrEqual(100);
   }, 120_000);
 
-  it("keeps ID filters the same size across small, selected and full task histories", async () => {
+  it("keeps ID filters bounded for selected runs and the latest 100 runs", async () => {
     const [company, otherCompany] = await db.insert(companies).values([
       { name: "History", issuePrefix: "HIST" }, { name: "Other", issuePrefix: "OTH" },
     ]).returning();
@@ -127,13 +127,21 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
         .sort((a, b) => a.query.localeCompare(b.query));
     }
     const single = await read([ids[0]!], [ids[0]!]);
-    const selected = ids.slice(0, 97);
+    // Include the oldest, activity-linked run, outside the default page.
+    const selected = [...ids.slice(0, 96), ids.at(-1)!];
     expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
-    const full = await read(ids);
-    expect(single).toHaveLength(full.length + 1);
+    const page = await read(ids.slice(0, 100));
+    // Both main selects use one UUID array. Only caller-supplied IDs need
+    // the additional issue-membership predicate; all projections must match.
+    const main = ({ query }: { query: string }) => query.includes('from "heartbeat_runs" inner join "agents"');
+    for (const filters of [single, page]) {
+      expect(filters.filter(main)).toHaveLength(1);
+      expect(filters.find(main)!.query.match(/ = any\(\$\d+::uuid\[\]\)/g)).toHaveLength(1);
+    }
+    expect(single.filter(statement => !main(statement))).toEqual(page.filter(statement => !main(statement)));
     for (const table of ["heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "environment_leases"]) {
-      const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`);
-      const matches = full.filter(fromTable);
+      const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`) && !main({ query });
+      const matches = page.filter(fromTable);
       expect(matches.length, table).toBeGreaterThan(0);
       for (const statement of matches) expect(single).toContainEqual(statement);
     }

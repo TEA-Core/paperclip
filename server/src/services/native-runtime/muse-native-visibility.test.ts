@@ -213,7 +213,9 @@ describe("Muse native visibility intersection", () => {
       } } });
     const written = await documentService(db).upsertIssueDocument({ issueId: f.issue.id, key: "legacy", title: "Legacy",
       format: "markdown", body: "UNTAGGED_LOW_TRUST_CANARY", createdByAgentId: f.agentId, createdByRunId: writerRunId });
-    expect(written.document.sourceTrust).toBeNull();
+    expect(written.document.sourceTrust).toMatchObject({ preset: LOW_TRUST_REVIEW_PRESET });
+    // Simulate an old row: current writes derive trust from the retained run.
+    await db.update(documents).set({ sourceTrust: null }).where(eq(documents.id, written.document.id));
     expect(await f.authority.execute({ tool: "read_document", callId: "legacy-current", arguments: { key: "legacy" } }))
       .toMatchObject({ document: { body: LOW_TRUST_QUARANTINED_BODY, sourceTrust: null } });
     expect(await f.authority.execute({ tool: "list_documents", callId: "legacy-list", arguments: {} }))

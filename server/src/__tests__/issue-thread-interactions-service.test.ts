@@ -5328,6 +5328,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
           kind: "request_confirmation",
           continuationPolicy: "wake_assignee",
           sourceRunId: sourceRunId!,
+          addresseeUserId: "local-board",
           payload: { version: 1, prompt: "Accept finalized workspace card?" },
         },
         { userId: "local-board" },
@@ -5338,6 +5339,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
           kind: "request_confirmation",
           continuationPolicy: "wake_assignee",
           sourceRunId: sourceRunId!,
+          addresseeUserId: "local-board",
           payload: { version: 1, prompt: "Accept workspace-less card?" },
         },
         { userId: "local-board" },
@@ -5397,6 +5399,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         {
           kind: "request_confirmation",
           continuationPolicy: "wake_assignee",
+          addresseeUserId: "local-board",
           payload: { version: 1, prompt: "Valid card" },
         },
         { userId: "local-board" },

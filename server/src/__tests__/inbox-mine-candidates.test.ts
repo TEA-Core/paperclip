@@ -358,19 +358,29 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     } as never);
     const svc = issueService(ctx.db);
 
-    // Default priority sort (`sortField: undefined`): compare paged two-phase path against unbounded oracle.
-    const prioBase: IssueFilters = { readCondition, listProjection: "index", includeRoutineExecutions: true };
-    const fullPrio = await svc.list(companyId, prioBase);
-    expect(fullPrio.map((row) => row.id).slice(0, 3)).toEqual([critOldBoosted, critFresh, highBoostedByLog]);
-    expect(fullPrio.map((row) => row.id)).not.toContain(privateOtherId);
-    expect(fullPrio.map((row) => row.id)).toContain(medPreEpoch);
-    expect(fullPrio.map((row) => row.id).at(-1)).toBe(lowFresh);
-    expect([highTied1, highTied2].every((id) => fullPrio.some((row) => row.id === id))).toBe(true);
+    // Priority buckets and the fork's newest-first default have different orders.
+    const priorityRows = await selectPriorityCandidatePage(ctx.db, {
+      companyId, baseConditions: [eq(issues.companyId, companyId), readCondition], limit: 50, offset: 0,
+    });
+    const priorityIds = priorityRows.map(row => row.id);
+    expect(priorityIds.slice(0, 3)).toEqual([critOldBoosted, critFresh, highBoostedByLog]);
+    expect(priorityIds).not.toContain(privateOtherId);
+    expect(priorityIds).toContain(medPreEpoch);
+    expect(priorityIds.at(-1)).toBe(lowFresh);
+    expect(priorityIds).toEqual(expect.arrayContaining([highTied1, highTied2]));
+    const defaults: IssueFilters = { readCondition, listProjection: "index", includeRoutineExecutions: true };
+    const fullDefault = await svc.list(companyId, defaults);
+    // All creation times tie, so the ID determines every position.
+    expect(fullDefault.map(row => row.id)).toEqual(priorityIds.toSorted().reverse());
 
     for (const [offset, limit] of [[0, 2], [0, 5], [1, 4], [3, 8], [0, 50]] as const) {
-      const paged = await svc.list(companyId, { ...prioBase, offset, limit });
-      const expected = fullPrio.slice(offset, offset + limit);
-      expect(paged.map((row) => row.id), `priority offset=${offset} limit=${limit}`).toEqual(expected.map((row) => row.id));
+      const bucket = await selectPriorityCandidatePage(ctx.db, {
+        companyId, baseConditions: [eq(issues.companyId, companyId), readCondition], offset, limit,
+      });
+      expect(bucket.map(row => row.id)).toEqual(priorityIds.slice(offset, offset + limit));
+      const paged = await svc.list(companyId, { ...defaults, offset, limit });
+      const expected = fullDefault.slice(offset, offset + limit);
+      expect(paged.map((row) => row.id), `default offset=${offset} limit=${limit}`).toEqual(expected.map((row) => row.id));
       expect(JSON.parse(JSON.stringify(paged))).toEqual(JSON.parse(JSON.stringify(expected)));
     }
 
@@ -547,7 +557,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     // Tier 1 large boundary tie-group (`> 200` done rows) with comment & log boosts.
     const topDone = await assertSearchParity(
       "tier1-large-tie-group",
-      { readCondition, q: "Hourly Sentry triage and repair", status: "done", listProjection: "index" },
+      { readCondition, q: "Hourly Sentry triage and repair", status: "done", listProjection: "index", sortField: "updated", sortDir: "desc" },
       3,
     );
     expect(topDone.map((row) => row.id).slice(0, 2)).toEqual([boostedOldRoutineId, logBoostedOldRoutineId]);
@@ -561,12 +571,11 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     expect(tier2.map((row) => row.id)).toEqual([descMatchId]);
 
     // Tier 3 rare-token comment + document match (`probeRareTokenCandidateSuperset`).
-    const tier3Rare = await assertSearchParity(
-      "tier3-rare-token-comment-doc",
-      { readCondition, q: "zebraflux repair", listProjection: "index" },
-      10,
-    );
+    const rareFilters: IssueFilters = { readCondition, q: "zebraflux repair", listProjection: "index", sortField: "updated" };
+    const tier3Rare = await assertSearchParity("tier3-rare-token-comment-doc", { ...rareFilters, sortDir: "asc" }, 10);
     expect(tier3Rare.map((row) => row.id)).toEqual([docOnlyId, commentOnlyId]);
+    const tier3Newest = await assertSearchParity("tier3-rare-token-newest", { ...rareFilters, sortDir: "desc" }, 10);
+    expect(tier3Newest.map((row) => row.id)).toEqual([commentOnlyId, docOnlyId]);
 
     // Tier 3 fuzzy fallback when literal matches are empty.
     const fuzzy = await assertSearchParity(
@@ -669,12 +678,13 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         return bounded;
       };
 
-      // Bounded created-desc shape: newer comment/split/desc/microsecond matches must outrank older title matches.
+      // The canonical fork search ranks relevance before creation time.
       const baseHourly: IssueFilters = { readCondition, q: "Hourly Sentry triage and repair", status: "done", listProjection: "index" };
       const top2 = await assertParity("created-desc-limit2", { ...baseHourly, sortField: "created", sortDir: "desc" }, 2);
-      expect(top2.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
-      const pageWithMicro = await assertParity("created-desc-microsecond-and-offset", { ...baseHourly, sortField: "created", sortDir: "desc" }, 5, 2);
-      expect(pageWithMicro.map((row) => row.id).slice(0, 3)).toEqual([newerDescOnlyId, microNewerCommentId, microOlderTitleId]);
+      const tied = [tieCreatedA, tieCreatedB].sort().reverse();
+      expect(top2.map(row => row.id)).toEqual([microOlderTitleId, tied[0]]);
+      const pageAfterTitle = await assertParity("created-desc-after-title", { ...baseHourly, sortField: "created", sortDir: "desc" }, 4, 27);
+      expect(pageAfterTitle.map(row => row.id)).toEqual([newerDescOnlyId, newerSplitMatchId, newerCommentOnlyId, microNewerCommentId]);
 
       // Default `sortDir` semantics (`created` -> DESC, `id` -> ASC) and both explicit directions + offsets + `afterId`.
       await assertParity("created-default-desc", { ...baseHourly, sortField: "created" }, 8, 1);
@@ -699,26 +709,30 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(await assertParity("offset-past-literal-no-fuzzy", { readCondition, q: "nebulawave telemetry", sortField: "created", sortDir: "desc", listProjection: "index" }, 5, 1)).toEqual([]);
       expect(await assertParity("empty-quoted-created", { readCondition, q: '""', sortField: "created", sortDir: "desc", listProjection: "index" }, 5)).toEqual([]);
 
-      // Prove two-phase `selectSearchOrderCandidatePage` runs (no single-phase `task_search.score` fallback, no Phase-1 `LATERAL` probes).
+      // Test the two-phase created-order selector directly. Its contract is
+      // chronological, not score-first, and must preserve sub-ms precision.
+      const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];
+      const prioritySql = sql`0`;
+      const chronological = [newerCommentOnlyId, newerSplitMatchId, newerDescOnlyId, microNewerCommentId, microOlderTitleId];
       const captured = await captureClientQueries(planDb, () =>
-        svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("Hourly Sentry triage and repair"), baseConditions: doneConditions,
+          priorityOrder: prioritySql, sortField: "created", sortDir: "desc", limit: 2, offset: 0,
+        }),
       );
-      expect(captured.result.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
+      expect(captured.result.ids).toEqual(chronological.slice(0, 2));
       expect(captured.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
       expect(captured.queries.some((q) => q.query.includes("task_search.score"))).toBe(false);
       expect(captured.queries.some((q) => q.query.includes("LEFT JOIN LATERAL"))).toBe(false);
 
       // Lowered-cap parity tests covering `resolveWithinCutoff` overflow and Stage 3b (`prefix_ids`) hit, fall-through, and exhaustion.
-      const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];
-      const prioritySql = sql`0`;
-      const overflowOracle = await svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc" });
       const overflowRun = await captureClientQueries(planDb, () =>
         selectSearchCandidatePage(planDb, {
           companyId, taskSearch: parseTaskSearch("Hourly Sentry triage and repair"), baseConditions: doneConditions, priorityOrder: prioritySql,
           sortField: "created", sortDir: "desc", limit: 4, offset: 1, caps: { cutoffRemainingCap: 1, rareTokenProbeCap: 1 },
         }),
       );
-      expect(overflowRun.result.ids).toEqual(overflowOracle.slice(1, 5).map((row) => row.id));
+      expect(overflowRun.result.ids).toEqual(chronological.slice(1, 5));
       expect(overflowRun.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
       expect(overflowRun.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(true);
 

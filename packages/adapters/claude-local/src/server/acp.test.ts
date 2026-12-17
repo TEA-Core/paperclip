@@ -307,9 +307,12 @@ describe("claude_local ACP lane", () => {
     const execute = createClaudeAcpExecutor({
       createRuntime: (options: FakeRuntimeOptions) => new FakeRuntime(options, events) as never,
     });
-    const result = await execute(buildContext(root, {
+    const base = buildContext(root);
+    const result = await execute({
+      ...base,
+      config: { ...base.config, env: { CLAUDE_CODE_OAUTH_TOKEN: "claude-subscription-token" } },
       onLog: async (stream, text) => { if (stream === "stdout") logs.push(text); },
-    }));
+    });
 
     expect(result.exitCode).toBe(0);
     expect(result.summary).toBe(notice);

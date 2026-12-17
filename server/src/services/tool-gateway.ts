@@ -1805,31 +1805,13 @@ export function createToolGatewayService(
     await connectionManagementService(database).authorize(actor, "connections:gateway", resource, { mutation: false });
     await connectionManagementService(database).authorize(actor, "connections:test", resource, { mutation: false });
   }
-  const INVALID_CONTEXT_DENIAL_CODES = new Set([
-    "deny_missing_agent",
-    "deny_run_context_mismatch",
-    "deny_company_boundary",
-    "deny_missing_tool",
-  ]);
 
   async function recordToolInvocation(
     input: ToolAccessDecisionInput,
     decision: ToolAccessDecision,
     recordOptions: { allowExecutingMcpTaskReplay?: boolean; claimIdempotencyKey?: boolean } = {},
   ) {
-    if (!decision.allowed && INVALID_CONTEXT_DENIAL_CODES.has(decision.reasonCode)) {
-      await policyService.writeAudit(input, decision);
-      throw new ToolGatewayHttpError(
-        policyErrorStatus(decision),
-        decision.explanation,
-        decision.reasonCode,
-        {
-          tool: input.request.toolName,
-          decision: decision.decision,
-          matchedPolicyIds: decision.matchedPolicyIds,
-        },
-      );
-    }
+    await assertRecordableAccessDecision(input, decision);
     try {
       return await policyService.recordInvocation(input, decision, recordOptions);
     } catch (error) {
@@ -3735,17 +3717,18 @@ export function createToolGatewayService(
    * caller sees the reasonCode and explanation instead of the generic
    * invalid-context error, which the route would surface as a 500.
    */
-  function assertRecordableAccessDecision(
+  async function assertRecordableAccessDecision(
+    input: ToolAccessDecisionInput,
     accessDecision: ToolAccessDecision,
-    details: { tool: string },
-  ): void {
+  ): Promise<void> {
     if (!isInvalidToolAccessContextDecision(accessDecision)) return;
+    await policyService.writeAudit(input, accessDecision);
     throw new ToolGatewayHttpError(
       policyErrorStatus(accessDecision),
       accessDecision.explanation,
       accessDecision.reasonCode,
       {
-        tool: details.tool,
+        tool: input.request.toolName,
         decision: accessDecision.decision,
         matchedPolicyIds: accessDecision.matchedPolicyIds,
       },
@@ -13032,9 +13015,9 @@ export function createToolGatewayService(
       const callerSession = delegatedTestCallerSession(session);
       const callerDecisionInput = callerSession ? policyInputForTool({ session: callerSession, tool, parameters: requestedParameters, consumeRateLimit: true }) : null;
       const callerDecision = callerDecisionInput ? await policyService.decide(callerDecisionInput) : null;
-      if (callerDecision) assertRecordableAccessDecision(callerDecision, { tool: tool.name });
+      if (callerDecisionInput && callerDecision) await assertRecordableAccessDecision(callerDecisionInput, callerDecision);
       const targetDecision = await policyService.decide(decisionInput, { sharedRateDecision: callerDecision ?? undefined });
-      assertRecordableAccessDecision(targetDecision, { tool: tool.name });
+      await assertRecordableAccessDecision(decisionInput, targetDecision);
       // Both principals' action controls apply. Either denial wins; either
       // Ask first decision creates the ordinary human approval request.
       const chosenDecision = callerDecision && !callerDecision.allowed && callerDecision.decision !== "require_approval" ? callerDecision
@@ -14517,7 +14500,6 @@ export function createToolGatewayService(
             explanation: unreachableGitHubTarget.message,
           };
         }
-        assertRecordableAccessDecision(accessDecision, { tool: tool.name });
         const allowExecutingMcpTaskReplay = accessDecision.allowed && tool.providerType === "mcp_remote_http" && Boolean(input.idempotencyKey);
         const recorded = await recordToolInvocation(
           decisionInput,
@@ -15172,7 +15154,6 @@ export function createToolGatewayService(
         consumeRateLimit: true,
       });
       const accessDecision = await policyService.decide(decisionInput);
-      assertRecordableAccessDecision(accessDecision, { tool: tool.name });
       const recorded = await recordToolInvocation(
         decisionInput,
         accessDecision,

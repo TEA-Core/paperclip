@@ -4,6 +4,7 @@ import request from "supertest";
 import { getTableName, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type * as NativeHumanSelfHandoff from "../services/native-runtime/native-human-self-handoff.js";
 import { HttpError } from "../errors.js";
 import type { LogActivityInput } from "../services/activity-log.js";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
@@ -214,7 +215,10 @@ function registerRouteMocks() {
   vi.doMock("../services/native-runtime/native-workspace-owner-recovery.js", () => ({ resumeNativeWorkspaceAfterOwnerStop: mockResumeWorkspaceFinalization }));
   vi.doMock("../services/native-runtime/native-workspace-export-retry.js", () => ({ retryNativeWorkspaceExport: mockRetryWorkspaceExport }));
   vi.doMock("../services/workspace-recovery.js", () => ({ requestWorkspaceRecovery: mockRequestWorkspaceRecovery }));
-  vi.doMock("../services/native-runtime/native-human-self-handoff.js", () => ({ recordNativeHumanSelfHandoff: mockRecordNativeHumanSelfHandoff }));
+  vi.doMock("../services/native-runtime/native-human-self-handoff.js", async (importOriginal) => ({
+    ...await importOriginal<typeof NativeHumanSelfHandoff>(),
+    recordNativeHumanSelfHandoff: mockRecordNativeHumanSelfHandoff,
+  }));
   vi.doMock("@paperclipai/shared/telemetry", () => ({
     trackAgentTaskCompleted: vi.fn(),
     trackErrorHandlerCrash: vi.fn(),

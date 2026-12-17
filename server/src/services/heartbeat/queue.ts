@@ -2434,9 +2434,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               isNull(agentWakeupRequests.runId),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
             )).limit(1) : [];
-          if (savedOwnerWake) {
-            // The release path adopts this durable wake. A separate handoff
-            // would create a second run and later promote the saved wake too.
+          if (!staleness.handoffAgentId || savedOwnerWake) {
+            // Without a replacement owner, the release path still has to
+            // consider deferred wakes. Never synthesize a second saved wake.
             await releaseIssueExecutionAndPromote(cancelledRun, { suppressImmediateRecovery: true, deferredPostCommitEffects });
           } else {
             // Runs after the cancellation so the issue execution lock is already

@@ -5868,15 +5868,15 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     });
   });
 
-  it("lists a workspace as unfinalized when an operation is created after its finalize at the same start time", async () => {
+  it("orders finalize attempts created at the same start time by creation, not insertion", async () => {
     const f = await seedSharedWorkspaceDependency();
     const startedAt = new Date("2026-05-23T22:00:00.000Z");
     await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "workspace_finalize", status: "running", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
       issueId: f.blockerId, phase: "workspace_finalize", status: "succeeded", startedAt,
       createdAt: new Date("2026-05-23T22:00:00.001Z") });
-    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
-      issueId: f.blockerId, phase: "worktree_prepare", status: "running", startedAt,
-      createdAt: new Date("2026-05-23T22:00:00.002Z") });
     expect([...await listUnfinalizedExecutionWorkspaceIds(db, f.companyId, [f.executionWorkspaceId])])
       .toEqual([f.executionWorkspaceId]);
   });

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("@ai-sdk/openai", () => ({
@@ -19,7 +19,6 @@ import {
   createDb,
   heartbeatRuns,
   issueRecoveryActions,
-  issueRelations,
   issues,
 } from "@paperclipai/db";
 import {
@@ -83,20 +82,27 @@ describeEmbeddedPostgres("startup recovery continues on update failure", () => {
     return { sourceId, childId, actionId: action.id };
   }
 
-  it("skips a source that would form a blocking cycle, schedules a retry, and resolves the next one", async () => {
+  it("skips a source whose blocker update fails, schedules a retry, and resolves the next one", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Startup Recovery Test", issuePrefix: "SRC" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Test Agent", status: "idle" });
 
-    const cyclic = await seedSourceWithHealthyChild({ companyId, agentId, label: "cyclic" });
+    const failing = await seedSourceWithHealthyChild({ companyId, agentId, label: "failing" });
     const regular = await seedSourceWithHealthyChild({ companyId, agentId, label: "regular" });
-    await db.insert(issueRelations).values({
-      companyId,
-      issueId: cyclic.sourceId,
-      relatedIssueId: cyclic.childId,
-      type: "blocks",
-    });
+    // Cyclic children are filtered before the update. Fail the actual write instead.
+    await db.execute(sql`
+      CREATE FUNCTION fail_source_block_update() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'injected source blocker update failure';
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await db.execute(sql`
+      CREATE TRIGGER fail_source_block_update BEFORE UPDATE ON issues
+      FOR EACH ROW WHEN (OLD.title = 'Source failing' AND NEW.status = 'blocked')
+      EXECUTE FUNCTION fail_source_block_update()
+    `);
 
     const result = await recoveryService(db, {
       enqueueWakeup: vi.fn().mockResolvedValue(true),
@@ -107,14 +113,14 @@ describeEmbeddedPostgres("startup recovery continues on update failure", () => {
     expect(result.issueIds).toEqual([regular.sourceId]);
     expect(result.blockerStallRetryAt).toBeGreaterThan(Date.now());
 
-    const [cyclicSource] = await db.select().from(issues).where(eq(issues.id, cyclic.sourceId));
+    const [failedSource] = await db.select().from(issues).where(eq(issues.id, failing.sourceId));
     const [regularSource] = await db.select().from(issues).where(eq(issues.id, regular.sourceId));
-    expect(cyclicSource.status).toBe("todo");
+    expect(failedSource.status).toBe("todo");
     expect(regularSource.status).toBe("blocked");
 
-    const [cyclicAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, cyclic.actionId));
+    const [failedAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, failing.actionId));
     const [regularAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, regular.actionId));
-    expect(cyclicAction.status).toBe("active");
+    expect(failedAction.status).toBe("active");
     expect(regularAction.status).toBe("resolved");
   });
 

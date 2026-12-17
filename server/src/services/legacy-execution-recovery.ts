@@ -118,8 +118,12 @@ export function legacyExecutionNeedsReconciliation(
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
   if (await isInterruptedNativePreparation(db, run)) return false;
+  // The lifecycle writer stamps queued cancellations as bootstrap. For a
+  // dispatch-gate cancellation retained execution evidence must still agree.
+  const dispatchCancellation = run.runtimeMode === "legacy" && run.status === "cancelled"
+    && run.resultJson?.timeoutSource === "stale_queued_run_gate";
   return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
+    ((dispatchCancellation || legacyExecutionNeedsReconciliation(run)) && !(await isPreDispatchReviewWaitVerified(db, run))
       && !(await isPreDispatchExecutionWaitVerified(db, run)));
 }
 

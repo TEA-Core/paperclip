@@ -5,6 +5,7 @@ import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_COD
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
+import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
@@ -1315,7 +1316,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             // same way: the scheduled retry owns execution until promotion.
             || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON) && !!issueId &&
           !isNonAssigneeWorkspaceBusyRetry(retryReason, contextSnapshot);
-        if (handsLockToAiConnectionRetry) {
+        // prepareNativeStartupRequeue records this proof after checking the
+        // stopped lease, finalization owner and absence of provider work.
+        const startup = issueId && interruptedPreparationLane && opts?.preserveWakeContext &&
+          run.runtimeMode === "native" && run.status === "cancelled" ? readNativeStartupCleanup(run) : null;
+        const handsLockToStartupRetry = startup?.state === "complete" && startup.beforeProviderWork === true;
+        if (issueId && (handsLockToAiConnectionRetry || handsLockToStartupRetry)) {
           // The issue row is locked above. Recheck after the preflight gate so
           // cancellation or recovery cannot leave a successor without its lock.
           const [lockedIssue] = await tx.select({ executionRunId: issues.executionRunId })
@@ -1323,7 +1329,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           if (lockedIssue?.executionRunId !== run.id) {
             return {
               outcome: "not_scheduled", issueId, errorCode: "issue_execution_lock_changed",
-              reason: "Subscription retry suppressed because the task execution lock changed",
+              reason: handsLockToStartupRetry
+                ? "Startup retry suppressed because the task execution lock changed"
+                : "Subscription retry suppressed because the task execution lock changed",
               details: { issueId, expectedExecutionRunId: run.id, currentExecutionRunId: lockedIssue?.executionRunId ?? null },
             };
           }
@@ -1548,10 +1556,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           await tx
             .update(issues)
             .set({
-              // Upstream #14987: an explicit-continuation retry keeps the task claim by
-              // handing it to the scheduled run, as does an assignee's subscription-wait
-              // retry. Every other retry claims on promotion.
-              ...(contextSnapshot.explicitUserContinuation || handsLockToAiConnectionRetry
+              // Keep the claim for a continuing wake. Ordinary retries claim on promotion.
+              ...(contextSnapshot.explicitUserContinuation || handsLockToAiConnectionRetry || handsLockToStartupRetry
                 ? {
                     executionRunId: scheduledRun.id,
                     executionAgentNameKey: normalizeAgentNameKey(agent.name),

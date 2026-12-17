@@ -512,7 +512,10 @@ export class PaperclipRunnerToolAuthority {
       runnerCodexDynamicToolsFit([...connectionTools, ...tools, ...definitions], this.binding.runAttachReservedBytes ?? 0)) ?? [];
     const all = [...connectionTools, ...assignedTools, ...definitions]
       .filter(tool => workMode !== "skill_test" || nativeSkillTestToolAllowed(String(tool.name)));
-    return this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
+    if (!this.binding.museRuntime) return all;
+    // A Muse human request needs a user to authorize the interaction.
+    return all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))
+      && (definition.name !== "request_human_input" || Boolean(this.binding.externalAuthorizingUserId)));
   }
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {

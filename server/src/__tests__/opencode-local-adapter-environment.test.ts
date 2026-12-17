@@ -107,6 +107,7 @@ describe("opencode_local environment diagnostics", () => {
     const fakeOpencode = path.join(binDir, "opencode");
     const script = [
       "#!/bin/sh",
+      "if [ \"$1\" = \"--version\" ]; then echo '1.17.9'; exit 0; fi",
       "if [ \"$1\" = \"models\" ]; then",
       "  echo 'google/gemini-2.5-flash'",
       "  exit 0",

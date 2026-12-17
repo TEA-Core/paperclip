@@ -644,7 +644,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 
     await createAgentLifecycle(db).purgeAgent(agent.id);
 
-    expect(await db.select().from(agents).where(eq(agents.id, agent.id))).toHaveLength(0);
+    expect(await db.select().from(agents).where(eq(agents.id, agent.id))).toMatchObject([{
+      status: "deleted", name: "Deleted agent", lifecycleState: "terminated", metadata: { tombstone: true },
+      adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    }]);
     const rows = await db.select().from(issues).where(eq(issues.companyId, companyId));
     expect(rows).toEqual(expect.arrayContaining([
       expect.objectContaining({
