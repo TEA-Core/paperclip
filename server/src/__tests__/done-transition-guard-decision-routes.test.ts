@@ -3497,8 +3497,15 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(await statusOf(issueId)).toBe("done");
     });
 
-    it("PATCH: a board close citing a nonexistent SHA is untouched by the resolver", async () => {
-      const { companyId, issueId, identifier } = await seedIssueAwaitingReview("D20525D");
+    it.each([
+      { name: "without a declaration", prefix: "D20525D", tier2: null },
+      {
+        name: "with a canonical Tier 2 declaration",
+        prefix: "D20525DT",
+        tier2: "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: probe re-hit the endpoint and it no longer regresses.",
+      },
+    ])("PATCH: a board close $name is not refused for a nonexistent cited SHA", async ({ prefix, tier2 }) => {
+      const { companyId, issueId, identifier } = await seedIssueAwaitingReview(prefix);
       await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
       currentActor = {
         type: "board",
@@ -3509,15 +3516,17 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         isInstanceAdmin: false,
         runId: randomUUID(),
       };
-      mockMergedBranchWithCommitProbes({ afc6278bea3c9d2f41e6b7805ca94d17f2e8ab60: "absent" });
-
+      const missingSha = "afc6278bea3c9d2f41e6b7805ca94d17f2e8ab60";
+      mockMergedBranchWithCommitProbes({ [missingSha]: "absent" });
+      const citation = `Board close cites TEA-Core/paperclip@${missingSha}.`;
       const res = await request(app)
         .patch(`/api/issues/${identifier}`)
-        .send({ status: "done", comment: "Board close citing merge commit afc6278bea3c9d2f41e6b7805ca94d17f2e8ab60." });
+        .send({ status: "done", comment: tier2 ? `${citation}\n\n${tier2}` : citation });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(await statusOf(issueId)).toBe("done");
-      expect(commitProbeCalls()).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(tier2 ? 1 : 0);
+      if (!tier2) expect(commitProbeCalls()).toHaveLength(0);
     });
 
     it("PATCH: a close with no cited SHAs makes no commit probes (unchanged behavior)", async () => {

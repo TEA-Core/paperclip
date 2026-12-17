@@ -58,6 +58,7 @@ const realAddCommentRef = vi.hoisted(() => ({ current: null as ((...args: any[])
 const pauseNextIssueLock = vi.hoisted(() => ({ current: null as null | (() => Promise<void>) }));
 const mockEvaluateDoneTransitionGuard = vi.hoisted(() => vi.fn());
 const realEvaluateGuardRef = vi.hoisted(() => ({ current: null as ((...args: any[]) => any) | null }));
+const beforeTierEvaluation = vi.hoisted(() => vi.fn<() => void>());
 
 vi.mock("../services/secrets.js", () => ({
   secretService: () => ({
@@ -118,6 +119,10 @@ vi.mock("../services/done-transition-guard.js", async (importOriginal) => {
   return {
     ...actual,
     evaluateDoneTransitionGuard: mockEvaluateDoneTransitionGuard,
+    evaluateDoneTierDeclaration: async (...args: Parameters<typeof actual.evaluateDoneTierDeclaration>) => {
+      beforeTierEvaluation();
+      return actual.evaluateDoneTierDeclaration(...args);
+    },
   };
 });
 
@@ -165,6 +170,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
     mockAddComment.mockImplementation(realAddCommentRef.current!);
     mockEvaluateDoneTransitionGuard.mockReset();
     mockEvaluateDoneTransitionGuard.mockImplementation(realEvaluateGuardRef.current!);
+    beforeTierEvaluation.mockReset();
   });
 
   function createApp() {
@@ -1686,6 +1692,18 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         },
         { name: "structured Tier 1", fields: { doneTier: tier1 }, action: tier1Action, rejected: false },
         { name: "multiline Tier 2", fields: { comment: tier2Comment }, action: tier2Action, rejected: false },
+        {
+          name: "decision-only override with a canonical tier claim",
+          fields: {
+            doneTransitionOverride: {
+              disposition: "decision-only-no-repository-deliverable",
+              reason: "The recorded decision has no repository deliverable.",
+            },
+            comment: `Closed at Tier 0 (decision-only): The recorded decision has no repository deliverable.\n\n${tier2Comment}`,
+          },
+          action: bypassAction,
+          rejected: true,
+        },
       ])("records only the matching census row for $name", async ({ fields, action, rejected }) => {
         const { companyId, issueId, identifier } = await seedIssue("BOARDCENSUS");
         const before = await terminalState(issueId);
@@ -1726,6 +1744,24 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         expect(await census(issueId)).toEqual([]);
         const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
         expect(comments.map(({ authorType }) => authorType)).toEqual(["system"]);
+      });
+
+      it.each(["board", "agent"] as const)("preserves the open issue when tier evaluation throws for a %s close", async (actor) => {
+        const { companyId, agentId, issueId, identifier } = await seedIssue("TIERTHROW");
+        if (actor === "agent") {
+          currentActor = agentActor(companyId, agentId, await seedRun(companyId, agentId, issueId));
+        }
+        beforeTierEvaluation.mockImplementationOnce(() => {
+          throw new Error("injected tier evaluation failure");
+        });
+
+        const before = await terminalState(issueId);
+        const res = await patch(identifier, { doneTier: tier1 });
+        expect(res.status, JSON.stringify(res.body)).toBe(500);
+        expect(res.body).toEqual({ error: "Internal server error" });
+        expect(await terminalState(issueId)).toEqual(before);
+        expect(await census(issueId)).toEqual([]);
+        expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toEqual([]);
       });
 
       it("rolls back the board tier row when the terminal transaction fails at commit", async () => {
