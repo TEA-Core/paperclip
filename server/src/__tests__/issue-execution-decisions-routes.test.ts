@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi, type AsymmetricMatchersContaining } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import {
   agents,
@@ -243,6 +243,19 @@ async function seedDecision(db: Db, input: {
 describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", () => {
   let db!: Db;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  // SUP-24409: the statement recorder is the postgres.js `debug` hook of the suite's client: every
+  // statement the client builds, on any of its connections (transaction scopes included), with its
+  // parameter-free text. It records nothing until `start()`, and stops by itself at the first
+  // statement that matches `stopWhen`.
+  const recorder = {
+    seen: [] as { text: string; at: number }[],
+    active: false,
+    stopWhen: null as ((text: string) => boolean) | null,
+    start(stopWhen: (text: string) => boolean = () => false) {
+      this.seen = []; this.stopWhen = stopWhen; this.active = true;
+    },
+    stop() { this.active = false; return this.seen; },
+  };
   const previousKeyFile = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
   const previousAllowKeyGeneration = process.env.PAPERCLIP_SECRETS_ALLOW_KEY_GENERATION;
   const previousSchedulingSuppression = process.env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS;
@@ -255,6 +268,11 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     process.env.PAPERCLIP_SECRETS_ALLOW_KEY_GENERATION = "1";
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-execution-decisions-");
     db = createDb(tempDb.connectionString);
+    (db as unknown as { $client: { options: { debug?: unknown } } }).$client.options.debug = (_id: unknown, text: string) => {
+      if (!recorder.active) return;
+      recorder.seen.push({ text, at: performance.now() });
+      if (recorder.stopWhen?.(text)) recorder.active = false;
+    };
   }, 20_000);
 
   afterEach(async () => {
@@ -942,7 +960,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     async function mergedFirstReview(
       fixture: Awaited<ReturnType<typeof pendingDelivery>>,
       products: Product[],
-      { pulls = {}, boardWritten = true, reviewedHeadSha = HEAD_SHA, reviewedAt = REVIEWED_AT, mention, afterProofRead, pullOverride, compare, undecidedEarlierStage }: {
+      { pulls = {}, boardWritten = true, reviewedHeadSha = HEAD_SHA, reviewedAt = REVIEWED_AT, mention, afterProofRead, pullOverride, compare, undecidedEarlierStage, reviewerAgentId }: {
         /**
          * Live GitHub answers per PR number; a PR absent here reads as merged with its recorded
          * merge commit. An Error is thrown by the fetch (a network failure or timeout).
@@ -974,9 +992,13 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         compare?: () => Record<string, unknown> | undefined;
         /** SUP-24409: prepend a review stage nobody decided, so the pending stage is not the ladder's first stage. */
         undecidedEarlierStage?: boolean;
+        /** SUP-24409: seat this existing agent (for example the card's author) as the reviewer instead of a new one. */
+        reviewerAgentId?: string;
       } = {},
     ) {
-      const reviewer = await seedAgent(db, fixture.company.id);
+      const reviewer = reviewerAgentId
+        ? (await db.select().from(agents).where(eq(agents.id, reviewerAgentId)))[0]!
+        : await seedAgent(db, fixture.company.id);
       const [run] = await db.insert(heartbeatRuns).values({
         companyId: fixture.company.id, agentId: reviewer.id, status: "running",
         contextSnapshot: { issueId: fixture.issue.id },
@@ -1811,9 +1833,20 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         await expectUntouched(fixture, before);
       }
 
-      // The recorded first verdict: one decision row by the seated agent, bound to the live landed
+      // The recorded first verdict: one new decision row by the seated agent, bound to the live landed
       // head, and an uncertified tag for that decision naming the same head and the merge commit.
-      async function expectRecorded(fixture: Fixture, review: Review, response: request.Response, status = 200) {
+      async function expectRecorded(
+        fixture: Fixture,
+        review: Review,
+        response: request.Response,
+        {
+          status = 200,
+          /** The post-commit record's reason; the default is the ordinary merged-before-verdict skip. */
+          skippedReason = expect.stringContaining("status:skipped:merged-before-verdict:first-verdict: "),
+          /** Earlier decision rows of this card that must stay exactly as they are. */
+          earlier = [] as Array<Awaited<ReturnType<typeof seedDecision>>>,
+        }: { status?: number;           skippedReason?: string | AsymmetricMatchersContaining; earlier?: Array<Awaited<ReturnType<typeof seedDecision>>> } = {},
+      ) {
         expect(response.status, JSON.stringify(response.body)).toBe(status);
         const stored = await fixture.read();
         expect(stored.status).toBe("done");
@@ -1829,12 +1862,9 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
           mergeCommitSha: MERGE_SHA,
           headSha: HEAD_SHA,
         });
-        expect(approval.publishSkipped).toMatchObject({
-          reason: expect.stringContaining("status:skipped:merged-before-verdict:first-verdict: "),
-          headSha: null,
-        });
-        expect(record(approval.publishSkipped).reason).toContain(HEAD_SHA);
-        const decisions = await db.select().from(issueExecutionDecisions);
+        expect(approval.publishSkipped).toMatchObject({ reason: skippedReason, headSha: null });
+        const rows = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, fixture.issue.id));
+        const decisions = rows.filter((row) => !earlier.some((stale) => stale.id === row.id));
         expect(decisions).toHaveLength(1);
         expect(decisions[0]).toMatchObject({
           id: state.lastDecisionId, stageId: fixture.stageId, outcome: "approved",
@@ -2043,7 +2073,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         const fixture = await pendingDelivery({ missing: true });
         const review = await mergedFirstReview(fixture, single(), unrecorded);
 
-        await expectRecorded(fixture, review, await review.approveByComment(MERGE_SHA), 201);
+        await expectRecorded(fixture, review, await review.approveByComment(MERGE_SHA), { status: 201 });
       });
 
       it("records the first verdict when the merged primary is also the card's merged mention", async () => {
@@ -2213,6 +2243,324 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
           expect(response.body.code).toBe("done_transition_missing_delivery");
           expect(response.body.details.mechanism).toBe("C");
           await expectUntouched(fixture, before);
+        });
+      });
+
+      describe("a replay of the recorded first verdict", () => {
+        it.each([["status PATCH", "patch"], ["approval comment", "comment"]] as const)(
+          "%s: changes nothing, keeps the binding and records no second decision",
+          async (_label, door) => {
+            const fixture = await pendingDelivery({ missing: true });
+            const review = await mergedFirstReview(fixture, single(), unrecorded);
+            const submit = () => door === "patch" ? review.approve(MERGE_SHA) : review.approveByComment(MERGE_SHA);
+            const { decision } = await expectRecorded(fixture, review, await submit(), { status: door === "patch" ? 200 : 201 });
+            const recorded = stateOf(await fixture.read());
+
+            const replay = await submit();
+
+            if (door === "patch") {
+              // The card is done: the same status verdict is refused as already done.
+              expect(replay.status, JSON.stringify(replay.body)).toBe(409);
+              expect(replay.body).toMatchObject({
+                code: "done_transition_already_done",
+                details: { code: "done_transition_already_done", actorId: review.reviewerId, stage: "request" },
+              });
+            } else {
+              // A comment on the closed card is stored as a comment. It is not a verdict.
+              expect(replay.status, JSON.stringify(replay.body)).toBe(201);
+              expect(await db.select().from(issueComments).where(eq(issueComments.id, replay.body.id))).toHaveLength(1);
+            }
+            const stored = await fixture.read();
+            expect(stored.status).toBe("done");
+            expect(stateOf(stored)).toEqual(recorded);
+            expect(await db.select().from(issueExecutionDecisions)).toEqual([decision]);
+            expect(fixture.writes).toEqual([]);
+            expect(fixture.armCalls).toEqual([]);
+          },
+        );
+      });
+
+      describe("the reviewer and the author are separate identities", () => {
+        it("records the seated reviewer's verdict when other identities authored and merged the pull request", async () => {
+          const fixture = await pendingDelivery({ missing: true });
+          // GitHub names the pull request's author and its merger. Neither is the seated reviewer.
+          const review = await mergedFirstReview(fixture, single(), {
+            ...unrecorded,
+            pulls: { 4412: { ...live, user: { login: "delivery-author" }, merged_by: { login: "release-merger" } } },
+          });
+
+          const { approval, decision } = await expectRecorded(fixture, review, await review.approve(MERGE_SHA));
+
+          const recorded = JSON.stringify([decision, approval]);
+          expect(recorded).not.toContain("delivery-author");
+          expect(recorded).not.toContain("release-merger");
+        });
+
+        it("refuses to hand the card to the author while the author is the only participant of the incomplete review stage, and records nothing", async () => {
+          const fixture = await pendingDelivery({ missing: true });
+          const author = (await fixture.read()).createdByAgentId!;
+          await mergedFirstReview(fixture, single(), { ...unrecorded, reviewerAgentId: author });
+          // The board user holds the card. The author is seated as the stage's only participant.
+          await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: "board-user" }).where(eq(issues.id, fixture.issue.id));
+          const before = await fixture.read();
+
+          const response = await request(createApp(db, boardActor(fixture.company)))
+            .patch(`/api/issues/${fixture.issue.id}`).send({ assigneeAgentId: author, assigneeUserId: null });
+
+          // The independence gate of the assignee write: it would let the author satisfy its own review.
+          expect(response.status, JSON.stringify(response.body)).toBe(422);
+          expect(response.body.details).toMatchObject({
+            guard: "assignee_review_gate", issueStageId: fixture.stageId, assigneeAgentId: author,
+            participantsExcludingAssignee: 0, approvalsNeeded: 1,
+          });
+          await expectUntouched(fixture, before);
+        });
+
+        it("records no certification when the seated participant is the author: the stage-integrity guard refuses to stamp the author's own verdict", async () => {
+          const fixture = await pendingDelivery({ missing: true });
+          // The card's author (its creator and return assignee) is seated as the reviewer of its own delivery.
+          const author = (await fixture.read()).createdByAgentId!;
+          const review = await mergedFirstReview(fixture, single(), { ...unrecorded, reviewerAgentId: author });
+
+          const { approval, decision } = await expectRecorded(fixture, review, await review.approve(MERGE_SHA), {
+            // The stage-integrity guard (ADR-092 D5) refuses to certify a stage decided by the resolved
+            // return assignee. The agent path never refuses the close itself (ADR-073 D3), so the verdict
+            // is recorded, the skip names the guard, and nothing is stamped.
+            skippedReason: expect.stringMatching(
+              /^status:skipped:stage_integrity:guard-b:decision-by-return-assignee: stage .* decided by the resolved return assignee$/,
+            ),
+          });
+
+          expect(decision.actorAgentId).toBe(author);
+          expect(approval.approvedHeadSha).toBeUndefined();
+          expect(approval.approvedAt).toBeUndefined();
+          expect(approval.finalDelivery).toBeUndefined();
+          expect(approval.publishedHeadSha).toBeUndefined();
+        });
+      });
+
+      describe("the delivery evidence and the binding belong to one company and one card", () => {
+        const verdict = (mergeCommit: string) => ({
+          status: "done", comment: "Final review approved.",
+          doneTier: { tier: "tier1", reason: "Delivery merged before this review stage armed.", landing: { mode: "landedAtTip", mergeCommit } },
+        });
+        const cardRows = (issueId: string) =>
+          db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+
+        it("refuses the first verdict of an agent of another company, and records nothing in either company", async () => {
+          const fixture = await pendingDelivery({ missing: true });
+          const review = await mergedFirstReview(fixture, single(), unrecorded);
+          const before = await fixture.read();
+          const other = await seedCompany(db, "Decisions other");
+          const outsider = await seedAgent(db, other.id);
+          const [run] = await db.insert(heartbeatRuns).values({
+            companyId: other.id, agentId: outsider.id, status: "running", contextSnapshot: { issueId: fixture.issue.id },
+          }).returning();
+
+          const response = await request(createApp(db, agentActor(other, outsider, run!.id)))
+            .patch(`/api/issues/${fixture.issue.id}`).send(verdict(MERGE_SHA));
+
+          expect(response.status, JSON.stringify(response.body)).toBeGreaterThanOrEqual(400);
+          expect(response.status, JSON.stringify(response.body)).toBeLessThan(500);
+          await expectUntouched(fixture, before);
+        });
+
+        it("does not take another company's record of the same merged pull request as this card's delivery", async () => {
+          const fixture = await pendingDelivery({ missing: true });
+          const review = await mergedFirstReview(fixture, [], unrecorded);
+          const before = await fixture.read();
+          const other = await seedCompany(db, "Decisions other");
+          const otherIssue = await seedIssue(db, { companyId: other.id, title: "Other delivery", status: "done" });
+          const otherDecision = await seedDecision(db, {
+            companyId: other.id, issueId: otherIssue.id, stageId: randomUUID(), stageType: "review", actorUserId: "board-user",
+            outcome: "approved", body: "The other company's first verdict.", createdAt: new Date("2026-11-27T16:20:00.000Z"),
+            deliveredHeadSha: HEAD_SHA,
+          });
+          await db.insert(issueWorkProducts).values({
+            companyId: other.id, issueId: otherIssue.id, type: "pull_request", provider: "github", externalId: PR,
+            title: "PR #4412 TEA-Core/paperclip", url: "https://github.com/TEA-Core/paperclip/pull/4412", status: "merged",
+            reviewState: "none", isPrimary: true, healthStatus: "unknown", metadata: { mergeCommitSha: MERGE_SHA, mergedAt: MERGED_AT },
+          });
+          const otherBefore = await db.select().from(issues).where(eq(issues.id, otherIssue.id));
+
+          const response = await review.approve(MERGE_SHA);
+
+          // This card links no pull request, so its verdict refuses as no-pr. The other company's row
+          // is not this card's delivery, and nothing of either company moves.
+          expect(response.status, JSON.stringify(response.body)).toBe(409);
+          expect(response.body.details).toMatchObject({ code: "approval_final_delivery_preflight", deliveryOwnerIssueId: fixture.issue.id });
+          expect(response.body.details.reason).toContain("no-pr");
+          const stored = await fixture.read();
+          expect(stored.status).toBe("in_review");
+          expect(stored.completedAt).toBeNull();
+          expect(stateOf(stored)).toEqual(stateOf(before));
+          expect(await cardRows(fixture.issue.id)).toEqual([]);
+          expect(await db.select().from(issues).where(eq(issues.id, otherIssue.id))).toEqual(otherBefore);
+          expect(await cardRows(otherIssue.id)).toEqual([otherDecision]);
+          expect(fixture.writes).toEqual([]);
+          expect(fixture.armCalls).toEqual([]);
+        });
+
+        it("binds to this card's live landed head, not to another card's recorded binding of the same pull request", async () => {
+          const fixture = await pendingDelivery({ missing: true });
+          // Another card of the same company recorded its first verdict on the same pull request, at another head.
+          const otherIssue = await seedIssue(db, { companyId: fixture.company.id, title: "Other delivery", status: "done" });
+          const otherDecision = await seedDecision(db, {
+            companyId: fixture.company.id, issueId: otherIssue.id, stageId: randomUUID(), stageType: "review", actorUserId: "board-user",
+            outcome: "approved", body: "The other card's first verdict.", createdAt: new Date("2026-11-27T16:20:00.000Z"),
+            deliveredHeadSha: OTHER_HEAD,
+          });
+          await db.update(issues).set({
+            executionState: {
+              status: "completed", completedStageIds: [otherDecision.stageId], lastDecisionId: otherDecision.id, lastDecisionOutcome: "approved",
+              approvalStatus: {
+                finalDeliveryUncertified: {
+                  decisionId: otherDecision.id, reason: "merged-before-verdict:first-verdict: the other card's record",
+                  mergeCommitSha: OTHER_MERGE_SHA, headSha: OTHER_HEAD,
+                },
+              },
+            },
+          }).where(eq(issues.id, otherIssue.id));
+          const otherBefore = await db.select().from(issues).where(eq(issues.id, otherIssue.id));
+          const review = await mergedFirstReview(fixture, single(), unrecorded);
+
+          const { decision } = await expectRecorded(fixture, review, await review.approve(MERGE_SHA));
+
+          expect(decision.deliveredHeadSha).toBe(HEAD_SHA);
+          expect(await db.select().from(issues).where(eq(issues.id, otherIssue.id))).toEqual(otherBefore);
+          expect(await cardRows(otherIssue.id)).toEqual([otherDecision]);
+        });
+
+        it("binds a new first verdict to its own tag, not to a stale tag of an earlier round of the same card", async () => {
+          const fixture = await pendingDelivery({ missing: true });
+          const review = await mergedFirstReview(fixture, single(), unrecorded);
+          // An earlier round of this card recorded a first verdict at another head. Its row and its tag are stale.
+          const stale = await seedDecision(db, {
+            companyId: fixture.company.id, issueId: fixture.issue.id, stageId: fixture.stageId, stageType: "review",
+            actorAgentId: review.reviewerId, outcome: "approved", body: "The earlier round's first verdict.",
+            createdAt: new Date("2026-11-27T16:20:00.000Z"), deliveredHeadSha: OTHER_HEAD,
+          });
+          await db.update(issues).set({
+            executionState: {
+              ...stateOf(await fixture.read()),
+              approvalStatus: {
+                finalDeliveryUncertified: {
+                  decisionId: stale.id, reason: "merged-before-verdict:first-verdict: the earlier round",
+                  mergeCommitSha: OTHER_MERGE_SHA, headSha: OTHER_HEAD,
+                },
+              },
+            },
+          }).where(eq(issues.id, fixture.issue.id));
+
+          const { approval, decision } = await expectRecorded(fixture, review, await review.approve(MERGE_SHA), { earlier: [stale] });
+
+          expect(decision.id).not.toBe(stale.id);
+          expect(record(approval.finalDeliveryUncertified)).toMatchObject({ decisionId: decision.id, headSha: HEAD_SHA });
+          const rows = await cardRows(fixture.issue.id);
+          expect(rows.map((row) => row.id).sort()).toEqual([stale.id, decision.id].sort());
+          expect(rows.find((row) => row.id === stale.id)).toEqual(stale);
+        });
+      });
+
+      describe("statement count of one first verdict", () => {
+        const fingerprint = (text: string) => text.replace(/\s+/g, " ").trim();
+        // Reads whose count does not follow the operation: the driver's array-type fetch (once per new
+        // connection) and the cached instance-settings read (its count follows the cache's age).
+        const notOfTheOperation = ["pg_catalog.pg_type", 'from "instance_settings"'];
+        const productRead = (columns: string, suffix = "") =>
+          `select ${columns} from "issue_work_products" where ("issue_work_products"."company_id" = $1 and "issue_work_products"."issue_id" = $2 and "issue_work_products"."type" = $3)${suffix}`;
+        const preflightProductReads = [
+          productRead('"id", "updated_at", "title", "external_id", "status", "is_primary", "metadata"'),
+          productRead('"id", "external_id", "url", "metadata"'),
+        ];
+        const verdictTime = [
+          'select extract(epoch from "created_at") * 1000 from "issue_execution_decisions" where ("issue_execution_decisions"."company_id" = $1 and "issue_execution_decisions"."id" = $2)',
+          'select extract(epoch from now()) * 1000 from "issues" where ("issues"."company_id" = $1 and "issues"."id" = $2)',
+        ];
+        type Measured = { total: number; groups: Record<string, number> };
+        type Door = {
+          door: "approve" | "approveByComment";
+          /** Statements of the operation, as measured on this fixture. */
+          measuredTotal: number;
+          /** How many times the preflight's unlocked call read the work products. */
+          preflightReads: number;
+          /** Reads of the card's decision rows. */
+          decisionReads: number;
+        };
+
+        // A fresh card with one merged delivery, as every success row. The recorder starts after the
+        // fixture exists: no fixture or verification read is counted.
+        async function measure(door: Door["door"], crowd: boolean): Promise<Measured> {
+          const fixture = await pendingDelivery({ missing: true });
+          if (crowd) {
+            // Unrelated rows of the same company: 40 other cards with three work products each.
+            const cards = [];
+            for (let index = 0; index < 40; index += 1) {
+              cards.push(await seedIssue(db, { companyId: fixture.company.id, projectId: fixture.issue.projectId, title: `Unrelated card ${index}` }));
+            }
+            await db.insert(issueWorkProducts).values(cards.flatMap((card, index) => ["merged", "open", "closed"].map((status, n) => {
+              const number = 5000 + index * 3 + n;
+              return {
+                companyId: fixture.company.id, issueId: card.id, type: "pull_request", provider: "github",
+                externalId: `TEA-Core/paperclip#${number}`, title: `PR #${number} TEA-Core/paperclip`,
+                url: `https://github.com/TEA-Core/paperclip/pull/${number}`, status, reviewState: "none",
+                isPrimary: n === 0, healthStatus: "unknown", metadata: { mergeCommitSha: OTHER_MERGE_SHA },
+              };
+            })));
+          }
+          const review = await mergedFirstReview(fixture, single(), unrecorded);
+          const submit = () => door === "approve" ? review.approve(MERGE_SHA) : review.approveByComment(MERGE_SHA);
+          // The window ends at the commit of the verdict's transaction. Every statement up to it is
+          // issued in order on the request's own chain. The notification and settlement work that
+          // follows the commit is fire-and-forget, so its place against the response is not fixed,
+          // and it is not part of the admission.
+          let decisionInserted = false;
+          recorder.start((text) => {
+            if (text.startsWith('insert into "issue_execution_decisions"')) decisionInserted = true;
+            return decisionInserted && text === "commit";
+          });
+          const response = await submit();
+          const texts = recorder.stop().map((statement) => fingerprint(statement.text));
+          expect(response.status, JSON.stringify(response.body)).toBe(door === "approve" ? 200 : 201);
+          const groups: Record<string, number> = {};
+          for (const text of texts) {
+            if (notOfTheOperation.some((read) => text.includes(read))) continue;
+            groups[text] = (groups[text] ?? 0) + 1;
+          }
+          return { total: Object.values(groups).reduce((sum, calls) => sum + calls, 0), groups };
+        }
+        const callsWhere = (groups: Record<string, number>, needle: string) =>
+          Object.entries(groups).filter(([text]) => text.includes(needle)).reduce((sum, [, calls]) => sum + calls, 0);
+        const expectMeasured = (door: Door, label: string, { total, groups }: Measured) => {
+          expect(total, label).toBe(door.measuredTotal);
+          // Every read of the card's work products is one set-based company + issue + type read, never one
+          // per product; the last one runs under the issue row lock.
+          expect(Object.fromEntries(Object.entries(groups).filter(([text]) => text.includes('from "issue_work_products"'))), label).toEqual({
+            [productRead('"status", "metadata", "is_primary", "updated_at"')]: 1,
+            [productRead('"id", "metadata"')]: 1,
+            [preflightProductReads[0]!]: door.preflightReads,
+            [preflightProductReads[1]!]: door.preflightReads,
+            [productRead('"id", "updated_at", "external_id", "title", "status", "metadata"', " for update")]: 1,
+          });
+          expect(callsWhere(groups, 'from "issue_execution_decisions"'), label).toBe(door.decisionReads);
+          expect(callsWhere(groups, 'into "issue_execution_decisions"'), label).toBe(1);
+          // The verdict time: the decision row by id (not written yet at that point), then the transaction time.
+          expect(verdictTime.map((text) => groups[text]), label).toEqual([1, 1]);
+        };
+
+        it.each([
+          // Measured on this fixture, from the request to the commit of the verdict's transaction.
+          // The preflight runs unlocked twice on the status PATCH and once on the approval comment.
+          ["status PATCH", "approve", 222, 2, 4],
+          ["approval comment", "approveByComment", 154, 1, 3],
+        ] as const)("%s: reads its delivery evidence a fixed number of times, with or without unrelated rows", async (_label, door, measuredTotal, preflightReads, decisionReads) => {
+          const measured: Door = { door, measuredTotal, preflightReads, decisionReads };
+          const alone = await measure(door, false);
+          const crowded = await measure(door, true);
+
+          expectMeasured(measured, "without unrelated rows", alone);
+          expectMeasured(measured, "with 40 unrelated cards and 120 work products", crowded);
+          expect(crowded.groups, "the unrelated rows change no read").toEqual(alone.groups);
         });
       });
     });
