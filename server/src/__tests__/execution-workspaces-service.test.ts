@@ -3212,6 +3212,63 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
   });
 
+  it("refuses the locked archive transition while a bound run is live", async () => {
+    const seeded = await seedTerminalWorkspace({ activeRun: true });
+
+    const result = await svc.archiveWorkspaceUnderLifecycleLock({
+      id: seeded.executionWorkspaceId,
+      patch: {},
+      closedAt: new Date(),
+    });
+
+    expect(result).toEqual({ outcome: "live_run" });
+    expect((await workspaceStatus(seeded.executionWorkspaceId))?.status).toBe("active");
+    await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
+  });
+
+  it("skips destructive cleanup when a bound run starts after archive", async () => {
+    const seeded = await seedTerminalWorkspace();
+    const archived = await svc.archiveWorkspaceUnderLifecycleLock({
+      id: seeded.executionWorkspaceId,
+      patch: {},
+      closedAt: new Date(),
+    });
+    expect(archived?.outcome).toBe("archived");
+    if (!archived || archived.outcome !== "archived") throw new Error("workspace was not archived");
+
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId: seeded.companyId,
+      name: "Late runner",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: seeded.companyId,
+      agentId,
+      status: "queued",
+    });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, seeded.sourceIssueId));
+    const destroy = vi.fn(async () => ({ cleaned: true }));
+
+    const result = await svc.fenceClosedWorkspaceDestruction({
+      workspaceId: seeded.executionWorkspaceId,
+      capturedGeneration: archived.capturedGeneration,
+      destroy,
+    });
+
+    expect(result).toEqual({ skippedReopened: false, skippedLiveRun: true });
+    expect(destroy).not.toHaveBeenCalled();
+    await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
+  });
+
   it("does not overwrite a newer archive when a stale cleanup failure lands late", async () => {
     // The archive route records a cleanup failure through the generation-fenced
     // write after the destructive cleanup throws. Simulate a reopen and a fresh

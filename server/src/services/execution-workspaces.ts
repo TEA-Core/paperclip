@@ -7241,12 +7241,22 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     }): Promise<
       | { outcome: "archived"; workspace: ExecutionWorkspace; capturedGeneration: number }
       | { outcome: "reopen_pending" }
+      | { outcome: "live_run" }
       | null
     > => {
       const [identity] = await db.select({ companyId: executionWorkspaces.companyId }).from(executionWorkspaces)
         .where(eq(executionWorkspaces.id, input.id));
       if (!identity) return null;
       return withExecutionWorkspaceLifecycleLock(db, input.id, async (tx) => {
+        await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(
+            eq(issues.companyId, identity.companyId),
+            eq(issues.executionWorkspaceId, input.id),
+          ))
+          .orderBy(asc(issues.id))
+          .for("update");
         const fresh = await measureRunPhase("workspace.row_lock", () => tx
           .select()
           .from(executionWorkspaces)
@@ -7264,6 +7274,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           // archive and keep the flag, so the destructive path never removes the
           // rebuilt worktree. The route maps this to HTTP 409.
           return { outcome: "reopen_pending" };
+        }
+        if (await boundExecutionWorkspaceHasLiveRun(tx as unknown as Db, {
+          companyId: fresh.companyId,
+          executionWorkspaceId: input.id,
+        })) {
+          return { outcome: "live_run" };
         }
         const nextPatch = preserveWorkspaceMetadataForPatch(fresh, input.patch);
         const baseMetadata =
@@ -7364,9 +7380,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       workspaceId: string;
       capturedGeneration: number;
       destroy: () => Promise<T>;
-    }): Promise<{ skippedReopened: true } | { skippedReopened: false; result: T }> => {
+    }): Promise<
+      | { skippedReopened: true; skippedLiveRun?: false }
+      | { skippedReopened: false; skippedLiveRun: true }
+      | { skippedReopened: false; skippedLiveRun?: false; result: T }
+    > => {
       return fenceLifecycleGenerationWrite<
-        { skippedReopened: true } | { skippedReopened: false; result: T }
+        | { skippedReopened: true; skippedLiveRun?: false }
+        | { skippedReopened: false; skippedLiveRun: true }
+        | { skippedReopened: false; skippedLiveRun?: false; result: T }
       >({
         workspaceId: input.workspaceId,
         expectedGeneration: input.capturedGeneration,
@@ -7376,7 +7398,33 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           message: "execution workspace cleanup skipped because it was reopened",
         },
         onSkip: () => ({ skippedReopened: true as const }),
-        write: async () => ({ skippedReopened: false as const, result: await input.destroy() }),
+        write: async ({ tx }) => {
+          const workspace = await tx
+            .select({ companyId: executionWorkspaces.companyId })
+            .from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, input.workspaceId))
+            .then((rows) => rows[0] ?? null);
+          if (!workspace) return { skippedReopened: true as const };
+          await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(
+              eq(issues.companyId, workspace.companyId),
+              eq(issues.executionWorkspaceId, input.workspaceId),
+            ))
+            .orderBy(asc(issues.id))
+            .for("update");
+          if (await boundExecutionWorkspaceHasLiveRun(tx as unknown as Db, {
+            companyId: workspace.companyId,
+            executionWorkspaceId: input.workspaceId,
+          })) {
+            return { skippedReopened: false as const, skippedLiveRun: true as const };
+          }
+          return {
+            skippedReopened: false as const,
+            result: await input.destroy(),
+          };
+        },
       });
     },
 
