@@ -8097,7 +8097,9 @@ async function evaluateDoneTransitionGuardCore(
         // the version this close produces. The landing backstop rejects the
         // row once the card's statusVersion no longer matches that stamp: a
         // skip older than the card's last status change must not satisfy a
-        // later close. Rows written before this stamp stay sweepable.
+        // later close. For rows written before this stamp existed, the
+        // backstop instead requires the absence of a later status-changing
+        // activity row.
         ...(issue.statusVersion !== undefined ? { closeStatusVersion: issue.statusVersion + 1 } : {}),
       });
       return {

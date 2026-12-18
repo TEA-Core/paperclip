@@ -301,6 +301,9 @@ function refusalKey(pr: string, headSha: string, ejectionReason: string): string
  *      prefix (SUP-13352). The guard writes this row on a decision-carrying close
  *      with an open linked PR regardless of `mergeArmingEnabled`, so a
  *      never-armed card still produces it (SUP-14959/#514 carries exactly this row).
+ *      A stamped row must match the issue's current status version. A legacy
+ *      unstamped row is eligible only when no later status-changing activity
+ *      proves that it belongs to an earlier close.
  *   2. arming refusal on close (SUP-14900): `issue.merge_arming_refused_on_close`.
  */
 export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: Date) {
