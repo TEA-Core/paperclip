@@ -4657,7 +4657,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           eq(chatActions.kind, "github_response_comment")));
         expect(denied).toMatchObject({ status: "cancelled", result: { retryable: false, code: "authorization_changed" } });
         expect(invalid.responseWrites).toHaveLength(invalidWrites);
-        expect(valid.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+        expect(valid.responseWrites.map(write => write.method)).toEqual(["POST"]);
         await expect.poll(() => ({ next: coordinator.nextWakeAt(), active: idleWorkSnapshot().active }),
           { timeout: 5000 }).toEqual({ next: null, active: 0 });
         vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
@@ -4665,7 +4665,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         try {
           await vi.advanceTimersByTimeAsync(120_000);
           expect(reads).not.toHaveBeenCalled(); expect(writes).not.toHaveBeenCalled();
-          expect(valid.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+          expect(valid.responseWrites.map(write => write.method)).toEqual(["POST"]);
         } finally { reads.mockRestore(); writes.mockRestore(); }
         expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
@@ -5155,9 +5155,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await db.transaction(skip);
         await vi.waitFor(async () => {
           await vi.advanceTimersByTimeAsync(10);
-          expect(f.responseWrites).toHaveLength(1);
+          expect(f.responseWrites).toEqual([]);
           expect(coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0);
         }, { timeout: 10_000 });
+        const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+          eq(chatActions.kind, "github_response_comment")));
+        expect(action).toMatchObject({ status: "processed", result: { final: false, code: "deferred_until_result" } });
         expect(Date.now()).toBeLessThan(job.expiresAt.getTime());
         expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
@@ -5201,11 +5204,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       } finally { release(); await stopping; await coordinator.stop(); }
     });
 
-    it("retries a failed GitHub acknowledgement at its saved deadline", async () => {
+    it("defers a GitHub acknowledgement without a provider retry before a result", async () => {
       const f = await reviewBotFixture();
-      let unavailable = true, attempts = 0;
+      let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/418/comments") && init?.method === "POST") { attempts++; if (unavailable) return new Response("unavailable", { status: 503 }); }
+        if (String(input).includes("/issues/418/comments") && init?.method === "POST") attempts++;
         return undefined;
       });
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
@@ -5216,12 +5219,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
           trigger: "mention", message: makeMessage({ id: "41801", text: "Fix this", userId: "42", userName: "octocat", mentioned: true }) });
         const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
-        expect(action.status).toBe("failed"); expect(attempts).toBe(1);
-        await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(10); expect(coordinator.nextWakeAt()).toBe(Date.parse(String(action.result?.retryAt))); });
-        unavailable = false;
-        await vi.advanceTimersByTimeAsync(Math.max(0, coordinator.nextWakeAt()! - Date.now()));
-        await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(10); expect(f.responseWrites).toHaveLength(1); expect(coordinator.nextWakeAt()).toBeNull(); }, { timeout: 10_000 });
-        expect(attempts).toBe(2);
+        expect(action).toMatchObject({ status: "processed", result: { final: false, code: "deferred_until_result" } });
+        expect(attempts).toBe(0); expect(f.responseWrites).toEqual([]);
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(attempts).toBe(0); expect(coordinator.nextWakeAt()).toBeNull();
       } finally { await coordinator.stop(); vi.useRealTimers(); }
     });
 
@@ -5518,6 +5519,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("recovers an acknowledgement whose local receipt was lost without posting another comment", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Progress", idempotencyKey: "initial-progress",
+      });
       const originalId = f.responseWrites[0].id;
       await db.update(chatActions).set({ result: {}, status: "received" }).where(and(
         eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment"),
@@ -5537,7 +5541,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await expect(service.execute(f.session, "update_comment", { body: "Checking", idempotencyKey: "progress", commentId: "123" })).rejects.toThrow();
       await db.update(chatIdentityLinks).set({ status: "revoked" }).where(eq(chatIdentityLinks.endpointId, f.endpoint.id));
       await expect(service.execute(f.session, "update_comment", { body: "Checking", idempotencyKey: "progress" })).rejects.toThrow();
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.responseWrites).toHaveLength(0);
     });
     it("retries an ambiguous GitHub edit without creating another comment", async () => {
       const f = await toolReplyFixture();
