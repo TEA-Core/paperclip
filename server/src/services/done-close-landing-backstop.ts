@@ -299,8 +299,9 @@ function refusalKey(pr: string, headSha: string, ejectionReason: string): string
  *
  *   1. decision-carried close: `issue.done_transition_guard_skipped` whose
  *      `details->>'reason'` carries the `open_linked_prs_decision_carried:`
- *      prefix (SUP-13352). The guard writes this row on a decision-carrying close
- *      with an open linked PR regardless of `mergeArmingEnabled`, so a
+ *      prefix (SUP-13352), provided no later status-changing activity makes the
+ *      close decision stale. The guard writes this row on a decision-carrying
+ *      close with an open linked PR regardless of `mergeArmingEnabled`, so a
  *      never-armed card still produces it (SUP-14959/#514 carries exactly this row).
  *   2. arming refusal on close (SUP-14900): `issue.merge_arming_refused_on_close`.
  */
