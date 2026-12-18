@@ -2005,7 +2005,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     (input.issue.status === "done" || input.issue.status === "cancelled") &&
     requestedStatus &&
     requestedStatus !== "done" &&
-    requestedStatus !== "cancelled"
+    requestedStatus !== "cancelled" &&
+    existingState?.status !== COMPLETED_STATUS
   ) {
     patch.executionState = null;
     return { patch };

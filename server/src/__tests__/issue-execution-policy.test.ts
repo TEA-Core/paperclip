@@ -1826,6 +1826,46 @@ describe("issue execution policy transitions", () => {
           }),
         ).toThrow("cannot move this issue to in_review");
       });
+
+      it("keeps completed projections when done or cancelled cards are blocked", () => {
+        for (const terminalStatus of ["done", "cancelled"] as const) {
+          const blocked = applyIssueExecutionPolicyTransition({
+            issue: {
+              status: terminalStatus,
+              assigneeAgentId: coderAgentId,
+              assigneeUserId: null,
+              executionPolicy: policy,
+              executionState: completedState,
+            },
+            policy,
+            requestedStatus: "blocked",
+            requestedAssigneePatch: {},
+            actor: { userId: boardUserId },
+            allowBoardOverride: true,
+            commentBody: "Parking the approved card",
+          });
+          expect(blocked.patch).not.toHaveProperty("executionState");
+
+          expect(() =>
+            applyIssueExecutionPolicyTransition({
+              issue: {
+                status: "blocked",
+                assigneeAgentId: coderAgentId,
+                assigneeUserId: null,
+                executionPolicy: policy,
+                executionState: completedState,
+              },
+              policy,
+              requestedStatus: "in_review",
+              requestedAssigneePatch: {},
+              actor: { userId: boardUserId },
+              allowBoardOverride: true,
+              commentBody: "Re-open for review",
+            }),
+          ).toThrow("cannot move this issue to in_review");
+        }
+      });
+
       it("keeps the completed projection for a non-terminal status (blocked/in_progress/todo)", () => {
         for (const status of ["blocked", "in_progress", "todo"] as const) {
           const result = applyIssueExecutionPolicyTransition({
@@ -2296,8 +2336,8 @@ describe("issue execution policy transitions", () => {
     });
   });
 
-  describe("reopening from done/cancelled clears state", () => {
-    it("reopening a done issue clears execution state", () => {
+  describe("reopening from done/cancelled clears active state", () => {
+    it("reopening a done issue clears an active execution state", () => {
       const policy = twoStagePolicy();
       const result = applyIssueExecutionPolicyTransition({
         issue: {
@@ -2306,15 +2346,15 @@ describe("issue execution policy transitions", () => {
           assigneeUserId: null,
           executionPolicy: policy,
           executionState: {
-            status: "completed",
-            currentStageId: null,
-            currentStageIndex: null,
-            currentStageType: null,
-            currentParticipant: null,
+            status: "pending",
+            currentStageId: policy.stages[0].id,
+            currentStageIndex: 0,
+            currentStageType: policy.stages[0].type,
+            currentParticipant: { type: "agent", agentId: qaAgentId },
             returnAssignee: { type: "agent", agentId: coderAgentId },
-            completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+            completedStageIds: [],
             lastDecisionId: null,
-            lastDecisionOutcome: "approved",
+            lastDecisionOutcome: null,
           },
         },
         policy,
