@@ -1,0 +1,43 @@
+SUP-26698 mutation execution log
+Date: 2026-12-18
+Runtime: node:24.22.3-bookworm Docker, --cpus 4, --memory 8g, --user 1000:1000, one job at a time.
+Oracle: existing DB-backed done-transition guard suites with the real service and mocked forge/credential/git boundaries.
+
+(a) Accept a forge-reported non-ancestor
+Mutation: ancestry.nonAncestorShas.length > 0 changed to < 0.
+Test selector: maps GitHub compare status ahead
+Observed: FAIL, expected allowed=false but received true; 1 failed, 22 skipped.
+Restored: yes.
+
+(b) Refuse an unmeasurable response
+Mutation: GitHubHttpError classified as not_ancestor instead of unmeasured/http status.
+Test selector: keeps the close fail-open and audits 5xx
+Observed: FAIL, expected allowed=true but received false; 1 failed, 22 skipped.
+Restored: yes.
+
+(c) Drop the unmeasured audit row
+Mutation: unmeasured.length > 0 changed to < 0.
+Test selector: keeps the close fail-open and audits transport error
+Observed: FAIL, expected one audit row but received zero; 1 failed, 22 skipped.
+Restored: yes.
+
+(d) Make an audit-write failure change the outcome
+Mutation: writeAuditLog rethrew the activity-log error after logging it.
+Test selector: keeps the branch-absent outcome when the unmeasured-ancestry audit write fails
+Observed: FAIL with injected "activity store unavailable"; 1 failed, 876 skipped.
+Restored: yes.
+
+(e) Perform the forge call under the terminal issue-row lock
+Initial attempts: an added pre-guard transaction did not distinguish an unrelated earlier route lock (test passed); a terminal-lock call with invalid tx/override scope failed HTTP 500 before the placement assertion. Neither is claimed as a kill.
+Final mutation: initial guard received closeComment=null and a second real guard evaluation with the close comment was inserted immediately after terminal getByIdForUpdate, while holding that lock.
+Test selector: performs the branch-absent ancestry read before the terminal issue-row lock
+Observed: FAIL on the placement assertion, events=['ancestry'] lacked the required later 'lock'; HTTP close itself remained 200; 1 failed, 133 skipped.
+Restored: yes.
+
+(f) Ignore the ten-SHA cap
+Mutation: checked=citations instead of citations.slice(0, CITED_SHA_MAX).
+Test selector: checks ten distinct SHAs once each
+Observed: FAIL, expected 10 ancestry calls but received 11; 1 failed, 22 skipped.
+Restored: yes.
+
+Kills claimed: 6/6 final mutants, based only on the observed failures above.

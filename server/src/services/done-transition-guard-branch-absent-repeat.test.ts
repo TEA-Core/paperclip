@@ -55,6 +55,7 @@ vi.mock("../lib/agent-runner-platform.js", () => ({
 
 import { ghFetch } from "./github-fetch.js";
 import {
+  evaluateDoneTransitionGuard,
   evaluateDoneTransitionGuardForBackstopClose,
   writeGuardSkippedAuditLog,
 } from "./done-transition-guard.js";
@@ -68,6 +69,7 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 
 const SKIPPED = "issue.done_transition_guard_skipped";
 const SKIP_REPEATED = "issue.done_transition_guard_skip_repeated";
+const ANCESTRY_UNMEASURED = "issue.done_transition_guard_ancestry_unmeasured";
 const BRANCH_A = "SUP-9001-first-absent-branch";
 const BRANCH_B = "SUP-9001-second-absent-branch";
 
@@ -397,5 +399,193 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
 
     expect(await rows(issueId, SKIPPED)).toHaveLength(3);
     expect(await rows(issueId, SKIP_REPEATED)).toHaveLength(1);
+  });
+
+  describe("branch-absent landed-at-tip ancestry", () => {
+    const landingComment = (sha: string) =>
+      `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip ${sha} — already delivered. Liveness unverified.`;
+
+    async function evaluateCitation(comment: string | null) {
+      const { issueId } = await seedStrandedCard(BRANCH_A);
+      mockExecFile.mockImplementation(
+        (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+          cb(null, args.includes("--grep") ? "0" : "5");
+        },
+      );
+      const result = await evaluateDoneTransitionGuard(
+        db,
+        await readIssue(issueId),
+        null,
+        false,
+        undefined,
+        false,
+        { closeComment: comment },
+      );
+      return { issueId, result };
+    }
+
+    function answerAncestry(sha: string, answer: () => Promise<Response>) {
+      vi.mocked(ghFetch).mockImplementation(async (url: string) => {
+        if (url.includes("/compare/") && url.endsWith(`...${sha}`)) return answer();
+        if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+          return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      });
+    }
+
+    it.each([
+      { status: "identical", allowed: true },
+      { status: "behind", allowed: true },
+      { status: "ahead", allowed: false },
+      { status: "diverged", allowed: false },
+    ])("maps GitHub compare status $status to allowed=$allowed", async ({ status, allowed }) => {
+      const sha = "abcdef1234567890abcdef1234567890abcdef12";
+      answerAncestry(sha, async () => new Response(JSON.stringify({ status, ahead_by: allowed ? 0 : 1 }), { status: 200 }));
+
+      const { result } = await evaluateCitation(landingComment(sha));
+
+      expect(result.allowed).toBe(allowed);
+      if (allowed) {
+        expect(result.skipReason).toBe(`branch_absent_on_remote:${BRANCH_A}`);
+        expect(result.citedShas).toBeUndefined();
+      } else {
+        expect(result).toMatchObject({
+          allowed: false,
+          branch: BRANCH_A,
+          defaultRef: "fold/base",
+          owner: "TEA-Core",
+          repo: "paperclip",
+          mechanism: "delivery",
+          citedShas: [sha],
+        });
+        expect(result.reason).toContain(`${sha} is not an ancestor`);
+        expect(result.reason).toContain("TEA-Core/paperclip");
+      }
+    });
+
+    it("passes the backstop close comment through the same non-ancestor refusal", async () => {
+      const sha = "abcdef1234567890abcdef1234567890abcdef12";
+      answerAncestry(sha, async () => new Response(JSON.stringify({ status: "diverged", ahead_by: 1 }), { status: 200 }));
+      const { issueId } = await seedStrandedCard(BRANCH_A);
+      mockExecFile.mockImplementation(
+        (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+          cb(null, args.includes("--grep") ? "0" : "5");
+        },
+      );
+
+      const verdict = await evaluateDoneTransitionGuardForBackstopClose({
+        db,
+        issue: await readIssue(issueId),
+        actorId: "system:test-backstop",
+        closeComment: landingComment(sha),
+      });
+
+      expect(verdict).toMatchObject({ allowed: false, code: "done_transition_missing_delivery" });
+      if (!verdict.allowed) expect(verdict.reason).toContain(`${sha} is not an ancestor`);
+    });
+
+    it.each([
+      { name: "transport error", reasonClass: "transport_error", answer: async () => { throw new Error("socket reset"); } },
+      { name: "timeout", reasonClass: "timeout", answer: async () => { throw new Error("GitHub read timed out after 5000ms"); } },
+      { name: "5xx", reasonClass: "http_502", answer: async () => new Response("bad gateway", { status: 502 }) },
+      { name: "403 rate limit", reasonClass: "http_403", answer: async () => new Response("rate limited", { status: 403 }) },
+      { name: "unknown SHA compare 404", reasonClass: "compare_404", answer: async () => new Response("not found", { status: 404 }) },
+      { name: "malformed success", reasonClass: "malformed_compare_response", answer: async () => new Response(JSON.stringify({ ahead_by: 0 }), { status: 200 }) },
+    ])("keeps the close fail-open and audits $name", async ({ reasonClass, answer }) => {
+      const sha = "abcdef1234567890abcdef1234567890abcdef12";
+      answerAncestry(sha, answer);
+
+      const { issueId, result } = await evaluateCitation(landingComment(sha));
+
+      expect(result.allowed).toBe(true);
+      expect(result.skipReason).toBe(`branch_absent_on_remote:${BRANCH_A}`);
+      const audits = await rows(issueId, ANCESTRY_UNMEASURED);
+      expect(audits).toHaveLength(1);
+      expect(audits[0]!.details).toMatchObject({
+        reason: "branch_absent_on_remote",
+        branch: BRANCH_A,
+        defaultRef: "fold/base",
+        repository: "TEA-Core/paperclip",
+        shas: [sha],
+        results: [{ sha, reasonClass }],
+      });
+      expect(JSON.stringify(audits[0]!.details)).not.toMatch(/test-token|Bearer|authorization/i);
+    });
+
+    it("keeps the close fail-open and audits a missing ancestry credential", async () => {
+      const sha = "abcdef1234567890abcdef1234567890abcdef12";
+      let branchAbsenceConfirmed = false;
+      vi.mocked(ghFetch).mockImplementation(async (url: string) => {
+        if (url.includes("/git/ref/heads/")) branchAbsenceConfirmed = true;
+        if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+          return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      });
+      mockResolveGitHubToken.mockReset();
+      mockResolveGitHubToken.mockImplementation(async () => branchAbsenceConfirmed
+        ? { token: null, scope: null, secretName: null }
+        : { token: "test-token", scope: "company", secretName: "GITHUB_TOKEN" });
+
+      const { issueId, result } = await evaluateCitation(landingComment(sha));
+
+      expect(result.allowed).toBe(true);
+      expect(result.skipReason).toBe(`branch_absent_on_remote:${BRANCH_A}`);
+      const audits = await rows(issueId, ANCESTRY_UNMEASURED);
+      expect(audits).toHaveLength(1);
+      expect(audits[0]!.details).toMatchObject({ results: [{ sha, reasonClass: "credential_missing" }] });
+      expect(JSON.stringify(audits[0]!.details)).not.toContain("test-token");
+    });
+
+    it("checks ten distinct SHAs once each, audits overflow, and deduplicates citations", async () => {
+      const shas = Array.from({ length: 11 }, (_, index) => `abcdef${String(index).padStart(4, "0")}1234567890abcdef1234567890`);
+      const checked = shas.slice(0, 10);
+      vi.mocked(ghFetch).mockImplementation(async (url: string) => {
+        if (url.includes("/compare/") && checked.some((sha) => url.endsWith(`...${sha}`))) {
+          return new Response(JSON.stringify({ status: "behind", ahead_by: 0 }), { status: 200 });
+        }
+        if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+          return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      });
+      const comment = [...shas, shas[0]!.toUpperCase()].map(landingComment).join("\n");
+
+      const { issueId, result } = await evaluateCitation(comment);
+
+      expect(result.allowed).toBe(true);
+      const ancestryCalls = vi.mocked(ghFetch).mock.calls.filter(([url]) =>
+        String(url).includes("/compare/") && shas.some((sha) => String(url).endsWith(`...${sha}`)));
+      expect(ancestryCalls).toHaveLength(10);
+      expect(new Set(ancestryCalls.map(([url]) => String(url))).size).toBe(10);
+      expect(vi.mocked(ghFetch).mock.calls.some(([url]) => String(url).endsWith(`...${shas[10]}`))).toBe(false);
+      const audits = await rows(issueId, ANCESTRY_UNMEASURED);
+      expect(audits).toHaveLength(1);
+      expect(audits[0]!.details).toMatchObject({
+        shas: [shas[10]],
+        results: [{ sha: shas[10], reasonClass: "sha_cap_exceeded" }],
+      });
+    });
+
+    it("leaves a close with no cited SHA unchanged and writes no ancestry audit", async () => {
+      const { issueId, result } = await evaluateCitation(null);
+
+      expect(result.allowed).toBe(true);
+      expect(result.skipReason).toBe(`branch_absent_on_remote:${BRANCH_A}`);
+      expect(vi.mocked(ghFetch).mock.calls.filter(([url]) => String(url).includes("/compare/"))).toHaveLength(1);
+      expect(await rows(issueId, ANCESTRY_UNMEASURED)).toHaveLength(0);
+    });
+
+    it("leaves a SHA explicitly cited for another repository out of the check", async () => {
+      const sha = "abcdef1234567890abcdef1234567890abcdef12";
+      const comment = `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip another/repository@${sha} — external. Liveness unverified.`;
+
+      const { issueId, result } = await evaluateCitation(comment);
+
+      expect(result.allowed).toBe(true);
+      expect(vi.mocked(ghFetch).mock.calls.filter(([url]) => String(url).includes("/compare/"))).toHaveLength(1);
+      expect(await rows(issueId, ANCESTRY_UNMEASURED)).toHaveLength(0);
+    });
   });
 });

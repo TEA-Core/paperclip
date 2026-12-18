@@ -56,6 +56,7 @@ const mockGhFetch = vi.hoisted(() => vi.fn());
 const mockAddComment = vi.hoisted(() => vi.fn());
 const realAddCommentRef = vi.hoisted(() => ({ current: null as ((...args: any[]) => any) | null }));
 const pauseNextIssueLock = vi.hoisted(() => ({ current: null as null | (() => Promise<void>) }));
+const closeLockOrder = vi.hoisted(() => ({ ancestrySeen: false, events: [] as string[] }));
 const mockEvaluateDoneTransitionGuard = vi.hoisted(() => vi.fn());
 const realEvaluateGuardRef = vi.hoisted(() => ({ current: null as ((...args: any[]) => any) | null }));
 const beforeTierEvaluation = vi.hoisted(() => vi.fn<() => void>());
@@ -100,6 +101,7 @@ vi.mock("../services/issues.js", async (importOriginal) => {
         ...real,
         addComment: mockAddComment,
         getByIdForUpdate: async (...args: Parameters<typeof real.getByIdForUpdate>) => {
+          if (closeLockOrder.ancestrySeen) closeLockOrder.events.push("lock");
           const pause = pauseNextIssueLock.current;
           if (pause) {
             pauseNextIssueLock.current = null;
@@ -164,6 +166,8 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
 
   beforeEach(() => {
     pauseNextIssueLock.current = null;
+    closeLockOrder.ancestrySeen = false;
+    closeLockOrder.events.length = 0;
     mockGhFetch.mockReset();
     mockGetByName.mockReset();
     mockResolveSecretValue.mockReset();
@@ -1057,6 +1061,45 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
     expect(skippedRows[0]!.details?.repeatSignature).toBe(`branch_absent_on_remote:${branchName}`);
   });
 
+  it("refuses a branch-absent close when GitHub reports its landed-at-tip SHA ahead of the default branch", async () => {
+    const { companyId, agentId, issueId, identifier, branchName, executionWorkspaceId } = await seedIssue("SUP26698REF");
+    currentActor = agentActor(companyId, agentId, await seedRun(companyId, agentId, issueId));
+    const sha = "abcdef1234567890abcdef1234567890abcdef12";
+    await db.update(executionWorkspaces).set({ cwd: null, providerRef: null }).where(eq(executionWorkspaces.id, executionWorkspaceId));
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+    mockGhFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/compare/") && url.endsWith(`...${sha}`)) {
+        return new Response(JSON.stringify({ status: "ahead", ahead_by: 1 }), { status: 200 });
+      }
+      if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+        return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip ${sha} — delivered. Liveness unverified.`,
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body).toMatchObject({
+      code: "done_transition_missing_delivery",
+      details: {
+        issueId,
+        branch: branchName,
+        owner: "TEA-Core",
+        repo: "paperclip",
+        citedShas: [sha],
+        remedy: "Run deliver.sh to deliver the branch (open or merge a pull request) before marking the issue done. Alternatively, set doneTransitionOverride to a sanctioned no-deliverable-head disposition.",
+      },
+    });
+    expect(res.body.error).toContain(`${sha} is not an ancestor`);
+  });
+
   it("allowed not-skipped done carrying an auth_failed skipReason records the note row and does NOT post the auth-failure comment (M3 detector)", async () => {
     // SUP-13204 (redo of SUP-13197 F2): the real guard only ever emits
     // `auth_failed:*` on `skipped:true` fallbacks, so no end-to-end test can make
@@ -1438,6 +1481,37 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         source: "local_implicit",
       };
     }
+
+    it("performs the branch-absent ancestry read before the terminal issue-row lock", async () => {
+      const { identifier, executionWorkspaceId } = await seedIssue("SUP26698LOCK");
+      currentActor = boardActor();
+      const sha = "abcdef1234567890abcdef1234567890abcdef12";
+      await db.update(executionWorkspaces).set({ cwd: null, providerRef: null }).where(eq(executionWorkspaces.id, executionWorkspaceId));
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url.includes("/compare/") && url.endsWith(`...${sha}`)) {
+          closeLockOrder.ancestrySeen = true;
+          closeLockOrder.events.push("ancestry");
+          return new Response(JSON.stringify({ status: "behind", ahead_by: 0 }), { status: 200 });
+        }
+        if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+          return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      });
+
+      const res = await request(app)
+        .patch(`/api/issues/${identifier}`)
+        .send({
+          status: "done",
+          comment: `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip ${sha} — delivered. Liveness unverified.`,
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(closeLockOrder.events[0]).toBe("ancestry");
+      expect(closeLockOrder.events).toContain("lock");
+    });
 
     it("AC1: agent done PATCH without Tier 2 probe output and without the Tier 1 line is 422, status unchanged, comment not written", async () => {
       const { companyId, agentId, issueId, identifier } = await seedIssue("SUP13939A");

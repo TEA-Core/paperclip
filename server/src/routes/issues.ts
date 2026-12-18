@@ -6357,7 +6357,10 @@ export function issueRoutes(
       debt.owed,
       // SUP-25193: a board-attached landing proof counts only on a board close,
       // or on the independent reviewer's final approval of a card waiting on it.
-      { acceptBoardLandingProof: boardActor || input.pendingFinalAgentReviewApproval === true },
+      {
+        acceptBoardLandingProof: boardActor || input.pendingFinalAgentReviewApproval === true,
+        closeComment: commentBody,
+      },
     );
     // `locked` is the row the terminal write just returned: that UPDATE holds the
     // issue row lock until commit, so the debt rows read here are serialized.
@@ -6479,6 +6482,7 @@ export function issueRoutes(
             owner: guardResult.owner,
             repo: guardResult.repo,
             decisionCarried,
+            ...(guardResult.citedShas ? { citedShas: guardResult.citedShas } : {}),
             // ADR-103 M3.5: the mechanism travels in details beside the counted
             // identifiers and the carve-out-excluded set, so a refusal is
             // diagnosable without re-deriving the gate. The wire `code` stays

@@ -123,6 +123,15 @@ export class GitHubBranchNotFoundError extends Error {
   }
 }
 
+class GitHubHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "GitHubHttpError";
+    this.status = status;
+  }
+}
+
 const DECISION_ONLY_NO_REPOSITORY_DELIVERABLE = "decision-only-no-repository-deliverable";
 
 const NO_DELIVERABLE_HEAD_DISPOSITIONS = new Set([
@@ -591,6 +600,8 @@ export interface DoneTransitionGuardResult {
   ladderedChildCount?: number;
   skipped: boolean;
   skipReason: string | null;
+  /** Measured non-ancestor landed-at-tip citations on the branch-absent refusal. */
+  citedShas?: string[];
 }
 
 /**
@@ -822,6 +833,57 @@ function appendSkipReason(current: string | null, piece: string): string {
   return current ? `${current}; ${piece}` : piece;
 }
 
+interface GitHubComparison {
+  aheadBy: number | null;
+  status: string | null;
+}
+
+async function githubCompare(
+  hostname: string,
+  owner: string,
+  repo: string,
+  defaultRef: string,
+  branch: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<GitHubComparison> {
+  return withGitHubReadDeadline(async (readSignal) => {
+    const apiBase = gitHubApiBase(hostname);
+    // baseRef is a local git ref (e.g. "origin/main", "origin/fold/tea-patches-...").
+    // The GitHub compare API takes the bare remote branch name and 404s on the
+    // remote-tracking prefix (SUP-13691). Strip it for this call only — the local
+    // git attribution probes below keep the full ref, where it is correct.
+    const compareBase =
+      defaultRef.startsWith("origin/") && defaultRef.length > "origin/".length
+        ? defaultRef.slice("origin/".length)
+        : defaultRef;
+    const url = `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/compare/${encodeURIComponent(compareBase)}...${encodeURIComponent(branch)}`;
+    const headers: Record<string, string> = {
+      accept: "application/vnd.github+json",
+      "user-agent": "paperclip-done-transition-guard",
+      "x-github-api-version": "2022-11-28",
+      authorization: `Bearer ${token}`,
+    };
+    const response = await ghFetch(url, { headers, signal: readSignal });
+    if (!response.ok) {
+      if (response.status === 404) {
+        throw new GitHubBranchNotFoundError(
+          `GitHub compare API returned 404 for ${owner}/${repo}; branch ${branch} absent on remote`,
+        );
+      }
+      if (response.status === 401 || response.status === 403) {
+        throw new GitHubAuthError(response.status, `GitHub compare API returned ${response.status}`);
+      }
+      throw new GitHubHttpError(response.status, `GitHub compare API returned ${response.status}`);
+    }
+    const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+    return {
+      aheadBy: typeof body?.ahead_by === "number" ? body.ahead_by : null,
+      status: typeof body?.status === "string" ? body.status : null,
+    };
+  }, signal);
+}
+
 async function githubCompareAheadBy(
   hostname: string,
   owner: string,
@@ -831,40 +893,7 @@ async function githubCompareAheadBy(
   token: string,
   signal?: AbortSignal,
 ): Promise<number | null> {
-  return withGitHubReadDeadline(async (readSignal) => {
-  const apiBase = gitHubApiBase(hostname);
-  // baseRef is a local git ref (e.g. "origin/main", "origin/fold/tea-patches-...").
-  // The GitHub compare API takes the bare remote branch name and 404s on the
-  // remote-tracking prefix (SUP-13691). Strip it for this call only — the local
-  // git attribution probes below keep the full ref, where it is correct.
-  const compareBase =
-    defaultRef.startsWith("origin/") && defaultRef.length > "origin/".length
-      ? defaultRef.slice("origin/".length)
-      : defaultRef;
-  const url = `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/compare/${encodeURIComponent(compareBase)}...${encodeURIComponent(branch)}`;
-  const headers: Record<string, string> = {
-    accept: "application/vnd.github+json",
-    "user-agent": "paperclip-done-transition-guard",
-    "x-github-api-version": "2022-11-28",
-    authorization: `Bearer ${token}`,
-  };
-  const response = await ghFetch(url, { headers, signal: readSignal });
-  if (!response.ok) {
-    if (response.status === 404) {
-      throw new GitHubBranchNotFoundError(
-        `GitHub compare API returned 404 for ${owner}/${repo}; branch ${branch} absent on remote`,
-      );
-    }
-    if (response.status === 401 || response.status === 403) {
-      throw new GitHubAuthError(response.status, `GitHub compare API returned ${response.status}`);
-    }
-    throw new Error(`GitHub compare API returned ${response.status}`);
-  }
-  const body = await response.json().catch(() => null);
-  const ahead = (body as Record<string, unknown> | null)?.ahead_by;
-  if (typeof ahead === "number") return ahead;
-  return null;
-  }, signal);
+  return (await githubCompare(hostname, owner, repo, defaultRef, branch, token, signal)).aheadBy;
 }
 
 /**
@@ -6184,6 +6213,110 @@ export function extractCitedCommitShas(text: string | null | undefined): string[
   return extractCitedCommitReferences(text).map((reference) => reference.sha);
 }
 
+type LandedAtTipAncestry =
+  | { outcome: "ancestor" | "not_ancestor" }
+  | { outcome: "unmeasured"; reasonClass: string };
+
+async function githubLandedAtTipAncestry(
+  hostname: string,
+  owner: string,
+  repo: string,
+  defaultRef: string,
+  sha: string,
+  token: string,
+): Promise<LandedAtTipAncestry> {
+  try {
+    const comparison = await githubCompare(hostname, owner, repo, defaultRef, sha, token);
+    if (comparison.status === "identical" || comparison.status === "behind") return { outcome: "ancestor" };
+    if (comparison.status === "ahead" || comparison.status === "diverged") return { outcome: "not_ancestor" };
+    return { outcome: "unmeasured", reasonClass: "malformed_compare_response" };
+  } catch (err) {
+    if (err instanceof GitHubBranchNotFoundError) return { outcome: "unmeasured", reasonClass: "compare_404" };
+    if (err instanceof GitHubAuthError) return { outcome: "unmeasured", reasonClass: `http_${err.status}` };
+    if (err instanceof GitHubHttpError) return { outcome: "unmeasured", reasonClass: `http_${err.status}` };
+    if (err instanceof Error && /timed out/i.test(err.message)) return { outcome: "unmeasured", reasonClass: "timeout" };
+    return { outcome: "unmeasured", reasonClass: "transport_error" };
+  }
+}
+
+interface BranchAbsentLandedAtTipCitation {
+  sha: string;
+  owner: string | null;
+  repo: string | null;
+}
+
+function extractBranchAbsentLandedAtTipCitations(text: string | null): BranchAbsentLandedAtTipCitation[] {
+  if (!text) return [];
+  const citations = new Map<string, BranchAbsentLandedAtTipCitation>();
+  const pattern = /\blanded-at-tip\s+(?:merge\s+commit\s+)?(?:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)@)?([0-9a-f]{7,40})(?![0-9a-f])/gi;
+  for (const match of text.matchAll(pattern)) {
+    const sha = match[3]!.toLowerCase();
+    if (!citations.has(sha)) citations.set(sha, { sha, owner: match[1] ?? null, repo: match[2] ?? null });
+  }
+  return [...citations.values()];
+}
+
+async function checkBranchAbsentLandedAtTipAncestry(
+  db: Db,
+  issue: { id: string; companyId: string; identifier: string | null },
+  text: string | null,
+  repository: { hostname: string; owner: string; repo: string },
+  defaultRef: string,
+  branch: string,
+): Promise<{ nonAncestorShas: string[] }> {
+  const citations = extractBranchAbsentLandedAtTipCitations(text).filter((citation) =>
+    (!citation.owner || citation.owner.toLowerCase() === repository.owner.toLowerCase()) &&
+    (!citation.repo || citation.repo.toLowerCase() === repository.repo.toLowerCase()));
+  if (citations.length === 0) return { nonAncestorShas: [] };
+  const checked = citations.slice(0, CITED_SHA_MAX);
+  const overflow = citations.slice(CITED_SHA_MAX);
+  const unmeasured: Array<{ sha: string; reasonClass: string }> = overflow.map(({ sha }) => ({
+    sha,
+    reasonClass: "sha_cap_exceeded",
+  }));
+  let token: string | null = null;
+  let credentialFailure = false;
+  try {
+    token = (await resolveGitHubToken(db, issue.companyId)).token;
+  } catch {
+    credentialFailure = true;
+  }
+  const nonAncestorShas: string[] = [];
+  if (!token) {
+    unmeasured.push(...checked.map(({ sha }) => ({
+      sha,
+      reasonClass: credentialFailure ? "credential_resolution_failed" : "credential_missing",
+    })));
+  } else {
+    const outcomes = await Promise.all(checked.map(async ({ sha }) => ({
+      sha,
+      ancestry: await githubLandedAtTipAncestry(
+        repository.hostname,
+        repository.owner,
+        repository.repo,
+        defaultRef,
+        sha,
+        token,
+      ),
+    })));
+    for (const { sha, ancestry } of outcomes) {
+      if (ancestry.outcome === "not_ancestor") nonAncestorShas.push(sha);
+      if (ancestry.outcome === "unmeasured") unmeasured.push({ sha, reasonClass: ancestry.reasonClass });
+    }
+  }
+  if (unmeasured.length > 0) {
+    await writeAuditLog(db, issue, "issue.done_transition_guard_ancestry_unmeasured", {
+      reason: BRANCH_ABSENT_SKIP_CLASS,
+      branch,
+      defaultRef,
+      repository: `${repository.owner}/${repository.repo}`,
+      shas: unmeasured.map(({ sha }) => sha),
+      results: unmeasured,
+    });
+  }
+  return { nonAncestorShas };
+}
+
 type CommitRefProbeOutcome = "present" | "absent" | "error";
 
 async function githubCommitRefProbe(
@@ -6514,7 +6647,15 @@ export async function evaluateDoneTransitionGuardForBackstopClose(input: {
     doneTransitionAuditProvenance: { actorId, closeRowAudits },
   };
   const debt = await prepareLandingDebtClose(db, issue);
-  const guardResult = await evaluateDoneTransitionGuard(db, guardIssue, null, false, undefined, debt.owed);
+  const guardResult = await evaluateDoneTransitionGuard(
+    db,
+    guardIssue,
+    null,
+    false,
+    undefined,
+    debt.owed,
+    { closeComment: tierSources.commentBody },
+  );
   if (!guardResult.allowed) {
     return {
       allowed: false,
@@ -7579,6 +7720,7 @@ async function evaluateDoneTransitionGuardCore(
   // the caller's request does not change it.
   storedDeliveryRequirement?: IssueDeliveryRequirement | null,
   landingDebtOwed = false,
+  closeComment: string | null = null,
 ): Promise<DoneTransitionGuardResult> {
   const writeAudit: typeof writeAuditLog = observer?.quiet ? async () => {} : writeAuditLog;
   const writeSkippedAudit: typeof writeGuardSkippedAuditLog = observer?.quiet ? async () => {} : writeGuardSkippedAuditLog;
@@ -8181,6 +8323,45 @@ async function evaluateDoneTransitionGuardCore(
     );
   }
   const liveDefaultBranch = liveDefaultBranchReader(parsed.hostname, parsed.owner, parsed.repo, token);
+  const branchAbsentFallback = async (reason: string): Promise<DoneTransitionGuardResult> => {
+    const ancestry = await checkBranchAbsentLandedAtTipAncestry(
+      db,
+      issue,
+      closeComment,
+      parsed,
+      ctx.defaultRef!,
+      branch,
+    );
+    if (ancestry.nonAncestorShas.length > 0) {
+      await writeSkippedAudit(db, issue, {
+        reason: BRANCH_ABSENT_SKIP_CLASS,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        citedShas: ancestry.nonAncestorShas,
+        citedShaAncestry: "not_ancestor",
+      });
+      return {
+        allowed: false,
+        reason:
+          `Branch ${branch} is absent from the remote and cited landed-at-tip ` +
+          `${ancestry.nonAncestorShas.length === 1 ? "SHA" : "SHAs"} ${ancestry.nonAncestorShas.join(", ")} ` +
+          `${ancestry.nonAncestorShas.length === 1 ? "is" : "are"} not an ancestor of the default branch ` +
+          `${ctx.defaultRef} in ${parsed.owner}/${parsed.repo}.`,
+        aheadBy: null,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        mechanism: "delivery",
+        skipped: false,
+        skipReason: null,
+        citedShas: ancestry.nonAncestorShas,
+      };
+    }
+    return fallback(reason, true, `branch_absent_on_remote:${branch}`);
+  };
 
   let aheadBy: number | null;
   try {
@@ -8336,11 +8517,7 @@ async function evaluateDoneTransitionGuardCore(
           });
         }
         if (!attribution) {
-          return fallback(
-            `Branch ${branch} is absent from the remote; transition allowed`,
-            true,
-            `branch_absent_on_remote:${branch}`,
-          );
+          return branchAbsentFallback(`Branch ${branch} is absent from the remote; transition allowed`);
         }
         if (mergedPrCount === null) {
           return fallback(
@@ -8412,11 +8589,7 @@ async function evaluateDoneTransitionGuardCore(
           skipReason: null,
         };
       }
-      return fallback(
-        `Branch ${branch} is absent from the remote; transition allowed`,
-        true,
-        `branch_absent_on_remote:${branch}`,
-      );
+      return branchAbsentFallback(`Branch ${branch} is absent from the remote; transition allowed`);
     }
     return fallback(
       "GitHub compare API call failed; transition allowed",
@@ -8973,7 +9146,7 @@ export async function evaluateDoneTransitionGuard(
   // waiting only on that review (pendingFinalAgentReview). Every other door
   // (other agent closes, the landing backstop) leaves it off, so no other agent
   // close path accepts more evidence than it did before.
-  options: { acceptBoardLandingProof?: boolean } = {},
+  options: { acceptBoardLandingProof?: boolean; closeComment?: string | null } = {},
 ): Promise<DoneTransitionGuardResult> {
   const observer: { census?: DoneTransitionCensus; landingContext?: IssueRepoContext } = {};
   const result = await evaluateDoneTransitionGuardCore(
@@ -8984,6 +9157,7 @@ export async function evaluateDoneTransitionGuard(
     observer,
     storedDeliveryRequirement,
     landingDebtOwed,
+    options.closeComment ?? null,
   );
   if (landingDebtOwed && result.landingVerified) result.landingContext = observer.landingContext;
   let boardProofRefusal: string | null = null;
