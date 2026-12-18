@@ -1723,7 +1723,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           .then((rows) => rows[0] ?? null);
 
         if (!deferred) break;
-        if (options.suppressImmediateRecovery && deferred.idempotencyKey?.startsWith("chat-inbound:")) {
+        if (options.suppressImmediateRecovery && promotionSource.errorCode === "github_review_superseded" &&
+            deferred.idempotencyKey?.startsWith("chat-inbound:")) {
           // The caller suppressing recovery owns the next admission attempt.
           // Preserve the saved input instead of promoting it during release.
           preservedWakeIds.push(deferred.id);
