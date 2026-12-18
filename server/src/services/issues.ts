@@ -254,6 +254,7 @@ import {
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
+  readPersistedIssueExecutionPolicy,
   resolveProjectDefaultIssueExecutionPolicy,
   stripMonitorFromExecutionPolicy,
 } from "./issue-execution-policy.js";
@@ -7684,7 +7685,7 @@ function hasLiveCheckoutReleaseMonitor(issue: {
 }): boolean {
   if (parseIssueExecutionState(issue.executionState)?.monitor?.status === "cleared") return false;
   if (issue.monitorNextCheckAt) return true;
-  return Boolean(normalizeIssueExecutionPolicy(issue.executionPolicy ?? null)?.monitor?.nextCheckAt);
+  return Boolean(readPersistedIssueExecutionPolicy(issue.executionPolicy ?? null)?.monitor?.nextCheckAt);
 }
 
 /** A parked or monitored in_progress card is not the start-over reset of an abandoned checkout. */

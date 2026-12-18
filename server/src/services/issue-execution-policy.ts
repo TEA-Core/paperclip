@@ -530,6 +530,13 @@ export function setIssueExecutionPolicyMonitorScheduledBy(
   };
 }
 
+/** Read a stored policy. This does not apply write-side authority checks. */
+export function readPersistedIssueExecutionPolicy(input: unknown) {
+  if (input == null) return null;
+  const parsed = issueExecutionPolicySchema.safeParse(input);
+  return parsed.success ? parsed.data : null;
+}
+
 export function normalizeIssueExecutionPolicy(
   input: unknown,
   // Untrusted callers (the API routes) redact `monitor.externalRef` because it is

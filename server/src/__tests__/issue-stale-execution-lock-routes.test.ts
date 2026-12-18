@@ -23,7 +23,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { issueService } from "../services/issues.js";
+import { buildReleaseAssurancePolicy } from "../services/release-assurance.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -145,6 +147,58 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       runId,
       source: "agent_jwt",
     };
+  }
+
+  function carrierPark(agentId: string, reason: string) {
+    return {
+      version: 1 as const,
+      sourceIssueId: randomUUID(),
+      recoveryActionId: randomUUID(),
+      decisionInteractionId: randomUUID(),
+      expectedStatus: "in_progress",
+      expectedStatusVersion: 1,
+      expectedAssigneeAgentId: agentId,
+      expectedAssigneeUserId: null,
+      expectedActionUpdatedAt: new Date().toISOString(),
+      expectedDecisionUpdatedAt: new Date().toISOString(),
+      expectedBlockers: [] as Array<{ id: string; status: string; statusVersion: number }>,
+      reason,
+    };
+  }
+
+  async function expectReleased(
+    issueId: string,
+    res: { status: number; body: Record<string, unknown> },
+    expected: { status: "in_progress" | "todo"; assigneeAgentId: string | null },
+  ) {
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.status).toBe(expected.status);
+    expect(res.body.assigneeAgentId).toBe(expected.assigneeAgentId);
+    expect(res.body.checkoutRunId).toBeNull();
+    expect(res.body.executionRunId).toBeNull();
+    const [row] = await db
+      .select({
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+        checkoutRunId: issues.checkoutRunId,
+        executionRunId: issues.executionRunId,
+        executionAgentNameKey: issues.executionAgentNameKey,
+        executionLockedAt: issues.executionLockedAt,
+      })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    expect(row?.status).toBe(expected.status);
+    expect(row?.assigneeAgentId).toBe(expected.assigneeAgentId);
+    expect(row?.checkoutRunId).toBeNull();
+    expect(row?.executionRunId).toBeNull();
+    expect(row?.executionAgentNameKey).toBeNull();
+    expect(row?.executionLockedAt).toBeNull();
+    const events = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+    expect(events).toContainEqual(expect.objectContaining({
+      action: "issue.released",
+      entityId: issueId,
+      details: expect.objectContaining({ status: expected.status }),
+    }));
   }
 
   function boardActor(companyId: string): Express.Request["actor"] {
@@ -364,13 +418,7 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       .post(`/api/issues/${issueId}/release`)
       .send();
 
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body).toMatchObject({
-      status: "in_progress",
-      assigneeAgentId: null,
-      checkoutRunId: null,
-      executionRunId: null,
-    });
+    await expectReleased(issueId, res, { status: "in_progress", assigneeAgentId: null });
   });
 
   it("still demotes an in_progress card whose monitor was cleared", async () => {
@@ -415,8 +463,7 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       .post(`/api/issues/${issueId}/release`)
       .send();
 
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body).toMatchObject({ status: "todo", assigneeAgentId: null, checkoutRunId: null, executionRunId: null });
+    await expectReleased(issueId, res, { status: "todo", assigneeAgentId: null });
   });
 
   it("still demotes an in_progress card whose park hold was already released", async () => {
@@ -458,8 +505,169 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       .post(`/api/issues/${issueId}/release`)
       .send();
 
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body).toMatchObject({ status: "todo", assigneeAgentId: null, checkoutRunId: null, executionRunId: null });
+    await expectReleased(issueId, res, { status: "todo", assigneeAgentId: null });
+  });
+
+  it("returns todo when a board member releases an enrolled policy with no monitor deadline", async () => {
+    const { companyId, agentId, currentRunId } = await seedCompanyAgentAndRuns();
+    const issueId = randomUUID();
+    const enrolled = normalizeIssueExecutionPolicy(buildReleaseAssurancePolicy(agentId), {
+      allowReleaseAssuranceAuthority: true,
+    });
+    expect(enrolled?.approvalAuthority).toBe("release_assurance");
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Enrolled policy without a monitor deadline",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      checkoutRunId: currentRunId,
+      executionRunId: currentRunId,
+      executionAgentNameKey: "codexcoder",
+      executionLockedAt: new Date(),
+      executionPolicy: enrolled!,
+    });
+
+    const res = await request(createApp(boardActor(companyId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    await expectReleased(issueId, res, { status: "todo", assigneeAgentId: null });
+  });
+
+  it("keeps in_progress when the only waiting record is the policy monitor deadline", async () => {
+    const { companyId, agentId, currentRunId } = await seedCompanyAgentAndRuns();
+    const issueId = randomUUID();
+    const nextCheckAt = new Date(Date.now() + 60 * 60_000).toISOString();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Policy monitor deadline only",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      checkoutRunId: currentRunId,
+      executionRunId: currentRunId,
+      executionAgentNameKey: "codexcoder",
+      executionLockedAt: new Date(),
+      executionPolicy: {
+        monitor: {
+          nextCheckAt,
+          notes: "Check the parked deploy",
+          scheduledBy: "assignee",
+        },
+      },
+    });
+    await anchorRunToIssue(currentRunId, issueId);
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    await expectReleased(issueId, res, { status: "in_progress", assigneeAgentId: null });
+  });
+
+  it("returns todo when an unrelated company park is the only hold", async () => {
+    const { companyId, agentId, currentRunId } = await seedCompanyAgentAndRuns();
+    const issueId = randomUUID();
+    const otherIssueId = randomUUID();
+    await db.insert(issues).values([
+      {
+        id: issueId,
+        companyId,
+        title: "Released card has no park",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: agentId,
+        checkoutRunId: currentRunId,
+        executionRunId: currentRunId,
+        executionAgentNameKey: "codexcoder",
+        executionLockedAt: new Date(),
+      },
+      {
+        id: otherIssueId,
+        companyId,
+        title: "Unrelated parked card",
+        status: "in_progress",
+        priority: "medium",
+      },
+    ]);
+    await db.insert(issueTreeHolds).values({
+      companyId,
+      rootIssueId: otherIssueId,
+      mode: "pause",
+      status: "active",
+      recoveryCarrierPark: carrierPark(agentId, "Park on another card"),
+    });
+    await anchorRunToIssue(currentRunId, issueId);
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    await expectReleased(issueId, res, { status: "todo", assigneeAgentId: null });
+  });
+
+  it("returns todo when the active hold is not a pause", async () => {
+    const { companyId, agentId, currentRunId } = await seedCompanyAgentAndRuns();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Cancel hold is not a park",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      checkoutRunId: currentRunId,
+      executionRunId: currentRunId,
+      executionAgentNameKey: "codexcoder",
+      executionLockedAt: new Date(),
+    });
+    await db.insert(issueTreeHolds).values({
+      companyId,
+      rootIssueId: issueId,
+      mode: "cancel",
+      status: "active",
+      recoveryCarrierPark: carrierPark(agentId, "Cancel hold"),
+    });
+    await anchorRunToIssue(currentRunId, issueId);
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    await expectReleased(issueId, res, { status: "todo", assigneeAgentId: null });
+  });
+
+  it("returns todo when a pause hold has no recovery carrier park", async () => {
+    const { companyId, agentId, currentRunId } = await seedCompanyAgentAndRuns();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Ordinary pause is not a recorded park",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      checkoutRunId: currentRunId,
+      executionRunId: currentRunId,
+      executionAgentNameKey: "codexcoder",
+      executionLockedAt: new Date(),
+    });
+    await db.insert(issueTreeHolds).values({
+      companyId,
+      rootIssueId: issueId,
+      mode: "pause",
+      status: "active",
+    });
+    await anchorRunToIssue(currentRunId, issueId);
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    await expectReleased(issueId, res, { status: "todo", assigneeAgentId: null });
   });
 
   /**
