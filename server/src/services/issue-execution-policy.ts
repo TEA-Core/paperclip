@@ -3352,6 +3352,12 @@ export function executionDecisionBinding(
  * decision, the decision is bound to that stamped head, the one value the
  * final delivery preflight read, so the decision and the certification cannot
  * name different heads. Otherwise the state's recorded head binds it.
+ *
+ * SUP-24409: a first formal verdict on a merged-first landing certifies no
+ * open head, so it stamps `approvalStatus.finalDeliveryUncertified` for its
+ * decision with the landed head the preflight verified (`headSha`). That head
+ * binds the decision the same way, so the decision row and the tag cannot
+ * name different heads. A tag with no full 40-hex head binds nothing.
  */
 export function certifiedExecutionDecisionBinding(
   state: IssueExecutionState | Record<string, unknown> | null | undefined,
@@ -3367,10 +3373,49 @@ export function certifiedExecutionDecisionBinding(
     approvalStatus && typeof approvalStatus === "object"
       ? (approvalStatus as { finalDelivery?: unknown }).finalDelivery
       : null;
-  if (!finalDelivery || typeof finalDelivery !== "object") return binding;
-  const { headSha, decisionId: stampedDecisionId } = finalDelivery as { headSha?: unknown; decisionId?: unknown };
-  if (stampedDecisionId !== decisionId || typeof headSha !== "string" || headSha.length === 0) return binding;
-  return { ...binding, deliveredHeadSha: headSha };
+  if (finalDelivery && typeof finalDelivery === "object") {
+    const { headSha, decisionId: stampedDecisionId } = finalDelivery as { headSha?: unknown; decisionId?: unknown };
+    if (stampedDecisionId === decisionId && typeof headSha === "string" && headSha.length > 0) {
+      return { ...binding, deliveredHeadSha: headSha };
+    }
+  }
+  const uncertified =
+    approvalStatus && typeof approvalStatus === "object" && "finalDeliveryUncertified" in approvalStatus
+      ? approvalStatus.finalDeliveryUncertified
+      : null;
+  if (uncertified && typeof uncertified === "object" && "headSha" in uncertified && "decisionId" in uncertified) {
+    const { headSha, decisionId: stampedDecisionId } = uncertified;
+    if (stampedDecisionId === decisionId && typeof headSha === "string" && /^[0-9a-f]{40}$/.test(headSha)) {
+      return { ...binding, deliveredHeadSha: headSha };
+    }
+  }
+  return binding;
+}
+
+/**
+ * SUP-24409: whether `actorAgentId` is the seated agent reviewer whose
+ * approval of `decision`'s stage may be recorded as a first formal verdict on
+ * a merged-first landing. The workflow is pending on exactly that stage, the
+ * decision approves it, the current participant is an agent and is exactly
+ * this actor, and the policy seats this agent on that stage. Ids compare
+ * exactly, letter case included: this decides who may approve, not whether
+ * the card changed. A board or user actor, another agent, a user seat, or a
+ * decision on another stage is not the seated reviewer.
+ */
+export function seatedAgentStageReviewer(
+  state: IssueExecutionState | null,
+  policy: IssueExecutionPolicy | null,
+  decision: { stageId: string; outcome: string } | null | undefined,
+  actorAgentId: string | null | undefined,
+): boolean {
+  if (state?.status !== PENDING_STATUS || !state.currentStageId || !actorAgentId) return false;
+  if (!decision || decision.outcome !== "approved" || decision.stageId !== state.currentStageId) return false;
+  const participant = state.currentParticipant;
+  if (participant?.type !== "agent" || participant.agentId !== actorAgentId) return false;
+  return (policy?.stages ?? []).some(
+    (stage) => stage.id === state.currentStageId &&
+      stage.participants.some((candidate) => candidate.type === "agent" && candidate.agentId === actorAgentId),
+  );
 }
 
 /**

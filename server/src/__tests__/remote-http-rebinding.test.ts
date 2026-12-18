@@ -379,18 +379,22 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
   it("gives up on a peer that dribbles response headers forever", async () => {
     // This is why the headers deadline is a hard timer rather than
     // `req.setTimeout`: an idle timeout never fires against this peer, because
-    // every trickled header line resets it.
-    let sentHeaders = 0;
+    // every trickled header byte resets it. The 150 ms deadline permits six
+    // 25 ms writes, so this peer sends at most 24 + 6 = 30 bytes before the
+    // deadline: 16,354 bytes below Node's default 16 KiB header limit. Waiting
+    // for request bytes also keeps Node 24.24+ from rejecting an early response
+    // as ECONNRESET before it installs the HTTP parser.
+    let responseBytes = 0;
     const raw = netCreateServer((socket) => {
-      let beat: ReturnType<typeof setInterval> | undefined;
+      let beat: NodeJS.Timeout | undefined;
       socket.once("data", () => {
-        socket.write("HTTP/1.1 200 OK\r\n");
-        const sendHeader = () => {
-          sentHeaders += 1;
-          socket.write("x-pad: keepalive\r\n");
-        };
-        sendHeader();
-        beat = setInterval(sendHeader, 25);
+        const prefix = "HTTP/1.1 200 OK\r\nx-pad: ";
+        responseBytes += Buffer.byteLength(prefix);
+        socket.write(prefix);
+        beat = setInterval(() => {
+          responseBytes += 1;
+          socket.write(" ");
+        }, 25);
       });
       const stop = () => clearInterval(beat);
       socket.on("close", stop);
@@ -401,14 +405,19 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
     const network = routingSocketFactory({ [PUBLIC_ADDRESS]: port });
 
     try {
-      await expect(guardedRemoteHttpFetch(`http://${REBIND_HOST}/mcp`, {}, {
+      const startedAt = Date.now();
+      const failure = await guardedRemoteHttpFetch(`http://${REBIND_HOST}/mcp`, {}, {
         allowPrivateNetwork: false,
         lookup: async () => [{ address: PUBLIC_ADDRESS, family: 4 }],
         socketFactory: network.factory,
         responseTimeoutMs: 150,
         error: guardError,
-      })).rejects.toMatchObject({ code: "remote_http_response_timeout" });
-      expect(sentHeaders).toBeGreaterThan(0);
+      }).catch((error) => error);
+      expect(failure).toMatchObject({ code: "remote_http_response_timeout" });
+      expect(readRemoteConnectionFailure(failure)).toBe("connection_timeout");
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(responseBytes).toBeGreaterThan(0);
+      expect(responseBytes).toBeLessThan(1_024);
 
       await flush();
       expect(network.sockets.map((socket) => socket.destroyed)).toEqual([true]);
