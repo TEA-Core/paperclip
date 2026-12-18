@@ -3212,7 +3212,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
   });
 
-  it("refuses the locked archive transition while a bound run is live", async () => {
+  it("archives while a bound live-run card remains attached", async () => {
     const seeded = await seedTerminalWorkspace({ activeRun: true });
 
     const result = await svc.archiveWorkspaceUnderLifecycleLock({
@@ -3221,12 +3221,17 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       closedAt: new Date(),
     });
 
-    expect(result).toEqual({ outcome: "live_run" });
-    expect((await svc.getById(seeded.executionWorkspaceId))?.status).toBe("active");
+    expect(result?.outcome).toBe("archived");
+    expect((await svc.getById(seeded.executionWorkspaceId))?.status).toBe("archived");
+    const [sourceIssue] = await db
+      .select({ executionWorkspaceId: issues.executionWorkspaceId })
+      .from(issues)
+      .where(eq(issues.id, seeded.sourceIssueId));
+    expect(sourceIssue?.executionWorkspaceId).toBe(seeded.executionWorkspaceId);
     await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
   });
 
-  it("refuses archive while a bound card has an unstamped queued run", async () => {
+  it("archives while a bound card has an unstamped queued run", async () => {
     const seeded = await seedTerminalWorkspace();
     const agentId = randomUUID();
     await db.insert(agents).values({
@@ -3254,11 +3259,11 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       closedAt: new Date(),
     });
 
-    expect(result).toEqual({ outcome: "live_run" });
-    expect((await svc.getById(seeded.executionWorkspaceId))?.status).toBe("active");
+    expect(result?.outcome).toBe("archived");
+    expect((await svc.getById(seeded.executionWorkspaceId))?.status).toBe("archived");
   });
 
-  it("skips destructive cleanup when a bound run starts after archive", async () => {
+  it("continues destructive cleanup when a bound run starts after archive", async () => {
     const seeded = await seedTerminalWorkspace();
     const archived = await svc.archiveWorkspaceUnderLifecycleLock({
       id: seeded.executionWorkspaceId,
@@ -3296,8 +3301,8 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       destroy,
     });
 
-    expect(result).toEqual({ skippedReopened: false, skippedLiveRun: true });
-    expect(destroy).not.toHaveBeenCalled();
+    expect(result).toEqual({ skippedReopened: false, result: { cleaned: true } });
+    expect(destroy).toHaveBeenCalledTimes(1);
     await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
   });
 
@@ -8947,7 +8952,9 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
 
   afterEach(async () => {
     await db.delete(activityLog);
+    await db.delete(heartbeatRuns);
     await db.delete(issues);
+    await db.delete(agents);
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
@@ -9322,7 +9329,9 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
 
   afterEach(async () => {
     await db.delete(activityLog);
+    await db.delete(heartbeatRuns);
     await db.delete(issues);
+    await db.delete(agents);
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
@@ -9467,6 +9476,47 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
     });
     expect(await readIssue(unrelatedIssueId)).toEqual({
       executionWorkspaceId: seeded.otherWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+  });
+
+  it("archives the vehicle while a live-run card stays bound", async () => {
+    const seeded = await seed();
+    const issueId = await seedIssue(seeded, {
+      issueNumber: 1,
+      executionWorkspaceId: seeded.workspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId: seeded.companyId,
+      name: "Live runner",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: seeded.companyId,
+      agentId,
+      issueId,
+      status: "running",
+    });
+
+    const svc = executionWorkspaceService(db);
+    const result = await svc.closePinnedWorkspaceForReprovision(seeded.workspaceId, {
+      companyId: seeded.companyId,
+    });
+
+    expect(result.outcome).toBe("archived");
+    expect(await readWorkspace(seeded.workspaceId)).toMatchObject({ status: "archived" });
+    expect(await readIssue(issueId)).toEqual({
+      executionWorkspaceId: seeded.workspaceId,
       executionWorkspacePreference: "reuse_existing",
     });
   });

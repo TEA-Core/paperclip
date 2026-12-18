@@ -6419,21 +6419,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           ))
           .then((rows) => rows[0] ?? null);
         if (!fresh) return { outcome: "missing" as const, workspace: null };
-        await dbOrTx.select({ id: issues.id }).from(issues).where(and(
-          eq(issues.companyId, scope.companyId),
-          eq(issues.executionWorkspaceId, workspaceId),
-        )).for("update");
-        if (await boundExecutionWorkspaceHasLiveRun(dbOrTx as unknown as Db, {
-          companyId: scope.companyId,
-          executionWorkspaceId: workspaceId,
-        })) {
-          return { outcome: "not_live" as const, workspace: toExecutionWorkspace(fresh) };
-        }
         if (isClosedExecutionWorkspaceStatus(fresh.status)) {
           // Already terminal: the vehicle is gone. Still detach every card bound
           // to it so a dangling pointer (and its unrealizable reuse_existing
-          // preference) cannot survive the close (SUP-17621). A live run was
-          // refused above; idle open siblings are a deliberate abandon.
+          // preference) cannot survive the close (SUP-17621). Idle open siblings
+          // are a deliberate abandon; cards with live runs remain bound.
           await detachIssuesFromClosedExecutionWorkspace(dbOrTx as unknown as Db, {
             companyId: scope.companyId,
             executionWorkspaceId: workspaceId,
@@ -7252,22 +7242,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     }): Promise<
       | { outcome: "archived"; workspace: ExecutionWorkspace; capturedGeneration: number }
       | { outcome: "reopen_pending" }
-      | { outcome: "live_run" }
       | null
     > => {
       const [identity] = await db.select({ companyId: executionWorkspaces.companyId }).from(executionWorkspaces)
         .where(eq(executionWorkspaces.id, input.id));
       if (!identity) return null;
       return withExecutionWorkspaceLifecycleLock(db, input.id, async (tx) => {
-        await tx
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(
-            eq(issues.companyId, identity.companyId),
-            eq(issues.executionWorkspaceId, input.id),
-          ))
-          .orderBy(asc(issues.id))
-          .for("update");
         const fresh = await measureRunPhase("workspace.row_lock", () => tx
           .select()
           .from(executionWorkspaces)
@@ -7285,12 +7265,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           // archive and keep the flag, so the destructive path never removes the
           // rebuilt worktree. The route maps this to HTTP 409.
           return { outcome: "reopen_pending" };
-        }
-        if (await boundExecutionWorkspaceHasLiveRun(tx as unknown as Db, {
-          companyId: fresh.companyId,
-          executionWorkspaceId: input.id,
-        })) {
-          return { outcome: "live_run" };
         }
         const nextPatch = preserveWorkspaceMetadataForPatch(fresh, input.patch);
         const baseMetadata =
@@ -7391,15 +7365,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       workspaceId: string;
       capturedGeneration: number;
       destroy: () => Promise<T>;
-    }): Promise<
-      | { skippedReopened: true; skippedLiveRun?: false }
-      | { skippedReopened: false; skippedLiveRun: true }
-      | { skippedReopened: false; skippedLiveRun?: false; result: T }
-    > => {
+    }): Promise<{ skippedReopened: true } | { skippedReopened: false; result: T }> => {
       return fenceLifecycleGenerationWrite<
-        | { skippedReopened: true; skippedLiveRun?: false }
-        | { skippedReopened: false; skippedLiveRun: true }
-        | { skippedReopened: false; skippedLiveRun?: false; result: T }
+        { skippedReopened: true } | { skippedReopened: false; result: T }
       >({
         workspaceId: input.workspaceId,
         expectedGeneration: input.capturedGeneration,
@@ -7409,33 +7377,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           message: "execution workspace cleanup skipped because it was reopened",
         },
         onSkip: () => ({ skippedReopened: true as const }),
-        write: async ({ tx }) => {
-          const workspace = await tx
-            .select({ companyId: executionWorkspaces.companyId })
-            .from(executionWorkspaces)
-            .where(eq(executionWorkspaces.id, input.workspaceId))
-            .then((rows) => rows[0] ?? null);
-          if (!workspace) return { skippedReopened: true as const };
-          await tx
-            .select({ id: issues.id })
-            .from(issues)
-            .where(and(
-              eq(issues.companyId, workspace.companyId),
-              eq(issues.executionWorkspaceId, input.workspaceId),
-            ))
-            .orderBy(asc(issues.id))
-            .for("update");
-          if (await boundExecutionWorkspaceHasLiveRun(tx as unknown as Db, {
-            companyId: workspace.companyId,
-            executionWorkspaceId: input.workspaceId,
-          })) {
-            return { skippedReopened: false as const, skippedLiveRun: true as const };
-          }
-          return {
-            skippedReopened: false as const,
-            result: await input.destroy(),
-          };
-        },
+        write: async () => ({ skippedReopened: false as const, result: await input.destroy() }),
       });
     },
 

@@ -29,7 +29,6 @@ import {
 import { resolvePaperclipConfigPath } from "../paths.js";
 import { validate } from "../middleware/validate.js";
 import {
-  boundExecutionWorkspaceHasLiveRun,
   detachIssuesFromClosedExecutionWorkspace,
 } from "../services/execution-workspaces.js";
 import {
@@ -1297,16 +1296,6 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         });
         return;
       }
-      if (await boundExecutionWorkspaceHasLiveRun(db, {
-        companyId: existing.companyId,
-        executionWorkspaceId: existing.id,
-      })) {
-        res.status(409).json({
-          error: "Execution workspace is in use by a live run and cannot be archived",
-        });
-        return;
-      }
-
       if (
         existing.providerType === "git_worktree" &&
         typeof readiness.git?.aheadCount === "number" &&
@@ -1420,12 +1409,6 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         });
         return;
       }
-      if (archiveResult.outcome === "live_run") {
-        res.status(409).json({
-          error: "Execution workspace is in use by a live run and cannot be archived",
-        });
-        return;
-      }
       workspace = archiveResult.workspace;
       const capturedGeneration = archiveResult.capturedGeneration;
 
@@ -1511,11 +1494,6 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         if (fenced.skippedReopened) {
           // A resume reopened the workspace. Return the current (active) row.
           workspace = (await svc.getById(id)) ?? workspace;
-        } else if (fenced.skippedLiveRun) {
-          res.status(409).json({
-            error: "Execution workspace became in use by a live run and was not destroyed",
-          });
-          return;
         } else {
           const cleanupResult = fenced.result;
           cleanupWarnings = cleanupResult.warnings;
