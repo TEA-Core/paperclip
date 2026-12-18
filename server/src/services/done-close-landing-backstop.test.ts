@@ -1,5 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, issueChildCarrierAttributions, issues } from "@paperclipai/db";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { activityLog, companies, createDb, issueChildCarrierAttributions, issues, type Db } from "@paperclipai/db";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+  type EmbeddedPostgresTestDatabase,
+} from "../__tests__/helpers/embedded-postgres.js";
 import { HttpError } from "../errors.js";
 import {
   classifyPullRequestLanding,
@@ -331,6 +336,7 @@ function candidateRow(overrides: {
       prs: "paperclipai/paperclip#3158",
     },
     createdAt: new Date(createdAt),
+    decisionCarriedSkipFresh: true,
     issue: {
       id: overrides.id ?? ISSUE,
       companyId: COMPANY,
@@ -575,6 +581,7 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
       skipReason: "open_linked_prs_decision_carried:1",
     },
     createdAt: new Date("2026-09-04T15:59:15.623Z"),
+    decisionCarriedSkipFresh: true,
     issue: {
       id: "794fc6b8-7e52-467a-b4d7-99b93ef30f19",
       companyId: COMPANY,
@@ -711,6 +718,11 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     }
   });
 
+  it("rejects a decision-carried skip without freshness evidence", () => {
+    const row = { ...candidateRow({ createdAt: "2026-09-04T10:00:00Z" }), decisionCarriedSkipFresh: undefined };
+    expect(selectLandingCandidates([row], windowStart, graceCutoff)).toHaveLength(0);
+  });
+
   it("discovers only the decision-carried raw row from a mixed raw activity_log set", async () => {
     const qualifying = candidateRow(); // issue id = ISSUE, decision-carried, done, in-window
     const plainClose = {
@@ -744,6 +756,93 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     expect(result.candidates).toBe(1);
     expect(result.confirmed).toBe(1);
     expect(mockResolveLinkedPullRequestsWithState).toHaveBeenCalledTimes(1);
+  });
+});
+
+const freshnessDbSupport = await getEmbeddedPostgresTestSupport();
+describe.skipIf(!freshnessDbSupport.supported)("decision-carried skip freshness oracle", () => {
+  const closeAt = new Date("2026-09-04T10:00:00Z");
+  const laterAt = new Date("2026-09-04T11:00:00Z");
+  const windowStart = new Date("2026-09-01T00:00:00Z");
+  const cutoff = new Date("2026-09-06T00:00:00Z");
+  const transition = { status: "done", _previous: { status: "in_review" } };
+  const cases = [
+    { label: "later status change", action: "issue.updated", details: transition, fresh: false },
+    { label: "metadata only", action: "issue.updated", details: { title: "Edited title" }, fresh: true },
+    { label: "status restatement", action: "issue.updated", details: { status: "done", _previous: { title: "Old title" } }, fresh: true },
+    { label: "no later activity", fresh: true },
+    { label: "same timestamp", action: "issue.updated", details: transition, at: closeAt, fresh: true },
+    { label: "different company", action: "issue.updated", details: transition, foreign: true, fresh: true },
+    { label: "later reopen", action: "issue.reopened", fresh: false },
+    { label: "later completion with matching stamp", action: "issue.completed", stamp: 3, fresh: false },
+  ];
+  let db: Db;
+  let tempDb: EmbeddedPostgresTestDatabase;
+  const inputs: Array<{
+    action: string;
+    details: Record<string, unknown>;
+    createdAt: Date;
+    issue: typeof issues.$inferSelect;
+    decisionCarriedSkipFresh: boolean;
+  }> = [];
+  const labelsByIssue = new Map<string, string>();
+  const expected: string[] = [];
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("landing-skip-freshness-");
+    db = createDb(tempDb.connectionString);
+    const [company, other] = await db.insert(companies).values([
+      { name: "Freshness oracle", issuePrefix: "FSH" },
+      { name: "Other company", issuePrefix: "OTH" },
+    ]).returning();
+    for (const row of cases) {
+      const [issue] = await db.insert(issues).values({
+        companyId: company!.id,
+        title: row.label,
+        identifier: `FSH-${inputs.length + 1}`,
+        status: "done",
+        deliveryRequirement: "repository_delivery",
+        statusVersion: 3,
+        updatedAt: row.action ? row.at ?? laterAt : closeAt,
+      }).returning();
+      const entity = { companyId: issue!.companyId, entityType: "issue", entityId: issue!.id, actorId: "board" };
+      const input = {
+        action: "issue.done_transition_guard_skipped",
+        details: {
+          reason: "open_linked_prs_decision_carried:1",
+          ...(row.stamp !== undefined ? { closeStatusVersion: row.stamp } : {}),
+        },
+        createdAt: closeAt,
+      };
+      await db.insert(activityLog).values({ ...entity, ...input });
+      if (row.action) {
+        await db.insert(activityLog).values({
+          ...entity,
+          companyId: row.foreign ? other!.id : entity.companyId,
+          action: row.action,
+          details: row.details,
+          createdAt: row.at ?? laterAt,
+        });
+      }
+      inputs.push({ ...input, issue: issue!, decisionCarriedSkipFresh: row.fresh });
+      labelsByIssue.set(issue!.id, row.label);
+      if (row.fresh) expected.push(row.label);
+    }
+    expected.sort();
+  }, 60_000);
+
+  afterAll(async () => { await tempDb?.cleanup(); });
+
+  it("discovery evaluates the persisted status history", async () => {
+    const rows = await buildDiscoveryQuery(db, windowStart, cutoff);
+    expect(rows.map(({ issue }) => labelsByIssue.get(issue.id)).sort()).toEqual(expected);
+    const selected = selectLandingCandidates(rows, windowStart, cutoff);
+    expect(selected.map(({ issue }) => labelsByIssue.get(issue.id)).sort()).toEqual(expected);
+  });
+
+  it("selection evaluates freshness without discovery filtering the input", () => {
+    const candidates = selectLandingCandidates(inputs, windowStart, cutoff);
+    expect(candidates.map(({ issue }) => labelsByIssue.get(issue.id)).sort()).toEqual(expected);
   });
 });
 

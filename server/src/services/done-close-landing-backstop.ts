@@ -1,4 +1,5 @@
 import { and, eq, gte, inArray, lte, ne, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, companies, issues } from "@paperclipai/db";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
@@ -197,6 +198,7 @@ interface CandidateRow {
   action?: string;
   details: Record<string, unknown> | null;
   landingDebtOwed?: boolean;
+  decisionCarriedSkipFresh?: boolean;
   createdAt: Date;
   issue: CandidateIssue;
 }
@@ -304,11 +306,32 @@ function refusalKey(pr: string, headSha: string, ejectionReason: string): string
  */
 export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: Date) {
   const issueIdAsText = sql<string>`${issues.id}::text`;
+  const later = alias(activityLog, "later_status");
+  const decisionCarriedSkipFresh = sql<boolean>`case
+    when ${activityLog.action} = ${SKIPPED_ACTION} then not exists (
+      select 1 from ${activityLog} as ${sql.identifier("later_status")}
+      where ${later.companyId} = ${activityLog.companyId}
+        and ${later.entityType} = ${activityLog.entityType}
+        and ${later.entityId} = ${activityLog.entityId}
+        and ${later.createdAt} > ${activityLog.createdAt}
+        and (
+          ${later.action} in ('issue.completed', 'issue.reopened')
+          or (
+            ${later.action} = 'issue.updated'
+            and ${later.details}->>'status' <> coalesce(
+              ${later.details}->'_previous'->>'status', ${later.details}->>'reopenedFrom'
+            )
+          )
+        )
+    )
+    else false
+  end`;
   return db
     .select({
       action: activityLog.action,
       details: activityLog.details,
       landingDebtOwed: sql<boolean>`coalesce(${unpaidLandingDebt()}, false)`,
+      decisionCarriedSkipFresh,
       createdAt: activityLog.createdAt,
       issue: {
         id: issues.id,
@@ -348,6 +371,7 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
           and(
             eq(activityLog.action, SKIPPED_ACTION),
             sql`${activityLog.details}->>'reason' LIKE 'open_linked_prs_decision_carried:%'`,
+            decisionCarriedSkipFresh,
           ),
           eq(activityLog.action, MERGE_ARMING_REFUSED_ON_CLOSE_ACTION),
           eq(activityLog.action, TIER1_CLOSE_ACTION),
@@ -429,7 +453,8 @@ export function selectLandingCandidates(
     if (createdAt > discoveryCutoff.getTime() || (createdAt < windowStart.getTime() && !parkedDraft && !row.landingDebtOwed)) return false;
     const details = readRecord(row.details);
     const isDecisionCarried =
-      readString(details?.reason)?.startsWith(DECISION_CARRIED_SKIP_REASON_PREFIX) === true;
+      readString(details?.reason)?.startsWith(DECISION_CARRIED_SKIP_REASON_PREFIX) === true &&
+      row.decisionCarriedSkipFresh === true;
     const isArmingRefused = readString(details?.refusalReason) !== null;
     return isDecisionCarried || isArmingRefused || row.landingDebtOwed === true || isDelegatedTier1Close(row);
   });
