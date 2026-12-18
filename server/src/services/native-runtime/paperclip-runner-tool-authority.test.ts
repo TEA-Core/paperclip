@@ -3068,8 +3068,9 @@ describe("PaperclipRunnerToolAuthority", () => {
     await db.insert(companies).values({ id: companyId, name: "Project authorization", issuePrefix: `GHA${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Requesting agent", role: "engineer", status: "active", adapterType: "paperclip_runner" });
     await db.insert(projects).values({ id: projectId, companyId, name: "Private project" });
-    await db.insert(issues).values({ id: requestIssueId, companyId, title: "Choose repository access", status: "in_progress", assigneeAgentId: agentId });
-    await db.insert(heartbeatRuns).values({ id: requestRunId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: requestIssueId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "runner-user", status: "active", membershipRole: "owner" });
+    await db.insert(issues).values({ id: requestIssueId, companyId, title: "Choose repository access", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: "runner-user" });
+    await db.insert(heartbeatRuns).values({ id: requestRunId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: requestIssueId, responsibleUserId: "runner-user" });
     await db.update(issues).set({ executionRunId: requestRunId }).where(eq(issues.id, requestIssueId));
     const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: requestIssueId, runId: requestRunId,
       apiUrl: "http://127.0.0.1:3100" });

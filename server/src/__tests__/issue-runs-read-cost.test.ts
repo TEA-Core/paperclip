@@ -149,13 +149,13 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     const single = await read([ids[0]!], [ids[0]!]);
     const selected = ids.slice(0, 97);
     expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
-    const full = await read(ids);
-    expect(single).toHaveLength(full.length + 1);
+    const full = await read(ids.slice(0, 100));
+    expect(single).toHaveLength(full.length);
     for (const table of ["heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "environment_leases"]) {
       const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`);
       const matches = full.filter(fromTable);
       expect(matches.length, table).toBeGreaterThan(0);
-      for (const statement of matches) expect(single).toContainEqual(statement);
+      expect(matches.map(statement => statement.binds)).toEqual(single.filter(fromTable).map(statement => statement.binds));
     }
     await request(app).get(url).query({ runIds: ids.slice(0, 101).join(",") }).expect(400);
   }, 30_000);

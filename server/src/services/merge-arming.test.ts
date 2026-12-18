@@ -8176,8 +8176,9 @@ describeEmbeddedPostgres("PATCH /issues/:id AS-05 bound-pr delivery identity (SU
     expect(patch).toBeDefined();
     const schema = patch!.requestBody!.content["application/json"]!.schema as {
       properties?: { deliveryIdentity?: { properties?: Record<string, unknown> } };
+      oneOf?: Array<{ properties?: { deliveryIdentity?: { properties?: Record<string, unknown> } } }>;
     };
-    const deliveryIdentity = schema.properties?.deliveryIdentity as
+    const deliveryIdentity = (schema.oneOf?.[0] ?? schema).properties?.deliveryIdentity as
       | { properties?: Record<string, { type?: string }>; description?: string }
       | undefined;
     expect(deliveryIdentity).toBeDefined();

@@ -167,21 +167,21 @@ describePostgres("execution identity query contracts", () => {
       const query = await captureOwnershipQuery(f, f.issueId);
       const text = query.sql.toLowerCase();
       expect(text).not.toContain("coalesce(");
-      expect(text).not.toMatch(/native_issue_id"::text/);
       // One UNION ALL branch per arm of the old coalesce predicate: a plain
       // native-id equality and a null-native context equality.
       expect(text).toContain("union all");
-      expect(text).toContain('"heartbeat_runs"."native_issue_id" = case when');
+      expect(text).toMatch(/"heartbeat_runs"\."native_issue_id" = \$\d+/);
       expect(text).toContain('"heartbeat_runs"."native_issue_id" is null and "heartbeat_runs"."context_snapshot"->>\'issueid\'');
       const selectList = query.sql.slice(0, query.sql.indexOf(' from "heartbeat_runs"'));
+      expect(selectList).toContain('"heartbeat_runs"."native_issue_id"::text as "ownership_issue_id"');
       expect(selectList).not.toContain('"context_snapshot"');
-      expect(selectList).not.toContain('"runner_profile_json"');
+      expect(selectList).toContain('"runner_profile_json"->\'adapterDispatch\'->>\'adapterType\' as "claimed_adapter_type"');
       // Ownership may project only these three recovery signals, never
       // the provider result itself or any additional fields from it.
-      const signals = `case when "result_json" is null then null else jsonb_build_object(
-  'conversationContinuation', "result_json"->'conversationContinuation',
-  'workspaceRestoreFailure', "result_json"->'workspaceRestoreFailure',
-  'workspaceRestoreRecovery', "result_json"->'workspaceRestoreRecovery') end as "ownership_result_json"`;
+      const signals = `case when "heartbeat_runs"."result_json" is null then null else jsonb_build_object(
+  'conversationContinuation', "heartbeat_runs"."result_json"->'conversationContinuation',
+  'workspaceRestoreFailure', "heartbeat_runs"."result_json"->'workspaceRestoreFailure',
+  'workspaceRestoreRecovery', "heartbeat_runs"."result_json"->'workspaceRestoreRecovery') end as "ownership_result_json"`;
       expect(selectList).toContain(signals);
       expect(selectList.replace(signals, "")).not.toContain('"result_json"');
     });

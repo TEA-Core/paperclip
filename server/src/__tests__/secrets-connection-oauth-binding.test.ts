@@ -253,7 +253,7 @@ describeEmbeddedPostgres("connection OAuth token secrets", () => {
       credentialSecretRefs: [{ secretId: direct.id, versionSelector: "latest", configPath: "oauth.access_token" }],
     }).where(eq(toolConnections.id, connectionId));
     const migration = readFileSync(fileURLToPath(new URL(
-      "../../../packages/db/src/migrations/0526_connection_oauth_secret_purpose.sql", import.meta.url)), "utf8");
+      "../../../packages/db/src/migrations/0561_connection_oauth_secret_purpose.sql", import.meta.url)), "utf8");
     await db.execute(sql.raw(migration));
     const purposeOf = async (id: string) => (await svc.getById(id))?.systemPurpose ?? null;
     expect(await purposeOf(access.id)).toBe("connection_oauth");

@@ -3598,6 +3598,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("keeps per-request passive response waits quiet outside the main GitHub PR thread", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Current response", idempotencyKey: "current-response",
+      });
       const originalBody = [...f.responseComments.values()][0].body;
       const writes = f.responseWrites.length;
       await db.update(heartbeatRuns).set({ status: "succeeded", nativePhase: "committed", resultJson: {
@@ -3656,7 +3659,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(delivery.state).toBe("filtered");
       expect(f.wakeup).toHaveBeenCalledTimes(wakeCount);
       expect(await readIssueCommentsByIssueId(f.conversation.issueId!)).toHaveLength(1);
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.responseWrites).toHaveLength(0);
     });
     it("retains a provider-verified GitHub mention when its plain text uses an alias", async () => {
       const f = await subscribedGitHubFixture("github:paperclipai/paperclip:419");
@@ -3949,7 +3952,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const result = await f.service.execute(f.session, "submit_review", { ...f.assessment,
         findings: [{ key: "note", path: "src/math.ts", line: 1, side: "RIGHT", severity: "error", category: "correctness", body: "Example finding" }],
       }, "lost-receipts");
-      expect(result).toMatchObject({ status: "processed", score: 3, conclusion: "neutral" });
+      expect(result).toMatchObject({ status: "failed", score: 3, conclusion: "neutral" });
+      const pending = await f.action();
+      await db.update(chatActions).set({ result: { ...pending.result, retryAt: new Date(0).toISOString() } })
+        .where(eq(chatActions.id, pending.id));
+      await f.service.processPending();
       expect(f.inline).toHaveLength(1);
       expect(f.checks).toHaveLength(1);
       expect(f.writes.filter(write => write.method === "POST")).toHaveLength(2);
@@ -4465,7 +4472,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(await gateway.executeTool(input)).toMatchObject({ invocationId: retry.invocationId,
         result: { data: name === "begin_review" ? { reviewedCommit: f.head } : { status: "processed" } } });
       expect(f.responseWrites).toHaveLength(writes);
-      expect(f.responseComments.size).toBe(0);
+      expect(f.responseComments.size).toBe(name === "submit_review" ? 1 : 0);
     });
     it("stages one assessment when the timed-out metadata read completes alongside its retry", async () => {
       const f = await publicationRetryFixture();
@@ -4497,7 +4504,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(actions).toHaveLength(1);
       expect(actions[0].status).toBe("processed");
       expect(f.responseComments.size).toBe(1);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
     }, 60_000);
     it("rejects changed requests and revoked access before repeating an unstaged review", async () => {
       const f = await publicationRetryFixture();
@@ -4528,7 +4535,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await expect(gateway.executeTool(input)).rejects.toThrow();
       expect(await f.action()).toBeUndefined();
       expect(metadataReads).toBe(failedReads);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual([]);
     });
     it("reads pending GitHub receipts without dispatch and refuses a missing publication", async () => {
       const f = await publicationRetryFixture();
@@ -5057,8 +5064,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           expect((await db.select().from(chatActions).where(eq(chatActions.id, action.id)))[0].status).toBe("processed");
           expect(idleWorkSnapshot().active).toBe(0); expect(coordinator.nextWakeAt()).toBeNull();
         }, { timeout: 10_000 });
-        expect(f.responseWrites).toHaveLength(1);
-        expect(f.responseWrites[0].body).toContain("Working on this");
+        expect(f.responseWrites).toEqual([]);
         const settledReads = vi.spyOn(db, "select"), settledWrites = vi.spyOn(db, "transaction");
         await vi.advanceTimersByTimeAsync(120_000);
         expect(settledReads).not.toHaveBeenCalled(); expect(settledWrites).not.toHaveBeenCalled();
@@ -5120,7 +5126,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           expect(idleWorkSnapshot().active).toBe(0); expect(coordinator.nextWakeAt()).toBeNull();
         }, { timeout: 10_000 });
         if (outcome !== "expiry" && outcome !== "streaming quarantine") expect(processedAt).toBeLessThan(job.expiresAt.getTime());
-        expect(f.responseWrites).toHaveLength(["failure", "expiry"].includes(outcome) ? 1 : 0);
+        expect(f.responseWrites).toHaveLength(0);
         const reads = vi.spyOn(db, "select"), writes = vi.spyOn(db, "transaction");
         await vi.advanceTimersByTimeAsync(120_000);
         expect(reads).not.toHaveBeenCalled(); expect(writes).not.toHaveBeenCalled();
@@ -5291,8 +5297,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await db.update(chatPublications).set({ state: "delivery_unknown" }).where(eq(chatPublications.idempotencyKey, `fast-response:${job.id}`));
       } else await f.service.processPendingPublications();
       await githubResponseCommentService(db, f.providerFetch).processPending();
-      if (outcome === "failed") expect(f.responseWrites).toEqual([expect.objectContaining({ body: expect.stringContaining("Working on this") })]);
-      else expect(f.responseWrites).toEqual([]);
+      expect(f.responseWrites).toEqual([]);
       if (outcome === "published") {
         expect(f.runtime.endpoints.get(f.endpoint.id)!.posts).toContainEqual({ threadId: thread.id, text: "I’ll check the border styling." });
         const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
@@ -5326,9 +5331,19 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("finalizes every working comment in a coalesced GitHub run", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "First working", idempotencyKey: "first-working",
+      });
       const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
       await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
         trigger: "mention", message: makeMessage({ id: "41802", text: "And this too", userId: "42", userName: "octocat", mentioned: true }) });
+      const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await chatWakeContext({
+          endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802",
+        }) }).returning();
+      await githubChatReviewService(db, f.providerFetch).execute({ ...f.session, runId: next.id }, "update_comment", {
+        body: "Second working", idempotencyKey: "second-working",
+      });
       // Acknowledgements use a best-effort publication lane. Establish both
       // working comments before testing their coalesced completion cleanup.
       await expect.poll(async () => {
@@ -5345,9 +5360,19 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("settles a deleted coalesced working comment without blocking the current GitHub response", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "First working", idempotencyKey: "first-working",
+      });
       const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
       await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
         trigger: "mention", message: makeMessage({ id: "41802", text: "And this too", userId: "42", userName: "octocat", mentioned: true }) });
+      const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await chatWakeContext({
+          endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802",
+        }) }).returning();
+      await githubChatReviewService(db, f.providerFetch).execute({ ...f.session, runId: next.id }, "update_comment", {
+        body: "Second working", idempotencyKey: "second-working",
+      });
       await expect.poll(async () => { await githubResponseCommentService(db, f.providerFetch).processPending(); return f.responseComments.size; }, { timeout: 10_000 }).toBe(2);
       const firstId = [...f.responseComments.keys()][0];
       f.responseComments.delete(firstId);
@@ -5409,22 +5434,22 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           } finally { reads.mockRestore(); writes.mockRestore(); }
         };
         await quiet();
-        expect(f.responseWrites).toHaveLength(1);
+        expect(f.responseWrites).toHaveLength(0);
         await expect(db.transaction(async tx => {
           await commit(tx as unknown as typeof db);
           expect((await readHeartbeatRunsById(f.run.id))[0].resultJson?.presentationDecision).toBeUndefined();
           throw new Error("rollback presentation");
         })).rejects.toThrow("rollback presentation");
         await quiet();
-        expect(f.responseWrites).toHaveLength(1);
+        expect(f.responseWrites).toHaveLength(0);
         await commit(db);
         await vi.waitFor(async () => {
           await vi.advanceTimersByTimeAsync(10);
           expect((await db.select().from(chatActions).where(eq(chatActions.id, action.id)))[0])
             .toMatchObject({ status: "processed", result: { final: true } });
         }, { timeout: 10_000 });
-        expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
-        expect(f.responseWrites[1].body).toContain("without publishing a final response");
+        expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
+        expect(f.responseWrites[0].body).toContain("without publishing a final response");
         await quiet();
         expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
@@ -5485,6 +5510,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it.each([false, true])("finishes the same GitHub working comment after an authorized same-App reconnect (legacy: %s)", async legacy => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Progress", idempotencyKey: "progress-before-reconnect",
+      });
       const originalId = f.responseWrites[0].id;
       if (legacy) await db.update(chatActions).set({ payload: { runtimeGeneration: (f.endpoint.setup as InternalSetupState).runtimeGeneration ?? 0, agentId: f.assignedAgentId } })
         .where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
@@ -5499,6 +5527,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("still fences a GitHub publication when reconnect races the provider read", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Progress", idempotencyKey: "progress-before-reconnect",
+      });
       let reconnected = false;
       f.setSupplementalProviderFetch(async (input, init) => {
         if (!reconnected && String(input).includes("/issues/comments/") && (!init?.method || init.method === "GET")) {
@@ -5571,6 +5602,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it.each(["human", "missing_marker"])("does not edit a %s replacement of the bound GitHub comment", async kind => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Checking details", idempotencyKey: "progress-before-replacement",
+      });
       const comment = [...f.responseComments.values()][0];
       if (kind === "human") comment.user.login = "octocat";
       else comment.body = "unrelated comment";
@@ -5583,15 +5617,25 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const service = githubChatReviewService(db, f.providerFetch);
       await service.execute(f.session, "comment", { body: "Done", idempotencyKey: "answer" });
       await service.execute(f.session, "update_comment", { body: "Still working", idempotencyKey: "late-progress" });
-      expect(f.responseWrites).toHaveLength(2);
+      expect(f.responseWrites).toHaveLength(1);
       expect([...f.responseComments.values()][0].body).toContain("Done");
     });
     it.each([false, true])("closes an inline-only GitHub review when an earlier working comment was deleted: %s", async deletedSibling => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "First working", idempotencyKey: "first-inline-working",
+      });
       if (deletedSibling) {
         const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
         await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
           trigger: "mention", message: makeMessage({ id: "41802", text: "Review this too", userId: "42", userName: "octocat", mentioned: true }) });
+        const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+          status: "running", runtimeMode: "native", contextSnapshot: await chatWakeContext({
+            endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802",
+          }) }).returning();
+        await githubChatReviewService(db, f.providerFetch).execute({ ...f.session, runId: next.id }, "update_comment", {
+          body: "Second working", idempotencyKey: "second-inline-working",
+        });
         await expect.poll(async () => { await githubResponseCommentService(db, f.providerFetch).processPending(); return f.responseWrites.length; }, { timeout: 10_000 }).toBe(2);
         f.responseComments.delete([...f.responseComments.keys()][0]);
         const links = await db.select().from(chatMessageLinks).where(and(eq(chatMessageLinks.endpointId, f.endpoint.id), eq(chatMessageLinks.direction, "inbound")));
@@ -5639,6 +5683,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it.each(["during_summary", "after_summary"] as const)("keeps partial review delivery authoritative when the head changes %s", async phase => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Progress", idempotencyKey: "progress-before-summary",
+      });
       const original = "b".repeat(40);
       let head = original;
       let summaryDelivered = false;
@@ -5669,7 +5716,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         findings: phase === "after_summary" ? [{ key: "note", path: "src/math.ts", line: 1, side: "RIGHT", severity: "error", category: "correctness", body: "Example finding" }] : [],
       }, `head-change-${phase}`);
       expect(summaryDelivered).toBe(true);
-      const [publication] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_publication")));
+      const [publication] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_publication"), sql`${chatActions.payload}->>'operation' = 'assessment'`));
       expect(publication.status).toBe("cancelled");
       expect(publication.result?.replyWriteStarted).toBe(true);
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe(phase === "after_summary" ? "confirmed" : "unsettled");
@@ -5701,8 +5749,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await expect(resolveChatRunPresentationAuthorizationReason(db, f.session)).resolves.toBe("internal_agent_write");
       await enqueueChatRunMilestones(db); await f.service.processPendingPublications();
       expect(f.runtime.endpoints.get(f.endpoint.id)?.posts).toEqual([]);
-      expect(f.responseWrites).toHaveLength(2);
-      expect(f.responseWrites[1]).toMatchObject({ method: "PATCH", body: expect.stringContaining("without publishing a final response") });
+      expect(f.responseWrites).toHaveLength(1);
+      expect(f.responseWrites[0]).toMatchObject({ method: "POST", body: expect.stringContaining("without publishing a final response") });
     });
     it.each(["none", "confirmed", "unsettled", "check_only", "different_run", "different_company", "wrong_agent", "denied", "ambiguous_exhausted", "cancelled_after_ambiguous", "missing_receipt"] as const)(
       "GitHub failure fallback respects exact tool delivery state: %s", async scenario => {
@@ -5729,8 +5777,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await enqueueChatRunMilestones(db); await f.service.processPendingPublications();
         const posts = f.runtime.endpoints.get(f.endpoint.id)?.posts ?? [];
         expect(posts).toHaveLength(0);
-        expect(f.responseWrites).toHaveLength(expected === "none" ? 2 : 1);
-        if (expected === "none") expect(f.responseWrites[1]).toMatchObject({ method: "PATCH", body: expect.stringContaining(
+        expect(f.responseWrites).toHaveLength(expected === "none" ? 1 : 0);
+        if (expected === "none") expect(f.responseWrites[0]).toMatchObject({ method: "POST", body: expect.stringContaining(
           scenario === "different_run" ? "See the [latest response](https://github.com/paperclipai/paperclip/issues/418)" : "stopped before completing this turn") });
         const [fallback] = await db.select().from(chatPublications).where(and(eq(chatPublications.endpointId, f.endpoint.id),
           eq(chatPublications.idempotencyKey, `run:${f.run.id}:failed:${f.endpoint.id}`)));
@@ -60215,7 +60263,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         /^Send a direct message to start work with Maya\. In a group, use \/task@paperclip_\d+_bot followed by your request\./,
       ),
       expect.stringMatching(
-        /^Available commands: \/task@paperclip_\d+_bot followed by your request, \/status, \/new, and \/close\.$/,
+        /^Available commands: \/connect, \/task@paperclip_\d+_bot followed by your request, \/status, \/new, and \/close\.$/,
       ),
     ]);
     expect(wakeup).not.toHaveBeenCalled();

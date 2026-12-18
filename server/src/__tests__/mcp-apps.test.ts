@@ -411,7 +411,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await http(f.app).get(`/companies/${f.company.id}/tool-icons`).expect(200);
     f.setActor("agent_with_responsible_user");
     const denied = await http(f.app).get(`/companies/${f.company.id}/tool-icons`).expect(403);
-    expect(denied.body).toMatchObject({ error: "Board access required" });
+    expect(denied.body).toMatchObject({ error: "User access required" });
   });
 
   it("stores a view's context for the task's next run as untrusted app data, only from a viewer who may comment", async () => {

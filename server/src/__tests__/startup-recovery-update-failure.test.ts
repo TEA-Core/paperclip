@@ -86,7 +86,7 @@ describeEmbeddedPostgres("startup recovery continues on update failure", () => {
   it("skips a source that would form a blocking cycle, schedules a retry, and resolves the next one", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Startup Recovery Test", issuePrefix: "SRC" });
+    await db.insert(companies).values({ id: companyId, name: "Startup Recovery Test", issuePrefix: `S${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Test Agent", status: "idle" });
 
     const cyclic = await seedSourceWithHealthyChild({ companyId, agentId, label: "cyclic" });
@@ -121,7 +121,8 @@ describeEmbeddedPostgres("startup recovery continues on update failure", () => {
   it("skips a source whose blocker update fails, schedules a retry, and resolves the next one", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Startup Recovery Test", issuePrefix: "SRC" });
+    await db.insert(companies).values({ id: companyId, name: "Startup Recovery Test", issuePrefix: `S${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Test Agent", status: "idle" });
     const failing = await seedSourceWithHealthyChild({ companyId, agentId, label: "failing" });
     const regular = await seedSourceWithHealthyChild({ companyId, agentId, label: "regular" });
     // Cyclic children are filtered before the update. Fail the actual write instead.
