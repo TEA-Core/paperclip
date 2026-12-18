@@ -103,11 +103,11 @@ type TransitionInput = {
   /**
    * SUP-24054: current-policy stage ids whose durable approval still holds
    * (`listCurrentPolicyApprovedStageIds`). Read only when a `done` request
-   * starts the workflow (no active stage). A reopen nulls the executionState
-   * projection while the decision rows survive; when every stage is in this set
-   * nothing is re-armed and the requested `done` reaches the done-transition
-   * guard, which recovers the ladder from the same rows (SUP-14912). Absent
-   * counts as empty.
+   * starts the workflow (no active stage). If the executionState projection is
+   * absent while the decision rows survive, then when every stage is in this
+   * set nothing is re-armed and the requested `done` reaches the
+   * done-transition guard, which recovers the ladder from the same rows
+   * (SUP-14912). Absent counts as empty.
    */
   decidedStageIds?: readonly string[];
   /**
