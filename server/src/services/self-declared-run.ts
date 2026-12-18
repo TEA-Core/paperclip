@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -7,7 +7,7 @@ import {
 } from "@paperclipai/db";
 import { isExternalPullAgent } from "./agent-work-delivery.js";
 import { heartbeatService } from "./heartbeat.js";
-import { insertLiveRun, statusCasGuard, statusCasProofForUpdatedIssue } from "./heartbeat/live-run-insert.js";
+import { insertLiveRun, statusCasGuard, updateIssueForSelfDeclaredLiveRun } from "./heartbeat/live-run-insert.js";
 import { logActivity } from "./activity-log.js";
 import { forbidden, notFound, conflict } from "../errors.js";
 import { asString, parseObject } from "../adapters/utils.js";
@@ -106,31 +106,16 @@ export function selfDeclaredRunService(
         ? (["todo", "in_progress", "blocked"] as const)
         : (["todo", "in_progress"] as const);
 
-      const updated = await db
-        .update(issues)
-        .set({
-          assigneeAgentId: agentId,
-          assigneeUserId: null,
-          status: "in_progress",
-          startedAt: now,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(issues.id, issueId),
-            inArray(issues.status, allowedStatuses),
-            or(
-              isNull(issues.assigneeAgentId),
-              eq(issues.assigneeAgentId, agentId),
-            ),
-            isNull(issues.executionRunId),
-          ),
-        )
-        .returning()
-        .then((rows) => rows[0] ?? null);
+      const statusCas = await updateIssueForSelfDeclaredLiveRun(db, {
+        companyId: agent.companyId,
+        issueId,
+        agentId,
+        allowedStatuses,
+        now,
+      });
       // The successful UPDATE holds the issue lock through admission and stamp.
 
-      if (!updated) {
+      if (!statusCas) {
         // The miss re-evaluated against committed state, so classify from a fresh
         // read: a concurrent reassignment is a 403, not "already being executed".
         const current = await tx.select().from(issues)
@@ -159,7 +144,6 @@ export function selfDeclaredRunService(
         wakeReason: "self_declared",
       };
 
-      const statusCas = statusCasProofForUpdatedIssue(db, { id: updated.id, companyId: updated.companyId });
       const run = await insertLiveRun(db, statusCasGuard(statusCas), {
           companyId: agent.companyId,
           agentId: agentId,

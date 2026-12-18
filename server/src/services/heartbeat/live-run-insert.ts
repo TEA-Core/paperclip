@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
@@ -12,10 +12,10 @@ import { logger } from "../../middleware/logger.js";
  * this guarantee, and a reviewer sees those as a bypass rather than a missing
  * lock line.
  */
-const issueLockMintKey = Symbol("issue-lock-mint");
-const statusCasMintKey = Symbol("status-cas-mint");
 const issueLocks = new WeakMap<IssueLockToken, { tx: object; companyId: string; issueId: string }>();
 const statusCasProofs = new WeakMap<StatusCasProof, { tx: object; companyId: string; issueId: string }>();
+declare const issueLockTokenBrand: unique symbol;
+declare const statusCasProofBrand: unique symbol;
 
 export const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 export type LiveRunStatus = (typeof LIVE_RUN_STATUSES)[number];
@@ -38,30 +38,13 @@ export class LiveRunInsertRefusedError extends Error {
   }
 }
 
-/** Opaque proof that this transaction holds the issue row lock. Not constructable outside this module. */
-export class IssueLockToken {
-  readonly #brand = true;
-
-  constructor(key: typeof issueLockMintKey, tx: object, companyId: string, issueId: string) {
-    if (key !== issueLockMintKey) throw new LiveRunInsertRefusedError("forged_issue_lock");
-    void this.#brand;
-    issueLocks.set(this, { tx, companyId, issueId });
-  }
-}
+export type IssueLockToken = { readonly [issueLockTokenBrand]: true };
+export type StatusCasProof = { readonly [statusCasProofBrand]: true };
 
 /**
  * Explicit exemption for the self-declared status/assignee compare-and-set.
  * Minted only after that update returns a row. Not a continuous row lock.
  */
-export class StatusCasProof {
-  readonly #brand = true;
-
-  constructor(key: typeof statusCasMintKey, tx: object, companyId: string, issueId: string) {
-    if (key !== statusCasMintKey) throw new LiveRunInsertRefusedError("forged_status_cas");
-    void this.#brand;
-    statusCasProofs.set(this, { tx, companyId, issueId });
-  }
-}
 
 export type UnboundLiveRun = {
   kind: "unbound";
@@ -179,15 +162,42 @@ export async function lockIssueForLiveRunInsert(
     .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
     .for("update");
   if (!row) throw new LiveRunInsertRefusedError("issue_not_found");
-  return new IssueLockToken(issueLockMintKey, tx, companyId, issueId);
+  const token = {} as IssueLockToken;
+  issueLocks.set(token, { tx, companyId, issueId });
+  return token;
 }
 
-/** Call only with the row returned by the self-declared status/assignee compare-and-set. */
-export function statusCasProofForUpdatedIssue(
-  tx: object,
-  updated: { id: string; companyId: string },
-): StatusCasProof {
-  return new StatusCasProof(statusCasMintKey, tx, updated.companyId, updated.id);
+export async function updateIssueForSelfDeclaredLiveRun(
+  tx: LiveRunDb & Pick<Db, "update">,
+  params: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    allowedStatuses: readonly ("todo" | "in_progress" | "blocked")[];
+    now: Date;
+  },
+): Promise<StatusCasProof | null> {
+  const [updated] = await tx
+    .update(issues)
+    .set({
+      assigneeAgentId: params.agentId,
+      assigneeUserId: null,
+      status: "in_progress",
+      startedAt: params.now,
+      updatedAt: params.now,
+    })
+    .where(and(
+      eq(issues.id, params.issueId),
+      eq(issues.companyId, params.companyId),
+      inArray(issues.status, params.allowedStatuses),
+      or(isNull(issues.assigneeAgentId), eq(issues.assigneeAgentId, params.agentId)),
+      isNull(issues.executionRunId),
+    ))
+    .returning();
+  if (!updated) return null;
+  const proof = {} as StatusCasProof;
+  statusCasProofs.set(proof, { tx, companyId: updated.companyId, issueId: updated.id });
+  return proof;
 }
 
 function assertProof(

@@ -5,16 +5,16 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import {
-  IssueLockToken,
-  StatusCasProof,
   insertHistoricalRun,
   insertLiveRun,
   lockIssueForLiveRunInsert,
   resolveLiveRunIssueBinding,
   statusCasGuard,
-  statusCasProofForUpdatedIssue,
+  updateIssueForSelfDeclaredLiveRun,
   unboundLiveRun,
   type LiveRunInsertValues,
+  type IssueLockToken,
+  type StatusCasProof,
 } from "./live-run-insert.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_LIVE_RUN_INSERT_TEST_DATABASE_URL");
@@ -169,10 +169,11 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
   it("accepts a status-cas proof for the updated issue and refuses a forged or foreign proof", async () => {
     const { company, agent, issue, other } = await fixture();
     const run = await db.transaction(async (tx) => {
-      const [updated] = await tx.update(issues).set({ status: "in_progress", assigneeAgentId: agent.id })
-        .where(eq(issues.id, issue.id)).returning();
-      const proof = statusCasProofForUpdatedIssue(tx, { id: updated!.id, companyId: updated!.companyId });
-      return insertLiveRun(tx, statusCasGuard(proof), values(company.id, agent.id, {
+      const cas = await updateIssueForSelfDeclaredLiveRun(tx, {
+        companyId: company.id, issueId: issue.id, agentId: agent.id,
+        allowedStatuses: ["todo"], now: new Date(),
+      });
+      return insertLiveRun(tx, statusCasGuard(cas!), values(company.id, agent.id, {
         status: "running",
         contextSnapshot: { issueId: issue.id },
       }));
@@ -187,9 +188,11 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
     ))).rejects.toMatchObject({ code: "forged_status_cas" });
 
     await expect(db.transaction(async (tx) => {
-      const [updated] = await tx.update(issues).set({ status: "in_progress" }).where(eq(issues.id, other.id)).returning();
-      const proof = statusCasProofForUpdatedIssue(tx, { id: updated!.id, companyId: updated!.companyId });
-      return insertLiveRun(tx, statusCasGuard(proof), values(company.id, agent.id, {
+      const cas = await updateIssueForSelfDeclaredLiveRun(tx, {
+        companyId: company.id, issueId: other.id, agentId: agent.id,
+        allowedStatuses: ["todo"], now: new Date(),
+      });
+      return insertLiveRun(tx, statusCasGuard(cas!), values(company.id, agent.id, {
         status: "running",
         contextSnapshot: { issueId: issue.id },
       }));

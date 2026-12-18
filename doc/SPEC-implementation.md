@@ -925,7 +925,7 @@ A hand-run operator `heartbeat_runs` SQL insert is the named residual
 race: it bypasses issue-row admission after restore's final read, and this
 operation installs no trigger, revokes no write privileges, and promises no
 exclusivity against that SQL session, unbound runs, or unsupported binding
-formats. Application writers insert a live run through `insertLiveRun`, which requires an `IssueLockToken` from `lockIssueForLiveRunInsert` in the same transaction, or an explicit `UnboundLiveRun` or `StatusCasProof` exemption. No database trigger is installed. A raw Drizzle insert, a hand-run SQL insert, a non-UUID nested binding, and a future writer that grants this restore remain outside that guarantee.
+formats. Application writers insert a live run through `insertLiveRun`, which requires an `IssueLockToken` from `lockIssueForLiveRunInsert` in the same transaction, or an explicit `UnboundLiveRun` or `StatusCasProof` exemption. No database trigger is installed. Raw SQL, the unbound exemption, and unsupported bindings remain outside that guarantee.
 The observed interleavings and admission limits are recorded in
 `doc/restore-participant-assurance.md`.
 
