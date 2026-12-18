@@ -33,7 +33,7 @@ function classifyHeading(path, heading) {
   if (/(artifact|comment|document|plan|interaction|final disposition|work product|report|question)/.test(normalized)) {
     return "always_agent_tool";
   }
-  if (/(company|agent|project|goal|routine|workspace|approval|case|secret|import|export|skill)/.test(normalized) || path.includes("api-reference")) {
+  if (/(company|agent|project|goal|routine|workspace|approval|secret|import|export|skill)/.test(normalized) || path.includes("api-reference")) {
     return "optional_agent_tool";
   }
   return "control_plane_owned";

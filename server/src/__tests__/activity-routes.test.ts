@@ -32,11 +32,6 @@ const mockAgentActionAuditService = vi.hoisted(() => ({
   list: vi.fn(),
 }));
 
-const caseReadCondition = vi.hoisted(() => ({ policy: "authorized-cases" }));
-vi.mock("../services/case-activity-access.js", () => ({
-  caseActivityReadSqlCondition: vi.fn(async () => caseReadCondition),
-}));
-
 vi.mock("../services/activity.js", () => ({
   activityService: () => mockActivityService,
   normalizeActivityLimit: (limit: number | undefined) => {
@@ -215,7 +210,6 @@ describe("activity routes", () => {
       dashboardUserId: "user-1",
       actorScope: "all",
       limit: 50,
-      caseReadCondition,
     });
     expect(res.body.items[0]).toMatchObject({
       actorType: "plugin",
@@ -266,7 +260,6 @@ describe("activity routes", () => {
       actorScope: "all",
       actorType: "system",
       limit: 50,
-      caseReadCondition,
     });
     expect(res.body.items[0]).toMatchObject({
       agentId: "agent-1",
@@ -292,7 +285,6 @@ describe("activity routes", () => {
       entityId: undefined,
       limit: 100,
       readCondition: expect.anything(),
-      caseReadCondition,
     });
   });
 
@@ -338,7 +330,6 @@ describe("activity routes", () => {
       entityId: undefined,
       limit: 500,
       readCondition: expect.anything(),
-      caseReadCondition,
     });
   });
 
@@ -365,7 +356,6 @@ describe("activity routes", () => {
       from: new Date("2026-04-21T10:00:00.000Z"),
       to: new Date("2026-04-21T12:00:00.000Z"),
       readCondition: expect.anything(),
-      caseReadCondition,
     });
   });
 
@@ -404,7 +394,6 @@ describe("activity routes", () => {
       from: undefined,
       to: undefined,
       readCondition: expect.anything(),
-      caseReadCondition,
     });
   });
 

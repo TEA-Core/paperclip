@@ -684,7 +684,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         .send(validBody ? fixture.body : {});
       expect(response.status, JSON.stringify(response.body)).toBe(403);
       expect(response.body).toEqual({
-        error: "Board access required", code: "board_access_required", remediation: expect.any(String),
+        error: "User access required", code: "board_access_required", remediation: expect.any(String),
       });
       expect(JSON.stringify(await snapshot(fixture))).toBe(before);
     });

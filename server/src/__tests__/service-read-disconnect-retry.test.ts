@@ -130,6 +130,7 @@ describe.each([
   it("rebuilds the base lookup and enriches only the successful result", async () => {
     const test = fixture({ failures: { issues: [disconnected(), disconnected("CONNECT_TIMEOUT")] } });
     await expect(read(test.db)).resolves.toEqual({ ...test.row,
+      kvLabels: { ready: "" },
       labels: [{ id: "label-1", name: "Ready" }], labelIds: ["label-1"], watchdog: null,
       ...(test.row.parentId ? {} : { parentLinkKind: null }) });
     expect(test.select).toHaveBeenCalledTimes(5);

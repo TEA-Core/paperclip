@@ -215,7 +215,7 @@ export async function buildInventories({ repoRoot, evalRoot }) {
 
   const evalDirectory = resolve(evalRoot, "skills/paperclip/tests/cases");
   const { readdir } = await import("node:fs/promises");
-  const caseNames = (await readdir(evalDirectory)).filter((name) => name.endsWith(".yaml")).sort();
+  const caseNames = (await readdir(evalDirectory)).filter((name) => name.endsWith(".yaml") && !name.startsWith("rf-case-")).sort();
   const evalRows = await Promise.all(caseNames.map(async (name) => parseCase(
     await readFile(resolve(evalDirectory, name), "utf8"),
     `paperclip-evals/paperclip-skill-optimization/skills/paperclip/tests/cases/${name}`,

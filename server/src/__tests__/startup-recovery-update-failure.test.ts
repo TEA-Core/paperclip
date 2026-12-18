@@ -19,6 +19,7 @@ import {
   createDb,
   heartbeatRuns,
   issueRecoveryActions,
+  issueRelations,
   issues,
 } from "@paperclipai/db";
 import {
@@ -82,12 +83,45 @@ describeEmbeddedPostgres("startup recovery continues on update failure", () => {
     return { sourceId, childId, actionId: action.id };
   }
 
-  it("skips a source whose blocker update fails, schedules a retry, and resolves the next one", async () => {
+  it("skips a source that would form a blocking cycle, schedules a retry, and resolves the next one", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Startup Recovery Test", issuePrefix: "SRC" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Test Agent", status: "idle" });
 
+    const cyclic = await seedSourceWithHealthyChild({ companyId, agentId, label: "cyclic" });
+    const regular = await seedSourceWithHealthyChild({ companyId, agentId, label: "regular" });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: cyclic.sourceId,
+      relatedIssueId: cyclic.childId,
+      type: "blocks",
+    });
+
+    const result = await recoveryService(db, {
+      enqueueWakeup: vi.fn().mockResolvedValue(true),
+    }).reconcileActiveRecoveryActions({ companyId });
+
+    expect(result.skipped).toBe(1);
+    expect(result.resolved).toBe(1);
+    expect(result.issueIds).toEqual([regular.sourceId]);
+    expect(result.blockerStallRetryAt).toBeGreaterThan(Date.now());
+
+    const [cyclicSource] = await db.select().from(issues).where(eq(issues.id, cyclic.sourceId));
+    const [regularSource] = await db.select().from(issues).where(eq(issues.id, regular.sourceId));
+    expect(cyclicSource.status).toBe("todo");
+    expect(regularSource.status).toBe("blocked");
+
+    const [cyclicAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, cyclic.actionId));
+    const [regularAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, regular.actionId));
+    expect(cyclicAction.status).toBe("active");
+    expect(regularAction.status).toBe("resolved");
+  });
+
+  it("skips a source whose blocker update fails, schedules a retry, and resolves the next one", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Startup Recovery Test", issuePrefix: "SRC" });
     const failing = await seedSourceWithHealthyChild({ companyId, agentId, label: "failing" });
     const regular = await seedSourceWithHealthyChild({ companyId, agentId, label: "regular" });
     // Cyclic children are filtered before the update. Fail the actual write instead.

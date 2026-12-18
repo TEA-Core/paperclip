@@ -38,6 +38,7 @@ const mockIssueService = vi.hoisted(() => ({
   findMentionedAgents: vi.fn(async () => []),
   listWakeableBlockedDependents: vi.fn(async () => []),
   getWakeableParentAfterChildCompletion: vi.fn(async () => null),
+  assertCheckoutOwner: vi.fn(),
 }));
 const mockDecisionReceipts = vi.hoisted(() => ({ list: vi.fn(), listCreatedTasks: vi.fn() }));
 const mockDocumentService = vi.hoisted(() => ({ getIssueDocumentRevision: vi.fn() }));
@@ -184,10 +185,14 @@ vi.mock("../services/task-watchdog-scope.js", () => ({
     issueId === watchedIssueId),
 }));
 
-vi.mock("../services/trust-preset-resolver.js", () => ({
-  LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH: 100,
-  resolveCoreTrustPreset: mockResolveCoreTrustPreset,
-}));
+vi.mock("../services/trust-preset-resolver.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/trust-preset-resolver.js")>();
+  return {
+    ...actual,
+    LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH: 100,
+    resolveCoreTrustPreset: mockResolveCoreTrustPreset,
+  };
+});
 
 // SUP-24788: the close-on-accept tests steer the done-transition guard; every
 // other test keeps the real guard through the delegate.
@@ -444,6 +449,7 @@ describe("issue thread interaction routes", () => {
       explanation: "Allowed by test grant.",
     }));
     mockIssueService.getById.mockResolvedValue(createIssue());
+    mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockDecisionReceipts.list.mockResolvedValue({ items: [], nextCursor: null });
     mockDecisionReceipts.listCreatedTasks.mockResolvedValue({ items: [], nextCursor: null });
     mockDocumentService.getIssueDocumentRevision.mockResolvedValue(null);
@@ -2977,6 +2983,12 @@ describe("issue thread interaction routes", () => {
         sourceRunId: RUN_1,
       }),
       expect.objectContaining({
+        authorizationActor: {
+          type: "agent",
+          agentId: CREATED_AGENT_ID,
+          companyId: "company-1",
+          runId: RUN_1,
+        },
         agentId: CREATED_AGENT_ID,
         userId: null,
       }),
@@ -3283,6 +3295,12 @@ describe("issue thread interaction routes", () => {
       "interaction-agent-review",
       {},
       {
+        authorizationActor: {
+          type: "agent",
+          agentId: ASSIGNEE_AGENT_ID,
+          companyId: "company-1",
+          runId: RUN_2,
+        },
         agentId: ASSIGNEE_AGENT_ID,
         runId: RUN_2,
         userId: null,
@@ -4105,6 +4123,7 @@ describe("issue thread interaction routes", () => {
 
     it("retains a real source task as the implicit parent", async () => {
       mockIssueService.getById.mockResolvedValue(createIssue());
+    mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
       suggest({ assigneeAgentId: CREATED_AGENT_ID });
       expect((await request(await createApp(owner)).post(path).send({})).status).toBe(200);
       expect(mockAccessDecide).toHaveBeenCalledWith(expect.objectContaining({

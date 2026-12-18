@@ -22,10 +22,9 @@ import {
 } from "@paperclipai/db";
 import type { IssueWatchdog, IssueWatchdogSummary } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
-import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
 import { logActivity } from "./activity-log.js";
-import { runRecoverySweepIssue } from "../lib/recovery-sweep-isolation.js";
+import { handleRecoverySweepIssueError, runRecoverySweepIssue } from "../lib/recovery-sweep-isolation.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -1830,14 +1829,11 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     try {
       return await evaluateWatchdog(row, opts);
     } catch (err) {
-      logger.error({
+      handleRecoverySweepIssueError(
+        { id: row.issueId },
+        "task_watchdogs.reconcile_task_watchdogs",
         err,
-        companyId: row.companyId,
-        watchdogId: row.id,
-        issueId: row.issueId,
-        watchdogIssueId: row.watchdogIssueId,
-        runId: opts.runId ?? null,
-      }, "task-watchdog reconciliation failed");
+      );
       return { state: "failed" as const };
     }
   }
@@ -2199,8 +2195,11 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       for (const row of rows) {
         result.checked += 1;
         const completed = await runRecoverySweepIssue({ id: row.issueId }, "task_watchdogs.reconcile_task_watchdogs", async () => {
-          const evaluated = await evaluateWatchdog(row, { runId: opts.runId ?? null, onDeferredDeadline: opts.onDeferredDeadline });
-          if (evaluated.state === "triggered") {
+          const evaluated = await evaluateWatchdogSafely(row, { runId: opts.runId ?? null, onDeferredDeadline: opts.onDeferredDeadline });
+          if (evaluated.state === "failed") {
+            result.failed += 1;
+            result.skipped += 1;
+          } else if (evaluated.state === "triggered") {
             result.triggered += 1;
             result.watchdogIssueIds.push(evaluated.watchdogIssueId);
           } else if (
@@ -2222,7 +2221,6 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         });
         if (!completed) {
           result.failed += 1;
-          result.skipped += 1;
         }
       }
       return result;
