@@ -1596,6 +1596,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     };
     const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
+      errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
       keepIdleOnFailure:
         workspaceValidationFailure != null ||
         Boolean(nonRetryablePreflightFailureCode(err)) ||

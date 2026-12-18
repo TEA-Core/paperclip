@@ -48,7 +48,7 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
-  "binding_not_allowed",
+  "missing_low_trust_boundary_scope", "binding_not_allowed",
   WORKSPACE_PROVIDER_FAILED_CODE,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;

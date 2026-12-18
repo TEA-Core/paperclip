@@ -1,4 +1,5 @@
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "./chat-control-recovery-stop.js";
+import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 
 // FORK-DIVERGENCE(e2big-wake-env): launch refused because the spawn envelope
 // (argv + env) would exceed the kernel limit. Recorded on the run so recovery
@@ -25,6 +26,9 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  "missing_low_trust_boundary_scope",
+  "binding_not_allowed",
+  ...TRUST_PRESET_DENY_REASONS,
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
   SPAWN_ENVELOPE_TOO_LARGE_FAILURE_CODE,

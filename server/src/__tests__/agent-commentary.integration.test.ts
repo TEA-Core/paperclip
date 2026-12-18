@@ -135,7 +135,7 @@ describe("internal agent commentary through both transports", () => {
     const denied = async (response: Response) => {
       expect(response.status).toBe(403);
       const body = await response.json() as { error: string; remediation?: string };
-      expect(body.error).toBe("Board access required");
+      expect(body.error).toBe("User access required");
       expect(body.remediation).toContain(`[Commentary](/${company!.issuePrefix}/activity/commentary)`);
     };
     // Reading other agents' commentary is never a default agent grant.
