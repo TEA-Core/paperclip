@@ -177,6 +177,34 @@ cd ~/stack-admin/paperclip-docker
 Do **not** hand-run `docker tag` + `docker compose up -d`. A bare restart
 SIGKILLS every in-flight `opencode run`, and runs last 20–90 minutes.
 
+#### Migration 0561 OAuth-purpose operator packet
+
+Before deploying an image that includes local migration
+`0561_connection_oauth_secret_purpose.sql` (upstream `0526`), capture the exact
+secret rows that the migration can change. Run this from `psql`; keep the
+resulting CSV with the deployment record until the rollback window closes:
+
+```sql
+\copy (WITH token_refs AS (SELECT grant_row.company_id, CASE WHEN ref->>'secretId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (ref->>'secretId')::uuid END AS secret_id FROM connection_grants AS grant_row, jsonb_array_elements(CASE WHEN jsonb_typeof(grant_row.credential_secret_refs) = 'array' THEN grant_row.credential_secret_refs ELSE '[]'::jsonb END) AS ref WHERE ref->>'configPath' IN ('oauth.access_token', 'oauth.refresh_token') UNION SELECT connection.company_id, CASE WHEN ref->>'secretId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (ref->>'secretId')::uuid END AS secret_id FROM tool_connections AS connection, jsonb_array_elements(CASE WHEN jsonb_typeof(connection.credential_secret_refs) = 'array' THEN connection.credential_secret_refs ELSE '[]'::jsonb END) AS ref WHERE ref->>'configPath' IN ('oauth.access_token', 'oauth.refresh_token')) SELECT DISTINCT secret.id FROM company_secrets AS secret JOIN token_refs ON secret.id = token_refs.secret_id AND secret.company_id = token_refs.company_id WHERE secret.scope = 'company' AND secret.system_purpose IS NULL ORDER BY secret.id) TO '0561-connection-oauth-secret-purpose.csv' WITH (FORMAT csv)
+```
+
+An image rollback does not reverse this data migration. If the old image must be
+restored, load that capture and run the exact reverse update below. The
+`system_purpose = 'connection_oauth'` guard preserves a later operator change;
+the captured primary keys ensure that secrets which already had a purpose before
+the deploy are never cleared.
+
+```sql
+CREATE TEMP TABLE migration_0561_changed_secrets (id uuid PRIMARY KEY);
+\copy migration_0561_changed_secrets (id) FROM '0561-connection-oauth-secret-purpose.csv' WITH (FORMAT csv)
+
+UPDATE company_secrets AS secret
+SET system_purpose = NULL
+FROM migration_0561_changed_secrets AS captured
+WHERE secret.id = captured.id
+  AND secret.system_purpose = 'connection_oauth';
+```
+
 ### 3.1 Image staging
 
 On this lane `deploy-image.sh` does not pull or stage the image — the operator
