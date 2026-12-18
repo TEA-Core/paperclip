@@ -969,6 +969,7 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
       for (let i = 0; i < 12; i++) {
         await service.checkout(f.issue.id, f.agent.id, ["todo"], null);
         await service.release(f.issue.id, f.agent.id, null);
+        await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issue.id));
         await advance(2000);
       }
       expect(next).toHaveBeenCalledOnce();
