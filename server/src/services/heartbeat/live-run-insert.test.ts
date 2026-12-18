@@ -139,7 +139,7 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
     expect(resolveLiveRunIssueBinding({
       issueId,
       contextSnapshot: { paperclipIssue: { id: "not-a-uuid" } },
-    })).toEqual({ kind: "issue", issueId });
+    })).toEqual({ kind: "conflict" });
     expect(resolveLiveRunIssueBinding({})).toEqual({ kind: "none" });
   });
 
@@ -173,7 +173,7 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
         companyId: company.id, issueId: issue.id, agentId: agent.id,
         allowedStatuses: ["todo"], now: new Date(),
       });
-      return insertLiveRun(tx, statusCasGuard(cas!), values(company.id, agent.id, {
+      return insertLiveRun(tx, statusCasGuard(cas!.proof), values(company.id, agent.id, {
         status: "running",
         contextSnapshot: { issueId: issue.id },
       }));
@@ -192,7 +192,7 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
         companyId: company.id, issueId: other.id, agentId: agent.id,
         allowedStatuses: ["todo"], now: new Date(),
       });
-      return insertLiveRun(tx, statusCasGuard(cas!), values(company.id, agent.id, {
+      return insertLiveRun(tx, statusCasGuard(cas!.proof), values(company.id, agent.id, {
         status: "running",
         contextSnapshot: { issueId: issue.id },
       }));

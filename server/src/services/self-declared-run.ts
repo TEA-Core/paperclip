@@ -144,7 +144,7 @@ export function selfDeclaredRunService(
         wakeReason: "self_declared",
       };
 
-      const run = await insertLiveRun(db, statusCasGuard(statusCas), {
+      const run = await insertLiveRun(db, statusCasGuard(statusCas.proof), {
           companyId: agent.companyId,
           agentId: agentId,
           invocationSource: "self_declared",

@@ -12,10 +12,27 @@ import { logger } from "../../middleware/logger.js";
  * this guarantee, and a reviewer sees those as a bypass rather than a missing
  * lock line.
  */
+class IssueLockTokenValue {
+  readonly #brand = true;
+
+  constructor() {
+    void this.#brand;
+  }
+}
+
+class StatusCasProofValue {
+  readonly #brand = true;
+
+  constructor() {
+    void this.#brand;
+  }
+}
+
+export type IssueLockToken = IssueLockTokenValue;
+export type StatusCasProof = StatusCasProofValue;
+
 const issueLocks = new WeakMap<IssueLockToken, { tx: object; companyId: string; issueId: string }>();
 const statusCasProofs = new WeakMap<StatusCasProof, { tx: object; companyId: string; issueId: string }>();
-declare const issueLockTokenBrand: unique symbol;
-declare const statusCasProofBrand: unique symbol;
 
 export const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 export type LiveRunStatus = (typeof LIVE_RUN_STATUSES)[number];
@@ -37,9 +54,6 @@ export class LiveRunInsertRefusedError extends Error {
     this.code = code;
   }
 }
-
-export type IssueLockToken = { readonly [issueLockTokenBrand]: true };
-export type StatusCasProof = { readonly [statusCasProofBrand]: true };
 
 /**
  * Explicit exemption for the self-declared status/assignee compare-and-set.
@@ -77,13 +91,13 @@ export type LiveRunIssueBinding =
   | { kind: "unsupported" }
   | { kind: "conflict" };
 
-type BindingSlot = { present: false } | { present: true; uuid: string | null };
+type BindingSlot = { present: false } | { present: true; value: string; uuid: string | null };
 
 function bindingSlot(value: unknown): BindingSlot {
   if (value == null) return { present: false };
   if (typeof value !== "string" || value.trim().length === 0) return { present: false };
   const trimmed = value.trim();
-  return { present: true, uuid: isUuidLike(trimmed) ? trimmed : null };
+  return { present: true, value: trimmed, uuid: isUuidLike(trimmed) ? trimmed : null };
 }
 
 function paperclipIssueId(snapshot: unknown): unknown {
@@ -96,8 +110,8 @@ function paperclipIssueId(snapshot: unknown): unknown {
 /**
  * Bindings restore's live-run predicate can see, plus the issueId column.
  * Precedence: nativeIssueId, issueId, contextSnapshot.issueId, paperclipIssue.id.
- * A later UUID that disagrees is a conflict. A non-UUID nested id is not an
- * issue-row lock; it is unsupported only when no UUID binding is present.
+ * Present bindings must agree before precedence is applied. A non-UUID nested
+ * id is not an issue-row lock and remains unsupported.
  */
 export function resolveLiveRunIssueBinding(values: {
   nativeIssueId?: string | null;
@@ -112,11 +126,11 @@ export function resolveLiveRunIssueBinding(values: {
     bindingSlot(paperclipIssueId(snapshot)),
   ];
   const present = slots.filter((slot) => slot.present);
-  const uuids = [...new Set(present.flatMap((slot) => (slot.uuid ? [slot.uuid] : [])))];
-  if (uuids.length > 1) return { kind: "conflict" };
-  if (uuids.length === 1) return { kind: "issue", issueId: uuids[0]! };
-  if (present.length > 0) return { kind: "unsupported" };
-  return { kind: "none" };
+  if (present.length === 0) return { kind: "none" };
+  if (new Set(present.map((slot) => slot.value)).size > 1) return { kind: "conflict" };
+  return present[0]!.uuid
+    ? { kind: "issue", issueId: present[0]!.uuid }
+    : { kind: "unsupported" };
 }
 
 export function unboundLiveRun(reason: UnboundLiveRunReason): UnboundLiveRun {
@@ -162,9 +176,18 @@ export async function lockIssueForLiveRunInsert(
     .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
     .for("update");
   if (!row) throw new LiveRunInsertRefusedError("issue_not_found");
-  const token = {} as IssueLockToken;
+  const token = new IssueLockTokenValue();
   issueLocks.set(token, { tx, companyId, issueId });
   return token;
+}
+
+function mintStatusCasProof(
+  tx: object,
+  updated: { id: string; companyId: string },
+): StatusCasProof {
+  const proof = new StatusCasProofValue();
+  statusCasProofs.set(proof, { tx, companyId: updated.companyId, issueId: updated.id });
+  return proof;
 }
 
 export async function updateIssueForSelfDeclaredLiveRun(
@@ -176,7 +199,7 @@ export async function updateIssueForSelfDeclaredLiveRun(
     allowedStatuses: readonly ("todo" | "in_progress" | "blocked")[];
     now: Date;
   },
-): Promise<StatusCasProof | null> {
+): Promise<{ updated: typeof issues.$inferSelect; proof: StatusCasProof } | null> {
   const [updated] = await tx
     .update(issues)
     .set({
@@ -195,9 +218,7 @@ export async function updateIssueForSelfDeclaredLiveRun(
     ))
     .returning();
   if (!updated) return null;
-  const proof = {} as StatusCasProof;
-  statusCasProofs.set(proof, { tx, companyId: updated.companyId, issueId: updated.id });
-  return proof;
+  return { updated, proof: mintStatusCasProof(tx, updated) };
 }
 
 function assertProof(
