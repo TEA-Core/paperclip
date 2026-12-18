@@ -526,7 +526,7 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       executionRunId: currentRunId,
       executionAgentNameKey: "codexcoder",
       executionLockedAt: new Date(),
-      executionPolicy: enrolled!,
+      executionPolicy: { ...enrolled! },
     });
 
     const res = await request(createApp(boardActor(companyId)))
