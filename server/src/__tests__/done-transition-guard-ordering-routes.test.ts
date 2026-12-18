@@ -6,7 +6,7 @@ import { join } from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { eq, and, asc, sql } from "drizzle-orm";
+import { eq, and, asc, inArray, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -42,7 +42,11 @@ import { detachIssuesFromClosedExecutionWorkspace } from "../services/execution-
 import { instanceSettingsService } from "../services/instance-settings.js";
 import * as hardenedGit from "../services/hardened-git-probe.js";
 import * as githubFetch from "../services/github-fetch.js";
-import { DONE_TIER_STRUCTURED_FORMS, TIER1_FORM } from "../services/done-transition-guard.js";
+import {
+  DONE_TIER_STRUCTURED_FORMS,
+  TIER1_FORM,
+  type evaluateDoneTransitionGuard as evaluateDoneTransitionGuardType,
+} from "../services/done-transition-guard.js";
 import { prDeliveryServerProvenance } from "../services/pr-delivery-provenance.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { buildDiscoveryQuery, selectLandingCandidates } from "../services/done-close-landing-backstop.js";
@@ -56,6 +60,13 @@ const mockGhFetch = vi.hoisted(() => vi.fn());
 const mockAddComment = vi.hoisted(() => vi.fn());
 const realAddCommentRef = vi.hoisted(() => ({ current: null as ((...args: any[]) => any) | null }));
 const pauseNextIssueLock = vi.hoisted(() => ({ current: null as null | (() => Promise<void>) }));
+const closeLockOrder = vi.hoisted(() => ({
+  ancestrySeen: false,
+  events: [] as string[],
+  activeTransactions: 0,
+  guardHandles: [] as unknown[],
+  forgeBoundaryStates: [] as Array<{ activeTransactions: number; poolGuardHandle: boolean }>,
+}));
 const mockEvaluateDoneTransitionGuard = vi.hoisted(() => vi.fn());
 const realEvaluateGuardRef = vi.hoisted(() => ({ current: null as ((...args: any[]) => any) | null }));
 const beforeTierEvaluation = vi.hoisted(() => vi.fn<() => void>());
@@ -100,6 +111,7 @@ vi.mock("../services/issues.js", async (importOriginal) => {
         ...real,
         addComment: mockAddComment,
         getByIdForUpdate: async (...args: Parameters<typeof real.getByIdForUpdate>) => {
+          if (closeLockOrder.ancestrySeen) closeLockOrder.events.push("lock");
           const pause = pauseNextIssueLock.current;
           if (pause) {
             pauseNextIssueLock.current = null;
@@ -149,7 +161,17 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
     previousSchedulingSuppression = process.env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS;
     process.env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS = "true";
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-done-transition-ordering-");
-    db = createDb(tempDb.connectionString);
+    const pool = createDb(tempDb.connectionString);
+    const originalTransaction = pool.transaction;
+    pool.transaction = (async (...args: unknown[]) => {
+      closeLockOrder.activeTransactions += 1;
+      try {
+        return await (originalTransaction as unknown as (...args: unknown[]) => Promise<unknown>).apply(pool, args);
+      } finally {
+        closeLockOrder.activeTransactions -= 1;
+      }
+    }) as typeof pool.transaction;
+    db = pool;
     app = createApp();
   }, 60_000);
 
@@ -164,12 +186,22 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
 
   beforeEach(() => {
     pauseNextIssueLock.current = null;
+    closeLockOrder.ancestrySeen = false;
+    closeLockOrder.events.length = 0;
+    closeLockOrder.activeTransactions = 0;
+    closeLockOrder.guardHandles.length = 0;
+    closeLockOrder.forgeBoundaryStates.length = 0;
     mockGhFetch.mockReset();
     mockGetByName.mockReset();
     mockResolveSecretValue.mockReset();
     mockAddComment.mockImplementation(realAddCommentRef.current!);
     mockEvaluateDoneTransitionGuard.mockReset();
-    mockEvaluateDoneTransitionGuard.mockImplementation(realEvaluateGuardRef.current!);
+    mockEvaluateDoneTransitionGuard.mockImplementation((
+      ...args: Parameters<typeof evaluateDoneTransitionGuardType>
+    ) => {
+      closeLockOrder.guardHandles.push(args[0]);
+      return realEvaluateGuardRef.current!(...args);
+    });
     beforeTierEvaluation.mockReset();
   });
 
@@ -1057,6 +1089,45 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
     expect(skippedRows[0]!.details?.repeatSignature).toBe(`branch_absent_on_remote:${branchName}`);
   });
 
+  it("refuses a branch-absent close when GitHub reports its landed-at-tip SHA ahead of the default branch", async () => {
+    const { companyId, agentId, issueId, identifier, branchName, executionWorkspaceId } = await seedIssue("SUP26698REF");
+    currentActor = agentActor(companyId, agentId, await seedRun(companyId, agentId, issueId));
+    const sha = "abcdef1234567890abcdef1234567890abcdef12";
+    await db.update(executionWorkspaces).set({ cwd: null, providerRef: null }).where(eq(executionWorkspaces.id, executionWorkspaceId));
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+    mockGhFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/compare/") && url.endsWith(`...${sha}`)) {
+        return new Response(JSON.stringify({ status: "ahead", ahead_by: 1 }), { status: 200 });
+      }
+      if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+        return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip ${sha} — delivered. Liveness unverified.`,
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body).toMatchObject({
+      code: "done_transition_missing_delivery",
+      details: {
+        issueId,
+        branch: branchName,
+        owner: "TEA-Core",
+        repo: "paperclip",
+        citedShas: [sha],
+        remedy: "Run deliver.sh to deliver the branch (open or merge a pull request) before marking the issue done. Alternatively, set doneTransitionOverride to a sanctioned no-deliverable-head disposition.",
+      },
+    });
+    expect(res.body.error).toContain(`${sha} is not an ancestor`);
+  });
+
   it("allowed not-skipped done carrying an auth_failed skipReason records the note row and does NOT post the auth-failure comment (M3 detector)", async () => {
     // SUP-13204 (redo of SUP-13197 F2): the real guard only ever emits
     // `auth_failed:*` on `skipped:true` fallbacks, so no end-to-end test can make
@@ -1438,6 +1509,45 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         source: "local_implicit",
       };
     }
+
+    it("performs the branch-absent ancestry read before the terminal issue-row lock", async () => {
+      const { companyId, agentId, issueId, identifier, executionWorkspaceId } = await seedIssue("SUP26698LOCK");
+      currentActor = agentActor(companyId, agentId, await seedRun(companyId, agentId, issueId));
+      const sha = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+      await db.update(executionWorkspaces).set({ cwd: null, providerRef: null }).where(eq(executionWorkspaces.id, executionWorkspaceId));
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url.includes("/compare/") && url.endsWith(`...${sha}`)) {
+          closeLockOrder.forgeBoundaryStates.push({
+            activeTransactions: closeLockOrder.activeTransactions,
+            poolGuardHandle: closeLockOrder.guardHandles.at(-1) === db,
+          });
+          closeLockOrder.ancestrySeen = true;
+          closeLockOrder.events.push("ancestry");
+          return new Response(JSON.stringify({ status: "behind", ahead_by: 0 }), { status: 200 });
+        }
+        if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+          return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      });
+
+      const res = await request(app)
+        .patch(`/api/issues/${identifier}`)
+        .send({
+          status: "done",
+          comment: `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip ${sha} — delivered. Liveness unverified.`,
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(closeLockOrder.events[0]).toBe("ancestry");
+      expect(closeLockOrder.events).toContain("lock");
+      expect(closeLockOrder.forgeBoundaryStates.length).toBeGreaterThan(0);
+      expect(closeLockOrder.forgeBoundaryStates).toEqual(
+        closeLockOrder.forgeBoundaryStates.map(() => ({ activeTransactions: 0, poolGuardHandle: true })),
+      );
+    });
 
     it("AC1: agent done PATCH without Tier 2 probe output and without the Tier 1 line is 422, status unchanged, comment not written", async () => {
       const { companyId, agentId, issueId, identifier } = await seedIssue("SUP13939A");
@@ -2211,6 +2321,170 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(audit).toHaveLength(1);
     });
   });
+
+  describe("TEMPORARY legacy-compatibility board ancestry exemption on citation-capable close doors", () => {
+    // TEMPORARY legacy-compatibility cases: temporary until board closes go through the guard, SUP-27583.
+    const sha = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+    const tier1Comment = `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip ${sha} — board delivery review. Liveness unverified.`;
+    const statuses = [
+      { status: "ahead", claimAccepted: false },
+      { status: "diverged", claimAccepted: false },
+      { status: "behind", claimAccepted: true },
+      { status: "identical", claimAccepted: true },
+    ] as const;
+
+    for (const door of ["patch", "recovery", "approval-comment"] as const) {
+      it.each(statuses)(`TEMPORARY legacy-compatibility ${door} board close for $status`, async ({ status, claimAccepted }) => {
+        const fixture = await seedIssue(`BOARD${door.toUpperCase()}`);
+        const { companyId, agentId, issueId, identifier, executionWorkspaceId } = fixture;
+        currentActor = {
+          type: "board",
+          userId: "local-board",
+          userName: "Local Board",
+          userEmail: null,
+          isInstanceAdmin: true,
+          source: "local_implicit",
+        };
+        await db.update(executionWorkspaces)
+          .set({ cwd: null, providerRef: null })
+          .where(eq(executionWorkspaces.id, executionWorkspaceId));
+        if (door === "recovery") {
+          await db.insert(issueRecoveryActions).values({
+            companyId,
+            sourceIssueId: issueId,
+            kind: "missing_disposition",
+            status: "active",
+            ownerType: "agent",
+            ownerAgentId: agentId,
+            cause: "successful_run_missing_issue_disposition",
+            fingerprint: `board-ancestry:${issueId}`,
+            evidence: {},
+            nextAction: "Close after board review.",
+          });
+        }
+        if (door === "approval-comment") {
+          await seedLinkedPrs(companyId, issueId, [
+            { owner: "TEA-Core", repo: "paperclip", number: 404, state: "merged" },
+          ]);
+          const stageId = randomUUID();
+          const participant = { type: "user" as const, userId: "local-board", agentId: null };
+          await db.update(issues).set({
+            status: "in_review",
+            assigneeAgentId: null,
+            assigneeUserId: "local-board",
+            executionPolicy: {
+              stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [participant] }],
+            },
+            executionState: {
+              status: "pending",
+              currentStageId: stageId,
+              currentStageIndex: 0,
+              currentStageType: "review",
+              currentParticipant: participant,
+              completedStageIds: [],
+              lastDecisionId: null,
+              lastDecisionOutcome: null,
+              returnAssignee: { type: "agent", agentId, userId: null },
+            },
+          }).where(eq(issues.id, issueId));
+        }
+        mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+        mockResolveSecretValue.mockResolvedValue("test-token");
+        const citedCompares: string[] = [];
+        mockGhFetch.mockImplementation(async (url: string) => {
+          if (url.includes("/compare/") && url.endsWith(`...${sha}`)) {
+            const claimRead = citedCompares.length === 0;
+            citedCompares.push(url);
+            const responseStatus = door === "approval-comment" && !claimRead ? "behind" : status;
+            return new Response(JSON.stringify({
+              status: responseStatus,
+              ahead_by: responseStatus === "ahead" || responseStatus === "diverged" ? 1 : 0,
+            }), { status: 200 });
+          }
+          if (door === "approval-comment" && citedCompares.length > 0 && url.endsWith("/pulls/404")) {
+            return new Response(JSON.stringify({
+              state: "closed",
+              draft: false,
+              title: `Deliver ${identifier}`,
+              merged: true,
+              merged_at: "2026-08-29T00:11:06Z",
+              merge_commit_sha: sha,
+              base: {
+                ref: fixture.defaultRef,
+                repo: { id: 1, node_id: "R_1", full_name: "TEA-Core/paperclip" },
+              },
+              head: {
+                sha,
+                ref: fixture.branchName,
+                repo: { full_name: "TEA-Core/paperclip" },
+              },
+            }), { status: 200 });
+          }
+          if (door === "approval-comment" && citedCompares.length > 0 && url.includes("/git/ref/heads/")) {
+            return new Response(JSON.stringify({ object: { sha } }), { status: 200 });
+          }
+          if (door === "approval-comment" && citedCompares.length > 0 &&
+              /\/repos\/TEA-Core\/paperclip$/.test(url)) {
+            return new Response(JSON.stringify({
+              id: 1,
+              node_id: "R_1",
+              full_name: "TEA-Core/paperclip",
+              default_branch: fixture.defaultRef,
+            }), { status: 200 });
+          }
+          if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+            return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        });
+
+        const response = door === "patch"
+          ? await request(app).patch(`/api/issues/${identifier}`).send({ status: "done", comment: tier1Comment })
+          : door === "recovery"
+            ? await request(app).post(`/api/issues/${issueId}/recovery-actions/resolve`).send({
+                outcome: "restored",
+                sourceIssueStatus: "done",
+                resolutionNote: tier1Comment,
+              })
+            : await request(app).post(`/api/issues/${issueId}/comments`).send({
+                body: `kind: review\ndecision: approved\n${tier1Comment}`,
+              });
+
+        expect(response.status, JSON.stringify(response.body)).toBe(door === "approval-comment" ? 201 : 200);
+        const [closed] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+        expect(closed?.status).toBe("done");
+        if (door === "approval-comment") expect(citedCompares.length).toBeGreaterThan(0);
+        else expect(citedCompares).toHaveLength(1);
+        const audits = await vi.waitFor(async () => {
+          const found = await db.select({ action: activityLog.action, details: activityLog.details })
+            .from(activityLog)
+            .where(and(eq(activityLog.entityId, issueId), inArray(activityLog.action, [
+              "issue.done_transition_tier1_close",
+              "issue.done_tier_declaration_skipped",
+              "issue.done_transition_guard_ancestry_unmeasured",
+            ])));
+          if (!claimAccepted && !found.some(({ action }) => action === "issue.done_tier_declaration_skipped")) {
+            throw new Error("waiting for rejected board claim audit");
+          }
+          if (claimAccepted && !found.some(({ action }) => action === "issue.done_transition_tier1_close")) {
+            throw new Error("waiting for accepted board tier1 close audit");
+          }
+          return found;
+        });
+        expect(audits.filter(({ action }) => action === "issue.done_transition_guard_ancestry_unmeasured")).toHaveLength(0);
+        expect(audits.filter(({ action }) => action === "issue.done_transition_tier1_close")).toHaveLength(claimAccepted ? 1 : 0);
+        const bypasses = audits.filter(({ action }) => action === "issue.done_tier_declaration_skipped");
+        expect(bypasses).toHaveLength(claimAccepted ? 0 : 1);
+        if (!claimAccepted) {
+          expect(bypasses[0]?.details).toMatchObject({
+            skipReason: "board_actor_bypass",
+            tierClaimRejected: true,
+          });
+        }
+      });
+    }
+  });
+
   describe("durable repository landing debt", () => {
     const board = () => {
       currentActor = { type: "board", userId: "local-board", isInstanceAdmin: true, source: "local_implicit" } as Express.Request["actor"];
