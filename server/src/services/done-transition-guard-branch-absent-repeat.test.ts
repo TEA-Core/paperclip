@@ -444,12 +444,13 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
       const sha = "abcdef1234567890abcdef1234567890abcdef12";
       answerAncestry(sha, async () => new Response(JSON.stringify({ status, ahead_by: allowed ? 0 : 1 }), { status: 200 }));
 
-      const { result } = await evaluateCitation(landingComment(sha));
+      const { issueId, result } = await evaluateCitation(landingComment(sha));
 
       expect(result.allowed).toBe(allowed);
       if (allowed) {
         expect(result.skipReason).toBe(`branch_absent_on_remote:${BRANCH_A}`);
         expect(result.citedShas).toBeUndefined();
+        expect(await rows(issueId, ANCESTRY_UNMEASURED)).toHaveLength(0);
       } else {
         expect(result).toMatchObject({
           allowed: false,
@@ -573,10 +574,14 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
         `landed-at-tip ${sha.toUpperCase()}`,
       ].join("\n");
 
-      const { result } = await evaluateCitation(comment);
+      const { issueId, result } = await evaluateCitation(comment);
 
       expect(result).toMatchObject({ allowed: false, citedShas: [sha] });
-      expect(vi.mocked(ghFetch).mock.calls.filter(([url]) => String(url).endsWith(`...${sha}`))).toHaveLength(1);
+      expect(vi.mocked(ghFetch).mock.calls.filter(([url]) => {
+        const value = String(url).toLowerCase();
+        return value.includes("/compare/") && value.endsWith(`...${sha}`);
+      })).toHaveLength(1);
+      expect(await rows(issueId, ANCESTRY_UNMEASURED)).toHaveLength(0);
     });
 
     it("audits citations beyond the 200-SHA sanity ceiling as unmeasured", async () => {
@@ -653,6 +658,60 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
           shas: shas.slice(4),
           results: shas.slice(4).map((sha) => ({ sha, reasonClass: "deadline_expired" })),
         });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("aborts an unfinished forge read at the five-second per-call deadline", async () => {
+      const sha = "abcdef1234567890abcdef1234567890abcdef12";
+      const { issueId } = await seedStrandedCard(BRANCH_A);
+      let forgeAborted = false;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        vi.mocked(ghFetch).mockImplementation(async (url: string, init?: RequestInit) => {
+          if (url.includes("/compare/") && url.endsWith(`...${sha}`)) {
+            return new Promise<Response>((resolve, reject) => {
+              const timer = setTimeout(() => resolve(new Response(
+                JSON.stringify({ status: "behind", ahead_by: 0 }), { status: 200 },
+              )), 6_000);
+              init?.signal?.addEventListener("abort", () => {
+                forgeAborted = true;
+                clearTimeout(timer);
+                reject(init.signal!.reason);
+              }, { once: true });
+            });
+          }
+          if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+            return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        });
+        const evaluation = checkBranchAbsentLandedAtTipAncestry(
+          db,
+          issueRef(issueId),
+          landingComment(sha),
+          { hostname: "github.com", owner: "TEA-Core", repo: "paperclip" },
+          "fold/base",
+          BRANCH_A,
+        );
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          if (vi.mocked(ghFetch).mock.calls.some(([url]) => String(url).endsWith(`...${sha}`))) break;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        await vi.advanceTimersByTimeAsync(5_000);
+        const abortedAtPerCallDeadline = forgeAborted;
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        const result = await evaluation;
+
+        expect(abortedAtPerCallDeadline).toBe(true);
+        expect(result.nonAncestorShas).toEqual([]);
+        expect(await rows(issueId, ANCESTRY_UNMEASURED)).toEqual([
+          expect.objectContaining({
+            details: expect.objectContaining({ results: [{ sha, reasonClass: "timeout" }] }),
+          }),
+        ]);
       } finally {
         vi.useRealTimers();
       }

@@ -66,4 +66,32 @@ Test selector: audits citations beyond the 200-SHA sanity ceiling as unmeasured
 Observed: FAIL, expected 200 forge reads but received 201. 1 failed, 27 skipped.
 Restored: yes; `git diff --exit-code` and `git status --short` were empty.
 
-Observed kills claimed: 10/10 faithful final mutants (a-j). No survivor is claimed equivalent. The initial non-faithful f surrogate is documented separately and excluded from the tally.
+Observed kills claimed before release-assurance closing: 10/10 faithful final mutants (a-j). No survivor is claimed equivalent. The initial non-faithful f surrogate is documented separately and excluded from the tally.
+
+(F2) Run the initial route guard inside an issue-row-locking transaction
+Mutation: wrap the route wrapper's actual initial evaluateDoneTransitionGuard call in db.transaction and take SELECT ... FOR UPDATE on the issue before the guard's forge read.
+Test selector: performs the branch-absent ancestry read before the terminal issue-row lock
+Observed: FAIL at the recorded forge boundary; the initial ancestry read had activeTransactions=1 instead of 0, while the later tier-claim read had 0. The guard handle was the pool handle in both states.
+Restored: yes; the mutant transaction and lock were removed before subsequent mutants.
+
+(P03) Stop recognizing identical as an ancestor
+Mutation: remove comparison.status === "identical" from the ancestor branch.
+Test selector: maps GitHub compare status identical to allowed=true
+Observed: FAIL, expected zero unmeasured-ancestry audit rows but received one. The close itself remained allowed, isolating the survivor to the spurious audit.
+Restored: yes.
+
+(P08) Remove lowercase normalization before citation deduplication
+Mutation: use match[3] directly as the citation map key instead of match[3].toLowerCase().
+Test selector: checks each distinct applicable SHA once after repository filtering
+Observed: FAIL, expected one case-insensitive forge read but received two. The added audit assertion also covers the extra uppercase unmeasured result.
+Restored: yes.
+
+(P10) Bypass the five-second per-call GitHub read deadline
+Mutation: invoke the compare read directly with the outer signal instead of using withGitHubReadDeadline.
+Test selector: aborts an unfinished forge read at the five-second per-call deadline
+Observed: FAIL, the forge signal had not aborted at 5000ms. The mocked read answered at 6000ms and no timeout audit was available, so the total eight-second deadline did not kill the mutant.
+Restored: yes; server/src/services/done-transition-guard.ts had no remaining diff after restoration.
+
+Final observed kills claimed: 14/14 faithful final mutants (a-j, F2, P03, P08, P10). No survivor is claimed equivalent.
+
+Board exemption route oracle: ahead, diverged, behind, and identical were run through direct status PATCH, recovery-resolution, and approval-comment doors (12 cases). All returned the normal successful close status. Ahead/diverged retained the rejected-claim board bypass audit; behind/identical retained the Tier 1 close audit. Agent ancestry and placement cases remained active.
