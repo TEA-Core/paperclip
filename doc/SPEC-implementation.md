@@ -2026,9 +2026,9 @@ issues (`done` or `cancelled`), it preserves the assignee, status, and dispositi
 timestamps, including on repeated release. For unfinished issues it clears the
 agent assignee. A plain `in_progress` card returns to `todo`, the start-over reset
 of a checkout that had not left a waiting path. An `in_progress` card keeps that
-status when it has a scheduled monitor, a live unblock descriptor, or an active
-recovery-carrier park. Existing company access, assignee/run ownership checks, and
-the `issue.released` activity event still apply.
+status when it has a scheduled monitor or an active recovery-carrier park. Existing
+company access, assignee/run ownership checks, and the `issue.released` activity
+event still apply.
 
 `POST /issues/:issueId/admin/force-release` is an operator recovery endpoint for stale harness locks. It requires board access to the issue company, clears checkout and execution run lock fields, and may clear the agent assignee when `clearAssignee=true` is passed. The route must write an `issue.admin_force_release` activity log entry containing the previous checkout and execution run IDs.
 

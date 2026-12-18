@@ -288,10 +288,6 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       label: "a recorded recovery-carrier park",
       title: "keeps in_progress when releasing a card with a recorded park",
     },
-    {
-      label: "a live unblock descriptor",
-      title: "keeps in_progress when releasing a card with a live descriptor",
-    },
   ])("$title", async ({ label }) => {
     const { companyId, agentId, currentRunId } = await seedCompanyAgentAndRuns();
     const issueId = randomUUID();
@@ -338,9 +334,6 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
             clearReason: null,
           },
         },
-      } : {}),
-      ...(label === "a live unblock descriptor" ? {
-        unblockDescriptor: { owner: "board", action: "Share the deploy key" },
       } : {}),
     });
     if (label === "a recorded recovery-carrier park") {

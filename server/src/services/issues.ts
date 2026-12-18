@@ -7687,18 +7687,6 @@ function hasLiveCheckoutReleaseMonitor(issue: {
   return Boolean(normalizeIssueExecutionPolicy(issue.executionPolicy ?? null)?.monitor?.nextCheckAt);
 }
 
-function hasLiveCheckoutReleaseDescriptor(issue: {
-  unblockDescriptor: { owner?: unknown; action?: unknown } | null;
-}): boolean {
-  const descriptor = issue.unblockDescriptor;
-  return Boolean(
-    descriptor
-    && descriptor.owner != null
-    && typeof descriptor.action === "string"
-    && descriptor.action.trim().length > 0,
-  );
-}
-
 /** A parked or monitored in_progress card is not the start-over reset of an abandoned checkout. */
 async function checkoutReleasePreservesInProgress(
   tx: Db | DbTransaction,
@@ -7708,10 +7696,9 @@ async function checkoutReleasePreservesInProgress(
     monitorNextCheckAt: Date | null;
     executionPolicy: unknown;
     executionState: unknown;
-    unblockDescriptor: { owner?: unknown; action?: unknown } | null;
   },
 ): Promise<boolean> {
-  if (hasLiveCheckoutReleaseMonitor(issue) || hasLiveCheckoutReleaseDescriptor(issue)) return true;
+  if (hasLiveCheckoutReleaseMonitor(issue)) return true;
   const [park] = await tx
     .select({ id: issueTreeHolds.id })
     .from(issueTreeHolds)
@@ -15801,9 +15788,9 @@ export function issueService(
         // Terminal assignment records who owned the work, not a live execution
         // claim. Cleanup must preserve it; unfinished release still relinquishes it.
         // Plain in_progress is the start-over reset of a checkout that never left
-        // a waiting path. A scheduled monitor, live unblock descriptor, or active
-        // recovery-carrier park means the card was already waiting, so release
-        // clears the lock without demoting that status.
+        // a waiting path. A scheduled monitor or active recovery-carrier park
+        // means the card was already waiting, so release clears the lock without
+        // demoting that status.
         const isTerminal = existing.status === "done" || existing.status === "cancelled";
         const preserveInProgress = existing.status === "in_progress"
           && await checkoutReleasePreservesInProgress(tx, existing);
