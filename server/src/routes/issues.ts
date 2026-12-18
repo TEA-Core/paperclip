@@ -360,6 +360,7 @@ import {
   readCertifiedFinalDelivery,
   readUncertifiedFinalDelivery,
   recheckMergedFirstWorkProducts,
+  mergedFirstReviewedHeadUnrecordedReason,
   recordApprovalPublishOutcome,
   resolveApprovalDecisionHead,
   preflightFinalDelivery,
@@ -622,6 +623,7 @@ import {
   certifiedExecutionDecisionBinding,
   diagnoseMissingApprovalStage,
   executionDecisionBinding,
+  seatedAgentStageReviewer,
   executionDecisionBindingMatches,
   listCurrentPolicyApprovedStageIds,
   durableApprovalHeadMismatches,
@@ -4856,6 +4858,9 @@ const TRANSIENT_LANDING_PROOF_CODES: Record<string, true> = {
   merged_first_pr_unreadable: true,
   merged_first_merged_after_verdict: true,
   landing_proof_unverifiable: true,
+  // SUP-24409: both re-read what the merge proof already verified, so a resubmission re-proves them.
+  merged_first_verdict_head_moved: true,
+  merged_first_verdict_delivery_changed: true,
 };
 
 /**
@@ -5211,6 +5216,12 @@ export function issueRoutes(
     executionPolicy: unknown;
     binding: string;
     resolution: FinalDeliveryResolution;
+    /**
+     * SUP-24409: the agent whose seat the unlocked first-verdict check admitted.
+     * The locked call reads it to tell stage drift (this agent was seated when
+     * the proof ran) from a door that never passed an agent at all.
+     */
+    firstVerdictSeatedAgentId?: string | null;
   };
   type FinalDeliveryIssue = Pick<typeof issueRows.$inferSelect,
     "id" | "companyId" | "projectId" | "projectWorkspaceId" | "executionWorkspaceId" |
@@ -5329,7 +5340,20 @@ export function issueRoutes(
     patch: Record<string, unknown>,
     decision: MergeArmingDecision | null | undefined,
     policy: Parameters<typeof ladderIsTerminallyApproved>[0] = issue.executionPolicy,
-    options: { overrideAccepted?: boolean; zeroDeltaProven?: boolean; prefetched?: FinalDeliveryPrefetch | null; locked?: { prefetch: FinalDeliveryPrefetch | null; tx: Db } } = {},
+    options: {
+      overrideAccepted?: boolean;
+      zeroDeltaProven?: boolean;
+      prefetched?: FinalDeliveryPrefetch | null;
+      locked?: { prefetch: FinalDeliveryPrefetch | null; tx: Db };
+      /**
+       * SUP-24409: the authenticated agent submitting this verdict, set only by the
+       * doors the seated reviewer uses (the status PATCH and the approval comment).
+       * A first formal verdict on a merged-first landing is admitted only when this
+       * agent is the seated participant of the pending stage; a door that passes
+       * none, and a board or user actor, keeps the unrecorded-head refusal.
+       */
+      actorAgentId?: string | null;
+    } = {},
   ): Promise<void> {
     const rawPatchState = patch.executionState as Record<string, unknown> | undefined;
     const priorApprovalStatus = rawPatchState?.approvalStatus as Record<string, unknown> | undefined;
@@ -5419,7 +5443,55 @@ export function issueRoutes(
       // certifies no head, and the post-commit hook records the arm as
       // skipped merged-before-verdict with that merge commit as evidence.
       if (decisionId && verdict.mergedBeforeVerdict && verdict.reason.startsWith("no-pr:")) {
-        const { mergeCommitSha, workProduct, baseRef, mergedAt, coveredWorkProducts } = verdict.mergedBeforeVerdict;
+        const { mergeCommitSha, workProduct, baseRef, mergedAt, coveredWorkProducts, firstVerdict } = verdict.mergedBeforeVerdict;
+        // SUP-24409: a first formal verdict (the card recorded no reviewed head) is
+        // actor-bound. The landing proved one merged pull request and its live head;
+        // only the agent seated on the pending stage may have its own verdict bound
+        // to that head. The engine's seat check already let only that participant
+        // compute this decision, and this names the admission for every door. The
+        // unlocked call refuses an actor that is not seated; the locked call reads
+        // the row under the issue lock, so a stage or participant that moved after
+        // the proof refuses there as drift.
+        if (firstVerdict) {
+          const seated = seatedAgentStageReviewer(
+            parseIssueExecutionState(issue.executionState),
+            normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
+            decision,
+            options.actorAgentId,
+          );
+          if (seated) {
+            if (!options.locked && options.prefetched) options.prefetched.firstVerdictSeatedAgentId = options.actorAgentId ?? null;
+          } else if (options.locked?.prefetch?.firstVerdictSeatedAgentId != null &&
+              options.locked.prefetch.firstVerdictSeatedAgentId === options.actorAgentId) {
+            const landingProofRefusal = {
+              code: "merged_first_verdict_stage_drift",
+              reason: "the pending stage or its participant changed after the merge proof, so this actor is no longer the seated reviewer whose first verdict the proof bound",
+            };
+            const disposition = finalDeliveryRefusalDisposition(verdict.reason, landingProofRefusal.code);
+            throw conflict("Final repository delivery preflight refused; stage remains pending", {
+              code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId,
+              remedy: `Delivery owner ${deliveryOwnerIssueId}: the merge proof bound a first verdict to the seated stage participant, but ${landingProofRefusal.reason}. The agent seated on the current stage submits the final verdict again. ${verdict.reason}${disposition.text}`,
+              deterministic: disposition.deterministic,
+              landingProofRefusal,
+            });
+          } else {
+            const unrecorded = mergedFirstReviewedHeadUnrecordedReason(firstVerdict.pr);
+            const reason = `merged_first_reviewed_head_unrecorded: ${unrecorded}`;
+            const disposition = finalDeliveryRefusalDisposition(reason, "merged_first_reviewed_head_unrecorded");
+            throw conflict("Final repository delivery preflight refused; stage remains pending", {
+              code: "approval_final_delivery_preflight", reason, deliveryOwnerIssueId,
+              remedy:
+                `Delivery owner ${deliveryOwnerIssueId}: every linked pull_request work product is MERGED, but the control plane recorded no reviewed head for this ` +
+                "card: executionState.approvalStatus.approvedHeadSha or its approvedAt is missing. It is written only when a review stage is approved over a live, " +
+                "certified PR head; work-product metadata.headSha is agent-writable and is not used. A first verdict on a merged delivery is recorded only from " +
+                "the agent that is the current participant of the pending stage, through its own verdict; this request's actor is not that participant. Any other " +
+                "actor must have a board user close the card with an accepted doneTransitionOverride (disposition merged-elsewhere) instead. Do not open a " +
+                `replacement PR. ${reason}${disposition.text}`,
+              deterministic: disposition.deterministic,
+              landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded", reason: unrecorded },
+            });
+          }
+        }
         // The verdict time is the admitted decision row's createdAt. A door that
         // reuses an earlier durable row (the board stage-decision reconcile) reads
         // it; every other door inserts the row later in this locked transaction
@@ -5434,7 +5506,8 @@ export function issueRoutes(
           const lockedTx = options.locked.tx;
           let budgetTimer: ReturnType<typeof setTimeout> | undefined;
           const recheck = await Promise.race([
-            recheckMergedFirstWorkProducts(lockedTx, issue.companyId, issue.id, coveredWorkProducts, baseRef),
+            recheckMergedFirstWorkProducts(lockedTx, issue.companyId, issue.id, coveredWorkProducts, baseRef,
+              firstVerdict ? { pr: firstVerdict.pr, mergeCommitSha, headSha: firstVerdict.headSha } : undefined),
             // Executor form: the server's ES2023 compiler library has no Promise.withResolvers.
             new Promise<{ ok: false; code: string; reason: string }>((resolve) => {
               budgetTimer = setTimeout(() => resolve({
@@ -5451,9 +5524,14 @@ export function issueRoutes(
           if (!recheck.ok) {
             const landingProofRefusal = { code: recheck.code, reason: recheck.reason };
             const disposition = finalDeliveryRefusalDisposition(verdict.reason, landingProofRefusal.code);
+            const nextStep = firstVerdict
+              ? "the merge proof bound the seated stage participant's first verdict to the landed head, but under this verdict's lock the card's delivery no longer matches it"
+              : "the merge proof was taken before this verdict, and the card's pull_request work products as they are now do not pass it";
             throw conflict("Final repository delivery preflight refused; stage remains pending", {
               code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId,
-              remedy: `Delivery owner ${deliveryOwnerIssueId}: the merge proof was taken before this verdict, and the card's pull_request work products as they are now do not pass it: ${recheck.code}: ${recheck.reason}. A merged-first verdict needs every linked pull request merged and verified live: merge it, correct its record, or remove the work product if it is not this card's delivery, then submit the final verdict again. ${verdict.reason}${disposition.text}`,
+              remedy: firstVerdict
+                ? `Delivery owner ${deliveryOwnerIssueId}: ${nextStep}: ${recheck.code}: ${recheck.reason}. Have the seated stage participant submit the final verdict again. ${verdict.reason}${disposition.text}`
+                : `Delivery owner ${deliveryOwnerIssueId}: ${nextStep}: ${recheck.code}: ${recheck.reason}. A merged-first verdict needs every linked pull request merged and verified live: merge it, correct its record, or remove the work product if it is not this card's delivery, then submit the final verdict again. ${verdict.reason}${disposition.text}`,
               deterministic: disposition.deterministic,
               landingProofRefusal,
             });
@@ -5490,29 +5568,34 @@ export function issueRoutes(
             });
           }
         }
+        // SUP-24409: a first verdict stamps the landed head it is bound to. The
+        // decision row takes the same head (certifiedExecutionDecisionBinding), in
+        // this transaction. approvedHeadSha and approvedAt stay unwritten: they are
+        // the pre-merge review record, which a verdict that follows the merge is not.
         patch.executionState = {
           ...rawState,
           approvalStatus: {
             ...prior,
-            finalDeliveryUncertified: {
-              decisionId,
-              reason: `merged-before-verdict: every linked pull_request work product merged before the final verdict; merge commit ${mergeCommitSha} recorded on ${workProduct} is on base branch ${baseRef}`,
-              mergeCommitSha,
-            },
+            finalDeliveryUncertified: firstVerdict
+              ? {
+                  decisionId,
+                  reason: `merged-before-verdict:first-verdict: the seated stage participant's first verdict is bound to the landed head ${firstVerdict.headSha}; merge commit ${mergeCommitSha} recorded on ${workProduct} is on base branch ${baseRef}`,
+                  mergeCommitSha,
+                  headSha: firstVerdict.headSha,
+                }
+              : {
+                  decisionId,
+                  reason: `merged-before-verdict: every linked pull_request work product merged before the final verdict; merge commit ${mergeCommitSha} recorded on ${workProduct} is on base branch ${baseRef}`,
+                  mergeCommitSha,
+                },
           },
         };
         return;
       }
-      // A merged-first refusal for lack of a recorded reviewed head keeps the
-      // resolver's no-pr class (the admissions above), but a merged PR IS linked:
-      // the 409 names the gate that refused, not a missing PR.
-      const reason = verdict.reason.startsWith("no-pr:") && verdict.landingProofRefusal?.code === "merged_first_reviewed_head_unrecorded"
-        ? `merged_first_reviewed_head_unrecorded: ${verdict.landingProofRefusal.reason}`
-        : verdict.reason;
-      const disposition = finalDeliveryRefusalDisposition(reason, verdict.landingProofRefusal?.code);
-      const remedy = `Delivery owner ${deliveryOwnerIssueId}: ${verdict.remedy ?? "provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again."} ${reason}${disposition.text}`;
+      const disposition = finalDeliveryRefusalDisposition(verdict.reason, verdict.landingProofRefusal?.code);
+      const remedy = `Delivery owner ${deliveryOwnerIssueId}: ${verdict.remedy ?? "provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again."} ${verdict.reason}${disposition.text}`;
       throw conflict("Final repository delivery preflight refused; stage remains pending", {
-        code: "approval_final_delivery_preflight", reason, deliveryOwnerIssueId, remedy,
+        code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId, remedy,
         deterministic: disposition.deterministic,
         ...(verdict.landingProofRefusal ? { landingProofRefusal: verdict.landingProofRefusal } : {}),
       });
@@ -24047,6 +24130,8 @@ export function issueRoutes(
       typeof mutationAccess === "object" &&
       mutationAccess.reason === "allow_manager_chain";
     const actor = getActorInfo(req);
+    // SUP-24409: the agent behind this PATCH, for the first-verdict admission of the final-delivery preflight.
+    const verdictActorAgentId = req.actor.type === "agent" ? req.actor.agentId : null;
     const refusalCaller: RefusalCaller = {
       agentId: actor.agentId ?? null,
       userId: actor.actorType === "user" ? actor.actorId : null,
@@ -26361,7 +26446,7 @@ export function issueRoutes(
             nextExecutionState: transition.patch.executionState,
           }),
         beforeUnownedLandingRefusal: terminalApprovalNeedsClassificationCheck
-          ? () => preflightTerminalApproval(finalDeliveryIssue, updateFields, transition.decision, nextExecutionPolicy)
+          ? () => preflightTerminalApproval(finalDeliveryIssue, updateFields, transition.decision, nextExecutionPolicy, { actorAgentId: verdictActorAgentId })
           : undefined,
       });
       if (!outcome.ok) {
@@ -26392,6 +26477,7 @@ export function issueRoutes(
           overrideAccepted: outcome.overrideAccepted === true,
           zeroDeltaProven: outcome.zeroDeltaMeasurement != null,
           prefetched: finalDeliveryPrefetch,
+          actorAgentId: verdictActorAgentId,
         });
       }
       if (recordedApprovalClose && transition.decision) {
@@ -26409,6 +26495,7 @@ export function issueRoutes(
       if (!deferFinalDeliveryPrefetch) {
         await preflightTerminalApproval(finalDeliveryIssue, updateFields, transition.decision, nextExecutionPolicy, {
           prefetched: finalDeliveryPrefetch,
+          actorAgentId: verdictActorAgentId,
         });
       }
     }
@@ -26771,7 +26858,7 @@ export function issueRoutes(
         updateFields,
         transition.decision,
         nextExecutionPolicy,
-        { overrideAccepted: doneOverrideAccepted, zeroDeltaProven: zeroDeltaCloseMeasurement !== null, prefetched: finalDeliveryPrefetch },
+        { overrideAccepted: doneOverrideAccepted, zeroDeltaProven: zeroDeltaCloseMeasurement !== null, prefetched: finalDeliveryPrefetch, actorAgentId: verdictActorAgentId },
       );
     }
     const nextParentId = plannedParentId === undefined
@@ -27465,6 +27552,7 @@ export function issueRoutes(
                 overrideAccepted: doneOverrideAccepted,
                 zeroDeltaProven: zeroDeltaCloseMeasurement !== null,
                 locked: { prefetch: lockedPrefetch, tx: tx as unknown as Db },
+                actorAgentId: verdictActorAgentId,
               });
             }
             issueUpdateData.executionState = updateFields.executionState;
@@ -32481,6 +32569,8 @@ export function issueRoutes(
     const closedExecutionWorkspace = await getClosedIssueExecutionWorkspace(issue);
 
     const actor = getActorInfo(req);
+    // SUP-24409: the agent behind this comment, for the first-verdict admission of the final-delivery preflight.
+    const verdictActorAgentId = req.actor.type === "agent" ? req.actor.agentId : null;
     let commentBody = req.body.body;
     const { doneTier } = req.body;
     const commentPresentation = req.body.presentation ??
@@ -32929,6 +33019,7 @@ export function issueRoutes(
           : null;
       await preflightTerminalApproval(currentIssue, transition.patch, transition.decision, currentExecutionPolicy, {
         prefetched: finalDeliveryPrefetch,
+        actorAgentId: verdictActorAgentId,
       });
       if (autoApproveRecordedClose) {
         autoApproveCloseBinding = await bindRecordedApprovalClose(currentIssue, autoApproveRecordedClose, null);
@@ -33003,6 +33094,7 @@ export function issueRoutes(
             if (finalDeliveryPrefetch) {
               await preflightTerminalApproval(lockedIssue, updatePatch, transition.decision, currentExecutionPolicy, {
                 locked: { prefetch: finalDeliveryPrefetch, tx: tx as unknown as Db },
+                actorAgentId: verdictActorAgentId,
               });
             }
           }

@@ -3677,6 +3677,18 @@ export type DecisionHeadResolution =
         mergedAt: string;
         /** The pull_request work products the proof checked, as they were (id, updatedAt ISO). */
         coveredWorkProducts: Array<{ id: string; updatedAt: string }>;
+        /**
+         * SUP-24409: set only when the card recorded no reviewed head, so this is a
+         * first formal verdict. The landing then proves exactly one merged pull
+         * request and binds the verdict to its live-verified full head. The
+         * final-delivery preflight admits it only for the seated agent
+         * participant of the pending stage, and re-verifies the head under the
+         * issue row lock.
+         */
+        firstVerdict?: {
+          headSha: string;
+          pr: { owner: string; repo: string; pullRequestNumber: number };
+        };
       };
       /**
        * SUP-25478: a remedy specific to this refusal, used by the final-delivery
@@ -4075,7 +4087,10 @@ async function mergedFirstOverNotDelivered(
  * (readRecordedReviewedHead); the board landing proof (verifyBoardLandingProof)
  * then verifies that the PR merged at that head and that merge commit, that
  * the merge commit is on the card's base branch, and that board-written
- * evidence ties the PR to the card. Only then is the `no-pr` refusal returned
+ * evidence ties the PR to the card. When the card recorded no reviewed head,
+ * the verdict is a first formal verdict and resolveFirstVerdictLanding proves
+ * exactly one merged pull request and names its live head instead
+ * (`mergedBeforeVerdict.firstVerdict`). Only then is the `no-pr` refusal returned
  * with `mergedBeforeVerdict` set, carrying the latest live `merged_at`; the
  * final-delivery preflight compares it with the decision row's timestamp under
  * the write transaction and admits the verdict with no certified head. No
@@ -4180,20 +4195,16 @@ async function resolveMergedBeforeVerdictLanding(
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
   if (!issue) return refusal;
   const reviewed = readRecordedReviewedHead(issue.executionState);
+  // SUP-24409: no reviewed head was ever recorded, so the verdict that arrives
+  // now is a first formal verdict. It cannot lean on a pre-merge review record;
+  // the landing below proves one merged pull request and names the live head
+  // the final-delivery preflight may then bind the seated participant's own
+  // verdict to.
   if (!reviewed) {
-    return {
-      ...refusal,
-      landingProofRefusal: {
-        code: "merged_first_reviewed_head_unrecorded",
-        reason: `the linked pull request ${primaryPr.owner}/${primaryPr.repo}#${primaryPr.pullRequestNumber} is MERGED, but the control plane recorded no reviewed head with its approval time (executionState.approvalStatus.approvedHeadSha and approvedAt) for this card`,
-      },
-      remedy:
-        "every linked pull_request work product is MERGED, but the control plane recorded no reviewed head for this " +
-        "card: executionState.approvalStatus.approvedHeadSha or its approvedAt is missing. It is written only when a " +
-        "review stage is approved over a live, certified PR head; work-product metadata.headSha is agent-writable and " +
-        "is not used. This path cannot admit the verdict; have a board user close the card with an accepted " +
-        "doneTransitionOverride (disposition merged-elsewhere) instead. Do not open a replacement PR.",
-    };
+    return resolveFirstVerdictLanding(db, issue, refusal, {
+      products, mergeCommitSha, cardRepo: identity.repo, baseRef,
+      claim: claims.get(primaryKey)!,
+    });
   }
   const reviewedHeadSha = reviewed.sha;
   const liveRefusal = (claimLabel: string, pr: { owner: string; repo: string; pullRequestNumber: number }, code: string, reason: string): DecisionHeadResolution => ({
@@ -4250,6 +4261,112 @@ async function resolveMergedBeforeVerdictLanding(
       baseRef: verified.proof.baseRef,
       mergedAt: latestMergedAt.iso,
       coveredWorkProducts: products.map((product) => ({ id: product.id, updatedAt: product.updatedAt.toISOString() })),
+    },
+  };
+}
+
+/** The reason a merged-first refusal names when the card recorded no reviewed head. */
+export function mergedFirstReviewedHeadUnrecordedReason(pr: { owner: string; repo: string; pullRequestNumber: number }): string {
+  return `the linked pull request ${pr.owner}/${pr.repo}#${pr.pullRequestNumber} is MERGED, but the control plane recorded no reviewed head with its approval time (executionState.approvalStatus.approvedHeadSha and approvedAt) for this card`;
+}
+
+/**
+ * SUP-24409: a first formal verdict on a merged-first landing. The card
+ * recorded no reviewed head (no stage was ever approved over a live head), so
+ * nothing here can stand on a pre-merge review record. The landing proves
+ * exactly one merged pull request and returns the `no-pr` refusal with
+ * `mergedBeforeVerdict` carrying `firstVerdict`: the live-verified full head
+ * and the pull request it belongs to. The final-delivery preflight admits that
+ * verdict only for the seated agent participant of the pending stage, and
+ * re-verifies this head under the issue row lock (recheckMergedFirstWorkProducts).
+ *
+ * Stricter than the recorded-head path: exactly one `pull_request` work
+ * product, because a first verdict binds to one landed head and two linked
+ * pull requests or work products leave that head ambiguous. The same live
+ * per-PR check and board landing proof apply (merged in the card's repository
+ * from the card's repository, into the card's base branch, at the recorded
+ * merge commit, which the compare shows on the base branch, and a
+ * board-written tie to the card). The live head must be a full 40-hex SHA, or
+ * no exact head can be bound. No approval time is compared with the merge:
+ * this verdict is by definition the first, and it follows the merge.
+ */
+async function resolveFirstVerdictLanding(
+  db: Db,
+  issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+  refusal: Extract<DecisionHeadResolution, { kind: "unresolvable" }>,
+  delivery: {
+    products: Array<{ id: string; updatedAt: Date; externalId: string | null; title: string }>;
+    mergeCommitSha: string;
+    cardRepo: { owner: string; repo: string };
+    baseRef: string;
+    claim: { pr: { owner: string; repo: string; pullRequestNumber: number }; recordedMergeShas: Set<string> };
+  },
+): Promise<DecisionHeadResolution> {
+  const { products, mergeCommitSha, cardRepo, baseRef, claim } = delivery;
+  const cardRepoName = `${cardRepo.owner}/${cardRepo.repo}`;
+  const pr = claim.pr;
+  const prName = `${pr.owner}/${pr.repo}#${pr.pullRequestNumber}`;
+  const refuse = (code: string, reason: string, nextStep: string): DecisionHeadResolution => ({
+    ...refusal,
+    landingProofRefusal: { code, reason },
+    remedy:
+      "every linked pull_request work product is MERGED, but the control plane recorded no reviewed head for this " +
+      "card, so the final verdict is admitted only as the seated stage participant's own verdict on the verified " +
+      `landed head. ${reason} ${nextStep} Do not open a replacement PR.`,
+  });
+  if (products.length !== 1) {
+    const linked = products.map((product) => product.externalId ?? product.title).join(", ");
+    return refuse(
+      "merged_first_verdict_ambiguous_delivery",
+      `${products.length} pull_request work products are linked (${linked}), so one landed head cannot be bound to the verdict`,
+      "A first verdict needs exactly one linked pull_request work product. Remove a work product only if it is not " +
+        "this card's delivery, then have the seated stage participant submit the final verdict again; otherwise have " +
+        "a board user close the card with an accepted doneTransitionOverride (disposition merged-elsewhere).",
+    );
+  }
+  const checked = await checkMergedPullRequestClaimLive(db, issue.companyId, cardRepo, baseRef, pr, claim.recordedMergeShas);
+  if (!checked.ok) {
+    return refuse(
+      checked.code,
+      `the live GitHub check of pull request ${prName} refused with ${checked.code}: ${checked.reason}.`,
+      `The pull request must be MERGED from ${cardRepoName} into the card's base branch ${baseRef} at its recorded merge ` +
+        "commit; then have the seated stage participant submit the final verdict again.",
+    );
+  }
+  const liveHead = readFullSha(checked.live.headSha);
+  if (!liveHead) {
+    return refuse(
+      "merged_first_verdict_head_unbound",
+      `the live head of pull request ${prName} is "${checked.live.headSha}", not a full 40-hex SHA, so no exact landed head can be bound to the verdict.`,
+      "Re-read the pull request on GitHub, then have the seated stage participant submit the final verdict again.",
+    );
+  }
+  // Dynamic: board-landing-proof.ts statically imports this module, so a static import would be circular.
+  const { verifyBoardLandingProof } = await import("./board-landing-proof.js");
+  const verified = await verifyBoardLandingProof(db, issue, { ...pr, mergeCommitSha, headSha: liveHead });
+  if (!verified.ok) {
+    return refuse(
+      verified.code,
+      `the live GitHub landing proof for pull request ${prName} (recorded metadata.mergeCommitSha ${mergeCommitSha}, live ` +
+        `head ${liveHead}) refused with ${verified.code}: ${verified.reason}.`,
+      "The pull request must be MERGED in the card's delivery repository at that head and with that merge commit on the " +
+        "card's base branch, and a board user must tie it to the card by writing a pull_request work product for it. " +
+        "Fix the record, then have the seated stage participant submit the final verdict again.",
+    );
+  }
+  return {
+    ...refusal,
+    mergedBeforeVerdict: {
+      mergeCommitSha: verified.proof.mergeCommitSha,
+      // The pull request's canonical identity, never a work product's free-text title.
+      workProduct: prName,
+      baseRef: verified.proof.baseRef,
+      mergedAt: checked.live.mergedAt!,
+      coveredWorkProducts: products.map((product) => ({ id: product.id, updatedAt: product.updatedAt.toISOString() })),
+      firstVerdict: {
+        headSha: verified.proof.headSha,
+        pr: { owner: pr.owner, repo: pr.repo, pullRequestNumber: pr.pullRequestNumber },
+      },
     },
   };
 }
@@ -4324,6 +4441,15 @@ async function checkMergedPullRequestClaimLive(
  * must record the merge commit it claims. Any refusal, GitHub failure
  * included, refuses the verdict. Returns the latest live `merged_at` of the
  * rechecked rows so the caller can hold it to the decision timestamp.
+ *
+ * SUP-24409: with `firstVerdict` (the verdict binds to the landed head the
+ * merge proof verified), the locked read is stricter: exactly one
+ * `pull_request` work product, still `merged` and still naming the same pull
+ * request at the same merge commit as the proof. The proof cannot stand in for
+ * the live read, so the pull request is read again: still merged at that merge
+ * commit on the card's base branch, and still at the bound head. A moved head
+ * refuses with `merged_first_verdict_head_moved`; nothing is written. Returns
+ * that live `merged_at` for the decision-timestamp check.
  */
 export async function recheckMergedFirstWorkProducts(
   tx: Db,
@@ -4331,6 +4457,7 @@ export async function recheckMergedFirstWorkProducts(
   issueId: string,
   covered: Array<{ id: string; updatedAt: string }>,
   baseRef: string,
+  firstVerdict?: { pr: { owner: string; repo: string; pullRequestNumber: number }; mergeCommitSha: string; headSha: string },
 ): Promise<{ ok: true; latestMergedAtMs: number | null } | { ok: false; code: string; reason: string }> {
   const rows = await tx
     .select({
@@ -4354,6 +4481,51 @@ export async function recheckMergedFirstWorkProducts(
     return { ok: false, code: "merged_first_work_product_unmerged", reason: `pull_request work products not merged at the verdict: ${named}` };
   }
   const coveredKeys = new Set(covered.map((entry) => `${entry.id}@${entry.updatedAt}`));
+  if (firstVerdict) {
+    const linked = rows.map((row) => `${row.externalId ?? row.title} (status ${row.status})`).join(", ");
+    if (rows.length !== 1) {
+      return {
+        ok: false,
+        code: "merged_first_verdict_ambiguous_delivery",
+        reason: `${rows.length} pull_request work products at the verdict (${linked}); a first verdict binds to exactly one landed pull request`,
+      };
+    }
+    const [row] = rows;
+    const { pr } = firstVerdict;
+    const prName = `${pr.owner}/${pr.repo}#${pr.pullRequestNumber}`;
+    // The locked row must still be the delivery the proof verified: the same pull
+    // request at the same merge commit. `updatedAt` alone cannot say so, and a
+    // cosmetic edit of the row does not matter.
+    const rowPr = parseWorkProductPullRequest(row!.externalId, row!.metadata);
+    const namesSamePullRequest = rowPr !== null && samePullRequest(
+      { owner: rowPr.owner, repo: rowPr.repo, number: rowPr.pullRequestNumber },
+      { owner: pr.owner, repo: pr.repo, number: pr.pullRequestNumber },
+    );
+    if (!namesSamePullRequest || readFullSha(row!.metadata?.mergeCommitSha) !== firstVerdict.mergeCommitSha) {
+      return {
+        ok: false,
+        code: "merged_first_verdict_delivery_changed",
+        reason: `the pull_request work product ${linked} changed after the merge proof and no longer names pull request ${prName} at merge commit ${firstVerdict.mergeCommitSha}; the proof no longer describes this card's delivery`,
+      };
+    }
+    const identity = await resolveDeliveryIdentity(tx, companyId, issueId);
+    if (!identity.repo) {
+      return { ok: false, code: "merged_first_wrong_repository", reason: "this card records no delivery repository to verify the landed pull request against" };
+    }
+    const checked = await checkMergedPullRequestClaimLive(
+      tx, companyId, identity.repo, baseRef, pr, new Set([firstVerdict.mergeCommitSha]),
+    );
+    if (!checked.ok) return { ok: false, code: checked.code, reason: checked.reason };
+    const liveHead = readFullSha(checked.live.headSha);
+    if (liveHead !== firstVerdict.headSha) {
+      return {
+        ok: false,
+        code: "merged_first_verdict_head_moved",
+        reason: `the pull request ${pr.owner}/${pr.repo}#${pr.pullRequestNumber} now reports head ${checked.live.headSha}, not the landed head ${firstVerdict.headSha} the merge proof bound this verdict to`,
+      };
+    }
+    return { ok: true, latestMergedAtMs: checked.mergedAtMs };
+  }
   const uncovered = rows.filter((row) => !coveredKeys.has(`${row.id}@${row.updatedAt.toISOString()}`));
   if (uncovered.length === 0) return { ok: true, latestMergedAtMs: null };
   const identity = await resolveDeliveryIdentity(tx, companyId, issueId);
