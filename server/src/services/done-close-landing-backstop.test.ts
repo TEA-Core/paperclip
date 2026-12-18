@@ -774,6 +774,7 @@ describe.skipIf(!freshnessDbSupport.supported)("decision-carried skip freshness 
     { label: "same timestamp", action: "issue.updated", details: transition, at: closeAt, fresh: true },
     { label: "different company", action: "issue.updated", details: transition, foreign: true, fresh: true },
     { label: "later reopen", action: "issue.reopened", fresh: false },
+    { label: "later update with reopenedFrom only", action: "issue.updated", details: { status: "todo", reopenedFrom: "done" }, fresh: false },
     { label: "later completion with matching stamp", action: "issue.completed", stamp: 3, fresh: false },
   ];
   let db: Db;
