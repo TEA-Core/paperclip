@@ -2050,14 +2050,20 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // branches below live inside `if (activeStage)`, so a completed workflow
   // fell through to the tail and returned an empty patch: the board's
   // documented escape hatch was unreachable exactly where an operator needs it
-  // (SUP-15305). There is no stage to advance or re-pend, so a requested
-  // non-in_review status or an assignee/unassign change dissolves the stuck
-  // executionState. A requested in_review cannot be honoured — it would strand
-  // the issue in_review with no active participant — so it fails loud instead
-  // of the silent empty patch. A board `done`/`cancelled` is a close, not an
-  // escape hatch: the done guard reads the pre-patch row either way, so the
-  // close skips this branch, reaches the #7893 terminal no-op and keeps the
-  // completed ladder record (completedStageIds, approvalStatus) (SUP-24054).
+  // (SUP-15305). There is no stage to advance or re-pend. A requested
+  // non-in_review status or an assignee/unassign change still changes the card
+  // (the route writes those fields), but it must not null the completed
+  // projection. Nulling it let a later in_review re-arm from nothing while the
+  // stage's durable approved row remained, so the projection and the decision
+  // row disagreed. Keeping the projection leaves them in step, and a requested
+  // in_review fails loud — it would strand the issue in_review with no active
+  // participant, or skip a review the caller just asked for. A further review
+  // is an explicit re-arm (`rearmExecutionPolicy` plus a stage that is not
+  // already completed), not a status write. A board `done`/`cancelled` is a
+  // close, not an escape hatch: the done guard reads the pre-patch row either
+  // way, so the close skips this branch, reaches the #7893 terminal no-op and
+  // keeps the completed ladder record (completedStageIds, approvalStatus)
+  // (SUP-24054).
   const boardTerminalClose = requestedStatus === "done" || requestedStatus === "cancelled";
   if (
     !activeStage &&
@@ -2074,7 +2080,6 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           "Board override cannot move this issue to in_review: the execution workflow is completed and has no active stage to re-arm",
         );
       }
-      patch.executionState = null;
       return { patch };
     }
   }
@@ -3384,9 +3389,10 @@ export function executionDecisionBindingMatches(
 /**
  * SUP-25518: the pending current stage whose latest durable verdict is already
  * `approved`. This is the drift shape left when a write re-pends a stage after
- * its approval committed (a non-terminal status write dissolves the completed
- * projection, then an `in_review` write re-arms the ladder). The target
- * selector treats the stage as decided, so without this the board cannot act.
+ * its approval committed. A board non-terminal override of a completed workflow
+ * no longer nulls that projection; rows already re-armed, and any other writer
+ * that still re-pends a decided stage, keep this path. The target selector
+ * treats the stage as decided, so without this the board cannot act.
  * `decisionId` is the row to reconcile from when it is bound to the current
  * head and round, else null: the board approval is then a fresh decision.
  */
