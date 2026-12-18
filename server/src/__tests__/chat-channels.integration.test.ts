@@ -21259,6 +21259,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(observedCommands).toEqual({
         commands: [
           {
+            command: "connect",
+            description: "Link your Telegram account to Paperclip",
+          },
+          {
             command: "task",
             description: "Start or continue a Paperclip task",
           },
