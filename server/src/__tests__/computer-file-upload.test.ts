@@ -11,6 +11,7 @@ import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Environment } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/error-handler.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
@@ -211,7 +212,7 @@ describe("computer file upload routes", () => {
       (req as unknown as { actor: Record<string, unknown> }).actor = currentActor;
       next();
     });
-    app.use("/api", computerFileUploadRoutes({} as never, uploadService));
+    app.use("/api", computerFileUploadRoutes(makeRouteDbStub() as never, uploadService));
     app.use(errorHandler);
 
     server = http.createServer(app);

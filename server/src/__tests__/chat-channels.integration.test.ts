@@ -3206,6 +3206,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const f = await subscribedGitHubFixture(threadId);
       await addPeerGitHubBot(f);
       const wakeCount = f.wakeup.mock.calls.length;
+      const reactionsBefore = [...(f.runtime.endpoints.get(f.endpoint.id)?.reactions ?? [])];
       const message = makeMessage({ id: "41902", text: "@GONZO[bot] tell me a joke", userId: "42", userName: "octocat" });
       const send = () => deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread: f.thread, trigger: "subscribed_message", message });
       await send(); await send();
@@ -3216,8 +3217,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(JSON.stringify(rows[0].normalizedEvent)).not.toContain("tell me a joke");
       expect(await readIssueCommentsByIssueId(f.conversation.issueId!)).toHaveLength(1);
       expect(f.wakeup).toHaveBeenCalledTimes(wakeCount);
-      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual([]);
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual(reactionsBefore);
+      expect(f.responseWrites).toHaveLength(0);
       expect(await f.service.listActivity(f.endpoint.id)).toEqual(expect.arrayContaining([
         expect.objectContaining({ status: "filtered", detail: "GitHub message explicitly addresses a different recipient" }),
       ]));
@@ -3330,8 +3331,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         chatEndpointResources, chatGitHubConfigurations, chatExternalPrincipals, chatIdentityLinks,
         companyMemberships, chatActions, heartbeatRuns }, capture);
       try {
-        const receipt = await githubResponseCommentService(db, f.providerFetch).tryAcknowledge(delivery.id);
-        expect(receipt?.id).toBeTruthy();
+        await githubResponseCommentService(db, f.providerFetch).tryAcknowledge(delivery.id);
+        const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, delivery.id),
+          eq(chatActions.kind, "github_response_comment")));
+        expect(response).toMatchObject({ status: "processed", result: { final: false, code: "deferred_until_result" } });
       } finally { capture.flush(); }
       expect(Number(events.at(-1)?.responseValueBytes)).toBeLessThan(24_000);
       expect(events.filter(event => event.table === "chat_message_links").length).toBeGreaterThan(0);
@@ -3766,9 +3769,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       }
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
       await githubResponseCommentService(db, f.providerFetch).processPending();
-      const body = [...f.responseComments.values()][0].body;
-      expect(body).not.toMatch(/Review queued|Working on this/);
-      expect(body).toContain("paperclip-response-state:final");
+      expect(f.responseComments.size).toBe(0);
+      expect(f.responseWrites).toEqual([]);
       const responses = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
       expect(responses.length).toBeGreaterThan(0);
       for (const receipt of responses) expect(await chatHistoryActionBlocks(db, receipt.id)).toBe(false);
@@ -4384,9 +4386,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         const invalidCoverage = await gateway.executeTool({ sessionToken: session.token, tool: tool.name,
           parameters: { ...parameters, coverage: { ...parameters.coverage!, reviewedPaths: ["outside-this-pr.ts"] } } })
           .then(() => null, error => error);
-        expect(invalidCoverage).toMatchObject({ status: 409,
+        expect(invalidCoverage).toMatchObject({ status: 409, reasonCode: "github_review_path_not_in_pr",
           message: "Assessment coverage and findings must refer to this PR's allowed changed files" });
-        expect(invalidCoverage).not.toHaveProperty("reasonCode");
       }
       await db.insert(toolPolicies).values({ companyId: f.companyId, name: "Revoke publication", policyType: "block", priority: 0,
         selectors: { catalogEntryId: tool.catalogEntryId! } });
@@ -5312,8 +5313,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await f.service.processPendingDeliveries(1, action.deliveryId!);
       const [accepted] = await readChatActionsById(action.id);
       expect(accepted.status).toBe("processed");
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
-      expect([...f.responseComments.values()][0].body).toContain("Working on this");
+      expect(f.responseWrites).toEqual([]);
+      const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, action.deliveryId!),
+        eq(chatActions.kind, "github_response_comment")));
+      expect(response).toMatchObject({ status: "processed", result: { final: false, code: "deferred_until_result" } });
     });
     it("finalizes every working comment in a coalesced GitHub run", async () => {
       const f = await toolReplyFixture();
@@ -5369,7 +5372,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(f.responseComments.size).toBe(1);
       expect([...f.responseComments.values()][0].body).toContain("without publishing a final response");
       expect([...f.responseComments.values()][0].body).toContain("paperclip-response-state:final");
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
     });
     it("parks a GitHub acknowledgement until native presentation commits", async () => {
       const f = await toolReplyFixture();
@@ -8218,7 +8221,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     it("backs off remote head polls while an unresolved GitHub review check cannot change", async () => {
       const f = await unresolvedReviewCheckPasses();
       await f.pass();
-      expect(f.writes).toEqual([expect.objectContaining({ status: "queued" })]);
+      expect(f.writes).toEqual([expect.objectContaining({ status: "in_progress" })]);
       const idle = await f.window(600);
       expect(idle.pulls).toBeLessThanOrEqual(7);
       expect(idle.states).toBeLessThanOrEqual(21);
@@ -9386,20 +9389,29 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"], shouldAdvanceTime: true });
       const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
       let reads: ReturnType<typeof vi.spyOn> | undefined;
+      let writes: ReturnType<typeof vi.spyOn> | undefined;
+      let replacements: ReturnType<typeof vi.spyOn> | undefined;
       try {
         await f.configure(); await f.service.registerReceiverWork(coordinator, () => true).ready;
         await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); expect(coordinator.nextWakeAt()).toBeNull(); });
         const owned = f.runtime.get(f.endpoint.id)!;
         reads = vi.spyOn(db, "select");
+        replacements = vi.spyOn(f.runtime, "replaceEndpoint");
         await db.transaction(async tx => {
           await notifyChatCompanyConfiguration(tx, f.fixture.companyId);
           await tx.delete(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
         });
         await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); expect(coordinator.nextWakeAt()).toBeNull(); });
         expect(owned.shutdown).toHaveBeenCalledOnce();
-        expect(reads).toHaveBeenCalledOnce(); expect(onError).not.toHaveBeenCalled();
+        expect(reads.mock.calls.length).toBeGreaterThan(0); expect(onError).not.toHaveBeenCalled();
+        const settledReads = reads.mock.calls.length;
+        writes = vi.spyOn(db, "transaction");
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(reads).toHaveBeenCalledTimes(settledReads); expect(writes).not.toHaveBeenCalled();
+        expect(replacements).not.toHaveBeenCalled(); expect(owned.shutdown).toHaveBeenCalledOnce();
+        expect(coordinator.nextWakeAt()).toBeNull(); expect(onError).not.toHaveBeenCalled();
       } finally {
-        reads?.mockRestore(); await coordinator.stop(); vi.useRealTimers(); await f.service.shutdown();
+        reads?.mockRestore(); writes?.mockRestore(); replacements?.mockRestore(); await coordinator.stop(); vi.useRealTimers(); await f.service.shutdown();
         await db.update(chatEndpoints).set({ status: "archived" }).where(eq(chatEndpoints.id, f.endpoint.id));
       }
     });
@@ -9845,13 +9857,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       eq(chatDeliveries.providerEventId, `${input.thread.id}:${input.message.id}`),
     ));
     if (!delivery) throw new Error("Expected admitted legacy GitHub delivery");
-    const fence = delivery.normalizedEvent.runtimeContext as { generation: number; credentialFingerprint: string };
-    const [action] = await db.insert(chatActions).values({ companyId: delivery.companyId,
-      endpointId: input.endpointId, deliveryId: delivery.id, kind: "receipt_reaction",
-      providerActionId: `receipt_reaction:${delivery.id}`, status: "received",
-      payload: { version: 1, operation: "add", threadId: input.thread.id, messageId: input.message.id,
-        reaction: "eyes", runtimeGeneration: fence.generation, credentialFingerprint: fence.credentialFingerprint },
-    }).returning();
+    const [action] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, delivery.id),
+      eq(chatActions.kind, "receipt_reaction")));
+    if (!action) throw new Error("Expected durable legacy GitHub receipt reaction");
     await service.processPendingReceiptReactions(1, action.id);
   }
 
