@@ -21,6 +21,7 @@ import {
   readWorkspaceValidationPayloadFromRun,
 } from "./workspaces.js";
 import { isUuidLike } from "@paperclipai/shared";
+import { guardAlreadyHeldIssue, insertLiveRun } from "./live-run-insert.js";
 import { DISPATCH_UNLAUNCHED_ERROR_CODE } from "../heartbeat-stop-metadata.js";
 import { admitExplicitContinuationRetry } from "../explicit-native-continuation.js";
 import {
@@ -1418,9 +1419,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .returning()
           .then((rows) => rows[0]);
 
-        const scheduledRun = await tx
-          .insert(heartbeatRuns)
-          .values({
+        const scheduledRunValues = {
             id: scheduledRunId,
             companyId: run.companyId,
             agentId: run.agentId,
@@ -1428,7 +1427,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           issueId,
             invocationSource: "automation",
             triggerDetail: "system",
-            status: "scheduled_retry",
+            status: "scheduled_retry" as const,
             wakeupRequestId: wakeupRequest.id,
             contextSnapshot: retryContextSnapshot,
             ...(hasConversationContinuationPolicy(run.resultJson)
@@ -1443,9 +1442,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               retryContextSnapshot.livenessContinuationAttempt,
             ),
             updatedAt: now,
-          })
-          .returning()
-          .then((rows) => rows[0]);
+        };
+        const scheduledRun = await insertLiveRun(tx, await guardAlreadyHeldIssue(
+          tx, run.companyId, [issueId, nestedIssueLockId], scheduledRunValues,
+        ), scheduledRunValues);
 
         await tx
           .update(agentWakeupRequests)

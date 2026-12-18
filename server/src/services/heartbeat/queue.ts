@@ -18,6 +18,7 @@ import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, reche
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
+import { guardAlreadyHeldIssue, insertLiveRun, lockIssueForLiveRunInsert } from "./live-run-insert.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
@@ -8487,9 +8488,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               agent.companyId, issueId, agentId, adoptedCommentIds);
           }
           await notifyChatRunMilestones(tx, { companyId: agent.companyId, issueId: issueId ?? undefined });
-          const newRun = await tx
-            .insert(heartbeatRuns)
-            .values({
+          const issueLock = await lockIssueForLiveRunInsert(tx, agent.companyId, issueId);
+          const newRun = await insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
               ...(explicitContinuation ? { id: explicitContinuationRunId } : {}),
               companyId: agent.companyId,
               agentId,
@@ -8519,9 +8519,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 scheduledRetryAttempt: reconciledRestoreRetryCount,
                 scheduledRetryReason: "transient_failure",
               } : {}),
-            })
-            .returning()
-            .then((rows) => rows[0]);
+            });
 
           if (ownsReconstructionContinuation) {
             await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
@@ -8888,25 +8886,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .returning()
         .then((rows) => rows[0]);
 
-      const newRun = await tx
-        .insert(heartbeatRuns)
-        .values({
+      const queuedRunValues = {
           id: queuedRunId,
           companyId: agent.companyId,
           agentId,
-          scopeKind: readNonEmptyString(enrichedContextSnapshot.issueId) ? "issue" : "company",
+          scopeKind: (readNonEmptyString(enrichedContextSnapshot.issueId) ? "issue" : "company") as "issue" | "company",
           issueId: readNonEmptyString(enrichedContextSnapshot.issueId),
           invocationSource: source,
           triggerDetail,
-          status: "queued",
+          status: "queued" as const,
           responsibleUserId: await resolveQueuedResponsibleUserId(tx as unknown as Db),
           wakeupRequestId: wakeupRequest.id,
           contextSnapshot: enrichedContextSnapshot,
           sessionIdBefore: await resolveSessionBefore(tx as unknown as Db),
           continuationAttempt,
-        })
-        .returning()
-        .then((rows) => rows[0]);
+      };
+      const newRun = await insertLiveRun(tx, await guardAlreadyHeldIssue(
+        tx, agent.companyId, [nestedIssueId && isUuidLike(nestedIssueId) ? nestedIssueId : null], queuedRunValues,
+      ), queuedRunValues);
 
       const continuedIssueId = readNonEmptyString(enrichedContextSnapshot.issueId);
       if (continuedIssueId && readNonEmptyString(enrichedContextSnapshot.freshContinuationIsolation)) {

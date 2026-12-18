@@ -4,6 +4,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { logger } from "../../middleware/logger.js";
 import { createHash, randomUUID } from "node:crypto";
+import { insertLiveRun, lockIssueForLiveRunInsert } from "../heartbeat/live-run-insert.js";
 import { stat } from "node:fs/promises";
 import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -811,7 +812,8 @@ export async function reconcileSafeNativeReplacements(
           .returning();
         await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyScheduledRetryDispatch(tx, { companyId: run.companyId, runId: run.id });
-        await tx.insert(heartbeatRuns).values({
+        const issueLock = await lockIssueForLiveRunInsert(tx, run.companyId, task.id);
+        await insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
           id: successorRunId,
           companyId: run.companyId,
           agentId: run.agentId,

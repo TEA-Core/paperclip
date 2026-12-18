@@ -7,6 +7,7 @@ import {
 } from "@paperclipai/db";
 import { isExternalPullAgent } from "./agent-work-delivery.js";
 import { heartbeatService } from "./heartbeat.js";
+import { insertLiveRun, statusCasGuard, statusCasProofForUpdatedIssue } from "./heartbeat/live-run-insert.js";
 import { logActivity } from "./activity-log.js";
 import { forbidden, notFound, conflict } from "../errors.js";
 import { asString, parseObject } from "../adapters/utils.js";
@@ -158,9 +159,8 @@ export function selfDeclaredRunService(
         wakeReason: "self_declared",
       };
 
-      const run = await db
-        .insert(heartbeatRuns)
-        .values({
+      const statusCas = statusCasProofForUpdatedIssue(db, { id: updated.id, companyId: updated.companyId });
+      const run = await insertLiveRun(db, statusCasGuard(statusCas), {
           companyId: agent.companyId,
           agentId: agentId,
           invocationSource: "self_declared",
@@ -170,9 +170,7 @@ export function selfDeclaredRunService(
           contextSnapshot,
           responsibleUserId: issue.responsibleUserId ?? null,
           issueCommentStatus: "not_applicable",
-        })
-        .returning()
-        .then((rows) => rows[0] ?? null);
+      });
 
       if (!run) throw conflict("Failed to create self-declared run");
 

@@ -1,4 +1,5 @@
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
+import { insertLiveRun, lockIssueForLiveRunInsert } from "../heartbeat/live-run-insert.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -171,7 +172,8 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     requestedByActorType: "system", requestedByActorId: "native_finalizer",
     payload: contextSnapshot,
   }).returning({ id: agentWakeupRequests.id });
-  await input.tx.insert(heartbeatRuns).values({
+  const issueLock = await lockIssueForLiveRunInsert(input.tx, input.companyId, input.issueId);
+  await insertLiveRun(input.tx, { kind: "issue-lock", token: issueLock }, {
     id: retryId, companyId: run.companyId, agentId: run.agentId,
     invocationSource: "automation", triggerDetail: "system", status: "scheduled_retry",
     responsibleUserId: run.responsibleUserId, wakeupRequestId: wake.id,
