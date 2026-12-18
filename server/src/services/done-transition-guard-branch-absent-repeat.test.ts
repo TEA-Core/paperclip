@@ -55,6 +55,7 @@ vi.mock("../lib/agent-runner-platform.js", () => ({
 
 import { ghFetch } from "./github-fetch.js";
 import {
+  checkBranchAbsentLandedAtTipAncestry,
   evaluateDoneTransitionGuard,
   evaluateDoneTransitionGuardForBackstopClose,
   writeGuardSkippedAuditLog,
@@ -608,6 +609,7 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
 
     it("bounds ancestry concurrency and audits every SHA unfinished at the total deadline", async () => {
       const shas = Array.from({ length: 12 }, (_, index) => `abcdef${String(index).padStart(4, "0")}1234567890abcdef1234567890`);
+      const { issueId } = await seedStrandedCard(BRANCH_A);
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         vi.mocked(ghFetch).mockImplementation(async (url: string) => {
@@ -621,7 +623,14 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
           }
           return new Response(JSON.stringify([]), { status: 200 });
         });
-        const evaluation = evaluateCitation(shas.map(landingComment).join("\n"));
+        const evaluation = checkBranchAbsentLandedAtTipAncestry(
+          db,
+          issueRef(issueId),
+          shas.map(landingComment).join("\n"),
+          { hostname: "github.com", owner: "TEA-Core", repo: "paperclip" },
+          "fold/base",
+          BRANCH_A,
+        );
         for (let attempt = 0; attempt < 100; attempt += 1) {
           const calls = vi.mocked(ghFetch).mock.calls.filter(([url]) =>
             shas.some((sha) => String(url).endsWith(`...${sha}`))).length;
@@ -635,9 +644,9 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
           shas.some((sha) => String(url).endsWith(`...${sha}`)))).toHaveLength(8);
         await vi.advanceTimersByTimeAsync(3_500);
 
-        const { issueId, result } = await evaluation;
+        const result = await evaluation;
 
-        expect(result.allowed).toBe(true);
+        expect(result.nonAncestorShas).toEqual([]);
         const audits = await rows(issueId, ANCESTRY_UNMEASURED);
         expect(audits).toHaveLength(1);
         expect(audits[0]!.details).toMatchObject({

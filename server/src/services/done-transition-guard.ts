@@ -6293,7 +6293,7 @@ function extractBranchAbsentLandedAtTipCitations(
   return [...citations.values()];
 }
 
-async function checkBranchAbsentLandedAtTipAncestry(
+export async function checkBranchAbsentLandedAtTipAncestry(
   db: Db,
   issue: { id: string; companyId: string; identifier: string | null },
   text: string | null,
