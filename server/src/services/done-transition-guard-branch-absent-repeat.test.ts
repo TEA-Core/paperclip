@@ -538,11 +538,50 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
       expect(JSON.stringify(audits[0]!.details)).not.toContain("test-token");
     });
 
-    it("checks ten distinct SHAs once each, audits overflow, and deduplicates citations", async () => {
-      const shas = Array.from({ length: 11 }, (_, index) => `abcdef${String(index).padStart(4, "0")}1234567890abcdef1234567890`);
-      const checked = shas.slice(0, 10);
+    it.each([11, 12, 50])("refuses a non-ancestor citation in position %i", async (position) => {
+      const shas = Array.from({ length: position }, (_, index) => `abcdef${String(index).padStart(4, "0")}1234567890abcdef1234567890`);
+      const refusedSha = shas[position - 1]!;
       vi.mocked(ghFetch).mockImplementation(async (url: string) => {
-        if (url.includes("/compare/") && checked.some((sha) => url.endsWith(`...${sha}`))) {
+        if (url.includes("/compare/") && shas.some((sha) => url.endsWith(`...${sha}`))) {
+          return new Response(JSON.stringify({
+            status: url.endsWith(`...${refusedSha}`) ? "ahead" : "behind",
+            ahead_by: url.endsWith(`...${refusedSha}`) ? 1 : 0,
+          }), { status: 200 });
+        }
+        if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+          return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      });
+      const comment = shas.map(landingComment).join("\n");
+
+      const { result } = await evaluateCitation(comment);
+
+      expect(result).toMatchObject({ allowed: false, citedShas: [refusedSha] });
+      const ancestryCalls = vi.mocked(ghFetch).mock.calls.filter(([url]) =>
+        String(url).includes("/compare/") && shas.some((sha) => String(url).endsWith(`...${sha}`)));
+      expect(ancestryCalls).toHaveLength(position);
+    });
+
+    it("checks each distinct applicable SHA once after repository filtering", async () => {
+      const sha = "abcdef1234567890abcdef1234567890abcdef12";
+      answerAncestry(sha, async () => new Response(JSON.stringify({ status: "ahead", ahead_by: 1 }), { status: 200 }));
+      const comment = [
+        `landed-at-tip another/repository@${sha}`,
+        `landed-at-tip ${sha}`,
+        `landed-at-tip ${sha.toUpperCase()}`,
+      ].join("\n");
+
+      const { result } = await evaluateCitation(comment);
+
+      expect(result).toMatchObject({ allowed: false, citedShas: [sha] });
+      expect(vi.mocked(ghFetch).mock.calls.filter(([url]) => String(url).endsWith(`...${sha}`))).toHaveLength(1);
+    });
+
+    it("audits citations beyond the 200-SHA sanity ceiling as unmeasured", async () => {
+      const shas = Array.from({ length: 201 }, (_, index) => `abcdef${String(index).padStart(4, "0")}1234567890abcdef1234567890`);
+      vi.mocked(ghFetch).mockImplementation(async (url: string) => {
+        if (url.includes("/compare/") && shas.some((sha) => url.endsWith(`...${sha}`))) {
           return new Response(JSON.stringify({ status: "behind", ahead_by: 0 }), { status: 200 });
         }
         if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
@@ -550,22 +589,64 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
         }
         return new Response(JSON.stringify([]), { status: 200 });
       });
-      const comment = [...shas, shas[0]!.toUpperCase()].map(landingComment).join("\n");
 
-      const { issueId, result } = await evaluateCitation(comment);
+      const { issueId, result } = await evaluateCitation(shas.map(landingComment).join("\n"));
 
       expect(result.allowed).toBe(true);
       const ancestryCalls = vi.mocked(ghFetch).mock.calls.filter(([url]) =>
         String(url).includes("/compare/") && shas.some((sha) => String(url).endsWith(`...${sha}`)));
-      expect(ancestryCalls).toHaveLength(10);
-      expect(new Set(ancestryCalls.map(([url]) => String(url))).size).toBe(10);
-      expect(vi.mocked(ghFetch).mock.calls.some(([url]) => String(url).endsWith(`...${shas[10]}`))).toBe(false);
-      const audits = await rows(issueId, ANCESTRY_UNMEASURED);
-      expect(audits).toHaveLength(1);
-      expect(audits[0]!.details).toMatchObject({
-        shas: [shas[10]],
-        results: [{ sha: shas[10], reasonClass: "sha_cap_exceeded" }],
-      });
+      expect(ancestryCalls).toHaveLength(200);
+      expect(await rows(issueId, ANCESTRY_UNMEASURED)).toEqual([
+        expect.objectContaining({
+          details: expect.objectContaining({
+            shas: [shas[200]],
+            results: [{ sha: shas[200], reasonClass: "sanity_ceiling_exceeded" }],
+          }),
+        }),
+      ]);
+    });
+
+    it("bounds ancestry concurrency and audits every SHA unfinished at the total deadline", async () => {
+      const shas = Array.from({ length: 12 }, (_, index) => `abcdef${String(index).padStart(4, "0")}1234567890abcdef1234567890`);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        vi.mocked(ghFetch).mockImplementation(async (url: string) => {
+          if (url.includes("/compare/") && shas.some((sha) => url.endsWith(`...${sha}`))) {
+            return new Promise<Response>((resolve) => {
+              setTimeout(() => resolve(new Response(JSON.stringify({ status: "behind", ahead_by: 0 }), { status: 200 })), 4_500);
+            });
+          }
+          if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+            return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        });
+        const evaluation = evaluateCitation(shas.map(landingComment).join("\n"));
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          const calls = vi.mocked(ghFetch).mock.calls.filter(([url]) =>
+            shas.some((sha) => String(url).endsWith(`...${sha}`))).length;
+          if (calls === 4) break;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        expect(vi.mocked(ghFetch).mock.calls.filter(([url]) =>
+          shas.some((sha) => String(url).endsWith(`...${sha}`)))).toHaveLength(4);
+        await vi.advanceTimersByTimeAsync(4_500);
+        expect(vi.mocked(ghFetch).mock.calls.filter(([url]) =>
+          shas.some((sha) => String(url).endsWith(`...${sha}`)))).toHaveLength(8);
+        await vi.advanceTimersByTimeAsync(3_500);
+
+        const { issueId, result } = await evaluation;
+
+        expect(result.allowed).toBe(true);
+        const audits = await rows(issueId, ANCESTRY_UNMEASURED);
+        expect(audits).toHaveLength(1);
+        expect(audits[0]!.details).toMatchObject({
+          shas: shas.slice(4),
+          results: shas.slice(4).map((sha) => ({ sha, reasonClass: "deadline_expired" })),
+        });
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("leaves a close with no cited SHA unchanged and writes no ancestry audit", async () => {

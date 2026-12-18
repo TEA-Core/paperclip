@@ -6224,13 +6224,15 @@ async function githubLandedAtTipAncestry(
   defaultRef: string,
   sha: string,
   token: string,
+  signal?: AbortSignal,
 ): Promise<LandedAtTipAncestry> {
   try {
-    const comparison = await githubCompare(hostname, owner, repo, defaultRef, sha, token);
+    const comparison = await githubCompare(hostname, owner, repo, defaultRef, sha, token, signal);
     if (comparison.status === "identical" || comparison.status === "behind") return { outcome: "ancestor" };
     if (comparison.status === "ahead" || comparison.status === "diverged") return { outcome: "not_ancestor" };
     return { outcome: "unmeasured", reasonClass: "malformed_compare_response" };
   } catch (err) {
+    if (signal?.aborted) return { outcome: "unmeasured", reasonClass: "deadline_expired" };
     if (err instanceof GitHubBranchNotFoundError) return { outcome: "unmeasured", reasonClass: "compare_404" };
     if (err instanceof GitHubAuthError) return { outcome: "unmeasured", reasonClass: `http_${err.status}` };
     if (err instanceof GitHubHttpError) return { outcome: "unmeasured", reasonClass: `http_${err.status}` };
@@ -6239,19 +6241,54 @@ async function githubLandedAtTipAncestry(
   }
 }
 
-interface BranchAbsentLandedAtTipCitation {
-  sha: string;
-  owner: string | null;
-  repo: string | null;
+async function githubLandedAtTipAncestryBeforeDeadline(
+  hostname: string,
+  owner: string,
+  repo: string,
+  defaultRef: string,
+  sha: string,
+  token: string,
+  signal: AbortSignal,
+): Promise<LandedAtTipAncestry> {
+  if (signal.aborted) return { outcome: "unmeasured", reasonClass: "deadline_expired" };
+  let removeAbortListener = () => {};
+  const deadlineExpired = new Promise<LandedAtTipAncestry>((resolve) => {
+    const onAbort = () => resolve({ outcome: "unmeasured", reasonClass: "deadline_expired" });
+    signal.addEventListener("abort", onAbort, { once: true });
+    removeAbortListener = () => signal.removeEventListener("abort", onAbort);
+  });
+  try {
+    return await Promise.race([
+      githubLandedAtTipAncestry(hostname, owner, repo, defaultRef, sha, token, signal),
+      deadlineExpired,
+    ]);
+  } finally {
+    removeAbortListener();
+  }
 }
 
-function extractBranchAbsentLandedAtTipCitations(text: string | null): BranchAbsentLandedAtTipCitation[] {
+interface BranchAbsentLandedAtTipCitation {
+  sha: string;
+}
+
+const BRANCH_ABSENT_CITATION_SANITY_CEILING = 200;
+const BRANCH_ABSENT_ANCESTRY_CONCURRENCY = 4;
+const BRANCH_ABSENT_ANCESTRY_DEADLINE_MS = 8_000;
+
+function extractBranchAbsentLandedAtTipCitations(
+  text: string | null,
+  repository: { owner: string; repo: string },
+): BranchAbsentLandedAtTipCitation[] {
   if (!text) return [];
   const citations = new Map<string, BranchAbsentLandedAtTipCitation>();
   const pattern = /\blanded-at-tip\s+(?:merge\s+commit\s+)?(?:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)@)?([0-9a-f]{7,40})(?![0-9a-f])/gi;
   for (const match of text.matchAll(pattern)) {
+    const owner = match[1] ?? null;
+    const repo = match[2] ?? null;
+    if ((owner && owner.toLowerCase() !== repository.owner.toLowerCase()) ||
+        (repo && repo.toLowerCase() !== repository.repo.toLowerCase())) continue;
     const sha = match[3]!.toLowerCase();
-    if (!citations.has(sha)) citations.set(sha, { sha, owner: match[1] ?? null, repo: match[2] ?? null });
+    if (!citations.has(sha)) citations.set(sha, { sha });
   }
   return [...citations.values()];
 }
@@ -6264,46 +6301,72 @@ async function checkBranchAbsentLandedAtTipAncestry(
   defaultRef: string,
   branch: string,
 ): Promise<{ nonAncestorShas: string[] }> {
-  const citations = extractBranchAbsentLandedAtTipCitations(text).filter((citation) =>
-    (!citation.owner || citation.owner.toLowerCase() === repository.owner.toLowerCase()) &&
-    (!citation.repo || citation.repo.toLowerCase() === repository.repo.toLowerCase()));
+  const citations = extractBranchAbsentLandedAtTipCitations(text, repository);
   if (citations.length === 0) return { nonAncestorShas: [] };
-  const checked = citations.slice(0, CITED_SHA_MAX);
-  const overflow = citations.slice(CITED_SHA_MAX);
+  const checked = citations.slice(0, BRANCH_ABSENT_CITATION_SANITY_CEILING);
+  const overflow = citations.slice(BRANCH_ABSENT_CITATION_SANITY_CEILING);
   const unmeasured: Array<{ sha: string; reasonClass: string }> = overflow.map(({ sha }) => ({
     sha,
-    reasonClass: "sha_cap_exceeded",
+    reasonClass: "sanity_ceiling_exceeded",
   }));
+  const deadlineController = new AbortController();
+  const deadline = setTimeout(() => deadlineController.abort(), BRANCH_ABSENT_ANCESTRY_DEADLINE_MS);
+  deadline.unref?.();
   let token: string | null = null;
   let credentialFailure = false;
   try {
-    token = (await resolveGitHubToken(db, issue.companyId)).token;
+    const credentialResult = await Promise.race([
+      resolveGitHubToken(db, issue.companyId).then((result) => ({ outcome: "resolved" as const, token: result.token })),
+      new Promise<{ outcome: "deadline" }>((resolve) => {
+        deadlineController.signal.addEventListener("abort", () => resolve({ outcome: "deadline" }), { once: true });
+      }),
+    ]);
+    if (credentialResult.outcome === "resolved") token = credentialResult.token;
   } catch {
     credentialFailure = true;
   }
   const nonAncestorShas: string[] = [];
-  if (!token) {
+  if (deadlineController.signal.aborted) {
+    unmeasured.push(...checked.map(({ sha }) => ({ sha, reasonClass: "deadline_expired" })));
+  } else if (!token) {
     unmeasured.push(...checked.map(({ sha }) => ({
       sha,
       reasonClass: credentialFailure ? "credential_resolution_failed" : "credential_missing",
     })));
   } else {
-    const outcomes = await Promise.all(checked.map(async ({ sha }) => ({
-      sha,
-      ancestry: await githubLandedAtTipAncestry(
-        repository.hostname,
-        repository.owner,
-        repository.repo,
-        defaultRef,
-        sha,
-        token,
-      ),
-    })));
+    const outcomes: Array<{ sha: string; ancestry: LandedAtTipAncestry }> = [];
+    let nextIndex = 0;
+    const workers = Array.from(
+      { length: Math.min(BRANCH_ABSENT_ANCESTRY_CONCURRENCY, checked.length) },
+      async () => {
+        while (nextIndex < checked.length && !deadlineController.signal.aborted) {
+          const citation = checked[nextIndex++]!;
+          const ancestry = await githubLandedAtTipAncestryBeforeDeadline(
+            repository.hostname,
+            repository.owner,
+            repository.repo,
+            defaultRef,
+            citation.sha,
+            token,
+            deadlineController.signal,
+          );
+          outcomes.push({ sha: citation.sha, ancestry });
+        }
+      },
+    );
+    await Promise.all(workers);
+    const completedShas = new Set(outcomes.map(({ sha }) => sha));
+    for (const { sha } of checked) {
+      if (!completedShas.has(sha)) {
+        outcomes.push({ sha, ancestry: { outcome: "unmeasured", reasonClass: "deadline_expired" } });
+      }
+    }
     for (const { sha, ancestry } of outcomes) {
       if (ancestry.outcome === "not_ancestor") nonAncestorShas.push(sha);
       if (ancestry.outcome === "unmeasured") unmeasured.push({ sha, reasonClass: ancestry.reasonClass });
     }
   }
+  clearTimeout(deadline);
   if (unmeasured.length > 0) {
     await writeAuditLog(db, issue, "issue.done_transition_guard_ancestry_unmeasured", {
       reason: BRANCH_ABSENT_SKIP_CLASS,

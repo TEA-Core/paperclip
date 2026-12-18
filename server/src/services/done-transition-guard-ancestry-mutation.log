@@ -34,10 +34,29 @@ Test selector: performs the branch-absent ancestry read before the terminal issu
 Observed: FAIL on the placement assertion, events=['ancestry'] lacked the required later 'lock'; HTTP close itself remained 200; 1 failed, 133 skipped.
 Restored: yes.
 
-(f) Ignore the ten-SHA cap
-Mutation: checked=citations instead of citations.slice(0, CITED_SHA_MAX).
-Test selector: checks ten distinct SHAs once each
-Observed: FAIL, expected 10 ancestry calls but received 11; 1 failed, 22 skipped.
-Restored: yes.
+(f) Deduplicate before repository filtering
+Mutation: record each SHA's first citation before testing whether that citation applies to the delivery repository.
+Test selector: checks each distinct applicable SHA once after repository filtering
+Expected kill: a foreign-qualified citation followed by an unqualified citation would incorrectly allow the close.
 
-Kills claimed: 6/6 final mutants, based only on the observed failures above.
+(g) Restore the ten-SHA ancestry cap
+Mutation: check only citations.slice(0, 10).
+Test selectors: refuses a non-ancestor citation in position 11, 12, and 50
+Expected kills: each selector would incorrectly allow the close.
+
+(h) Remove the total ancestry deadline
+Mutation: do not abort the shared ancestry controller after 8 seconds.
+Test selector: bounds ancestry concurrency and audits every SHA unfinished at the total deadline
+Expected kill: the guard would remain pending after the clock advances.
+
+(i) Drop deadline-expired audit results
+Mutation: omit checked SHAs without a completed ancestry outcome from the unmeasured results.
+Test selector: bounds ancestry concurrency and audits every SHA unfinished at the total deadline
+Expected kill: the close would lack the separate audit results for all 8 unfinished SHAs.
+
+(j) Remove the 200-SHA sanity ceiling
+Mutation: schedule every parsed applicable citation.
+Test selector: audits citations beyond the 200-SHA sanity ceiling as unmeasured
+Expected kill: 201 forge reads would run and no sanity-ceiling audit would be written.
+
+Observed kills claimed: 5/5 retained executed mutants (a-e). Mutants f-j are recorded as pending execution and are not claimed.
