@@ -33,7 +33,7 @@ import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
-import { isAiAuthenticationBlocked, isProviderAccessActionRequired } from "../ai-auth-failure.js";
+import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
 import {
   CLAUDE_CODE_VERSION_FAILURE,
   describeClaudeCodeVersionFailure,
@@ -1142,7 +1142,7 @@ export function classifyContinuationFailure(
       errorCode,
     };
   }
-  if (isProviderAccessActionRequired(latestRun) || isProviderQuotaActionRequired(latestRun)
+  if (isAiAuthenticationBlocked(latestRun) || isProviderQuotaActionRequired(latestRun)
       || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode))) {
     return {
       kind: "non_retryable",

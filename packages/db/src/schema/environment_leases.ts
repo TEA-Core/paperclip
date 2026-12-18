@@ -61,5 +61,13 @@ export const environmentLeases = pgTable(
       .on(sql`(${table.metadata}->'nativeHarnessBackup'->>'sessionScopeSha256')`)
       .where(sql`(${table.metadata}->'nativeHarnessBackup'->>'sessionScopeSha256') is not null`)
       .concurrently(),
+    companyNativeBackupScopeIdx: index("environment_leases_company_native_backup_scope_idx")
+      .on(table.companyId, sql`(${table.metadata}->'nativeHarnessBackup'->>'sessionScopeSha256')`)
+      .where(sql`(${table.metadata}->'nativeHarnessBackup'->>'sessionScopeSha256') is not null`)
+      .concurrently(),
+    companyNativeBackupSessionIdx: index("environment_leases_company_native_backup_session_idx")
+      .on(table.companyId, sql`(${table.metadata}->'nativeHarnessBackup'->>'normalizedSessionId')`)
+      .where(sql`(${table.metadata}->'nativeHarnessBackup'->>'normalizedSessionId') is not null`)
+      .concurrently(),
   }),
 );

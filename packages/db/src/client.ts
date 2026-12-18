@@ -1208,6 +1208,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0569_lively_living_lightning.sql",
   "0571_real_adam_warlock.sql",
   "0572_lumpy_warhawk.sql",
+  "0573_native_retention_covering_indexes.sql",
 ]);
 
 async function applyPendingMigrationsManually(

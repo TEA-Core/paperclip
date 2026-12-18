@@ -233,6 +233,10 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.nativeSessionId)
       .where(sql`${table.nativeSessionId} is not null`)
       .concurrently(),
+    companyAgentNativeSessionIdx: index("heartbeat_runs_company_agent_native_session_idx")
+      .on(table.companyId, table.agentId, table.nativeSessionId)
+      .where(sql`${table.nativeSessionId} is not null`)
+      .concurrently(),
     companyIssueCreatedIdx: index("heartbeat_runs_company_issue_created_idx").on(
       table.companyId,
       table.issueId,

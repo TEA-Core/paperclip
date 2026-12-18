@@ -2778,8 +2778,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
   async function listDeliveryPullRequestReferences(
     workspace: ExecutionWorkspaceRow,
+    loadedProducts?: Awaited<ReturnType<typeof listDeliveryPullRequestProducts>>,
   ) {
-    const products = await listDeliveryPullRequestProducts(workspace);
+    const products = loadedProducts ?? await listDeliveryPullRequestProducts(workspace);
     return products.flatMap(product => extractGitHubPullRequestReferences([
       product.url, product.externalId, product.title, product.summary,
       product.metadata ? JSON.stringify(product.metadata) : null,
@@ -2900,7 +2901,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const expectedHeadRef = workspace.providerType === "plugin" && workspace.metadata?.workspaceProviderBranchMode !== "existing"
         ? (git?.branchName ?? workspace.branchName)
         : workspace.branchName;
-      for (const reference of await listDeliveryPullRequestReferences(workspace)) {
+      for (const reference of await listDeliveryPullRequestReferences(workspace, deliveryPullRequestProducts)) {
         const details = await cachedDeliveryPullRequestDetails(workspace, reference);
         if (
           details.state === "merged"

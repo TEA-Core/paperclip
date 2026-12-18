@@ -3998,6 +3998,13 @@
       "when": 1797550218273,
       "tag": "0572_lumpy_warhawk",
       "breakpoints": true
+    },
+    {
+      "idx": 571,
+      "version": "7",
+      "when": 1797586345695,
+      "tag": "0573_native_retention_covering_indexes",
+      "breakpoints": true
     }
   ]
 }
