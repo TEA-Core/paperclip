@@ -10,7 +10,7 @@ import {
 } from "./index.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 
-const VALID_KEY = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const VALID_KEY = "a1b2c3d4e5f60718293a4b5c6d7e8f90"; // paperclip:allow-security secret-entropy: upstream synthetic test fixture (a1b2c3...), not a credential
 const VALID_TOKEN = "ATTA_test_secret_token_value";
 const AUTH_HEADERS = { Authorization: `Bearer ${VALID_TOKEN}` };
 const BOARD_ID = "6b1d7b09c1680f1dd7d63a6f";
