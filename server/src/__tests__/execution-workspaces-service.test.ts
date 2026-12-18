@@ -3222,7 +3222,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     });
 
     expect(result).toEqual({ outcome: "live_run" });
-    expect((await workspaceStatus(seeded.executionWorkspaceId))?.status).toBe("active");
+    expect((await svc.getById(seeded.executionWorkspaceId))?.status).toBe("active");
     await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
   });
 
@@ -3255,7 +3255,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     });
 
     expect(result).toEqual({ outcome: "live_run" });
-    expect((await workspaceStatus(seeded.executionWorkspaceId))?.status).toBe("active");
+    expect((await svc.getById(seeded.executionWorkspaceId))?.status).toBe("active");
   });
 
   it("skips destructive cleanup when a bound run starts after archive", async () => {

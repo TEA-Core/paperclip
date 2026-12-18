@@ -1628,7 +1628,7 @@ export function readExecutionWorkspaceConfig(metadata: Record<string, unknown> |
 
 const LIVE_EXECUTION_RUN_STATUSES = ["queued", "running"] as const;
 
-function liveRunAssociatedWithIssue(): SQL<boolean> {
+function liveRunAssociatedWithIssue(): SQL {
   return or(
     eq(heartbeatRuns.id, issues.checkoutRunId),
     eq(heartbeatRuns.id, issues.executionRunId),
