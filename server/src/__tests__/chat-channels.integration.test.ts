@@ -6334,7 +6334,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(await f.management.configuration(f.endpoint.id, "owner-user")).toEqual(
         before,
       );
-      expect(await f.service.listResources(f.endpoint.id)).toEqual(resources);
+      // Legacy drafts refresh inventory, not the operator's repository selection.
+      const refreshed = await f.service.listResources(f.endpoint.id);
+      expect(refreshed).toEqual(resources.map(resource => ({ ...resource, updatedAt: expect.any(Date) })));
+      for (const [index, resource] of refreshed.entries()) {
+        expect(resource.updatedAt.getTime()).toBeGreaterThanOrEqual(resources[index]!.updatedAt.getTime());
+      }
     });
     it.each(["draft", "verifying"] as const)(
       "wizard resumes a %s installation callback after its signed ping",
@@ -76116,7 +76121,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         }),
         expect.objectContaining({
           providerResourceId: migratedChatId,
-          executionDefaults,
+          executionDefaults: defaultsMode === "inherit" ? null : executionDefaults,
           label: "Telegram migration group",
           availability: "available",
           enabled: true,
@@ -76124,6 +76129,14 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         }),
       ]),
     );
+    // listResources normalizes empty defaults; migration still copies the raw override.
+    expect(await db.select({ executionDefaults: chatEndpointResources.executionDefaults })
+      .from(chatEndpointResources)
+      .where(and(
+        eq(chatEndpointResources.endpointId, endpoint.id),
+        eq(chatEndpointResources.type, "chat"),
+        eq(chatEndpointResources.providerResourceId, migratedChatId),
+      ))).toEqual([{ executionDefaults }]);
     const [migratedConversation] = await service.listConversations(endpoint.id);
     expect(migratedConversation).toMatchObject({
       id: beforeMigration.id,

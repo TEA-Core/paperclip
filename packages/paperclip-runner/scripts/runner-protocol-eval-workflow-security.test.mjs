@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
+import { parse } from "yaml";
 
 const repositoryRoot = resolve(import.meta.dirname, "../../..");
 const workflowPath = resolve(
@@ -531,4 +532,32 @@ test('controller dependency lock rejects a modified committed lockfile before in
     await writeFile(resolve(root, 'pnpm-lock.yaml'), 'changed dependencies');
     assert.notEqual(run().status, 0);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('downstream eval jobs do not skip when optional testops_selection is skipped', async () => {
+  const workflow = parse(await readFile(workflowPath, 'utf8'));
+  const expectedJobs = {
+    build_runner: {
+      needs: ['authorize', 'target_lock', 'catalog'],
+      condition: "always() && !cancelled() && needs.authorize.result == 'success' && needs.target_lock.result == 'success' && needs.catalog.result == 'success'",
+    },
+    prepare_controller: {
+      needs: ['authorize', 'catalog', 'build_runner', 'build_controller'],
+      condition: "always() && !cancelled() && needs.authorize.result == 'success' && needs.catalog.result == 'success' && needs.build_runner.result == 'success' && needs.build_controller.result == 'success'",
+    },
+    eval_shard_0: {
+      needs: ['authorize', 'catalog', 'build_runner', 'prepare_controller'],
+      condition: "always() && !cancelled() && needs.authorize.result == 'success' && needs.catalog.result == 'success' && needs.build_runner.result == 'success' && needs.prepare_controller.result == 'success'",
+    },
+    eval_shard_1: {
+      needs: ['authorize', 'catalog', 'build_runner', 'prepare_controller'],
+      condition: "always() && !cancelled() && needs.authorize.result == 'success' && needs.catalog.result == 'success' && needs.build_runner.result == 'success' && needs.prepare_controller.result == 'success' && needs.catalog.outputs.matrix_1_present == 'true'",
+    },
+  };
+  for (const [jobName, expected] of Object.entries(expectedJobs)) {
+    const job = workflow.jobs?.[jobName];
+    assert.ok(job, `missing job ${jobName}`);
+    assert.deepEqual(job.needs, expected.needs, `${jobName} must retain its required dependencies`);
+    assert.equal(job.if, expected.condition, `${jobName} must run only after its required jobs succeed`);
+  }
 });

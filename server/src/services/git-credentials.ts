@@ -364,6 +364,7 @@ export function createGitRemoteAuthProvider(
      * host mode. Run-bearing callers MUST pass it; fork-github-host-gate-guard.test.ts enforces that.
      */
     environmentDriver?: string | null;
+    purpose?: "workspace_prepare";
   },
   deps?: {
     secrets?: GitCredentialSecretsDeps;
@@ -486,10 +487,23 @@ export function createGitRemoteAuthProvider(
         eq(heartbeatRuns.id, context.heartbeatRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, context.agentId),
       ));
       if (run?.contextId) {
-        const { resolveGitHubOperationCredentials } = await import("./github-operation-credentials.js");
-        const result = await resolveGitHubOperationCredentials(db, {
-          companyId, runId: context.heartbeatRunId, agentId: context.agentId,
-        });
+        const {
+          resolveGitHubOperationCredentials,
+          resolveGitHubWorkspacePrepareCredentials,
+        } = await import("./github-operation-credentials.js");
+        const result =
+          context.purpose === "workspace_prepare"
+            ? await resolveGitHubWorkspacePrepareCredentials(db, {
+                companyId,
+                runId: context.heartbeatRunId,
+                agentId: context.agentId,
+                remoteUrl,
+              })
+            : await resolveGitHubOperationCredentials(db, {
+                companyId,
+                runId: context.heartbeatRunId,
+                agentId: context.agentId,
+              });
         if (result.status === "absent") {
           // No managed identity at all: fall back to the fork's owner/repo-scoped chain
           // (App installation -> company secrets -> server env) rather than an unscoped one.

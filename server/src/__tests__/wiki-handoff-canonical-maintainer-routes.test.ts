@@ -44,6 +44,8 @@ const HANDOFF_TITLE = "[PPC ER] Weekly Report — 2026-11-21 — handoff to Wiki
 const PLUGIN_KEY = "paperclipai.plugin-llm-wiki";
 const AGENT_KEY = "wiki-maintainer";
 const REVIEWER_USER_ID = "board-user";
+const REVIEW_STAGE_ID = "11111111-1111-4111-8111-111111111111";
+const REVIEW_PARTICIPANT_ID = "22222222-2222-4222-8222-222222222222";
 
 function createApp(db: Db, actor: Express.Request["actor"]) {
   const app = express();
@@ -74,9 +76,10 @@ function userReviewPolicy() {
     commentRequired: true,
     stages: [
       {
+        id: REVIEW_STAGE_ID,
         type: "review",
         approvalsNeeded: 1,
-        participants: [{ type: "user", userId: REVIEWER_USER_ID }],
+        participants: [{ id: REVIEW_PARTICIPANT_ID, type: "user", userId: REVIEWER_USER_ID }],
       },
     ],
   };

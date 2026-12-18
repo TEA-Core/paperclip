@@ -1,11 +1,11 @@
-import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
+import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "../workspace-git-operation-scheduler.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
+import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
@@ -40,13 +40,12 @@ import {
   serverRestartBudgetSpent,
 } from "../execution-recovery-attempt.js";
 import { isReplacedPreparation, isServerReplacementInterruption } from "../server-replacement-interruption.js";
-import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
-import { WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
+import { isInteractionOwnedTransientSetupCode, isTransientWorkspacePreparationCode as isSharedTransientSetupCode } from "../failed-preparation-retry.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "../repository-catalog-unavailable-error.js";
-import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagnostics.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
+import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
 import { randomUUID } from "node:crypto";
@@ -165,13 +164,7 @@ const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON = "transient_failure";
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON = "transient_failure_retry";
 
 export function isTransientWorkspacePreparationCode(code: string | null | undefined): boolean {
-  return code === WORKSPACE_GIT_SCAN_ERROR_CODES.timeout || code === WORKSPACE_GIT_SCAN_ERROR_CODES.saturated
-    || code === WORKSPACE_GIT_SCAN_ERROR_CODES.diskHeadroom
-    || code === REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE || code === REUSABLE_SANDBOX_RESUME_FAILED_CODE
-    || code === REMOTE_WORKSPACE_RESTORE_FAILED_CODE || code === PLUGIN_WORKER_UNAVAILABLE_CODE
-    || code === RUNNER_REVISION_MISMATCH_CODE || code === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-    || code === REPOSITORY_CATALOG_UNAVAILABLE_CODE || code === REVIEWED_CHAT_BINDING_NOT_READY
-    || code === STORAGE_UNAVAILABLE_CODE;
+  return code === WORKSPACE_GIT_SCAN_ERROR_CODES.diskHeadroom || isSharedTransientSetupCode(code);
 }
 
 /**
@@ -192,8 +185,7 @@ export function failedPreparationOwnsBoundedRetry(run: Pick<HeartbeatRun,
   if (run.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE)
     return parseObject(run.resultJson?.remoteWorkspaceRestore).retryable === true;
   // An accepted interaction keeps its own continuation retry.
-  return !((run.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE || run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-    || run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE || run.errorCode === REVIEWED_CHAT_BINDING_NOT_READY)
+  return !(isInteractionOwnedTransientSetupCode(run.errorCode)
     && isResolvedInteractionContinuationWakeContext(run.contextSnapshot));
 }
 
@@ -240,7 +232,9 @@ export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailur
     ? executionRetryAttemptCount(run, RUNNER_REVISION_WAIT_RETRY_REASON) >= RUNNER_REVISION_MISMATCH_RETRY.maxAttempts
     : run.errorCode === STORAGE_UNAVAILABLE_CODE
       ? executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= STORAGE_UNAVAILABLE_RETRY.maxAttempts
-      : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
+      : run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
+        ? executionRetryAttemptCount(run, WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason) >= WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts
+        : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
         || executionRetryAttemptCount(run, INTERRUPTED_PREPARATION_RETRY_REASON) >= INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS;
 }
 
@@ -446,11 +440,7 @@ function isRetryableInteractionContinuationInfrastructureFailure(
     run.errorCode === "process_lost" ||
     run.errorCode === DISPATCH_UNLAUNCHED_ERROR_CODE ||
     run.errorCode === CONTROLLER_LEASE_LOST_FAILURE_CODE ||
-    run.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE ||
-    run.errorCode === WORKSPACE_STORAGE_PENDING_CODE ||
-    run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ||
-    run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE ||
-    run.errorCode === REVIEWED_CHAT_BINDING_NOT_READY ||
+    isInteractionOwnedTransientSetupCode(run.errorCode) ||
     run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
     run.errorCode === STORAGE_UNAVAILABLE_CODE
   ) {
@@ -552,6 +542,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       maxAttempts?: number;
       delayMs?: number;
       preserveWakeContext?: boolean;
+      forceFreshSession?: boolean;
     },
   ) {
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
@@ -573,6 +564,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
     if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
+    if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS)) {
@@ -606,6 +598,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         run.contextSnapshot.chatCompletionDeliveryIds.some(id => typeof id === "string")) {
       return { outcome: "not_scheduled" as const, reason: "The completion outbox owns this reply's retry budget and publication identity.",
         errorCode: "chat_completion_outbox_owns_retry" as const, issueId: readNonEmptyString(run.contextSnapshot.issueId) };
+    }
+    if (run.errorCode === "issue_reassigned") {
+      return {
+        outcome: "not_scheduled" as const,
+        reason: "The run was stopped because its issue was reassigned.",
+        errorCode: "issue_reassigned" as const,
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
     }
     const now = opts?.now ?? new Date();
     const preparationRecovery = parseObject(run.resultJson?.executionRecovery);
@@ -707,7 +707,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         payload: exhaustion,
         retryExhaustion: exhaustion,
       });
-      if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || (retryReason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON
+      // An answered interaction whose preparation wait ran out gets the same handoff as an exhausted interaction retry.
+      if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || ((retryReason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON
+          || retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason)
           && isResolvedInteractionContinuationWakeContext(run.contextSnapshot))) {
         await escalatePlanApprovalResumeFailureNeedsAttention({
           run,
@@ -819,7 +821,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       }
     }
     const taskKey = deriveTaskKeyWithHeartbeatFallback(contextSnapshot, null);
-    const sessionBefore = await resolveSessionBeforeForWakeup(agent, taskKey);
+    const sessionBefore = opts?.forceFreshSession ? null : await resolveSessionBeforeForWakeup(agent, taskKey);
     const interactionRunnerWait = isPreparationWaitRetryReason(retryReason)
       && isResolvedInteractionContinuationWakeContext(run.contextSnapshot);
     const interactionContinuationPayload =
@@ -854,6 +856,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(opts?.preserveWakeContext
           ? { preparationWait: { kind: retryReason, attempt: schedule.attempt, nextAttemptAt: schedule.dueAt.toISOString() } }
           : { wakeReason, retryReason }),
+        ...(opts?.forceFreshSession ? { forceFreshSession: true } : {}),
         ...(interactionRunnerWait ? { mutation: "interaction" } : {}),
         // Fold 2c / occupancy-retry-count: an occupancy deferral is a workspace
         // wait too, so its successor carries (and overwrites any caller copy of)
@@ -1313,7 +1316,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             // same way: the scheduled retry owns execution until promotion.
             || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON) && !!issueId &&
           !isNonAssigneeWorkspaceBusyRetry(retryReason, contextSnapshot);
-        if (handsLockToAiConnectionRetry) {
+        // prepareNativeStartupRequeue records this proof after checking the
+        // stopped lease, finalization owner and absence of provider work.
+        const startup = issueId && interruptedPreparationLane && opts?.preserveWakeContext &&
+          run.runtimeMode === "native" && run.status === "cancelled" ? readNativeStartupCleanup(run) : null;
+        const handsLockToStartupRetry = startup?.state === "complete" && startup.beforeProviderWork === true;
+        if (issueId && (handsLockToAiConnectionRetry || handsLockToStartupRetry)) {
           // The issue row is locked above. Recheck after the preflight gate so
           // cancellation or recovery cannot leave a successor without its lock.
           const [lockedIssue] = await tx.select({ executionRunId: issues.executionRunId })
@@ -1321,7 +1329,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           if (lockedIssue?.executionRunId !== run.id) {
             return {
               outcome: "not_scheduled", issueId, errorCode: "issue_execution_lock_changed",
-              reason: "Subscription retry suppressed because the task execution lock changed",
+              reason: handsLockToStartupRetry
+                ? "Startup retry suppressed because the task execution lock changed"
+                : "Subscription retry suppressed because the task execution lock changed",
               details: { issueId, expectedExecutionRunId: run.id, currentExecutionRunId: lockedIssue?.executionRunId ?? null },
             };
           }
@@ -1546,10 +1556,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           await tx
             .update(issues)
             .set({
-              // Upstream #14987: an explicit-continuation retry keeps the task claim by
-              // handing it to the scheduled run, as does an assignee's subscription-wait
-              // retry. Every other retry claims on promotion.
-              ...(contextSnapshot.explicitUserContinuation || handsLockToAiConnectionRetry
+              // Keep the claim for a continuing wake. Ordinary retries claim on promotion.
+              ...(contextSnapshot.explicitUserContinuation || handsLockToAiConnectionRetry || handsLockToStartupRetry
                 ? {
                     executionRunId: scheduledRun.id,
                     executionAgentNameKey: normalizeAgentNameKey(agent.name),
@@ -2405,6 +2413,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         wakeReason?: string;
         maxAttempts?: number;
         delayMs?: number;
+        preserveWakeContext?: boolean;
+        forceFreshSession?: boolean;
       },
     ) => {
       const run = await getRun(runId, { unsafeFullResultJson: true });

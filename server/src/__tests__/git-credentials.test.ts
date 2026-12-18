@@ -24,6 +24,7 @@ const { mockResolveOperationCredentials } = vi.hoisted(() => ({
 }));
 vi.mock("../services/github-operation-credentials.js", () => ({
   resolveGitHubOperationCredentials: mockResolveOperationCredentials,
+  resolveGitHubWorkspacePrepareCredentials: vi.fn(),
 }));
 
 const { mockResolveAppInstallationToken } = vi.hoisted(() => ({

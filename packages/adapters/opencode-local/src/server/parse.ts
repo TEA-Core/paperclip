@@ -75,6 +75,7 @@ export function parseOpenCodeJsonl(stdout: string) {
 export function createOpenCodeJsonlParser() {
   let sessionId: string | null = null;
   let finalStepReason: string | null = null;
+  let finalResponseMessageId: string | null = null;
   // Distinct Paperclip tool invocations. A run that made zero of these cannot
   // have recorded an issue disposition, however confident its prose sounds --
   // the successful-run handoff decision keys off this (Mode A, 2026-07-27).
@@ -142,7 +143,7 @@ export function createOpenCodeJsonlParser() {
         }
 
         const text = asString(part.text, "").trim();
-        if (text) messages.push({ messageId: asString(part.messageID, ""), text });
+        if (text) messages.push({ messageId: asString(part.messageID, "").trim(), text });
         continue;
       }
 
@@ -154,8 +155,11 @@ export function createOpenCodeJsonlParser() {
 
       if (type === "step_finish") {
         const part = parseObject(event.part);
-        // Last one wins: the terminal step is the one that says how the turn ended.
-        finalStepReason = asString(part.reason, "").trim().toLowerCase() || null;
+        // Only an exact stop can supply final text. Keep the normalized reason for stream guards.
+        const reason = asString(part.reason, "").trim();
+        finalStepReason = reason.toLowerCase() || null;
+        const messageId = asString(part.messageID, "").trim();
+        finalResponseMessageId = reason === "stop" ? messageId : null;
         const tokens = parseObject(part.tokens);
         const cache = parseObject(tokens.cache);
         const counts = [tokens.input, tokens.output, cache.read === undefined ? 0 : cache.read, cache.write === undefined ? 0 : cache.write, tokens.reasoning === undefined ? 0 : tokens.reasoning];
@@ -169,7 +173,6 @@ export function createOpenCodeJsonlParser() {
         if (typeof part.cost === "number" && Number.isFinite(part.cost) && part.cost >= 0) costUsd = (costUsd ?? 0) + part.cost;
         else missingCost = true;
         stepIndex += 1;
-        const messageId = asString(part.messageID, "").trim();
         const key = messageId || `step_finish #${stepIndex}`;
         usageRecords.set(key, mergeOpenCodeUsageRecords(usageRecords.get(key), readOpenCodeUsageRecord(part, `step_finish #${stepIndex}`)));
         continue;
@@ -237,6 +240,9 @@ export function createOpenCodeJsonlParser() {
       sessionId,
       finalStepReason,
       summary: messages.map((m) => m.text).join("\n\n").trim(),
+      finalResponseText: finalResponseMessageId
+        ? messages.filter((m) => m.messageId === finalResponseMessageId).map((m) => m.text).join("\n\n") || null
+        : null,
       usage: { ...usage },
       usageReported,
       usageComplete: usageReported && !missingUsage,

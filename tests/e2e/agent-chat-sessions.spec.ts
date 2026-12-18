@@ -274,7 +274,7 @@ test("Coordinator agent switching preserves drafts and opens one conversation on
     const editor = page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
     const contacts = page.getByRole("complementary", { name: "Chat contacts", exact: true });
     const switchTo = async (name: string) => {
-      const contact = contacts.getByRole("link", { name: new RegExp(`^${name}`) });
+      const contact = contacts.getByRole("link", { name: `Open chat with ${name}`, exact: true });
       await contact.click();
       await expect(contact).toHaveAttribute("aria-current", "page");
     };
@@ -331,12 +331,20 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     });
     const sidebar = page.getByRole("complementary", { name: "Chat contacts", exact: true });
     const nav = sidebar.getByRole("navigation", { name: "Agent conversations" });
-    const alphaLink = nav.getByRole("link", { name: /^Alpha/ });
-    const betaLink = nav.getByRole("link", { name: /^Beta/ });
+    const alphaLink = nav.getByRole("link", { name: "Open chat with Alpha", exact: true });
+    const betaLink = nav.getByRole("link", { name: "Open chat with Beta", exact: true });
+    const expectContactOrder = async () => {
+      const links = nav.getByRole("link");
+      const names = ["Alpha", "Beta", "Delta", "Epsilon", "Gamma", "Zeta"];
+      await expect(links).toHaveCount(names.length);
+      for (const [index, name] of names.entries()) {
+        await expect(links.nth(index)).toHaveAccessibleName(`Open chat with ${name}`);
+      }
+    };
     await expect(alphaLink).toHaveAttribute("aria-current", "page");
     expect(await json(await request.get(f.chatPath))).toBeNull();
     expect(await json(await request.get(`/api/companies/${f.company.id}/heartbeat-runs`))).toHaveLength(0);
-    await expect(nav.getByRole("link")).toHaveText([/^Alpha/, /^Beta/, /^Delta/, /^Epsilon/, /^Gamma/, /^Zeta/]);
+    await expectContactOrder();
     const landingBounds = await sidebar.boundingBox();
     const chatListPath = `/api/companies/${f.company.id}/chats`;
     const betaPath = `${chatListPath}/${f.agents[1].id}`;
@@ -360,7 +368,7 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
     await alphaLink.click();
     await expect(alphaLink).toHaveAttribute("aria-current", "page");
-    await expect(nav.getByRole("link")).toHaveText([/^Alpha/, /^Beta/, /^Delta/, /^Epsilon/, /^Gamma/, /^Zeta/]);
+    await expectContactOrder();
     const editor = page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
     await editor.fill("Unsent draft for Alpha");
     await betaLink.click();
@@ -402,7 +410,10 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
     await json(await request.post(`/api/agents/${f.agents[1].id}/terminate`));
     await page.goto(`/${f.company.issuePrefix}/chats`);
-    await expect(betaLink).toContainText("Terminated");
+    const betaRow = nav.locator(".agent-contact-row").filter({
+      has: page.getByRole("link", { name: "Open chat with Beta", exact: true }),
+    });
+    await expect(betaRow).toContainText("Terminated");
     await betaLink.click();
     await expect(page).toHaveURL(new RegExp(`/chats/${f.agents[1].id}$`));
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();

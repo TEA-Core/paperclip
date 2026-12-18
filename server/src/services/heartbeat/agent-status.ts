@@ -4,7 +4,7 @@ import { notifyAttentionRetentionWork } from "../retention-work-notifications.js
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { and, asc, desc, eq, isNull, lte, ne, sql } from "drizzle-orm";
-import { isExternalPullAgent, runStampedLastHeartbeatAt } from "../agent-work-delivery.js";
+import { isExternalPullAgent, isExternalPullAgentSql, runStampedLastHeartbeatAt } from "../agent-work-delivery.js";
 import { truncateAgentErrorReason } from "./fork-helpers.js";
 import { trackAgentFirstHeartbeat } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../../telemetry.js";
@@ -80,10 +80,11 @@ export function settledAgentWorkCondition(liveRunIds: ReadonlySet<string>, now: 
 
 /** The heartbeat a write records when it settles an agent after its runs end
  * without finalizeAgentStatus: the settlement time, so the changed-rows agent
- * rule does not re-check the agent's backlog, but never a first heartbeat for
- * an agent that has none (that stays the first real one). */
+ * rule does not re-check the agent's backlog. External pull check-ins own their
+ * heartbeat, and an absent heartbeat stays absent until a real check-in. */
 export function settledHeartbeat(now: Date) {
-  return sql`case when ${agents.lastHeartbeatAt} is null then null else ${now.toISOString()}::timestamptz end`;
+  return sql`case when ${isExternalPullAgentSql()} then ${agents.lastHeartbeatAt}
+    when ${agents.lastHeartbeatAt} is null then null else ${now.toISOString()}::timestamptz end`;
 }
 
 export function createHeartbeatAgentStatus(db: Db) {

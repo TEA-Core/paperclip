@@ -51,7 +51,7 @@ import {
   readIssueDetailBreadcrumb,
   rememberIssueDetailLocationState,
 } from "../lib/issueDetailBreadcrumb";
-import { getRecentTasksStorageKey, readRecentTasks } from "../lib/recent-tasks";
+import { getRecentTasksStorageKey, readRecentTasks, resetRecentTasksForTests } from "../lib/recent-tasks";
 import { getLastProjectId, trackRecentProject } from "../lib/recent-projects";
 import { ApiError } from "../api/client";
 import type { issuesApi } from "../api/issues";
@@ -219,6 +219,10 @@ vi.mock("../api/issues", async (importOriginal) => {
   // This also exercises the current-revision check used by both queue surfaces.
   return { ...actual, issuesApi: Object.assign(actual.issuesApi, mockIssuesApi) };
 });
+
+vi.mock("../api/recentTasks", () => ({
+  recentTasksApi: { record: vi.fn().mockResolvedValue({ entry: null }) },
+}));
 
 vi.mock("../api/email", () => ({
   emailApi: { thread: vi.fn().mockResolvedValue(null) },
@@ -1360,6 +1364,7 @@ describe("IssueDetail", () => {
     inlineEditorFixture.real = false;
     mockTaskPluginPanels.panels = []; mockTaskPluginPanels.isLoading = false;
     localStorage.clear();
+    resetRecentTasksForTests();
     sessionStorage.clear();
     mockPanelState.panelVisible = true;
     mockSidebarState.isMobile = false;
@@ -2022,7 +2027,7 @@ describe("IssueDetail", () => {
     let uploaded: string | undefined;
     await act(async () => { uploaded = await editor.imageUploadHandler(image); });
     expect(uploaded).toBe(createAttachment({ id: "document-image" }).contentPath);
-    expect(mockIssuesApi.uploadAttachment).toHaveBeenCalledWith(createIssue().companyId, createIssue().id, image);
+    expect(mockIssuesApi.uploadAttachment).toHaveBeenCalledWith(createIssue().companyId, createIssue().id, image, null, { issueLevel: true });
     coordinatorPreference.enabled = false;
     await act(async () => renderIssueView());
     await waitForAssertion(() => expect(container.querySelector('[data-testid="issue-chat-thread"]')).not.toBeNull());
@@ -2124,7 +2129,7 @@ describe("IssueDetail", () => {
     } else {
       const file = new File(["image"], "first.png", { type: "image/png" });
       await act(async () => { await props.onAttachImage(file); });
-      expect(mockIssuesApi.uploadAttachment).toHaveBeenCalledWith(canonical.companyId, canonical.id, file);
+      expect(mockIssuesApi.uploadAttachment).toHaveBeenCalledWith(canonical.companyId, canonical.id, file, null, { issueLevel: false });
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.attachments(canonical.id) });
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail(canonical.id) });
     }

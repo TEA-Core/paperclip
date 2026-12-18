@@ -1037,6 +1037,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     config,
     openCodeV2,
     runtimeMcpServers,
+    useSourceGlobalPaths: !executionTargetIsRemote,
     sandboxToolOomPreference: executionTarget?.kind === "remote" && executionTarget.transport === "sandbox",
   });
   if (openCodeDatabaseFile) {
@@ -1919,6 +1920,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           errorCode: errorCode ?? classifiedErrorCode ?? attempt.proc.errorCode ?? null,
           ...(Object.keys(errorMeta).length > 0 ? { errorMeta } : {}),
           ...usageResultFields,
+          ...(synthesizedExitCode === 0 && !attempt.proc.signal && attempt.parsed.finalResponseText
+            ? { finalResponse: { disposition: "final", text: attempt.parsed.finalResponseText } }
+            : {}),
         },
         summary: attempt.parsed.summary,
         clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),

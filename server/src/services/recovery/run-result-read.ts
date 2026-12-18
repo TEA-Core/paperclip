@@ -4,7 +4,8 @@ import { sql } from "drizzle-orm";
 const recoveryResultKeys = [
   "errorFamily", "workspaceValidation", "configurationIncomplete",
   "cancelledByActorType", "retryNotBefore", "transientRetryNotBefore",
-  "providerQuotaRetryNotBefore", "finalizationReasonCode",
+  "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure",
+  "claudeCodeEngine", "requiredClaudeCodeVersion", "detectedClaudeCodeVersion",
   // The pre-dispatch environment-provider classifier reads only this key;
   // without it an environment-provider failure can never classify as one.
   "executionRecovery",

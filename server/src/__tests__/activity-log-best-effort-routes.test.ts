@@ -345,7 +345,7 @@ describeEmbeddedPostgres("best-effort activity log on issue routes", () => {
       const res = await send(identifier);
 
       expect(res.status, JSON.stringify(res.body)).toBe(403);
-      expect(res.body.code).toBe("cross_issue_influence_run_context_required");
+      expect(res.body.code).toBe("issue_write_run_context_unavailable");
       expect(await listComments(issueId)).toEqual([]);
       expect(await readStatus(issueId)).toBe("todo");
       expect(await countCompanyActivity(companyId)).toBe(0);

@@ -176,7 +176,14 @@ describePostgres("execution identity query contracts", () => {
       const selectList = query.sql.slice(0, query.sql.indexOf(' from "heartbeat_runs"'));
       expect(selectList).not.toContain('"context_snapshot"');
       expect(selectList).not.toContain('"runner_profile_json"');
-      expect(selectList).not.toContain('"result_json"');
+      // Ownership may project only these three recovery signals, never
+      // the provider result itself or any additional fields from it.
+      const signals = `case when "result_json" is null then null else jsonb_build_object(
+  'conversationContinuation', "result_json"->'conversationContinuation',
+  'workspaceRestoreFailure', "result_json"->'workspaceRestoreFailure',
+  'workspaceRestoreRecovery', "result_json"->'workspaceRestoreRecovery') end as "ownership_result_json"`;
+      expect(selectList).toContain(signals);
+      expect(selectList.replace(signals, "")).not.toContain('"result_json"');
     });
 
     it("returns exactly the old coalesce candidate set on a branch fixture", async () => {
@@ -232,8 +239,10 @@ describePostgres("execution identity query contracts", () => {
       });
       expect(plan.toLowerCase()).not.toContain("coalesce(");
       expect(plan).toContain("Append");
-      expect(plan).toContain("heartbeat_runs_company_native_issue_contract_id_uq");
+      expect(plan).toContain("heartbeat_runs_company_native_issue_created_idx");
+      expect(plan).toContain(`Index Cond: ((company_id = '${f.companyId}'::uuid) AND (native_issue_id = '${f.issueId}'::uuid))`);
       expect(plan).toContain("heartbeat_runs_company_ctx_issue_created_idx");
+      expect(plan).toContain(`Index Cond: ((company_id = '${f.companyId}'::uuid) AND ((context_snapshot ->> 'issueId'::text) = '${f.issueId}'::text))`);
     });
   });
 
