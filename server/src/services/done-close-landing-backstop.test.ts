@@ -775,6 +775,19 @@ describe.skipIf(!freshnessDbSupport.supported)("decision-carried skip freshness 
     { label: "different company", action: "issue.updated", details: transition, foreign: true, fresh: true },
     { label: "later reopen", action: "issue.reopened", fresh: false },
     { label: "later update with reopenedFrom only", action: "issue.updated", details: { status: "todo", reopenedFrom: "done" }, fresh: false },
+    { label: "later update with previousStatus", action: "issue.updated", details: { status: "done", previousStatus: "in_review" }, fresh: false },
+    { label: "later update with from and to", action: "issue.updated", details: { fromStatus: "in_review", toStatus: "done" }, fresh: false },
+    { label: "later update with patch", action: "issue.updated", details: { patch: { status: "done" }, _previous: { status: "in_review" } }, fresh: false },
+    { label: "later update with canonical changes", action: "issue.updated", details: { changes: { status: { from: "in_review", to: "done" } } }, fresh: false },
+    { label: "later disposition status change", action: "issue.record_only_disposition", details: { beforeStatus: "in_review", afterStatus: "done" }, fresh: false },
+    { label: "later same-status previousStatus", action: "issue.updated", details: { status: "done", previousStatus: "done" }, fresh: true },
+    { label: "later cancellation", action: "issue.cancelled", fresh: false },
+    { label: "later claim release status change", action: "issue.claim_released", details: { status: "todo" }, fresh: false },
+    { label: "later same-status claim release", action: "issue.claim_released", details: { status: "in_progress" }, fresh: true },
+    { label: "later Slack resume", action: "issue.updated", details: { status: "todo", source: "slack_board_message" }, fresh: false },
+    { label: "later external conversation settlement", action: "issue.updated", details: { status: "in_review", externalConversationState: "waiting" }, fresh: false },
+    { label: "later tree cancellation", action: "issue.tree_cancel_status_updated", tree: true, fresh: false },
+    { label: "later tree restoration", action: "issue.tree_restore_status_updated", tree: true, fresh: false },
     { label: "later completion with matching stamp", action: "issue.completed", stamp: 3, fresh: false },
   ];
   let db: Db;
@@ -817,11 +830,17 @@ describe.skipIf(!freshnessDbSupport.supported)("decision-carried skip freshness 
       };
       await db.insert(activityLog).values({ ...entity, ...input });
       if (row.action) {
+        const treeIds = row.action === "issue.tree_cancel_status_updated"
+          ? { cancelledIssueIds: [issue!.id] }
+          : row.action === "issue.tree_restore_status_updated"
+            ? { restoredIssueIds: [issue!.id] }
+            : {};
         await db.insert(activityLog).values({
           ...entity,
+          entityId: row.tree ? "00000000-0000-4000-8000-000000000001" : entity.entityId,
           companyId: row.foreign ? other!.id : entity.companyId,
           action: row.action,
-          details: row.details,
+          details: { ...row.details, ...treeIds },
           createdAt: row.at ?? laterAt,
         });
       }

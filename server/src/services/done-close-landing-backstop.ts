@@ -307,20 +307,74 @@ function refusalKey(pr: string, headSha: string, ejectionReason: string): string
 export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: Date) {
   const issueIdAsText = sql<string>`${issues.id}::text`;
   const later = alias(activityLog, "later_status");
+  const laterStatusChanged = sql<boolean>`(
+    ${later.action} in ('issue.completed', 'issue.reopened', 'issue.cancelled')
+    or (
+      ${later.details}->>'status' is not null
+      and ${later.details}->'_previous'->>'status' is not null
+      and ${later.details}->>'status' <> ${later.details}->'_previous'->>'status'
+    )
+    or (
+      ${later.details}->>'status' is not null
+      and ${later.details}->>'reopenedFrom' is not null
+      and ${later.details}->>'status' <> ${later.details}->>'reopenedFrom'
+    )
+    or (
+      ${later.details}->>'status' is not null
+      and ${later.details}->>'previousStatus' is not null
+      and ${later.details}->>'status' <> ${later.details}->>'previousStatus'
+    )
+    or (
+      ${later.details}->>'fromStatus' is not null
+      and ${later.details}->>'toStatus' is not null
+      and ${later.details}->>'fromStatus' <> ${later.details}->>'toStatus'
+    )
+    or (
+      ${later.details}->'patch'->>'status' is not null
+      and ${later.details}->'_previous'->>'status' is not null
+      and ${later.details}->'patch'->>'status' <> ${later.details}->'_previous'->>'status'
+    )
+    or (
+      ${later.details}->'changes'->'status'->>'from' is not null
+      and ${later.details}->'changes'->'status'->>'to' is not null
+      and ${later.details}->'changes'->'status'->>'from' <> ${later.details}->'changes'->'status'->>'to'
+    )
+    or (
+      ${later.details}->>'beforeStatus' is not null
+      and ${later.details}->>'afterStatus' is not null
+      and ${later.details}->>'beforeStatus' <> ${later.details}->>'afterStatus'
+    )
+    or (
+      ${later.action} = 'issue.claim_released'
+      and ${later.details}->>'status' is not null
+      and ${later.details}->>'status' <> 'in_progress'
+    )
+    or (
+      ${later.action} = 'issue.updated'
+      and ${later.details}->>'source' = 'slack_board_message'
+      and ${later.details}->>'status' = 'todo'
+    )
+    or (
+      ${later.action} = 'issue.updated'
+      and ${later.details}->>'externalConversationState' = 'waiting'
+      and ${later.details}->>'status' = 'in_review'
+    )
+  )`;
   const decisionCarriedSkipFresh = sql<boolean>`case
     when ${activityLog.action} = ${SKIPPED_ACTION} then not exists (
       select 1 from ${activityLog} as ${sql.identifier("later_status")}
       where ${later.companyId} = ${activityLog.companyId}
         and ${later.entityType} = ${activityLog.entityType}
-        and ${later.entityId} = ${activityLog.entityId}
         and ${later.createdAt} > ${activityLog.createdAt}
         and (
-          ${later.action} in ('issue.completed', 'issue.reopened')
+          (${later.entityId} = ${activityLog.entityId} and ${laterStatusChanged})
           or (
-            ${later.action} = 'issue.updated'
-            and ${later.details}->>'status' <> coalesce(
-              ${later.details}->'_previous'->>'status', ${later.details}->>'reopenedFrom'
-            )
+            ${later.action} = 'issue.tree_cancel_status_updated'
+            and (${later.details}->'cancelledIssueIds') ? ${issueIdAsText}
+          )
+          or (
+            ${later.action} = 'issue.tree_restore_status_updated'
+            and (${later.details}->'restoredIssueIds') ? ${issueIdAsText}
           )
         )
     )
