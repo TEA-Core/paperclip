@@ -354,7 +354,8 @@ export function buildIssueBlockersResolvedWakeEmittedActivity(input: {
   emittedBy: string;
   agentId: string;
   runId: string | null;
-  agentApiKeyId: string | null;
+  agentApiKeyId?: string | null;
+  triggerRunId?: string | null;
   wakeup: {
     payload?: Record<string, unknown> | null;
     idempotencyKey?: string | null;
@@ -381,6 +382,7 @@ export function buildIssueBlockersResolvedWakeEmittedActivity(input: {
     details: {
       source: input.wakeup.contextSnapshot?.source ?? input.defaultSource,
       wakeupRunId: input.wakeupRunId,
+      ...(input.triggerRunId ? { triggerRunId: input.triggerRunId } : {}),
       idempotencyKey: input.wakeup.idempotencyKey ?? null,
       resolvedBlockerIssueId:
         typeof payload.resolvedBlockerIssueId === "string" ? payload.resolvedBlockerIssueId : null,

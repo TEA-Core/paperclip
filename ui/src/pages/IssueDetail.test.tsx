@@ -137,6 +137,10 @@ const mockAgentsApi = vi.hoisted(() => ({
   list: vi.fn(),
 }));
 
+const mockChatEndpointsApi = vi.hoisted(() => ({
+  list: vi.fn(),
+}));
+
 const mockAccessApi = vi.hoisted(() => ({
   getCurrentBoardAccess: vi.fn(),
   listUserDirectory: vi.fn(),
@@ -226,6 +230,10 @@ vi.mock("../api/recentTasks", () => ({
 
 vi.mock("../api/email", () => ({
   emailApi: { thread: vi.fn().mockResolvedValue(null) },
+}));
+
+vi.mock("@/api/chatEndpoints", () => ({
+  chatEndpointsApi: mockChatEndpointsApi,
 }));
 
 vi.mock("../api/activity", () => ({
@@ -1443,6 +1451,7 @@ describe("IssueDetail", () => {
     mockHeartbeatsApi.liveRunsForIssue.mockResolvedValue([]);
     mockHeartbeatsApi.activeRunForIssue.mockResolvedValue(null);
     mockAgentsApi.list.mockResolvedValue([]);
+    mockChatEndpointsApi.list.mockReset().mockResolvedValue([]);
     mockAccessApi.getCurrentBoardAccess.mockResolvedValue({
       companyIds: ["company-1"],
       isInstanceAdmin: true,
@@ -3902,7 +3911,7 @@ describe("IssueDetail", () => {
     await act(async () => renderIssueView());
     const labels = () => [...container.querySelectorAll("button")].map(button => button.textContent ?? "");
     if (mode === "denied") {
-      await waitForAssertion(() => expect(container.textContent).toContain("A board member with task access"));
+      await waitForAssertion(() => expect(container.textContent).toContain("A user with task access"));
       expect(labels().some(label => ["Recover saved files", "Retry"].includes(label))).toBe(false);
       expect(mockIssuesApi.recoverWorkspace).not.toHaveBeenCalled();
       expect(mockIssuesApi.retryTask).not.toHaveBeenCalled();

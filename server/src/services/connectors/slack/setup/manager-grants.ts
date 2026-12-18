@@ -27,8 +27,12 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     }
     // Open-source instances never contact a hosted service to discover this path.
     if (!isCloud || process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED !== "true") return null;
-    const config = paperclipCloudConnectorConfigFromEnv();
-    return config ? createPaperclipCloudConnector({ config }) : null;
+    try {
+      const config = paperclipCloudConnectorConfigFromEnv();
+      return config ? createPaperclipCloudConnector({ config }) : null;
+    } catch {
+      return null;
+    }
   }
   async function access(companyId: string, actor: SlackSetupActor, database: Database = db) {
     if (!(await instanceSettingsService(database as typeof db).getExperimental()).enableChatConnectors) throw forbidden("Chat connectors are disabled");

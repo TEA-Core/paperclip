@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/skills-catalog",
   "packageVersion": "0.3.1",
-  "generatedAt": "2026-12-15T14:26:20.310Z",
+  "generatedAt": "2026-12-11T16:23:21.434Z",
   "skills": [
     {
       "id": "paperclipai:bundled:docs:doc-maintenance",
@@ -67,11 +67,11 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 4073,
-          "sha256": "10206f2ac6b9a77547568ad091244f5fae6f0d22a3c5ec51486a6dd0d838f49f"
+          "sizeBytes": 4045,
+          "sha256": "0eb9b1c74276f23d75859e727e33fbca7ba6cbf8859367e73c414b5491bc80b5"
         }
       ],
-      "contentHash": "sha256:505f7de4a0fe8a6480d23756bef2d1ca394892e03b29cf38f3f9397ae8bb85b2"
+      "contentHash": "sha256:83b19271598cd5188725cdecf81f91a398c4e0e9c57d1e94bb7ff39c8f38a445"
     },
     {
       "id": "paperclipai:bundled:paperclip-operations:reflection-coach",
@@ -102,11 +102,11 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 12884,
-          "sha256": "bc02c9ebabde292e7d357c57a4936bb73d9028294c25110a1e31047865500178"
+          "sizeBytes": 12014,
+          "sha256": "db8c2cef617d54cc7c73e598429b085709b415471efe175f6ae1aaf808f1757f"
         }
       ],
-      "contentHash": "sha256:4e0c32a598c2bf8f0c424c1eb6a3ad2c9f494f4e124f13ff53f725d216397796"
+      "contentHash": "sha256:817b2c6bf679c9e3ddf361fae07b16270cb0f5bb72f947380163e0b60e800372"
     },
     {
       "id": "paperclipai:bundled:paperclip-operations:status-card-query",
@@ -137,11 +137,11 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 6368,
-          "sha256": "0c6140f51d503cbadc98723ce54c0def48e7e31ea159b0935b8ad6369291498a"
+          "sizeBytes": 6377,
+          "sha256": "c4ab7619252d36ef8a4f1892a721fd52223ca567680eeed4820ffa69e2891395"
         }
       ],
-      "contentHash": "sha256:2b6e53bf8491f027afdbd6961ad84f677cfd385a0a6a73616ea84111ca8886ed"
+      "contentHash": "sha256:a4395c0f5f80d9103fe92d5cbb7b59d62e60d8be5308275287eac88c3096e2b4"
     },
     {
       "id": "paperclipai:bundled:paperclip-operations:summarize-status",
@@ -172,11 +172,11 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 8877,
-          "sha256": "4cb3d177f5d16e3cc2052d2f80e7fb245ab95e79c1e947abdc84cd4ee3d8c61e"
+          "sizeBytes": 8871,
+          "sha256": "e75e27635bc05145b313dac166cb3be04fd73135a2e8f5dfa6807e58eda87d8b"
         }
       ],
-      "contentHash": "sha256:3e49ee2b8d83d1371fb0f59197bb96c46b64f722540405f46d4a5a756fbe1b89"
+      "contentHash": "sha256:f2d44ba753b21b7ae312edcf95faf0d5ea6dfc49a9118ca8946b886e4f6c2cf1"
     },
     {
       "id": "paperclipai:bundled:paperclip-operations:task-planning",
@@ -479,11 +479,11 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 6945,
-          "sha256": "d745cca96350518fabae14f5c407d779e1df2c5d091b5b4a5c55bb888b569e5f"
+          "sizeBytes": 4416,
+          "sha256": "062810ac34e9edc89efa701fec2eee60f16949d1944cc2cae49803cb91e8cbf4"
         }
       ],
-      "contentHash": "sha256:efe8ea89b552df95222609867c9c75f1b40e16f457d34e7e4a124f54daa33efa"
+      "contentHash": "sha256:f22a9ed696e6614c6db2757a149f48b3295e81f78c27d065d9cb164cf4f8a9bd"
     },
     {
       "id": "paperclipai:optional:content:simplified-english",
@@ -1149,8 +1149,8 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 12427,
-          "sha256": "858dd398b86de21a44d5152a64618fafc5ffac461def08d21c9edf96899e9084"
+          "sizeBytes": 12373,
+          "sha256": "e508528adc29b78ea47374df461f05f5ea2c97628427a6fe26edbd3d5a8eef54"
         },
         {
           "path": "examples/notion-mcp-research-gate.md",
@@ -1159,7 +1159,7 @@
           "sha256": "944b13ac67c06c65643eb236e856f1479106749861535648d29334f84cf1b50b"
         }
       ],
-      "contentHash": "sha256:328965ca68a880f0b627118f591b9ddecd31d3a4b9e3804e2dd2e54b49c26cef"
+      "contentHash": "sha256:59be0a3aed017c368f22ef4855bd41be0787e7e410189d2d7d1f478f24916c1a"
     }
   ]
 }

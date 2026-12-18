@@ -5867,7 +5867,7 @@ describeEmbeddedPostgres("PATCH /issues/:id delivery identity (ADR-091 D1 SUP-14
         },
       });
 
-    expect(res.status).toBe(422);
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
     expect(res.body.code).toBe("delivery_identity_write_rejected");
     expect(res.body.details.holdsLease).toBe(false);
     // No partial write: status stays in_progress and no delivery recorded.

@@ -1073,7 +1073,8 @@ const DELETE_METHOD = "DELETE" as never;
       }
       const service = createInboundAttachments(db, { storage, authorizeInboundWakeup: async () => ({ delivery, conversation: f.conversation }),
         lifecycleRuntimeFence: () => ({ generation: 1, credentialFingerprint: "c".repeat(64) }), sanitizeFilename: value => value ?? null,
-        issuesSvc: issueService(db), isExternalActionAuthorizationChange: () => false, redactError: String });
+        issuesSvc: issueService(db), isExternalActionAuthorizationChange: () => false, redactError: String,
+        resolveCredentials: unused, fetchImpl: unused });
       const result = await service.ingestAttachments({ endpoint, endpointRuntime: {} as never, deliveryId: delivery.id,
         issueId: f.issueId, issueCommentId: comment.id, actorUserId: null,
         attachments: [{ type: "image", name: relationKind === "heif_jpeg_preview" ? "photo.heic" : "photo.png", mimeType: type,

@@ -1431,6 +1431,7 @@ describe("issue execution policy routes", () => {
       identifier: "PAP-1006",
       title: "Monitor survives a status PATCH",
       executionPolicy: {
+        version: 1,
         stages: [],
         monitor: {
           nextCheckAt: "2026-11-01T12:00:00.000Z",
@@ -2959,7 +2960,7 @@ describe("issue execution policy routes", () => {
       });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toBe("Only the assignee agent or a board user can manage issue monitors");
+    expect(res.body.error).toBe("Only the assignee agent or a user can manage issue monitors");
     expect(mockIssueService.createChild).not.toHaveBeenCalled();
   });
 
@@ -3139,8 +3140,8 @@ describe("issue execution policy routes", () => {
         },
       ],
     });
-     // Match the middleware's HttpError class after vi.resetModules().
-     const { conflict } = await import("../errors.js");
+    const { conflict } = await import("../errors.js");
+    const { isDeepStrictEqual } = await import("node:util");
     mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
       if (!isDeepStrictEqual(patch.expectedExecutionPolicy, savedPolicy)) {
         throw conflict("The task execution settings changed", { code: "execution_policy_changed" });
@@ -5484,7 +5485,7 @@ describe("issue execution policy routes", () => {
       });
     });
 
-    function mockStageHandoff() {
+    function mockStageHandoff(overrides: Record<string, unknown> = {}) {
       const stage1Id = "11111111-1111-4111-8111-111111111111";
       const stage2Id = "aaaaaaaa-0000-4000-8000-000000000002";
       const policy = normalizeIssueExecutionPolicy({
@@ -5524,6 +5525,12 @@ describe("issue execution policy routes", () => {
           lastDecisionId: null,
           lastDecisionOutcome: null,
         },
+        monitorAttemptCount: 0,
+        monitorNextCheckAt: null,
+        monitorLastTriggeredAt: null,
+        monitorNotes: null,
+        monitorScheduledBy: null,
+        ...overrides,
       };
       mockIssueService.getById.mockResolvedValue(issue);
       mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({

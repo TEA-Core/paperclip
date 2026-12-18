@@ -28,7 +28,6 @@ import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
-import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
@@ -187,6 +186,7 @@ import {
   createIssueThreadInteractionSchema,
   createIssueWorkProductSchema,
   createIssueLabelSchema,
+  updateIssueLabelSchema,
   createAcceptedPlanDecompositionSchema,
   checkoutIssueSchema,
   createDocumentAnnotationCommentSchema,
@@ -509,11 +509,13 @@ import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { evaluateAgentInvokabilityFromDb } from "../services/agent-invokability.js";
 import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
 import {
+  assertAuthenticated,
   assertBoard,
   assertBoardOrgAccess,
   assertCompanyAccess,
   getAccessibleResource,
   getActorInfo,
+  hasCompanyAccess,
   issueNotFoundBody,
 } from "./authz.js";
 import {
@@ -633,6 +635,7 @@ import {
   type DurableApprovalIssue,
   isReviewChangesRequestedTransition,
   MISSING_APPROVAL_STAGE_ERROR_CODE,
+  assertExpectedExecutionStageMatch,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
@@ -708,6 +711,7 @@ import {
 } from "../services/issue-thread-interactions.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { isAgentInstructionsChangeTargetKey } from "../services/change-consent-gate.js";
+import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -788,7 +792,7 @@ function queuedCommentDiscardDenial(issue: { identifier?: string | null }, comme
       + "The authoring agent can also cancel its own message. Do not try other agent routes.";
   }
   return `Only the author of a queued comment can discard it, from that queued message's menu on ${where}. `
-    + "This denial is final: no board, admin or agent override exists, so do not try other routes. "
+    + "This denial is final: no user, admin or agent override exists, so do not try other routes. "
     + `Tell the author to discard it there.`;
 }
 
@@ -4191,7 +4195,80 @@ class AutoApprovalIssueMissingError extends Error {
   }
 }
 
-function toCompactIssue(issue: any): CompactIssue {
+export async function redactIssueRelationEdgesRows<T extends {
+  id: string;
+  blockedBy?: IssueRelationIssueSummary[];
+  blocks?: IssueRelationIssueSummary[];
+}>(
+  rows: T[],
+  resolveReadableIds: (edgeIds: string[]) => Promise<Set<string>>,
+): Promise<T[]> {
+  const pending: IssueRelationIssueSummary[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (row.blockedBy && row.blockedBy.length > 0) {
+      for (let j = 0; j < row.blockedBy.length; j++) {
+        pending.push(row.blockedBy[j]!);
+      }
+    }
+    if (row.blocks && row.blocks.length > 0) {
+      for (let j = 0; j < row.blocks.length; j++) {
+        pending.push(row.blocks[j]!);
+      }
+    }
+  }
+  if (pending.length === 0) return rows;
+
+  const edgeIds = new Set<string>();
+  while (pending.length > 0) {
+    const issue = pending.pop()!;
+    if (edgeIds.has(issue.id)) continue;
+    edgeIds.add(issue.id);
+    if (issue.terminalBlockers && issue.terminalBlockers.length > 0) {
+      for (let j = 0; j < issue.terminalBlockers.length; j++) {
+        pending.push(issue.terminalBlockers[j]!);
+      }
+    }
+  }
+  const readableIds = await resolveReadableIds([...edgeIds]);
+  const redact = (
+    issue: IssueRelationIssueSummary,
+    ancestors = new Set<string>(),
+  ): IssueRelationIssueSummary | IssueLockedStub => {
+    if (!readableIds.has(issue.id)) {
+      return { id: issue.id, identifier: issue.identifier, locked: true };
+    }
+    const { terminalBlockers, ...visibleFields } = issue;
+    if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
+    const nextAncestors = new Set(ancestors).add(issue.id);
+    return {
+      ...visibleFields,
+      ...(terminalBlockers
+        ? { terminalBlockers: terminalBlockers.map((child) => redact(child, nextAncestors)) as IssueRelationIssueSummary[] }
+        : {}),
+    };
+  };
+  return rows.map((row) => {
+    const hasBlockedBy = row.blockedBy !== undefined && row.blockedBy.length > 0;
+    const hasBlocks = row.blocks !== undefined && row.blocks.length > 0;
+    if (!hasBlockedBy && !hasBlocks) return row;
+    return {
+      ...row,
+      ...(hasBlockedBy ? { blockedBy: row.blockedBy!.map((issue) => redact(issue)) } : {}),
+      ...(hasBlocks ? { blocks: row.blocks!.map((issue) => redact(issue)) } : {}),
+    };
+  }) as T[];
+}
+
+function toCompactIssue(
+  issue: any,
+  overrides?: {
+    activeRecoveryAction?: unknown;
+    interruption?: unknown;
+    successfulRunHandoff?: unknown;
+    listProjection?: "index" | "rows";
+  },
+): CompactIssue {
   return {
     externalConversationState: issue.externalConversationState ?? null,
     id: issue.id,
@@ -4268,10 +4345,20 @@ function toCompactIssue(issue: any): CompactIssue {
     ...(issue.isArchivedForMe !== undefined
       ? { isArchivedForMe: issue.isArchivedForMe }
       : {}),
-    activeRecoveryAction: issue.activeRecoveryAction ?? null,
-    interruption: issue.interruption ?? null,
-    successfulRunHandoff: issue.successfulRunHandoff ?? null,
-  };
+    activeRecoveryAction:
+      overrides && "activeRecoveryAction" in overrides
+        ? (overrides.activeRecoveryAction ?? null)
+        : (issue.activeRecoveryAction ?? null),
+    interruption:
+      overrides && "interruption" in overrides
+        ? (overrides.interruption ?? null)
+        : (issue.interruption ?? null),
+    successfulRunHandoff:
+      overrides && "successfulRunHandoff" in overrides
+        ? (overrides.successfulRunHandoff ?? null)
+        : (issue.successfulRunHandoff ?? null),
+    ...(overrides?.listProjection ? { listProjection: overrides.listProjection } : {}),
+  } as CompactIssue;
 }
 
 function compactIssueListEtag(issues: CompactIssue[]): string {
@@ -6850,6 +6937,7 @@ export function issueRoutes(
         });
         if (!wakeup) continue;
         const wakeRun = await heartbeat.wakeup(dependent.assigneeAgentId, wakeup);
+        if (!wakeRun) continue;
         await logIssueBlockersResolvedWakeEmitted({
           companyId: issue.companyId,
           emittedBy: origin.emittedBy,
@@ -7144,8 +7232,9 @@ export function issueRoutes(
         companyId: input.companyId,
         emittedBy: input.emittedBy,
         agentId: input.agentId,
-        runId: input.actor.runId,
-        agentApiKeyId: input.actor.agentApiKeyId,
+        runId: input.wakeupRunId,
+        agentApiKeyId: undefined,
+        triggerRunId: input.actor.runId,
         wakeup: input.wakeup,
         wakeupRunId: input.wakeupRunId,
         fallbackDependentIssueId: input.fallbackDependentIssueId,
@@ -7577,7 +7666,10 @@ export function issueRoutes(
   const workProductsSvc = workProductService(db);
   const prDeliverySvc = prDeliveryService(db);
   const activitySvc = activityService(db);
-  const issueRunPresence = issueRunPresenceService(db, { heartbeat, getAgentById: (id) => agentsSvc.getById(id) });
+  const issueRunPresence = issueRunPresenceService(db, {
+    heartbeat,
+    getAgentIdentityById: (id) => agentsSvc.getIdentityById(id),
+  });
   const documentsSvc = documentService(db);
   const artifactReviewDocumentsSvc = artifactReviewDocumentService(db, storage);
   const companySkillsSvc = companySkillService(db);
@@ -9813,7 +9905,10 @@ export function issueRoutes(
       pending.push(...(issue.terminalBlockers ?? []));
     }
     const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
-    const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
+    const redact = (
+    issue: IssueRelationIssueSummary,
+    ancestors = new Set<string>(),
+  ): IssueRelationIssueSummary | IssueLockedStub => {
       if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
       const { terminalBlockers, ...visibleFields } = issue;
       if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
@@ -9847,43 +9942,17 @@ export function issueRoutes(
     };
   }
 
-  async function redactIssueRelationEdgesOnRows<T extends Array<{
+  async function redactIssueRelationEdgesOnRows<T extends {
     id: string;
     blockedBy?: IssueRelationIssueSummary[];
     blocks?: IssueRelationIssueSummary[];
-  }>>(req: Request, companyId: string, rows: T): Promise<T> {
-    const related = rows.flatMap((row) => [...(row.blockedBy ?? []), ...(row.blocks ?? [])]);
-    const edgeIds = new Set<string>();
-    const pending = [...related];
-    while (pending.length > 0) {
-      const issue = pending.pop()!;
-      if (edgeIds.has(issue.id)) continue;
-      edgeIds.add(issue.id);
-      pending.push(...(issue.terminalBlockers ?? []));
-    }
-    const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
-    const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
-      if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
-      const { terminalBlockers, ...visibleFields } = issue;
-      if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
-      const nextAncestors = new Set(ancestors).add(issue.id);
-      return {
-        ...visibleFields,
-        ...(terminalBlockers
-          ? { terminalBlockers: terminalBlockers.map((child) => redact(child, nextAncestors)) as IssueRelationIssueSummary[] }
-          : {}),
-      };
-    };
-    return rows.map((row) => ({
-      ...row,
-      ...(row.blockedBy ? { blockedBy: row.blockedBy.map((issue) => redact(issue)) } : {}),
-      ...(row.blocks ? { blocks: row.blocks.map((issue) => redact(issue)) } : {}),
-    })) as T;
+  }>(req: Request, companyId: string, rows: T[]): Promise<T[]> {
+    return redactIssueRelationEdgesRows(rows, (edgeIds) =>
+      readableIssueIds(req, companyId, edgeIds),
+    );
   }
 
-  // Upstream threads `allowVisibleIssueWrite: true` through each channel that
-  // adopted its default-open rule. Resolving the fork policy here instead of at
-  // those call sites keeps them byte-identical to upstream for the next fold.
+  // Resolve the fork policy centrally so upstream call sites remain byte-identical.
   function defaultOpenIssueWriteAllowed(options: { allowVisibleIssueWrite?: boolean }) {
     return options.allowVisibleIssueWrite === true && ALLOW_DEFAULT_OPEN_VISIBLE_ISSUE_WRITE;
   }
@@ -9931,7 +10000,6 @@ export function issueRoutes(
     await assertAgentInteraction(db, { companyId: issue.companyId, actorAgentId: req.actor.agentId,
       operation: "comment", issueId: issue.id,
       texts: [typeof req.body?.body === "string" ? req.body.body : "", typeof req.body?.comment === "string" ? req.body.comment : ""] });
-    if (req.actor.runId) await assertNoCaseHandoffMutation(db, req.actor.runId, issue.id);
     const actorAgentId = req.actor.agentId;
     if (!actorAgentId) {
       res.status(403).json({ error: "Agent authentication required" });
@@ -10892,6 +10960,7 @@ export function issueRoutes(
         ? (interaction.payload as {
             toolAction?: unknown;
             secretProposal?: unknown;
+            projectGitAuthorization?: unknown;
           })
         : null;
     const actor = getActorInfo(req);
@@ -10911,7 +10980,7 @@ export function issueRoutes(
         governedAction:
           interaction.kind === "request_confirmation" &&
           (payload?.toolAction !== undefined ||
-            payload?.secretProposal !== undefined),
+            payload?.secretProposal !== undefined || payload?.projectGitAuthorization !== undefined),
       });
     if (!decision.allowed) {
       const addresseeUserId = decision.code === "interaction_human_only" && typeof decision.details?.addresseeUserId === "string"
@@ -11254,7 +11323,7 @@ export function issueRoutes(
     if (!isCreator && !isAssignee) {
       res.status(403).json({
         error:
-          "Only the interaction creator, current issue assignee, or a board user may withdraw it",
+          "Only the interaction creator, current issue assignee, or a user may withdraw it",
       });
       return false;
     }
@@ -11847,7 +11916,7 @@ export function issueRoutes(
     if (req.actor.type === "board") return true;
     res.status(403).json({
       error:
-        "Only board users may set structured comment presentation or metadata",
+        "Only users may set structured comment presentation or metadata",
       details: {
         securityPrinciples: [
           "Least Privilege",
@@ -12233,7 +12302,7 @@ export function issueRoutes(
           currentExecutionParticipantAgentId:
             activeExecutionParticipantAgentId(issue),
           remediation:
-            "Have the source owner, current execution participant, board, or a policy-authorized agent perform the source mutation.",
+            "Have the source owner, current execution participant, authorized user, or a policy-authorized agent perform the source mutation.",
           securityPrinciples: [
             "Least Privilege",
             "Complete Mediation",
@@ -12713,7 +12782,7 @@ export function issueRoutes(
           cancelledByUserId: input.actor.actorId,
         } : {}),
       },
-      eventMessage: "run interrupted by board comment",
+      eventMessage: "run interrupted by a user comment",
       eventPayload: {
         issueId: input.issueId,
         source: "issue_comment_interrupt",
@@ -12748,7 +12817,7 @@ export function issueRoutes(
     if (!ancestor) return;
     throw conflict(
       `Delegation cycle: ${ancestor.identifier ?? "an ancestor issue"} in this chain was created by the agent this child would be assigned to. ` +
-        "Complete the remaining work in your own issue, leave the child unassigned, or escalate to a board operator — do not delegate the work back to the agent that delegated it to you.",
+        "Complete the remaining work in your own issue, leave the child unassigned, or escalate to a user — do not delegate the work back to the agent that delegated it to you.",
       {
         code: "delegation_cycle",
         ancestorIssueId: ancestor.id,
@@ -12824,7 +12893,7 @@ export function issueRoutes(
     // for a later unpause is a legitimate workflow.
     if (options.actorType === "agent" && resolved.agent.status === "paused") {
       throw conflict(
-        "Cannot assign work to a paused agent. Assign an invokable agent, leave the issue unassigned, or escalate to a board operator instead.",
+        "Cannot assign work to a paused agent. Assign an invokable agent, leave the issue unassigned, or escalate to a user instead.",
         { assigneeAgentId: resolved.agent.id, assigneeStatus: "paused" },
       );
     }
@@ -13129,11 +13198,19 @@ export function issueRoutes(
     }
   }
 
-  async function resolveIssueRouteId(rawId: string): Promise<string> {
+  async function resolveIssueRouteId(req: Request, rawId: string): Promise<string> {
     const identifier = normalizeIssueReferenceIdentifier(rawId);
     if (identifier) {
-      const issue = await svc.getByIdentifier(identifier);
+      const issue = req.method === "GET"
+        ? await memoizeIssueRead(req, identifier, () => svc.getByIdentifier(identifier))
+        : await svc.getByIdentifier(identifier);
       if (issue) {
+        // Seed the per-request memo under the resolved UUID so the route
+        // handler's `getIssueById(req, req.params.id)` does not re-read the
+        // entire issue, labels, and watchdogs a second time.
+        if (req.method === "GET") {
+          void memoizeIssueRead(req, issue.id, () => Promise.resolve(issue));
+        }
         return issue.id;
       }
     }
@@ -13291,7 +13368,7 @@ export function issueRoutes(
   // Resolve issue identifiers (e.g. "PAP-39") to UUIDs for all /issues/:id routes
   router.param("id", async (req, res, next, rawId) => {
     try {
-      req.params.id = await resolveIssueRouteId(rawId);
+      req.params.id = await resolveIssueRouteId(req, rawId);
       next();
     } catch (err) {
       next(err);
@@ -13301,7 +13378,7 @@ export function issueRoutes(
   // Resolve issue identifiers (e.g. "PAP-39") to UUIDs for company-scoped attachment routes.
   router.param("issueId", async (req, res, next, rawId) => {
     try {
-      req.params.issueId = await resolveIssueRouteId(rawId);
+      req.params.issueId = await resolveIssueRouteId(req, rawId);
       next();
     } catch (err) {
       next(err);
@@ -13384,7 +13461,7 @@ export function issueRoutes(
       if (req.actor.type !== "board" || !req.actor.userId) {
         res
           .status(403)
-          .json({ error: "assigneeUserId=me requires board authentication" });
+          .json({ error: "assigneeUserId=me requires user authentication" });
         return;
       }
       query = { ...query, assigneeUserId: req.actor.userId };
@@ -13797,7 +13874,8 @@ export function issueRoutes(
    */
   async function readChatBootstrapPayload(req: Request, issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>) {
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
-    const [issueCore, recentCommentsAndFacts, recentActivity, recentRuns, interactions, attachments, liveRuns, activeRun] = await Promise.all([
+    const presencePromise = issueRunPresence.presenceForIssue(issue);
+    const [issueCore, recentCommentsAndFacts, recentActivity, recentRuns, interactions, attachments, presence] = await Promise.all([
       readIssueCore(req, issue),
       readRecentComments(issue).then(async (recentComments) => ({
         recentComments,
@@ -13809,21 +13887,23 @@ export function issueRoutes(
         ),
       })),
       activitySvc.forIssue(issue.id, 50, issue.companyId).then(rows => activitySvc.withActorNames(rows)),
-      activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true }),
-      issueThreadInteractionService(db).listForIssue(issue.id),
+      activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, {
+        skipLivenessBackfill: true,
+        precomputedExecutionProjections: presencePromise.then((result) => result.executionProjections),
+      }),
+      issueThreadInteractionService(db).listForIssue(issue.id, issue),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
-      issueRunPresence.liveRuns(issue),
-      issueRunPresence.activeRun(issue),
+      presencePromise,
     ]);
     return {
       issue: issueCore,
       ...recentCommentsAndFacts,
       recentActivity,
       recentRuns,
-      interactions,
+      interactions: interactions.map(presentReviewQuestion),
       attachments,
-      liveRuns,
-      activeRun,
+      liveRuns: presence.liveRuns,
+      activeRun: presence.activeRun,
     };
   }
 
@@ -13837,6 +13917,7 @@ export function issueRoutes(
       listOptions?: IssueListOptions;
       canReadCompanyScope?: boolean;
       timing?: ReturnType<typeof createIssueListTiming>;
+      skipEtag?: boolean;
     } = {},
   ): Promise<IssueListPreparedResponse> {
     const timing = options.timing;
@@ -13969,7 +14050,8 @@ export function issueRoutes(
       nextOffset: hasMore && !listFilters.afterId ? (listFilters.offset ?? 0) + pageLimit : null,
       nextAfterId: hasMore && cursorOrder ? rawResult[rawResult.length - 1]?.id ?? null : null,
     };
-    let visibleRows: typeof rawResult;
+    type VisibleIssueRow = (typeof rawResult)[number];
+    let visibleRows: VisibleIssueRow[];
     try {
       visibleRows = canReadCompanyScope
         ? rawResult
@@ -13978,7 +14060,7 @@ export function issueRoutes(
       overlappedDownstream.promise?.catch(() => {});
       throw error;
     }
-    let result: typeof visibleRows;
+    let result: VisibleIssueRow[];
     try {
       result = await time("redact_edges", () => redactIssueRelationEdgesOnRows(req, companyId, visibleRows));
     } catch (error) {
@@ -13986,11 +14068,13 @@ export function issueRoutes(
       throw error;
     }
     if (view === "index") {
-      const body = result.map((issue) => ({ ...toCompactIssue(issue), listProjection: "index" as const }));
+      const body = result.map((issue) =>
+        toCompactIssue(issue, { listProjection: "index" }),
+      );
       return {
         kind: "compact",
         body,
-        etag: compactIssueListEtag(body),
+        etag: options.skipEtag ? "" : compactIssueListEtag(body),
         cacheControl: "private, must-revalidate",
         pagination,
         serverTimingPhases: timing?.phases(),
@@ -14024,17 +14108,17 @@ export function issueRoutes(
     }
     if (compactView) {
       const compactResult = result.map((issue) =>
-        ({ ...toCompactIssue({
-          ...issue,
+        toCompactIssue(issue, {
           activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        }), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
+          ...(view === "rows" ? { listProjection: "rows" as const } : {}),
+        }),
       );
       return {
         kind: "compact",
         body: compactResult,
-        etag: compactIssueListEtag(compactResult),
+        etag: options.skipEtag ? "" : compactIssueListEtag(compactResult),
         cacheControl: "private, must-revalidate",
         pagination,
         serverTimingPhases: timing?.phases(),
@@ -14055,10 +14139,9 @@ export function issueRoutes(
     };
   }
 
-  router.get("/companies/:companyId/inbox/mine", async (req, res) => {
+  async function handleInboxMineSnapshot(req: Request, res: Response, companyId: string) {
     const startedAt = Date.now();
     const timing = createInboxMineTiming();
-    const companyId = req.params.companyId as string;
     assertBoard(req);
     assertCompanyAccess(req, companyId);
     if (Object.keys(req.query).length > 0) {
@@ -14066,7 +14149,7 @@ export function issueRoutes(
       return;
     }
     const userId = req.actor.userId;
-    if (!userId) throw new HttpError(401, "A signed-in board user is required");
+    if (!userId) throw new HttpError(401, "A signed-in user is required");
     const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
       issueReadSqlCondition(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
@@ -14078,7 +14161,11 @@ export function issueRoutes(
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     };
     const readCompact = async (filters: IssueFilters, projection: "index" | "rows", listOptions?: IssueListOptions) => {
-      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, { listOptions, canReadCompanyScope });
+      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, {
+        listOptions,
+        canReadCompanyScope,
+        skipEtag: true,
+      });
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
@@ -14086,8 +14173,13 @@ export function issueRoutes(
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
-        const body = { userId, ...await readInboxMine({
-          loadIssues: () => timing.time("issues", () => readCompact(listFilters, "index", { timePhase: timing.listPhases })),
+        const body = { companyId, userId, ...await readInboxMine({
+          loadIssues: (issueOpts) => timing.time("issues", () => readCompact(listFilters, "index", {
+            timePhase: timing.listPhases,
+            ...(canReadCompanyScope && issueOpts?.onPageRows
+              ? { onPageRowRefs: issueOpts.onPageRows }
+              : {}),
+          })),
           loadFailures: () => timing.time("failures", async () => {
             if (!canReadCompanyScope) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
             const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
@@ -14124,9 +14216,39 @@ export function issueRoutes(
       res.status(429).json({ error: "Too many concurrent issue-list requests for this actor/client", retryAfterSeconds: coordinated.retryAfterSeconds ?? 1 });
       return;
     }
+    const serializedBody = JSON.stringify(coordinated.response.body);
     logIssueListRequest({ req, res, companyId, requestKey, startedAt, cacheStatus: coordinated.cacheStatus,
-      bodyBytes: estimatedJsonBytes(coordinated.response.body), etagOutcome: "none", identicalInFlightCount: coordinated.identicalInFlightCount });
-    res.json(coordinated.response.body);
+      bodyBytes: Buffer.byteLength(serializedBody, "utf8"), etagOutcome: "none", identicalInFlightCount: coordinated.identicalInFlightCount });
+    res.type("application/json").send(serializedBody);
+  }
+
+  router.get("/companies/by-prefix/:companyPrefix/inbox/mine", async (req, res) => {
+    assertAuthenticated(req);
+    assertBoard(req);
+    if (!req.actor.userId) throw new HttpError(401, "A signed-in user is required");
+    if (Object.keys(req.query).length > 0) {
+      res.status(400).json({ error: "The Mine snapshot does not accept query parameters" });
+      return;
+    }
+    const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
+    if (!normalizedPrefix || normalizedPrefix.length > 32) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    const [company] = await db
+      .select({ id: companies.id })
+      .from(companies)
+      .where(eq(companies.issuePrefix, normalizedPrefix))
+      .limit(1);
+    if (!company || !hasCompanyAccess(req, company.id)) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    await handleInboxMineSnapshot(req, res, company.id);
+  });
+
+  router.get("/companies/:companyId/inbox/mine", async (req, res) => {
+    await handleInboxMineSnapshot(req, res, req.params.companyId as string);
   });
 
   router.get("/companies/:companyId/issues", async (req, res) => {
@@ -14237,7 +14359,7 @@ export function issueRoutes(
       return;
     }
     if (includeParticipatedTasks && (req.actor.type !== "board" || !req.actor.userId)) {
-      res.status(403).json({ error: "includeParticipatedTasks requires board authentication" });
+      res.status(403).json({ error: "includeParticipatedTasks requires user authentication" });
       return;
     }
     const includeAgentCreatedTasks = parseOptionalBooleanQuery(req.query.includeAgentCreatedTasks);
@@ -14275,7 +14397,7 @@ export function issueRoutes(
     ) {
       res
         .status(403)
-        .json({ error: "assigneeUserId=me requires board authentication" });
+        .json({ error: "assigneeUserId=me requires user authentication" });
       return;
     }
     if (
@@ -14284,7 +14406,7 @@ export function issueRoutes(
     ) {
       res
         .status(403)
-        .json({ error: "touchedByUserId=me requires board authentication" });
+        .json({ error: "touchedByUserId=me requires user authentication" });
       return;
     }
     if (
@@ -14292,7 +14414,7 @@ export function issueRoutes(
       (!inboxArchivedByUserId || req.actor.type !== "board")
     ) {
       res.status(403).json({
-        error: "inboxArchivedByUserId=me requires board authentication",
+        error: "inboxArchivedByUserId=me requires user authentication",
       });
       return;
     }
@@ -14302,7 +14424,7 @@ export function issueRoutes(
     ) {
       res
         .status(403)
-        .json({ error: "unreadForUserId=me requires board authentication" });
+        .json({ error: "unreadForUserId=me requires user authentication" });
       return;
     }
     if (attention !== undefined && attention !== "blocked") {
@@ -14861,6 +14983,45 @@ export function issueRoutes(
         details: { name: label.name, color: label.color },
       });
       res.status(201).json(label);
+    },
+  );
+
+  router.patch(
+    "/labels/:labelId",
+    validate(updateIssueLabelSchema),
+    async (req, res) => {
+      const labelId = req.params.labelId as string;
+      const existing = await getAccessibleResource(
+        req,
+        res,
+        svc.getLabelById(labelId),
+        "Label not found",
+      );
+      if (!existing) return;
+      const updated = await svc.updateLabel(labelId, req.body);
+      if (!updated) {
+        res.status(404).json({ error: "Label not found" });
+        return;
+      }
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId: updated.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "label.updated",
+        entityType: "label",
+        entityId: updated.id,
+        details: {
+          name: updated.name,
+          labelKey: updated.labelKey,
+          labelValue: updated.labelValue,
+          color: updated.color,
+        },
+      });
+      res.json(updated);
     },
   );
 
@@ -16232,7 +16393,7 @@ export function issueRoutes(
 
   router.post("/issues/:id/context/compact", async (req, res) => {
     assertBoard(req);
-    if (!req.actor.userId) throw forbidden("Board user context required");
+    if (!req.actor.userId) throw forbidden("User context required");
     const issue = await getAccessibleResource(
       req,
       res,
@@ -16790,6 +16951,7 @@ export function issueRoutes(
       currentExecutionWorkspace,
       workProducts,
       createdFrom,
+      rawStalledDependencies,
     ] = await Promise.all([
       timing.time("project_goal", () => resolveIssueProjectAndGoal(issue, { workspaceProvider: false })),
       timing.time("ancestors", () => svc.getAncestors(issue.id, { parentId: issue.parentId })),
@@ -16819,40 +16981,65 @@ export function issueRoutes(
         : Promise.resolve(null)),
       timing.time("work_products", () => workProductsSvc.listForIssue(issue.id)),
       timing.time("created_from", () => resolveVisibleIssueCreationSource(req, issue)),
+      timing.time("stalled_dependencies", () =>
+        listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id }),
+      ),
     ]);
-    const [recoveryActionsByRelationIssue, revalidatedActiveRecoveryAction, mentionedProjects, stalledDependencies] = await Promise.all([
+    // When there is no active recovery action, revalidation is a no-op, so
+    // `executionBlocker` and `interruption` can overlap directly with Wave 2.
+    const revalidatePromise = activeRecoveryAction
+      ? timing.time("revalidate_recovery", () => revalidateActiveSourceRecoveryForRead({
+          issue,
+          trigger: "read_projection",
+          actor: getActorInfo(req),
+          activeRecoveryAction,
+        }))
+      : Promise.resolve(null);
+    const executionBlockerPromise = revalidatePromise.then(() =>
+      timing.time("execution_blocker", () =>
+        getExecutionBlocker(db, issue.companyId, issue.id, { lockedIssue: issue }),
+      ),
+    );
+    const interruptionPromise = revalidatePromise.then(() =>
+      taskInterruptionPresentation(db, issue),
+    );
+    const [
+      recoveryActionsByRelationIssue,
+      revalidatedActiveRecoveryAction,
+      mentionedProjects,
+      stalledDependencies,
+      visibleReferenceSummary,
+      visibleProject,
+      executionBlocker,
+      interruption,
+    ] = await Promise.all([
       timing.time("relation_recovery", () => relationRecoveryActionMap(recoveryActionsSvc, issue.companyId, relations)),
-      timing.time("revalidate_recovery", () => revalidateActiveSourceRecoveryForRead({
-        issue,
-        trigger: "read_projection",
-        actor: getActorInfo(req),
-        activeRecoveryAction,
-      })),
+      revalidatePromise,
       timing.time("mentioned_projects", () => mentionedProjectIds.length > 0
         ? projectsSvc.listByIds(issue.companyId, mentionedProjectIds)
         : Promise.resolve([])),
       // Children and blockers stalled on the board, shown on this page so the
       // board can act without opening each one. Unreadable issues are omitted.
-      timing.time("stalled_dependencies", async () => {
-        const stalled = await listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id });
-        if (stalled.length === 0) return stalled;
-        const readable = await readableIssueIds(req, issue.companyId, stalled.map(entry => entry.stalledIssueId));
-        return stalled.filter(entry => readable.has(entry.stalledIssueId));
-      }),
+      rawStalledDependencies.length === 0
+        ? Promise.resolve(rawStalledDependencies)
+        : readableIssueIds(req, issue.companyId, rawStalledDependencies.map(entry => entry.stalledIssueId))
+            .then((readable) => rawStalledDependencies.filter(entry => readable.has(entry.stalledIssueId))),
+      redactIssueReferenceEdges(req, issue.companyId, referenceSummary),
+      visibleIssueProject(req, project),
+      executionBlockerPromise,
+      interruptionPromise,
     ]);
     const relationsWithRecoveryActions = withRecoveryActionsOnRelationSummaries(
       relations, recoveryActionsByRelationIssue,
     );
-    const [visibleRelations, visibleReferenceSummary, visibleProject, mentionedProjectVisibility] = await Promise.all([
+    const [visibleRelations, mentionedProjectVisibility] = await Promise.all([
       redactIssueRelationEdges(req, issue.companyId, relationsWithRecoveryActions),
-      redactIssueReferenceEdges(req, issue.companyId, referenceSummary),
-      visibleIssueProject(req, project),
-      Promise.all(mentionedProjects.map((mentionedProject) => canActorReadProject(req, mentionedProject))),
+      mentionedProjects.length > 0
+        ? Promise.all(mentionedProjects.map((mentionedProject) => canActorReadProject(req, mentionedProject)))
+        : Promise.resolve([] as boolean[]),
+      recordAgentChildTaskRead(db, req, issue),
     ]);
     const visibleMentionedProjects = mentionedProjects.filter((_, index) => mentionedProjectVisibility[index]);
-    // Recovery revalidation may change the blocker; read it afterwards.
-    const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
-    await recordAgentChildTaskRead(db, req, issue);
     res.setHeader("Server-Timing", timing.header());
     res.json({
       ...stripIssueClaimTokenHash(issue),
@@ -16863,7 +17050,7 @@ export function issueRoutes(
       ...(reviewAttention ? { reviewAttention } : {}),
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
       executionBlocker,
-      interruption: await taskInterruptionPresentation(db, issue),
+      interruption,
       scheduledRetry,
       activeRecoveryAction: revalidatedActiveRecoveryAction,
       // Always present, so a cleared stall replaces the cached list.
@@ -18905,6 +19092,7 @@ export function issueRoutes(
               dependent.assigneeAgentId,
               wakeup,
             );
+            if (!wakeRun) continue;
             // The wake is already enqueued; a failed audit write must not abort the
             // remaining dependents, mirroring the .catch() on the other two paths.
             await logIssueBlockersResolvedWakeEmitted({
@@ -19781,7 +19969,7 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (req.actor.type !== "board") {
-      res.status(403).json({ error: "Board authentication required" });
+      res.status(403).json({ error: "User authentication required" });
       return;
     }
     const keyParsed = issueDocumentKeySchema.safeParse(
@@ -19839,7 +20027,7 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (req.actor.type !== "board") {
-      res.status(403).json({ error: "Board authentication required" });
+      res.status(403).json({ error: "User authentication required" });
       return;
     }
     const keyParsed = issueDocumentKeySchema.safeParse(
@@ -20096,7 +20284,7 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (req.actor.type !== "board") {
-      res.status(403).json({ error: "Board authentication required" });
+      res.status(403).json({ error: "User authentication required" });
       return;
     }
     const keyParsed = issueDocumentKeySchema.safeParse(
@@ -20825,11 +21013,11 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (req.actor.type !== "board") {
-      res.status(403).json({ error: "Board authentication required" });
+      res.status(403).json({ error: "User authentication required" });
       return;
     }
     if (!req.actor.userId) {
-      res.status(403).json({ error: "Board user context required" });
+      res.status(403).json({ error: "User context required" });
       return;
     }
     const input = markIssueReadSchema.parse(req.body ?? {});
@@ -20876,11 +21064,11 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (req.actor.type !== "board") {
-      res.status(403).json({ error: "Board authentication required" });
+      res.status(403).json({ error: "User authentication required" });
       return;
     }
     if (!req.actor.userId) {
-      res.status(403).json({ error: "Board user context required" });
+      res.status(403).json({ error: "User context required" });
       return;
     }
     const removed = await svc.markUnread(
@@ -20911,7 +21099,7 @@ export function issueRoutes(
   ) {
     if (req.actor.type === "board") {
       if (!req.actor.userId)
-        throw forbidden("Board user context required", {
+        throw forbidden("User context required", {
           code: "inbox_target_user_unresolved",
         });
       return {
@@ -21767,6 +21955,7 @@ export function issueRoutes(
       const createInput = {
         ...createBody,
         ...structuredCreatePatch,
+        ...(Boolean(rawCreateBody.projectId) ? { projectIdExplicit: true } : {}),
         workspaceSelectionActor: req.actor,
         projectId: createAssignmentScope.projectId,
         ...(taskBridgeOriginForActor(req) ?? {}),
@@ -22709,6 +22898,7 @@ export function issueRoutes(
       const { issue, parentBlockerAdded } = await svc.createChild(parent.id, {
         ...createBody,
         ...structuredChildPatch,
+        ...(Boolean(createBody.projectId) ? { projectIdExplicit: true } : {}),
         parentDepthPolicy: childParentDepthPolicy,
         ...(childParentDepthPolicy === "flatten" ? { expectedParentId: childPlacement.effectiveParentId } : {}),
         workspaceSelectionActor: req.actor,
@@ -22999,6 +23189,8 @@ export function issueRoutes(
         );
         normalizedChildren.push({
           ...child,
+          ...(Boolean(child.projectId) ? { projectIdExplicit: true } : {}),
+          workspaceSelectionActor: req.actor,
           id: childIssueId,
           executionPolicy,
           ...(sourceTrust ? { sourceTrust } : {}),
@@ -24184,6 +24376,8 @@ export function issueRoutes(
       deferWakeForGoal,
       hiddenAt: hiddenAtRaw,
       expectedExecutionPolicy,
+      expectedExecutionStageId,
+      expectedExecutionStageAttemptId,
       expectedStatusVersion,
       onBehalfOfUserId: _requestedOnBehalfOfUserId,
       doneTier,
@@ -24201,6 +24395,20 @@ export function issueRoutes(
       durableApprovalCloseOverride,
       ...updateFields
     } = req.body;
+    if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
+      throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
+    }
+    if (expectedExecutionStageId !== undefined) {
+      assertExpectedExecutionStageMatch({
+        executionState: existing.executionState,
+        expectedStageId: expectedExecutionStageId,
+        expectedStageAttemptId: expectedExecutionStageAttemptId,
+        actor: {
+          agentId: actor.agentId ?? null,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+        },
+      });
+    }
     if ((rawCommentKvLabels !== undefined || rawCommentSchemaBlocks !== undefined) && !commentBody) {
       res.status(400).json({ error: "commentKvLabels and commentSchemaBlocks require a comment" });
       return;
@@ -24306,7 +24514,6 @@ export function issueRoutes(
     }
     /** The parent this update will actually write, for checks that depend on it. */
     const plannedParentId = expectedParentId !== undefined ? expectedParentId : updateFields.parentId;
-    // Activity records the parent actually written and why it differs from the request.
     const parentAdjustedActivityDetails = parentAdjusted
       ? { parentId: plannedParentId ?? null, requestedParentId: parentAdjusted.requestedParent?.id ?? null, parentAdjusted }
       : {};
@@ -24416,8 +24623,135 @@ export function issueRoutes(
         reviewPolicy: existing.reviewPolicy,
       });
     }
-    const shouldCancelActiveRunForCancelledStatus =
-      req.actor.source !== "mcp_oauth" && existing.status !== "cancelled" && updateFields.status === "cancelled";
+    const requestedAssigneeAgentId =
+        normalizedAssigneeAgentId === undefined
+          ? existing.assigneeAgentId
+          : normalizedAssigneeAgentId;
+      const explicitMoveToTodoRequested =
+        reopenRequested || resumeRequested === true;
+      const recoveryRelevantSourceMutationRequested =
+        req.body.status !== undefined ||
+        normalizedAssigneeAgentId !== undefined ||
+        req.body.assigneeUserId !== undefined ||
+        Array.isArray(req.body.blockedByIssueIds) ||
+        req.body.executionPolicy !== undefined ||
+        explicitMoveToTodoRequested;
+      const activeRecoveryActionBeforeUpdate =
+        recoveryRelevantSourceMutationRequested
+          ? await recoveryActionsSvc.getActiveForIssue(
+              existing.companyId,
+              existing.id,
+            )
+          : null;
+      if (recoveryRelevantSourceMutationRequested) {
+        await requireRecoveryActionAuthority(
+          req,
+          existing,
+          activeRecoveryActionBeforeUpdate,
+          { source: "issue_update" },
+        );
+        const recoveryRestrictedSourceMutationRequested =
+          activeRecoveryActionBeforeUpdate != null &&
+          (updateFields.status === "done" ||
+            updateFields.status === "cancelled" ||
+            normalizedAssigneeAgentId !== undefined ||
+            req.body.assigneeUserId !== undefined ||
+            (activeExecutionParticipantAgentId(existing) != null &&
+              typeof updateFields.status === "string" &&
+              updateFields.status !== existing.status));
+        if (recoveryRestrictedSourceMutationRequested) {
+          await requireRecoverySourceMutationAuthority(req, existing, activeRecoveryActionBeforeUpdate);
+        }
+      }
+
+      const closedExecutionWorkspace = await getClosedIssueExecutionWorkspace(existing);
+      const isAgentWorkUpdate =
+        req.actor.type === "agent" &&
+        (Object.keys(updateFields).length > 0 ||
+          reviewRequest !== undefined ||
+          hiddenAtRaw !== undefined ||
+          monitorAliasRaw !== undefined);
+
+      let interruptedRunId: string | null = null;
+
+      const shouldCancelActiveRunForCancelledStatus =
+        req.actor.source !== "mcp_oauth" && existing.status !== "cancelled" && updateFields.status === "cancelled";
+
+      if (hiddenAtRaw !== undefined) {
+        updateFields.hiddenAt = hiddenAtRaw ? new Date(hiddenAtRaw) : null;
+      }
+      const scheduledRetryForHumanComment =
+        shouldHumanCommentResumeInProgressScheduledRetry({
+          hasComment: !!commentBody,
+          issueStatus: existing.status,
+          assigneeAgentId: requestedAssigneeAgentId,
+          actorType: actor.actorType,
+        })
+          ? await svc.getCurrentScheduledRetry(existing.id)
+          : null;
+      let shouldResumeInProgressScheduledRetry =
+        scheduledRetryForHumanComment?.status === "scheduled_retry" &&
+        scheduledRetryForHumanComment.agentId === requestedAssigneeAgentId;
+      const assigneeSelfCommentOnTerminal =
+        isAssigneeSelfCommentOnTerminalIssue({
+          hasCommentBody: !!commentBody,
+          resumeRequested: resumeRequested === true,
+          issueStatus: existing.status,
+          assigneeAgentId: existing.assigneeAgentId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+        });
+      const claudeCodeBlocksCommentWake = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
+        Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides));
+      const effectiveMoveToTodoRequested =
+        !assigneeSelfCommentOnTerminal &&
+        !claudeCodeBlocksCommentWake &&
+        !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
+        (explicitMoveToTodoRequested ||
+          (!!commentBody &&
+            shouldImplicitlyMoveCommentedIssueToTodo({
+              issueStatus: existing.status,
+              assigneeAgentId: requestedAssigneeAgentId,
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              actorRunId: actor.runId,
+              checkoutRunId: existing.checkoutRunId,
+              executionRunId: existing.executionRunId,
+              requestAddsExplicitBlockers:
+                Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length > 0,
+            })) ||
+          shouldResumeInProgressScheduledRetry);
+      const updateReferenceSummaryBefore = titleOrDescriptionChanged
+        ? await issueReferencesSvc.listIssueReferenceSummary(existing.id)
+        : null;
+      const hasUnresolvedFirstClassBlockers =
+        isBlocked && effectiveMoveToTodoRequested
+          ? (await svc.getDependencyReadiness(existing.id)).unresolvedBlockerCount > 0
+          : false;
+      if (resumeRequested === true && isBlocked && hasUnresolvedFirstClassBlockers) {
+        res.status(409).json({ error: "Issue follow-up blocked by unresolved blockers" });
+        return;
+      }
+
+      let cancelledScheduledRetryRunId: string | null = null;
+      if (
+        commentBody &&
+        shouldResumeInProgressScheduledRetry &&
+        updateFields.status === "todo"
+      ) {
+        cancelledScheduledRetryRunId =
+          await cancelScheduledRetrySupersededByComment({
+            scheduledRetryRunId: scheduledRetryForHumanComment?.runId,
+            issue: existing,
+            actor,
+          });
+        if (!cancelledScheduledRetryRunId) {
+          shouldResumeInProgressScheduledRetry = false;
+          if (!explicitMoveToTodoRequested && req.body.status === undefined) {
+            delete updateFields.status;
+          }
+        }
+      }
     if (resumeRequested === true && !commentBody) {
       res.status(400).json({ error: "Follow-up intent requires a comment" });
       return;
@@ -24443,44 +24777,6 @@ export function issueRoutes(
       if (!(await assertExplicitResumeIntentAllowed(req, res, existing))) return;
     }
     await assertIssueEnvironmentSelection(existing.companyId, updateFields.executionWorkspaceSettings?.environmentId);
-    const requestedAssigneeAgentId =
-      normalizedAssigneeAgentId === undefined ? existing.assigneeAgentId : normalizedAssigneeAgentId;
-    const explicitMoveToTodoRequested = reopenRequested || resumeRequested === true;
-    const recoveryRelevantSourceMutationRequested =
-      req.body.status !== undefined ||
-      normalizedAssigneeAgentId !== undefined ||
-      req.body.assigneeUserId !== undefined ||
-      Array.isArray(req.body.blockedByIssueIds) ||
-      req.body.executionPolicy !== undefined ||
-      req.body.monitor !== undefined ||
-      explicitMoveToTodoRequested;
-    const activeRecoveryActionBeforeUpdate = recoveryRelevantSourceMutationRequested
-      ? await recoveryActionsSvc.getActiveForIssue(existing.companyId, existing.id)
-      : null;
-    if (recoveryRelevantSourceMutationRequested) {
-      await requireRecoveryActionAuthority(
-        req,
-        existing,
-        activeRecoveryActionBeforeUpdate,
-        { source: "issue_update" },
-      );
-      const recoveryRestrictedSourceMutationRequested =
-        activeRecoveryActionBeforeUpdate != null &&
-        (
-          updateFields.status === "done" ||
-          updateFields.status === "cancelled" ||
-          normalizedAssigneeAgentId !== undefined ||
-          req.body.assigneeUserId !== undefined ||
-          (
-            activeExecutionParticipantAgentId(existing) != null &&
-            typeof updateFields.status === "string" &&
-            updateFields.status !== existing.status
-          )
-        );
-      if (recoveryRestrictedSourceMutationRequested) {
-        await requireRecoverySourceMutationAuthority(req, existing, activeRecoveryActionBeforeUpdate);
-      }
-    }
     if (
       resumeRequested !== true &&
       agentStatusTransitionRequiresResumeAuthority &&
@@ -24488,58 +24784,6 @@ export function issueRoutes(
     ) {
       return;
     }
-    const scheduledRetryForHumanComment =
-      shouldHumanCommentResumeInProgressScheduledRetry({
-        hasComment: !!commentBody,
-        issueStatus: existing.status,
-        assigneeAgentId: requestedAssigneeAgentId,
-        actorType: actor.actorType,
-      })
-        ? await svc.getCurrentScheduledRetry(existing.id)
-        : null;
-    let shouldResumeInProgressScheduledRetry =
-      scheduledRetryForHumanComment?.status === "scheduled_retry" &&
-      scheduledRetryForHumanComment.agentId === requestedAssigneeAgentId;
-    const assigneeSelfCommentOnTerminal = isAssigneeSelfCommentOnTerminalIssue({
-      hasCommentBody: !!commentBody,
-      resumeRequested: resumeRequested === true,
-      issueStatus: existing.status,
-      assigneeAgentId: existing.assigneeAgentId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-    });
-    const claudeCodeBlocksCommentWake = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
-      Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides));
-    const effectiveMoveToTodoRequested =
-      !assigneeSelfCommentOnTerminal &&
-      !claudeCodeBlocksCommentWake &&
-      !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
-      (explicitMoveToTodoRequested ||
-        (!!commentBody &&
-          shouldImplicitlyMoveCommentedIssueToTodo({
-            issueStatus: existing.status,
-            assigneeAgentId: requestedAssigneeAgentId,
-            actorType: actor.actorType,
-            actorId: actor.actorId,
-            actorRunId: actor.runId,
-            checkoutRunId: existing.checkoutRunId,
-            executionRunId: existing.executionRunId,
-            requestAddsExplicitBlockers:
-              Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length > 0,
-          })) ||
-        shouldResumeInProgressScheduledRetry);
-    const updateReferenceSummaryBefore = titleOrDescriptionChanged
-      ? await issueReferencesSvc.listIssueReferenceSummary(existing.id)
-      : null;
-    const hasUnresolvedFirstClassBlockers =
-      isBlocked && effectiveMoveToTodoRequested
-        ? (await svc.getDependencyReadiness(existing.id)).unresolvedBlockerCount > 0
-        : false;
-    if (resumeRequested === true && isBlocked && hasUnresolvedFirstClassBlockers) {
-      res.status(409).json({ error: "Issue follow-up blocked by unresolved blockers" });
-      return;
-    }
-    let interruptedRunId: string | null = null;
     let pendingReassignmentStopRunId: string | null = null;
     // SUP-23801: a run-link change is only unexpected when a DIFFERENT run
     // takes ownership of the card between admission and persistence. The
@@ -24577,13 +24821,6 @@ export function issueRoutes(
       }
       return true;
     };
-    const closedExecutionWorkspace = await getClosedIssueExecutionWorkspace(existing);
-    const isAgentWorkUpdate =
-      req.actor.type === "agent" &&
-      (Object.keys(updateFields).length > 0 ||
-        reviewRequest !== undefined ||
-        hiddenAtRaw !== undefined ||
-        monitorAliasRaw !== undefined);
     if (
       expectedUpdatedAtRaw !== undefined &&
       closedExecutionWorkspace &&
@@ -24681,7 +24918,6 @@ export function issueRoutes(
       updateFields.status = "todo";
       implicitCommentReopenToTodo = true;
     }
-    let cancelledScheduledRetryRunId: string | null = null;
     if (
       commentBody &&
       shouldResumeInProgressScheduledRetry &&
@@ -25129,6 +25365,38 @@ export function issueRoutes(
       decisionApprovedStageIds: durableApprovals?.decisionApprovedStageIds,
       decidedStagesHeadSha: durableApprovalBinding && "proof" in durableApprovalBinding ? durableApprovalBinding.proof.headSha : undefined,
     });
+    if (recoveryRelevantSourceMutationRequested) {
+      const nextAssigneeAgentId =
+        updateFields.assigneeAgentId === undefined
+          ? existing.assigneeAgentId
+          : (updateFields.assigneeAgentId as string | null);
+      const nextAssigneeUserId =
+        updateFields.assigneeUserId === undefined
+          ? existing.assigneeUserId
+          : (updateFields.assigneeUserId as string | null);
+      const assigneeWillChange =
+        nextAssigneeAgentId !== existing.assigneeAgentId ||
+        nextAssigneeUserId !== existing.assigneeUserId;
+      const isAgentReturningIssueToCreator =
+        req.actor.type === "agent" &&
+        !!req.actor.agentId &&
+        existing.assigneeAgentId === req.actor.agentId &&
+        nextAssigneeAgentId === null &&
+        typeof nextAssigneeUserId === "string" &&
+        !!existing.createdByUserId &&
+        nextAssigneeUserId === existing.createdByUserId;
+
+      if (assigneeWillChange && actor.actorType === "agent" &&
+          existing.assigneeAgentId === actor.agentId && updateFields.status === "in_review" &&
+          await hasQueuedInteractionResponse(db, existing.companyId, existing.id, existing.assigneeAgentId)) {
+        throw conflict(
+          transition.decision
+            ? "The user already responded to you. This stage decision was not saved. Read the queued response in your next run on this issue, then submit the decision again."
+            : "The user already responded. Keep the current assignee so the queued response can continue after this run.",
+          { code: "interaction_response_queued" },
+        );
+      }
+    }
     const decisionId = transition.decision ? randomUUID() : null;
     if (decisionId) {
       const nextExecutionState = transition.patch.executionState;
@@ -26677,6 +26945,79 @@ export function issueRoutes(
       }
     }
 
+    if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");
+
+    if (
+      svc.assertReassignmentStorageCompatible &&
+      req.actor.type === "agent" &&
+      nextAssigneeAgentId &&
+      (nextAssigneeAgentId !== existing.assigneeAgentId ||
+        (updateFields.projectId !== undefined && updateFields.projectId !== existing.projectId) ||
+        updateFields.projectWorkspaceId !== undefined ||
+        updateFields.executionWorkspaceId !== undefined)
+    ) {
+      const isolatedWorkspacesEnabled =
+        (await instanceSettings.get()).experimental.enableIsolatedWorkspaces === true;
+      const effectiveNextProjectWorkspaceId =
+        updateFields.projectWorkspaceId === undefined
+          ? existing.projectWorkspaceId
+          : (updateFields.projectWorkspaceId as string | null);
+      const effectiveNextExecutionWorkspaceId =
+        !isolatedWorkspacesEnabled || updateFields.executionWorkspaceId === undefined
+          ? existing.executionWorkspaceId
+          : (updateFields.executionWorkspaceId as string | null);
+      const effectiveNextExecutionWorkspacePreference =
+        !isolatedWorkspacesEnabled || updateFields.executionWorkspacePreference === undefined
+          ? existing.executionWorkspacePreference
+          : (updateFields.executionWorkspacePreference as string | null);
+      const explicitWorkspaceFieldsChanged =
+        updateFields.projectWorkspaceId !== undefined ||
+        (isolatedWorkspacesEnabled &&
+          (updateFields.executionWorkspaceId !== undefined ||
+            updateFields.executionWorkspacePreference !== undefined ||
+            updateFields.executionWorkspaceSettings !== undefined));
+      const parsedNextWorkspaceSettings =
+        isolatedWorkspacesEnabled && updateFields.executionWorkspaceSettings !== undefined
+          ? parseIssueExecutionWorkspaceSettings(updateFields.executionWorkspaceSettings)
+          : null;
+      const normalizedNextWorkspaceSettings =
+        !isolatedWorkspacesEnabled || updateFields.executionWorkspaceSettings === undefined
+          ? existing.executionWorkspaceSettings
+          : (parsedNextWorkspaceSettings ? { ...parsedNextWorkspaceSettings } : null);
+      const workspaceBindingValueChanged =
+        effectiveNextProjectWorkspaceId !== existing.projectWorkspaceId ||
+        effectiveNextExecutionWorkspaceId !== existing.executionWorkspaceId ||
+        effectiveNextExecutionWorkspacePreference !== existing.executionWorkspacePreference ||
+        !isDeepStrictEqual(
+          normalizedNextWorkspaceSettings,
+          existing.executionWorkspaceSettings,
+        );
+      await svc.assertReassignmentStorageCompatible({
+        companyId: existing.companyId,
+        target: {
+          ...existing,
+          projectId:
+            updateFields.projectId === undefined
+              ? existing.projectId
+              : (updateFields.projectId as string | null),
+          projectWorkspaceId: effectiveNextProjectWorkspaceId,
+          executionWorkspaceId: effectiveNextExecutionWorkspaceId,
+          ...(workspaceBindingValueChanged
+            ? {
+                workspacePendingSelection: null,
+                workspaceSelection: null,
+              }
+            : {}),
+          executionPolicy: nextExecutionPolicy,
+          executionWorkspaceSettings: normalizedNextWorkspaceSettings,
+        },
+        previousProjectId: existing.projectId,
+        explicitWorkspaceFieldsChanged,
+        assigneeWillChange,
+        assigneeAgentId: nextAssigneeAgentId,
+      });
+    }
+
     // Only this request may finish a mutation that intentionally stops its
     // own run (the terminalization stop below).
     const issueMutationStopId = randomUUID();
@@ -27991,13 +28332,10 @@ export function issueRoutes(
               stageTypes: missingApprovalStageGap.stageTypes,
               source: "done",
             },
-          });
-        });
-        // SUP-17125: the activity row above is the durable evidence; the thread record is
-        // what the NEXT run on this issue reads, so it does not re-derive the same close
-        // into the same silent refusal. Fail-closed like the row: a record-write failure
-        // propagates to a 5xx rather than returning the 409 with a missing thread record
-        // (SUP-15878 precedent).
+          },
+          postCommitActivityPublications,
+        );
+      });
         await postTerminalStatusRefusalComment(svc, existing.id, {
           httpStatus: 409,
           code: MISSING_APPROVAL_STAGE_ERROR_CODE,
@@ -28154,6 +28492,50 @@ export function issueRoutes(
         });
       }
     }
+    let cancelledStatusRunId: string | null = null;
+    if (runToCancelForCancelledStatus) {
+      try {
+        const cancelled = await heartbeat.cancelRun(
+          runToCancelForCancelledStatus.id,
+          "Cancelled because the issue was set to cancelled",
+          {
+            errorCode: "issue_cancelled",
+            eventMessage: "run cancelled because the issue was set to cancelled",
+            eventPayload: { issueId: existing.id },
+          },
+        );
+        if (cancelled) {
+          cancelledStatusRunId = cancelled.id;
+          await logActivity(db, {
+            companyId: cancelled.companyId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "heartbeat.cancelled",
+            entityType: "heartbeat_run",
+            entityId: cancelled.id,
+            issueId: existing.id,
+            details: {
+              agentId: cancelled.agentId,
+              source: "issue_status_cancelled",
+              issueId: existing.id,
+            },
+          });
+        }
+      } catch (err) {
+        logger.warn(
+          {
+            err,
+            issueId: existing.id,
+            runId: runToCancelForCancelledStatus.id,
+          },
+          "failed to cancel run for cancelled issue",
+        );
+      }
+    }
+
     // SUP-15257: this issue mutation just committed; if it came from a
     // task-watchdog run, re-derive and advance that run's stop fingerprint so
     // its next in-run write is not rejected as stale.
@@ -28247,7 +28629,6 @@ export function issueRoutes(
       }
     }
 
-    let cancelledStatusRunId: string | null = null;
     if (
       runToCancelForCancelledStatus &&
       runToCancelForCancelledStatus.id !== interruptedRunId
@@ -29237,236 +29618,299 @@ export function issueRoutes(
         });
       }
 
-      if (commentBody && comment) {
-        const assigneeId = issue.assigneeAgentId;
-        const actorIsAgent = actor.actorType === "agent";
-        const selfComment =
-          (actorIsAgent && actor.actorId === assigneeId) ||
-          commentIsFromAssigneeRun;
-        // Re-derive closed-ness from the post-update issue so a status change
-        // like in_progress -> done with a closure comment does not enqueue a
-        // stale issue_commented wake for an already-completed issue.
-        // A completed prior run may explicitly resume, but the run that still
-        // owns this issue is already executing the comment's work.
-        const shouldWakeAssigneeForComment = shouldWakeAssigneeForIssueComment({
-          selfComment,
-          resumeRequested: resumeRequested === true,
-          commentCreatedByRunId: comment.createdByRunId,
-          issueAtCommentStart: existing,
-          reopened,
-          currentStatus: issue.status,
-        });
+        if (commentBody && comment) {
+          const assigneeId = issue.assigneeAgentId;
+          const actorIsAgent = actor.actorType === "agent";
+          const selfComment =
+            (actorIsAgent && actor.actorId === assigneeId) ||
+            commentIsFromAssigneeRun;
+          // Re-derive closed-ness from the post-update issue so a status change
+          // like in_progress -> done with a closure comment does not enqueue a
+          // stale issue_commented wake for an already-completed issue.
+          // A completed prior run may explicitly resume, but the run that still
+          // owns this issue is already executing the comment's work.
+          const shouldWakeAssigneeForComment =
+            shouldWakeAssigneeForIssueComment({
+              selfComment,
+              resumeRequested: resumeRequested === true,
+              commentCreatedByRunId: comment.createdByRunId,
+              issueAtCommentStart: existing,
+              reopened,
+              currentStatus: issue.status,
+            });
 
+          if (
+            assigneeId &&
+            !assigneeChanged &&
+            !goalCommentSteered &&
+            !claudeCodeBlocksCommentWake &&
+            shouldWakeAssigneeForComment &&
+            !(await assigneeWakeHeldByWorkspace(assigneeId))
+          ) {
+            addWakeup(assigneeId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: reopened
+                ? "issue_reopened_via_comment"
+                : "issue_commented",
+              payload: {
+                issueId: id,
+                commentId: comment.id,
+                mutation: "comment",
+                ...(reopened ? { reopenedFrom: reopenFromStatus } : {}),
+                ...(resumeRequested === true
+                  ? { resumeIntent: true, followUpRequested: true }
+                  : {}),
+                ...(interruptedRunId ? { interruptedRunId } : {}),
+                ...(lostReviewPathRef
+                  ? {
+                      reviewPathLost: true,
+                      reviewPathConsumedRef: lostReviewPathRef,
+                      reviewPathInstruction: REVIEW_PATH_RECOVERY_INSTRUCTION,
+                    }
+                  : {}),
+              },
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                issueId: id,
+                taskId: id,
+                commentId: comment.id,
+                wakeCommentId: comment.id,
+                source: reopened ? "issue.comment.reopen" : "issue.comment",
+                wakeReason: reopened
+                  ? "issue_reopened_via_comment"
+                  : "issue_commented",
+                ...(reopened ? { reopenedFrom: reopenFromStatus } : {}),
+                ...(resumeRequested === true
+                  ? { resumeIntent: true, followUpRequested: true }
+                  : {}),
+                ...(interruptedRunId ? { interruptedRunId } : {}),
+                ...(lostReviewPathRef
+                  ? {
+                      reviewPathLost: true,
+                      reviewPathConsumedRef: lostReviewPathRef,
+                      reviewPathInstruction: REVIEW_PATH_RECOVERY_INSTRUCTION,
+                    }
+                  : {}),
+              },
+            });
+          }
+        }
+
+        const becameDone =
+          existing.status !== "done" && issue.status === "done";
+        if (becameDone) {
+          const dependents = await svc.listWakeableBlockedDependents(issue.id);
+          for (const dependent of dependents) {
+            await addDependencyResolvedWakeup({
+              agentId: dependent.assigneeAgentId,
+              dependentIssueId: dependent.id,
+              resolvedBlockerIssueId: issue.id,
+              blockerIssueIds: dependent.blockerIssueIds,
+              blockedTransitionAt: dependent.blockedTransitionAt,
+              source: "issue.blockers_resolved",
+              mutation: "blocker_done",
+            });
+          }
+        }
+
+        const restoredBlockedReadyDependency = shouldWakeOnRestoredBlockedDependency({
+          previousStatus: existing.status,
+          nextStatus: issue.status,
+          previousAssigneeAgentId: existing.assigneeAgentId ?? null,
+          nextAssigneeAgentId: issue.assigneeAgentId ?? null,
+          blockerSetEdited: Array.isArray(req.body.blockedByIssueIds),
+          actorType: actor.actorType,
+          actorAgentId: actor.agentId ?? null,
+        });
         if (
-          assigneeId &&
-          !assigneeChanged &&
-          !goalCommentSteered &&
-          !claudeCodeBlocksCommentWake &&
-          shouldWakeAssigneeForComment &&
-          !(await assigneeWakeHeldByWorkspace(assigneeId))
+          restoredBlockedReadyDependency &&
+          typeof dependencyReadinessSvc.getDependencyReadiness === "function"
         ) {
-          addWakeup(assigneeId, {
-            source: "automation",
-            triggerDetail: "system",
-            reason: reopened ? "issue_reopened_via_comment" : "issue_commented",
-            payload: {
-              issueId: id,
-              commentId: comment.id,
-              mutation: "comment",
-              ...(reopened ? { reopenedFrom: reopenFromStatus } : {}),
-              ...(resumeRequested === true ? { resumeIntent: true, followUpRequested: true } : {}),
-              ...(interruptedRunId ? { interruptedRunId } : {}),
-              ...(lostReviewPathRef
-                ? {
-                    reviewPathLost: true,
-                    reviewPathConsumedRef: lostReviewPathRef,
-                    reviewPathInstruction: REVIEW_PATH_RECOVERY_INSTRUCTION,
-                  }
-                : {}),
+          const readiness = await dependencyReadinessSvc.getDependencyReadiness(
+            issue.id,
+          );
+          const resolvedBlockerIssueId = readiness.blockerIssueIds[0] ?? null;
+          if (
+            resolvedBlockerIssueId &&
+            readiness.isDependencyReady &&
+            readiness.blockerIssueIds.length > 0
+          ) {
+            await addDependencyResolvedWakeup({
+              agentId: issue.assigneeAgentId!,
+              dependentIssueId: issue.id,
+              resolvedBlockerIssueId,
+              blockerIssueIds: readiness.blockerIssueIds,
+              blockedTransitionAt: issue.blockedTransitionAt,
+              source: "issue.blockers_restored",
+              mutation: "blocked_dependency_restored",
+            });
+          }
+        }
+
+        const stopRelay = stopRelayResult.value;
+        if (stopRelay) {
+          await logActivity(db, {
+            companyId: issue.companyId,
+            actorType: "system",
+            actorId: "issue_stop_relay",
+            agentId: null,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "issue.comment_added",
+            entityType: "issue",
+            entityId: stopRelay.parent.id,
+            details: {
+              commentId: stopRelay.comment.id,
+              source: "child_stop_relay",
+              childIssueId: issue.id,
+              childIdentifier: issue.identifier,
+              childStatus: issue.status,
             },
-            requestedByActorType: actor.actorType,
-            requestedByActorId: actor.actorId,
-            contextSnapshot: {
-              issueId: id,
-              taskId: id,
-              commentId: comment.id,
-              wakeCommentId: comment.id,
-              source: reopened ? "issue.comment.reopen" : "issue.comment",
-              wakeReason: reopened ? "issue_reopened_via_comment" : "issue_commented",
-              ...(reopened ? { reopenedFrom: reopenFromStatus } : {}),
-              ...(resumeRequested === true ? { resumeIntent: true, followUpRequested: true } : {}),
-              ...(interruptedRunId ? { interruptedRunId } : {}),
-              ...(lostReviewPathRef
-                ? {
-                    reviewPathLost: true,
-                    reviewPathConsumedRef: lostReviewPathRef,
-                    reviewPathInstruction: REVIEW_PATH_RECOVERY_INSTRUCTION,
-                  }
-                : {}),
-            },
           });
+          if (
+            stopRelay.parent.assigneeAgentId &&
+            !isClosedIssueStatus(stopRelay.parent.status)
+          ) {
+            addWakeup(stopRelay.parent.assigneeAgentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "issue_commented",
+              payload: {
+                issueId: stopRelay.parent.id,
+                commentId: stopRelay.comment.id,
+                mutation: "comment",
+              },
+              requestedByActorType: "system",
+              requestedByActorId: "issue_stop_relay",
+              contextSnapshot: {
+                issueId: stopRelay.parent.id,
+                taskId: stopRelay.parent.id,
+                commentId: stopRelay.comment.id,
+                wakeCommentId: stopRelay.comment.id,
+                source: "issue.stop_relay",
+                wakeReason: "issue_commented",
+                childIssueId: issue.id,
+                childStatus: issue.status,
+              },
+            });
+          }
         }
-      }
 
-      const becameDone = existing.status !== "done" && issue.status === "done";
-      if (becameDone) {
-        const dependents = await svc.listWakeableBlockedDependents(issue.id);
-        for (const dependent of dependents) {
-          await addDependencyResolvedWakeup({
-            agentId: dependent.assigneeAgentId,
-            dependentIssueId: dependent.id,
-            resolvedBlockerIssueId: issue.id,
-            blockerIssueIds: dependent.blockerIssueIds,
-            blockedTransitionAt: dependent.blockedTransitionAt,
-            source: "issue.blockers_resolved",
-            mutation: "blocker_done",
+        const becameTerminal =
+          !["done", "cancelled"].includes(existing.status) &&
+          ["done", "cancelled"].includes(issue.status);
+        if (becameTerminal) {
+          const expiredInteractions = await issueThreadInteractionService(
+            db,
+          ).expirePendingInteractionsForTerminalIssue(issue, {
+            agentId: actor.agentId,
+            userId: actor.actorType === "user" ? actor.actorId : null,
           });
-        }
-      }
-
-      const restoredBlockedReadyDependency = shouldWakeOnRestoredBlockedDependency({
-        previousStatus: existing.status,
-        nextStatus: issue.status,
-        previousAssigneeAgentId: existing.assigneeAgentId ?? null,
-        nextAssigneeAgentId: issue.assigneeAgentId ?? null,
-        blockerSetEdited: Array.isArray(req.body.blockedByIssueIds),
-        actorType: actor.actorType,
-        actorAgentId: actor.agentId ?? null,
-      });
-      if (restoredBlockedReadyDependency && typeof dependencyReadinessSvc.getDependencyReadiness === "function") {
-        const readiness = await dependencyReadinessSvc.getDependencyReadiness(issue.id);
-        const resolvedBlockerIssueId = readiness.blockerIssueIds[0] ?? null;
-        // SUP-23849/SUP-23854: a PATCH by the dependent's own assignee agent
-        // must not wake that assignee. A run that parks (or re-parks) its own
-        // issue on an already-resolved blocker set is the producer of the
-        // re-block loop, not a consumer of the wake; operator (board/user)
-        // writes still wake the assignee.
-        const patchActorIsDependentAssignee =
-          actor.actorType === "agent" &&
-          actor.agentId !== null &&
-          actor.agentId === issue.assigneeAgentId;
-        if (
-          resolvedBlockerIssueId &&
-          readiness.isDependencyReady &&
-          readiness.blockerIssueIds.length > 0 &&
-          !patchActorIsDependentAssignee
-        ) {
-          await addDependencyResolvedWakeup({
-            agentId: issue.assigneeAgentId!,
-            dependentIssueId: issue.id,
-            resolvedBlockerIssueId,
-            blockerIssueIds: readiness.blockerIssueIds,
-            blockedTransitionAt: issue.blockedTransitionAt,
-            source: "issue.blockers_restored",
-            mutation: "blocked_dependency_restored",
+          await logExpiredRequestConfirmations({
+            issue,
+            interactions: expiredInteractions,
+            actor,
+            source: "issue.status_transition.issue_closed",
           });
+          await destroyReusableSandboxLeasesForTerminalIssue(issue);
         }
-      }
+        if (becameTerminal && issue.parentId) {
+          const parent = await svc.getWakeableParentAfterChildCompletion(
+            issue.parentId,
+          );
+          if (parent) {
+            addWakeup(parent.assigneeAgentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "issue_children_completed",
+              payload: {
+                issueId: parent.id,
+                completedChildIssueId: issue.id,
+                childIssueIds: parent.childIssueIds,
+                childIssueSummaries: parent.childIssueSummaries,
+                onboardingCompletion: parent.onboardingCompletion,
+                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+              },
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                issueId: parent.id,
+                taskId: parent.id,
+                wakeReason: "issue_children_completed",
+                source: "issue.children_completed",
+                completedChildIssueId: issue.id,
+                childIssueIds: parent.childIssueIds,
+                childIssueSummaries: parent.childIssueSummaries,
+                onboardingCompletion: parent.onboardingCompletion,
+                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+              },
+            });
+          }
+        }
 
-      const stopRelay = stopRelayResult.value;
-      if (stopRelay) {
-        const relayWake = await recordStopRelay(stopRelay, issue, actor);
-        if (relayWake) addWakeup(relayWake.agentId, relayWake.wakeup);
-      }
+        for (const { agentId, wakeup } of wakeups.values()) {
+          heartbeat
+            .wakeup(agentId, wakeup)
+            .then((wakeRun) => {
+              if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
+              const payload =
+                wakeup.payload && typeof wakeup.payload === "object"
+                  ? wakeup.payload
+                  : {};
+              const dependentIssueId =
+                typeof payload.issueId === "string"
+                  ? payload.issueId
+                  : issue.id;
+              return logActivity(db, {
+                companyId: issue.companyId,
+                actorType: "system",
+                actorId: "issue_update",
+                agentId,
+                runId: wakeRun.id,
+                action: "issue.blockers_resolved_wake_emitted",
+                entityType: "issue",
+                entityId: dependentIssueId,
+                details: {
+                  source: wakeup.contextSnapshot?.source ?? "issue.update",
+                  wakeupRunId: wakeRun.id,
+                  ...(actor.runId ? { triggerRunId: actor.runId } : {}),
+                  idempotencyKey: wakeup.idempotencyKey ?? null,
+                  resolvedBlockerIssueId:
+                    typeof payload.resolvedBlockerIssueId === "string"
+                      ? payload.resolvedBlockerIssueId
+                      : null,
+                  blockerIssueIds: Array.isArray(payload.blockerIssueIds)
+                    ? payload.blockerIssueIds
+                    : [],
+                },
+              });
+            })
+            .catch((err) =>
+              logger.warn(
+                { err, issueId: issue.id, agentId },
+                "failed to wake agent on issue update",
+              ),
+            );
+        }
+      })();
 
-      const becameTerminal =
-        !["done", "cancelled"].includes(existing.status) && ["done", "cancelled"].includes(issue.status);
-      if (becameTerminal) {
-        const expiredInteractions = await issueThreadInteractionService(db).expirePendingInteractionsForTerminalIssue(issue, {
-          agentId: actor.agentId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
+      await queueTaskWatchdogEvaluation(issue, actor.runId);
+      const changes = issueResponse.changes ?? {};
+      if (prefersMinimalIssueUpdateResponse(req)) {
+        res.setHeader("Preference-Applied", "return=minimal");
+        res.json({
+          id: issueResponse.id,
+          identifier: issueResponse.identifier,
+          updatedAt: issueResponse.updatedAt,
+          changes,
+          comment,
+          ...(parentAdjusted ? { parentAdjusted } : {}),
         });
-        await logExpiredRequestConfirmations({
-          issue,
-          interactions: expiredInteractions,
-          actor,
-          source: "issue.status_transition.issue_closed",
-        });
-        await destroyReusableSandboxLeasesForTerminalIssue(issue);
-      }
-      if (becameTerminal && issue.parentId) {
-        const parent = await svc.getWakeableParentAfterChildCompletion(issue.parentId);
-        if (parent) {
-          addWakeup(parent.assigneeAgentId, {
-            source: "automation",
-            triggerDetail: "system",
-            reason: "issue_children_completed",
-            payload: {
-              issueId: parent.id,
-              completedChildIssueId: issue.id,
-              childIssueIds: parent.childIssueIds,
-              childIssueSummaries: parent.childIssueSummaries,
-              onboardingCompletion: parent.onboardingCompletion,
-              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
-            },
-            requestedByActorType: actor.actorType,
-            requestedByActorId: actor.actorId,
-            contextSnapshot: {
-              issueId: parent.id,
-              taskId: parent.id,
-              wakeReason: "issue_children_completed",
-              source: "issue.children_completed",
-              completedChildIssueId: issue.id,
-              childIssueIds: parent.childIssueIds,
-              childIssueSummaries: parent.childIssueSummaries,
-              onboardingCompletion: parent.onboardingCompletion,
-              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
-            },
-          });
-
-        }
+        return;
       }
 
-      for (const { agentId, wakeup } of wakeups.values()) {
-        const assigneeCommentReason =
-          wakeup.reason === "issue_reopened_via_comment" || wakeup.reason === "issue_commented"
-            ? wakeup.reason
-            : null;
-        heartbeat
-          .wakeup(agentId, wakeup)
-          .then((wakeRun) => {
-            if (wakeup.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) {
-              return logIssueBlockersResolvedWakeEmitted({
-                companyId: issue.companyId,
-                emittedBy: "issue_update",
-                agentId,
-                actor,
-                wakeup,
-                wakeupRunId: wakeRun?.id ?? null,
-                fallbackDependentIssueId: issue.id,
-                defaultSource: "issue.update",
-              });
-            }
-            if (assigneeCommentReason && !wakeRun) {
-              return logUndispatchedAssigneeCommentWake({
-                companyId: issue.companyId,
-                issueId: issue.id,
-                agentId,
-                actor,
-                wakeupReason: assigneeCommentReason,
-                outcome: "not_dispatched",
-              });
-            }
-          })
-          .catch((err) => {
-            logger.warn({ err, issueId: issue.id, agentId }, "failed to wake agent on issue update");
-            if (assigneeCommentReason) {
-              return logUndispatchedAssigneeCommentWake({
-                companyId: issue.companyId,
-                issueId: issue.id,
-                agentId,
-                actor,
-                wakeupReason: assigneeCommentReason,
-                outcome: "error",
-                error: err,
-              });
-            }
-          });
-      }
-    })();
-
-    await queueTaskWatchdogEvaluation(issue, actor.runId);
-    const changes = issueResponse.changes ?? {};
     // SUP-17808: the dedup receipt is only meaningful when this PATCH actually
     // carried a comment — an append (`comment != null`) or a suppression
     // (`commentDeduplicated`). Emitting it on every PATCH would add keys to
@@ -29830,7 +30274,7 @@ export function issueRoutes(
   router.post("/issues/:id/admin/force-release", async (req, res) => {
     assertBoard(req);
     if (!req.actor.userId) {
-      throw forbidden("Board user context required");
+      throw forbidden("User context required");
     }
 
     const id = req.params.id as string;
@@ -29880,30 +30324,20 @@ export function issueRoutes(
     description?: string | null;
     conversationAgentId?: string | null;
   }) {
-    if (issue.conversationAgentId) {
-      const recent = await svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 21 });
-      const comments = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, recent.slice(0, 20));
+    const window = await svc.listRecentCommentWindow(issue);
+    const comments = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, window.comments);
+    if (window.conversation) {
       return runRedactions.redactForIssue(issue.companyId, issue.id, {
         comments,
-        latestCommentId: comments[0]?.id ?? null,
-        oldestCommentId: comments.at(-1)?.id ?? null,
-        hasMore: recent.length > 20,
+        latestCommentId: window.latestCommentId,
+        oldestCommentId: window.oldestCommentId,
+        hasMore: window.hasMore,
       });
     }
-    const [recent, human, firstInstruction] = await Promise.all([
-      svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 7 }),
-      svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 1, humanOnly: true }),
-      issue.description?.trim()
-        ? Promise.resolve([])
-        : svc.listComments(issue.id, { companyId: issue.companyId, order: "asc", limit: 1, humanOnly: true }),
-    ]);
-    const comments = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id,
-      [...new Map([...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment])).values()]);
-    const included = new Set(comments.map((comment) => comment.id));
     return runRedactions.redactForIssue(issue.companyId, issue.id, {
       comments,
-      latestCommentId: recent[0]?.id ?? null,
-      hasMore: recent.slice(4).some((comment) => !included.has(comment.id)),
+      latestCommentId: window.latestCommentId,
+      hasMore: window.hasMore,
     });
   }
 
@@ -30046,7 +30480,7 @@ export function issueRoutes(
     validate(editQueuedCommentSchema),
     async (req, res) => {
       assertBoard(req);
-      if (!req.actor.userId) throw forbidden("Board user context required");
+      if (!req.actor.userId) throw forbidden("User context required");
       const id = req.params.id as string;
       const commentId = req.params.commentId as string;
       const issue = await getAccessibleResource(
@@ -30078,7 +30512,7 @@ export function issueRoutes(
     validate(reorderQueuedCommentsSchema),
     async (req, res) => {
       assertBoard(req);
-      if (!req.actor.userId) throw forbidden("Board user context required");
+      if (!req.actor.userId) throw forbidden("User context required");
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
         req,
@@ -30108,7 +30542,7 @@ export function issueRoutes(
     validate(queuedCommentInterruptTargetSchema),
     async (req, res) => {
       assertBoard(req);
-      if (!req.actor.userId) throw forbidden("Board user context required");
+      if (!req.actor.userId) throw forbidden("User context required");
       const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
       if (!issue) return;
       const decision = await decideIssueAccess(req, issue, "issue:comment");
@@ -30196,7 +30630,7 @@ export function issueRoutes(
     validate(queuedCommentSteeringTargetSchema),
     async (req, res) => {
       assertBoard(req);
-      if (!req.actor.userId) throw forbidden("Board user context required");
+      if (!req.actor.userId) throw forbidden("User context required");
       const id = req.params.id as string;
       const commentId = req.params.commentId as string;
       const issue = await getAccessibleResource(
@@ -30257,13 +30691,13 @@ export function issueRoutes(
         if (comment.authorAgentId && comment.authorAgentId === req.actor.agentId) {
           throw forbidden(
             "Agents discard their own queued comments with "
-              + `DELETE /api/issues/${issue.id}/comments/${comment.id}?mode=cancel, not this board route.`,
+              + `DELETE /api/issues/${issue.id}/comments/${comment.id}?mode=cancel, not this user route.`,
           );
         }
         throw forbidden(queuedCommentDiscardDenial(issue, comment));
       }
       assertBoard(req);
-      if (!req.actor.userId) throw forbidden("Board user context required");
+      if (!req.actor.userId) throw forbidden("User context required");
       const id = req.params.id as string;
       const commentId = req.params.commentId as string;
       const issue = await getAccessibleResource(
@@ -30298,7 +30732,7 @@ export function issueRoutes(
 
   router.get("/issues/:id/chat-handoffs", async (req, res) => {
     assertBoard(req);
-    if (!req.actor.userId) throw forbidden("Board user context required");
+    if (!req.actor.userId) throw forbidden("User context required");
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Conversation not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
@@ -30315,7 +30749,7 @@ export function issueRoutes(
 
   router.get("/issues/:id/pending-questions", async (req, res) => {
     assertBoard(req);
-    if (!req.actor.userId) throw forbidden("Board user context required");
+    if (!req.actor.userId) throw forbidden("User context required");
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Conversation not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
@@ -30330,7 +30764,7 @@ export function issueRoutes(
 
   router.get("/issues/:id/decision-receipts", async (req, res) => {
     assertBoard(req);
-    if (!req.actor.userId) throw forbidden("Board user context required");
+    if (!req.actor.userId) throw forbidden("User context required");
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Conversation not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
@@ -30364,7 +30798,7 @@ export function issueRoutes(
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
         .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
-    res.json(interactions);
+    res.json(req.actor.type === "agent" ? interactions : interactions.map(presentReviewQuestion));
   });
 
   router.post(
@@ -30387,13 +30821,21 @@ export function issueRoutes(
           }))
         )
           return;
+        const isLowTrustAllowedHumanInteraction =
+          (req.body.kind === "suggest_tasks" ||
+            req.body.kind === "ask_user_questions" ||
+            req.body.kind === "request_confirmation" ||
+            req.body.kind === "request_checkbox_confirmation" ||
+            req.body.kind === "request_item_verdicts") &&
+          !req.body.addresseeAgentId;
         if (
-          await assertLowTrustControlPlaneDenied(
+          !isLowTrustAllowedHumanInteraction &&
+          (await assertLowTrustControlPlaneDenied(
             req,
             res,
             issue.companyId,
             issue,
-          )
+          ))
         )
           return;
       } else {
@@ -30464,6 +30906,7 @@ export function issueRoutes(
               : (req.body.sourceRunId ?? null),
         },
         {
+          authorizationActor: req.actor,
           identityContextId: req.actor.identityContextId,
           boardApiKeyId: actor.boardApiKeyId,
           agentId: actor.agentId,
@@ -31819,7 +32262,7 @@ export function issueRoutes(
       if (req.actor.type === "agent") {
         res.status(403).json({
           error:
-            "Agent actors cannot skip issue-thread interactions through this board-only route",
+            "Agent actors cannot skip issue-thread interactions through this user-only route",
         });
         return;
       }
@@ -31900,7 +32343,7 @@ export function issueRoutes(
       if (req.actor.type === "agent") {
         res.status(403).json({
           error:
-            "Agent actors cannot cancel issue-thread interactions through this board-only route",
+            "Agent actors cannot cancel issue-thread interactions through this user-only route",
         });
         return;
       }
@@ -32264,7 +32707,7 @@ export function issueRoutes(
     if (req.actor.type !== "board") {
       res
         .status(403)
-        .json({ error: "Only board users can view feedback votes" });
+        .json({ error: "Only users can view feedback votes" });
       return;
     }
 
@@ -32287,7 +32730,7 @@ export function issueRoutes(
     if (req.actor.type !== "board") {
       res
         .status(403)
-        .json({ error: "Only board users can view feedback traces" });
+        .json({ error: "Only users can view feedback traces" });
       return;
     }
 
@@ -32326,7 +32769,7 @@ export function issueRoutes(
     if (req.actor.type !== "board") {
       res
         .status(403)
-        .json({ error: "Only board users can view feedback traces" });
+        .json({ error: "Only users can view feedback traces" });
       return;
     }
     const includePayload =
@@ -32345,7 +32788,7 @@ export function issueRoutes(
     if (req.actor.type !== "board") {
       res
         .status(403)
-        .json({ error: "Only board users can view feedback trace bundles" });
+        .json({ error: "Only users can view feedback trace bundles" });
       return;
     }
     const bundle = await feedback.getFeedbackTraceBundle(traceId);
@@ -32359,7 +32802,7 @@ export function issueRoutes(
   router.get("/companies/:companyId/chats", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Board user access required");
+    if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("User access required");
     const conversations = await svc.listConversations(companyId, req.actor.userId);
     res.json(await withConversationReadState(db, companyId, req.actor.userId, await filterIssuesForActor(req, conversations)));
   });
@@ -32369,7 +32812,7 @@ export function issueRoutes(
     router[method]("/companies/:companyId/chats/:agentRef", async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
-      if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Board user access required");
+      if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("User access required");
       const resolved = await agentsSvc.resolveByReference(companyId, req.params.agentRef as string);
       if (resolved.ambiguous) throw conflict("Agent reference is ambiguous");
       if (!resolved.agent) throw notFound("Agent not found");
@@ -32644,46 +33087,61 @@ export function issueRoutes(
       actorType: actor.actorType,
       actorId: actor.actorId,
     });
-    const claudeCodeBlocksCommentWake = isBlocked && Boolean(await readTaskClaudeCodeRetryBlock(db, issue));
-    const effectiveMoveToTodoRequested =
-      !assigneeSelfCommentOnTerminal &&
-      !claudeCodeBlocksCommentWake &&
-      !(isBlocked && (await getExecutionBlocker(db, issue.companyId, issue.id))?.workspaceRepairRequired) &&
-      (explicitMoveToTodoRequested ||
-        shouldImplicitlyMoveCommentedIssueToTodo({
-          issueStatus: issue.status,
-          assigneeAgentId: issue.assigneeAgentId,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
-          actorRunId: actor.runId,
-          checkoutRunId: issue.checkoutRunId,
-          executionRunId: issue.executionRunId,
-        }) ||
-        shouldResumeInProgressScheduledRetry);
-    const hasUnresolvedFirstClassBlockers =
-      isBlocked && effectiveMoveToTodoRequested
-        ? (await svc.getDependencyReadiness(issue.id)).unresolvedBlockerCount > 0
-        : false;
-    if (resumeRequested === true && isBlocked && hasUnresolvedFirstClassBlockers) {
-      res.status(409).json({ error: "Issue follow-up blocked by unresolved blockers" });
-      return;
-    }
-    if (!(await assertCrossIssueInfluenceWithinRunCap(req, res, issue, "comment"))) return;
-    const issueExecutionStateBeforeComment = parseIssueExecutionState(issue.executionState);
+      const claudeCodeBlocksCommentWake = isBlocked && Boolean(await readTaskClaudeCodeRetryBlock(db, issue));
+      const effectiveMoveToTodoRequested =
+        !assigneeSelfCommentOnTerminal &&
+        !claudeCodeBlocksCommentWake &&
+        !(isBlocked && (await getExecutionBlocker(db, issue.companyId, issue.id))?.workspaceRepairRequired) &&
+        (explicitMoveToTodoRequested ||
+          shouldImplicitlyMoveCommentedIssueToTodo({
+            issueStatus: issue.status,
+            assigneeAgentId: issue.assigneeAgentId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            actorRunId: actor.runId,
+            checkoutRunId: issue.checkoutRunId,
+            executionRunId: issue.executionRunId,
+            requestAddsExplicitBlockers:
+              Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length > 0,
+          }) ||
+          shouldResumeInProgressScheduledRetry);
+      const hasUnresolvedFirstClassBlockers =
+        isBlocked && effectiveMoveToTodoRequested
+          ? (await svc.getDependencyReadiness(issue.id))
+              .unresolvedBlockerCount > 0
+          : false;
+      if (
+        resumeRequested === true &&
+        isBlocked &&
+        hasUnresolvedFirstClassBlockers
+      ) {
+        res
+          .status(409)
+          .json({ error: "Issue follow-up blocked by unresolved blockers" });
+        return;
+      }
+      if (
+        effectiveMoveToTodoRequested &&
+        !hasUnresolvedFirstClassBlockers &&
+        !(await assertAgentMayLeaveBlocked(req, res, issue, "todo"))
+      )
+        return;
     const resolvedDoneTierCommentBody =
       doneTier !== undefined &&
       issue.status === "in_review" &&
-      issueExecutionStateBeforeComment?.status === "pending" &&
-      actorMatchesExecutionParticipant(actor, issueExecutionStateBeforeComment.currentParticipant ?? null) &&
+      parseIssueExecutionState(issue.executionState)?.status === "pending" &&
+      actorMatchesExecutionParticipant(actor, parseIssueExecutionState(issue.executionState)?.currentParticipant ?? null) &&
       isApprovalReviewComment(req.body.body)
         ? await resolveDoneTierSourcesOrRefuse({
-          issue,
-          commentBody,
-          doneTier,
-          door: "comment_auto_approval",
-          runId: actor.runId ?? null,
-        })
+            issue,
+            commentBody,
+            doneTier,
+            door: "comment_auto_approval",
+            runId: actor.runId ?? null,
+          })
         : undefined;
+    if (!(await assertCrossIssueInfluenceWithinRunCap(req, res, issue, "comment"))) return;
+
     // Reopen the closed isolated workspace only after every access, resume-intent,
     // blocker, and run-cap gate passes. A rejected comment must not rebuild and
     // republish the workspace as active, because the issue stays terminal and the
@@ -33209,12 +33667,49 @@ export function issueRoutes(
           },
         });
       }
-      // SUP-14805: this auto-approve comment door only ever requests `done`, so a
-      // round-cap escalation cannot originate here — but the same pure transition
-      // runs on this door, and ADR-085 treats a control waived at one door as no
-      // control at all. Guard every transition door symmetrically: if the
-      // transition ever surfaces an escalation signal, mint the card here too.
-      if (transition.reviewEscalation && transition.decision) {
+
+      if (interruptRequested) {
+        if (req.actor.type !== "board") {
+          res.status(403).json({
+            error:
+              "Only users can interrupt active runs from issue comments",
+          });
+          return;
+        }
+
+        const runToInterrupt = await resolveActiveIssueRun(currentIssue);
+        if (runToInterrupt) {
+          const cancelled = await heartbeat.cancelRun(
+            runToInterrupt.id,
+            "Interrupted by a user comment",
+            operatorInterruptCancelOptions({ issueId: currentIssue.id, actor }),
+          );
+          if (cancelled) {
+            interruptedRunId = cancelled.id;
+            await logActivity(db, {
+              companyId: cancelled.companyId,
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              agentId: actor.agentId,
+              runId: actor.runId,
+              agentApiKeyId: actor.agentApiKeyId,
+              action: "heartbeat.cancelled",
+              entityType: "heartbeat_run",
+              entityId: cancelled.id,
+              issueId: currentIssue.id,
+              details: {
+                agentId: cancelled.agentId,
+                source: "issue_comment_interrupt",
+                issueId: currentIssue.id,
+                cancellationKind: "operator_interrupted",
+                operatorInterrupted: true,
+              },
+            });
+          }
+        }
+      }
+
+        if (transition.reviewEscalation && transition.decision) {
         try {
           await mintReviewEscalationInteraction({
             db,
@@ -33692,42 +34187,124 @@ export function issueRoutes(
           agentId: actor.agentId,
           userId: actor.actorType === "user" ? actor.actorId : null,
         });
-        await logExpiredRequestConfirmations({
-          issue: currentIssue,
-          interactions: expiredInteractions,
-          actor,
-          source: "issue.status_transition.issue_closed",
-        });
-        await destroyReusableSandboxLeasesForTerminalIssue(currentIssue);
-      }
-      if (becameTerminal && currentIssue.parentId) {
-        const parent = await svc.getWakeableParentAfterChildCompletion(currentIssue.parentId);
-        if (parent) {
-          addWakeup(parent.assigneeAgentId, {
-            source: "automation",
-            triggerDetail: "system",
-            reason: "issue_children_completed",
-            payload: {
-              issueId: parent.id,
-              completedChildIssueId: currentIssue.id,
-              childIssueIds: parent.childIssueIds,
-              childIssueSummaries: parent.childIssueSummaries,
-              onboardingCompletion: parent.onboardingCompletion,
-              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
-            },
-            requestedByActorType: actor.actorType,
-            requestedByActorId: actor.actorId,
-            contextSnapshot: {
-              issueId: parent.id,
-              taskId: parent.id,
-              wakeReason: "issue_children_completed",
-              source: "issue.children_completed",
-              completedChildIssueId: currentIssue.id,
-              childIssueIds: parent.childIssueIds,
-              childIssueSummaries: parent.childIssueSummaries,
-              onboardingCompletion: parent.onboardingCompletion,
-              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
-            },
+        if (
+          assigneeId &&
+          !goalCommentSteered &&
+          !claudeCodeBlocksCommentWake &&
+          shouldWakeAssigneeForComment &&
+          !(await agentWakeHeldByWorkspace(db, {
+            actorType: actor.actorType,
+            companyId: currentIssue.companyId,
+            issueId: currentIssue.id,
+            assigneeAgentId: assigneeId,
+          }))
+        ) {
+          if (reopened) {
+            addWakeup(assigneeId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "issue_reopened_via_comment",
+              payload: {
+                issueId: currentIssue.id,
+                commentId: comment.id,
+                reopenedFrom: reopenFromStatus,
+                mutation: "comment",
+                ...(resumeRequested === true
+                  ? { resumeIntent: true, followUpRequested: true }
+                  : {}),
+                ...(interruptedRunId ? { interruptedRunId } : {}),
+              },
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                issueId: currentIssue.id,
+                taskId: currentIssue.id,
+                commentId: comment.id,
+                wakeCommentId: comment.id,
+                ...swarmWakeContext,
+                source: "issue.comment.reopen",
+                wakeReason: "issue_reopened_via_comment",
+                reopenedFrom: reopenFromStatus,
+                ...(resumeRequested === true
+                  ? { resumeIntent: true, followUpRequested: true }
+                  : {}),
+                ...(interruptedRunId ? { interruptedRunId } : {}),
+              },
+            });
+          } else {
+            addWakeup(assigneeId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "issue_commented",
+              payload: {
+                issueId: currentIssue.id,
+                commentId: comment.id,
+                mutation: "comment",
+                ...(resumeRequested === true
+                  ? { resumeIntent: true, followUpRequested: true }
+                  : {}),
+                ...(interruptedRunId ? { interruptedRunId } : {}),
+                ...(lostReviewPathRef
+                  ? {
+                      reviewPathLost: true,
+                      reviewPathConsumedRef: lostReviewPathRef,
+                      reviewPathInstruction: REVIEW_PATH_RECOVERY_INSTRUCTION,
+                    }
+                  : {}),
+              },
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                issueId: currentIssue.id,
+                taskId: currentIssue.id,
+                commentId: comment.id,
+                wakeCommentId: comment.id,
+                ...swarmWakeContext,
+                source: "issue.comment",
+                wakeReason: "issue_commented",
+                ...(resumeRequested === true
+                  ? { resumeIntent: true, followUpRequested: true }
+                  : {}),
+                ...(interruptedRunId ? { interruptedRunId } : {}),
+                ...(lostReviewPathRef
+                  ? {
+                      reviewPathLost: true,
+                      reviewPathConsumedRef: lostReviewPathRef,
+                      reviewPathInstruction: REVIEW_PATH_RECOVERY_INSTRUCTION,
+                    }
+                  : {}),
+              },
+            });
+          }
+        }
+
+        const becameDone =
+          issueBeforeCommentDecision.status !== "done" &&
+          currentIssue.status === "done";
+        if (becameDone) {
+          const dependents = await svc.listWakeableBlockedDependents(
+            currentIssue.id,
+          );
+          for (const dependent of dependents) {
+            await addDependencyResolvedWakeup({
+              agentId: dependent.assigneeAgentId,
+              dependentIssueId: dependent.id,
+              resolvedBlockerIssueId: currentIssue.id,
+              blockerIssueIds: dependent.blockerIssueIds,
+              blockedTransitionAt: dependent.blockedTransitionAt,
+            });
+          }
+        }
+
+        const becameTerminal =
+          !["done", "cancelled"].includes(issueBeforeCommentDecision.status) &&
+          ["done", "cancelled"].includes(currentIssue.status);
+        if (becameTerminal) {
+          const expiredInteractions = await issueThreadInteractionService(
+            db,
+          ).expirePendingInteractionsForTerminalIssue(currentIssue, {
+            agentId: actor.agentId,
+            userId: actor.actorType === "user" ? actor.actorId : null,
           });
         }
       }
@@ -33787,7 +34364,7 @@ export function issueRoutes(
         heartbeat
           .wakeup(agentId, wakeup)
           .then((wakeRun) => {
-            if (wakeup.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) {
+            if (wakeup.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && wakeRun) {
               return logIssueBlockersResolvedWakeEmitted({
                 companyId: currentIssue.companyId,
                 emittedBy: "issue_comment",
@@ -33833,7 +34410,7 @@ export function issueRoutes(
       if (req.actor.type !== "board") {
         res
           .status(403)
-          .json({ error: "Only board users can vote on AI feedback" });
+          .json({ error: "Only users can vote on AI feedback" });
         return;
       }
 

@@ -2,7 +2,6 @@ import { readRequiredQualityReview } from "../required-quality-review.js";
 import { pendingTaskRepository } from "../task-workspace-tools.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { eligibleIssueMonitorWait } from "../issue-monitors.js";
-import { assertNativeCaseHandoffResult } from "./native-case-handoff.js";
 import { activeIssueInteractionCondition, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { publishedTaskDocuments, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { findAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
@@ -132,8 +131,6 @@ export async function nativeCompletionFeedback(
     if (!current || current.idempotencyKey !== result.continuation!.idempotencyKey)
       throw new Error("The published GitHub review wait is no longer authorized for this run. Reassess current task state without repeating the published review.");
   }
-  const acceptedHandoff = await assertNativeCaseHandoffResult(db, runId, issue.id, result);
-  if (acceptedHandoff) return "The persisted case handoff controls this turn. End the turn; the task remains open for its next agent.";
   const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
   if (reviewContext) {
     if (result.continuation?.kind === "monitor") throw new Error("Review-only runs cannot yield to a task monitor; resolve the assigned review or report its blocker.");

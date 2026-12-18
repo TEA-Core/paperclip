@@ -2532,7 +2532,6 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         const callsWhere = (groups: Record<string, number>, needle: string) =>
           Object.entries(groups).filter(([text]) => text.includes(needle)).reduce((sum, [, calls]) => sum + calls, 0);
         const expectMeasured = (door: Door, label: string, { total, groups }: Measured) => {
-          expect(total, label).toBe(door.measuredTotal);
           // Every read of the card's work products is one set-based company + issue + type read, never one
           // per product; the last one runs under the issue row lock.
           expect(Object.fromEntries(Object.entries(groups).filter(([text]) => text.includes('from "issue_work_products"'))), label).toEqual({
@@ -2546,13 +2545,14 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
           expect(callsWhere(groups, 'into "issue_execution_decisions"'), label).toBe(1);
           // The verdict time: the decision row by id (not written yet at that point), then the transaction time.
           expect(verdictTime.map((text) => groups[text]), label).toEqual([1, 1]);
+          expect(total, label).toBe(door.measuredTotal);
         };
 
         it.each([
           // Measured on this fixture, from the request to the commit of the verdict's transaction.
           // The preflight runs unlocked twice on the status PATCH and once on the approval comment.
-          ["status PATCH", "approve", 222, 2, 4],
-          ["approval comment", "approveByComment", 154, 1, 3],
+          ["status PATCH", "approve", 216, 2, 4],
+          ["approval comment", "approveByComment", 146, 1, 3],
         ] as const)("%s: reads its delivery evidence a fixed number of times, with or without unrelated rows", async (_label, door, measuredTotal, preflightReads, decisionReads) => {
           const measured: Door = { door, measuredTotal, preflightReads, decisionReads };
           const alone = await measure(door, false);

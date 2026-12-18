@@ -34,8 +34,10 @@ test("docker.yml gates base-layer pre-warm to AWS master builds and cleans up be
 
   const probe = step("Verify PID 1 reaps orphaned processes");
   assert.ok(probe.run.includes("bash scripts/docker-pid1-prewarm.sh stop 15"));
-  assert.ok(probe.run.includes('docker run --rm -i --pull always --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh'));
-  assert.ok(probe.run.indexOf("docker-pid1-prewarm.sh stop") < probe.run.indexOf("docker run --rm -i --pull always"));
+  assert.ok(probe.run.includes('docker pull --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST"'));
+  assert.ok(probe.run.includes('docker run --rm -i --pull never --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh'));
+  assert.ok(probe.run.indexOf("docker-pid1-prewarm.sh stop") < probe.run.indexOf("docker pull --platform"));
+  assert.ok(probe.run.indexOf("docker pull --platform") < probe.run.indexOf("docker run --rm -i --pull never"));
 
   const cleanup = step("Stop background base-layer pre-warm if still running");
   assert.equal(cleanup.if, "always()");

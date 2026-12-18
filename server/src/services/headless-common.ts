@@ -17,8 +17,10 @@ import {
   clientScopesSchema,
   deriveAgentUrlKey,
   deriveProjectUrlKey,
+  extractTagLabelsFromKvLabels,
   formatEventCursor,
   isUuidLike,
+  mergeLegacyLabelsIntoKvLabels,
   normalizeChannelPath,
   normalizeIssueIdentifier,
   type AgentApiKeyScope,
@@ -34,6 +36,7 @@ import {
   type SchemaBlock,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unauthorized } from "../errors.js";
+import { issueKvLabelFilterCondition } from "./issue-visibility.js";
 import {
   authorizationService,
   issueReadSqlCondition,
@@ -783,22 +786,7 @@ export async function assertIssueChannelScopeAccess(
 }
 
 export function buildSqlIssueLabelFilterCondition(expr: LabelFilterExpr): SQL<boolean> {
-  switch (expr.kind) {
-    case "equals":
-      return sql<boolean>`${issues.kvLabels}->>${expr.key} = ${expr.value}`;
-    case "in":
-      return sql<boolean>`${issues.kvLabels}->>${expr.key} IN (${sql.join(
-        expr.values.map((v) => sql`${v}`),
-        sql`, `,
-      )})`;
-    case "exists":
-      return sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${expr.key}) OR EXISTS (
-        SELECT 1
-        FROM ${issueLabels} il
-        INNER JOIN ${labels} l ON l.id = il.label_id
-        WHERE il.issue_id = ${issues.id} AND l.name = ${expr.key}
-      ))`;
-  }
+  return issueKvLabelFilterCondition(expr);
 }
 
 export function buildAuthActorFromHeadless(
@@ -1018,6 +1006,8 @@ export async function loadHeadlessIssueViews(
         .select({
           issueId: issueLabels.issueId,
           name: labels.name,
+          labelKey: labels.labelKey,
+          labelValue: labels.labelValue,
         })
         .from(issueLabels)
         .innerJoin(labels, eq(issueLabels.labelId, labels.id))
@@ -1044,11 +1034,14 @@ export async function loadHeadlessIssueViews(
     ]);
 
   const channelMap = new Map(channelRows.map((c) => [c.id, c.path]));
-  const tagMap = new Map<string, string[]>();
+  const legacyLabelsMap = new Map<
+    string,
+    Array<{ name: string; labelKey?: string | null; labelValue?: string | null }>
+  >();
   for (const row of labelRows) {
-    const arr = tagMap.get(row.issueId) ?? [];
-    arr.push(row.name);
-    tagMap.set(row.issueId, arr);
+    const arr = legacyLabelsMap.get(row.issueId) ?? [];
+    arr.push({ name: row.name, labelKey: row.labelKey, labelValue: row.labelValue });
+    legacyLabelsMap.set(row.issueId, arr);
   }
   const blockerMap = new Map<string, string[]>();
   for (const [issueId, readiness] of readinessMap) {
@@ -1072,7 +1065,7 @@ export async function loadHeadlessIssueViews(
 
     return mapHeadlessIssueRowToView(row, {
       channelPath,
-      tagLabels: tagMap.get(row.id) ?? [],
+      legacyLabels: legacyLabelsMap.get(row.id) ?? [],
       blockedByIssueIds: blockerMap.get(row.id) ?? [],
       cursor,
     });
@@ -1108,7 +1101,12 @@ function mapHeadlessIssueRowToView(
   },
   extra: {
     channelPath: string | null;
-    tagLabels: string[];
+    tagLabels?: string[];
+    legacyLabels?: ReadonlyArray<{
+      name: string;
+      labelKey?: string | null;
+      labelValue?: string | null;
+    }>;
     blockedByIssueIds: string[];
     cursor: string;
   },
@@ -1118,6 +1116,12 @@ function mapHeadlessIssueRowToView(
     row.status === "backlog" &&
     !row.assigneeAgentId &&
     !row.assigneeUserId;
+
+  const unifiedKvLabels = mergeLegacyLabelsIntoKvLabels(
+    (row.kvLabels ?? {}) as Record<string, string>,
+    extra.legacyLabels ?? (extra.tagLabels ?? []).map((name) => ({ name })),
+  );
+  const projectedTagLabels = extractTagLabelsFromKvLabels(unifiedKvLabels);
 
   return {
     id: row.id,
@@ -1134,8 +1138,8 @@ function mapHeadlessIssueRowToView(
     assigneeAgentId: row.assigneeAgentId ?? null,
     assigneeUserId: row.assigneeUserId ?? null,
     actorProfile: row.createdByProfile ?? null,
-    kvLabels: (row.kvLabels ?? {}) as Record<string, string>,
-    tagLabels: extra.tagLabels,
+    kvLabels: unifiedKvLabels,
+    tagLabels: projectedTagLabels,
     blocks: (row.schemaBlocks ?? []) as SchemaBlock[],
     resultSchemaRef: row.resultSchemaRef ?? null,
     blockedByIssueIds: extra.blockedByIssueIds,

@@ -5,7 +5,8 @@ import { and, eq } from "drizzle-orm";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
-import { logActivity, publishActivity, type ActivityPublication, logActivityInTransaction} from "../services/activity-log.js";
+import { publishActivity, type ActivityPublication, logActivityInTransaction} from "../services/activity-log.js";
+import { invalidatePermissionGrantReadCache } from "../services/membership-read-cache.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 export function agentPermissionGrantRoutes(db: Db) {
@@ -64,6 +65,11 @@ export function agentPermissionGrantRoutes(db: Db) {
         details: { permissionKey, enabled },
       }, publications);
       return { agentId: agent.id, companyId: agent.companyId, permissionKey, enabled };
+    });
+    invalidatePermissionGrantReadCache(db, {
+      companyId: result.companyId,
+      principalType: "agent",
+      principalId: result.agentId,
     });
     for (const publication of publications) publishActivity(publication);
     res.json(result);

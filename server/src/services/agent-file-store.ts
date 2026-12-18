@@ -90,6 +90,12 @@ async function shareRouterHeartbeatDoctrine(root: string, gid: number | null) {
   }
 }
 
+const AGENT_FILES_MIGRATION_REQUIRED = "AGENT_FILES_MIGRATION_REQUIRED";
+/** Legacy files that were never migrated are not on this server's filesystem. */
+export function isAgentFilesMigrationRequired(error: unknown): boolean {
+  return error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === AGENT_FILES_MIGRATION_REQUIRED;
+}
+
 /** Call under the agent row lock. Restore shared authority first; legacy local
  * adoption is allowed only on the server that actually owns the old directory. */
 export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
@@ -123,7 +129,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   const storedRoot = agent.adapterConfig.instructionsRootPath;
   if (durableAgentFilesEnabled() && typeof storedRoot === "string"
     && (path.resolve(storedRoot) !== root || !await readInstructionBytes(root, deriveBundleState(agent).entryFile))) {
-    throw new HttpError(503, "Migrate managed agent files on their current server before replacing its filesystem", { code: "AGENT_FILES_MIGRATION_REQUIRED" });
+    throw new HttpError(503, "Migrate managed agent files on their current server before replacing its filesystem", { code: AGENT_FILES_MIGRATION_REQUIRED });
   }
   const markerRoot = path.join(path.dirname(root), "file-sync");
   const marker = "adopted.json";

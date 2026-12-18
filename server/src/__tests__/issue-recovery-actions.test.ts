@@ -18,8 +18,6 @@ import {
   boardApiKeys,
   agentWakeupRequests,
   activityLog,
-  caseHandoffs,
-  cases,
   companies,
   createDb,
   documentRevisions,
@@ -58,7 +56,6 @@ import { recoveryService } from "../services/recovery/service.js";
 import { attentionService } from "../services/attention.js";
 import { buildIssueBlockersResolvedWakeStateKey } from "../services/issue-dependency-wakeups.js";
 import { issueService } from "../services/issues.js";
-import { caseHandoffService } from "../services/case-handoffs.js";
 import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
@@ -280,8 +277,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
   afterEach(async () => {
     await heartbeatService(db).drainActiveRunExecutions();
-    await db.delete(caseHandoffs);
-    await db.delete(cases);
     await db.delete(documentRevisions);
     await db.delete(documents);
     await db.delete(workspaceOperations);
@@ -1868,58 +1863,27 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     },
   );
 
-  it.each(["awaiting_release", "pending_dispatch"] as const)("preserves an accepted %s agent transfer at both recovery boundaries", async state => {
-    const { companyId, coderId, managerId, sourceIssue } = await seedCompany();
-    await instanceSettingsService(db).updateExperimental({ enableCases: true });
-    if (state === "awaiting_release") {
-      const runId = randomUUID();
-      await seedHeartbeatRun({ companyId, agentId: coderId, runId, issueId: sourceIssue.id, status: "failed" });
-      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId })
-        .where(eq(issues.id, sourceIssue.id));
-    }
-    const [observed] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
-    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, coderId));
-    const toAgentId = state === "awaiting_release" ? managerId : coderId;
-    const receipt = await caseHandoffService(db).handoff(companyId,
-      { type: "board", source: "local_implicit" }, {
-        idempotencyKey: randomUUID(),
-        case: { create: { caseType: "work", title: "Continue accepted work" } },
-        bindIssueId: observed!.id,
-        expectedIssueStatusVersion: observed!.statusVersion,
-        toAgentId,
-        phase: "verification",
-        instructions: "Verify the saved work after the source execution settles.",
-        workflow_document_text: "Implementation → verification → done.",
-      });
-    expect(receipt.state).toBe(state);
-    const [pending] = await db.select().from(issues).where(eq(issues.id, observed!.id));
-    if (state === "awaiting_release") expect(pending).toMatchObject({
-      status: observed!.status,
-      statusVersion: observed!.statusVersion,
-      lastStatusDecisionId: observed!.lastStatusDecisionId,
-      assigneeAgentId: observed!.assigneeAgentId,
-      executionRunId: observed!.executionRunId,
-      checkoutRunId: observed!.checkoutRunId,
-    });
-    else expect(pending).toMatchObject({ status: "todo", assigneeAgentId: coderId });
-    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, pending!.id));
-    const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)).orderBy(activityLog.id);
+  it("escalates an unchanged paused-assignee snapshot and publishes its committed notice", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const observed = (await issueService(db).update(sourceIssue.id, { status: "todo" }))!;
+    // The fork keeps a no-hold pause in its grace window. Exercise the immediate
+    // escalation and committed-notice path through an explicit non-manual hold.
+    await db.update(agents).set({ status: "paused", pauseReason: "budget", lifecycleHolds: ["budget"] }).where(eq(agents.id, coderId));
     const enqueueWakeup = vi.fn(async () => null);
-    const recovery = recoveryService(db, { enqueueWakeup });
-    // A fresh issue snapshot alone cannot identify the ledger's successor.
-    // The locked mutation boundary must consult the accepted handoff too.
-    expect(await recovery.escalateStrandedAssignedIssue({
-      issue: pending!, previousStatus: state === "awaiting_release" ? "in_progress" : "todo", latestRun: null,
-      comment: "The original assignee is not invokable.",
-    })).toBeNull();
-    expect(await recovery.reconcileStrandedAssignedIssues()).toMatchObject({ escalated: 0, issueIds: [] });
-    expect(await db.select().from(issues).where(eq(issues.id, pending!.id))).toEqual([pending]);
-    expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, receipt.handoffId)))
-      .toMatchObject([{ state, toAgentId }]);
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, pending!.id))).toEqual(comments);
-    expect(await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)).orderBy(activityLog.id)).toEqual(activities);
-    expect(await db.select().from(issueRecoveryActions)).toEqual([]);
-    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
+    const result = await recoveryService(db, { enqueueWakeup }).reconcileStrandedAssignedIssues();
+    expect(result).toMatchObject({ escalated: 1, issueIds: [observed.id] });
+    expect(await db.select().from(issues).where(eq(issues.id, observed.id)))
+      .toMatchObject([{ status: "blocked", assigneeAgentId: coderId }]);
+    expect(await db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, observed.id)))
+      .toMatchObject([{ status: "active", previousOwnerAgentId: coderId }]);
+    expect(await db.select().from(issueComments)
+      .where(eq(issueComments.issueId, observed.id))).toHaveLength(1);
+    expect(await db.select().from(activityLog)
+      .where(eq(activityLog.entityId, observed.id)))
+      .toMatchObject([{ details: expect.objectContaining({ status: "blocked" }) }]);
+    expect(await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
@@ -2618,7 +2582,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       agentId: coderId,
       invocationSource: "manual",
       status: "cancelled",
-      error: "Cancelled by a board operator",
+      error: "Cancelled by a user",
       errorCode: "cancelled",
       resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user" },
       startedAt: new Date("2026-07-15T20:00:00.000Z"),
@@ -2643,7 +2607,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       agentId: coderId,
       invocationSource: "manual",
       status: "cancelled",
-      error: "Interrupted by board comment",
+      error: "Interrupted by a user comment",
       errorCode: "operator_interrupted",
       startedAt: new Date("2026-07-15T20:00:00.000Z"),
       finishedAt: new Date("2026-07-15T20:01:00.000Z"),
@@ -5661,7 +5625,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         })
         .expect(403);
       // Distinct from a generic mutation denial: this is the board-only gate itself.
-      expect(rejected.body.error).toBe("Board access required");
+      expect(rejected.body.error).toBe("User access required");
     }
 
     // Both attempts were refused, so the active action and its live status are untouched.

@@ -436,7 +436,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     // required"), not by the owner/admin membership gate (a different message).
     // Asserting the message keeps this red if the board-only check is removed.
     expect(res.status).toBe(403);
-    expect(res.body.error).toBe("Board access required");
+    expect(res.body.error).toBe("User access required");
   });
 
   it("rejects a board caller without owner/admin membership with 403", async () => {
@@ -2344,7 +2344,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         .post(`/api/issues/${issueId}/execution-stage/board-decision`)
         .send({ decision: "approved", comment: "lgtm", displacementReason: "I am the reviewer" });
       expect(res.status).toBe(403);
-      expect(res.body.error).toBe("Board access required");
+      expect(res.body.error).toBe("User access required");
       const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(after!.executionState).toEqual(before!.executionState);
       const rows = await overrideRows(issueId);

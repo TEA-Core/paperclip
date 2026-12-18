@@ -6139,7 +6139,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // fallback only labels a failure nothing else claimed.
         const classifiedFailure: AcpxTerminalFailureClassification | null =
           !timedOut && !channelLost && !toolStalled && terminal.status === "failed"
-            ? terminalFailureClassification ?? (forkTurnFailure?.errorCode === "acpx_turn_failed"
+            ? terminalFailureClassification ?? (!forkTurnFailure || forkTurnFailure.errorCode === "acpx_turn_failed"
               ? classifyTransportStallFallback(terminal.error, terminalSessionFailure)
               : null)
             : null;

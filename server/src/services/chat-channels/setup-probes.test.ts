@@ -17,6 +17,7 @@ const notificationMocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../activity-log.js", () => ({
+  logActivity: activityMocks.logActivity,
   logActivityInTransaction: activityMocks.logActivity,
   publishActivity: activityMocks.publishActivity,
 }));

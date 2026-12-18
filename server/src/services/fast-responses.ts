@@ -1166,7 +1166,7 @@ export function fastResponseService(
           : [];
         prompt = fastResponsePrompt({
           attachments: attachments.map((a) => `${a.name} (${a.type})`),
-          agentName: agent?.name ?? "Board assistant",
+          agentName: agent?.name ?? "Conference Room assistant",
           message:
             (source ? sanitizeQuarantinedCommentForHigherTrust(source).body : undefined) ??
             selected.issue?.description ??

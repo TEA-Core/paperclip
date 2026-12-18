@@ -9,6 +9,9 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+
+/** Activity persistence needs query/transaction capability, not a pool client. */
+type ActivityDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
 import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
@@ -97,7 +100,7 @@ export interface PersistActivityOptions {
   redactor?: ActivityDetailsRedactor;
 }
 
-export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDetailsRedactor> {
+export async function createActivityDetailsRedactor(db: ActivityDb): Promise<ActivityDetailsRedactor> {
   const currentUserRedactionOptions = {
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   };
@@ -106,7 +109,7 @@ export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDet
   );
 }
 
-export async function redactActivityDetails(db: Db, details: Record<string, unknown> | null) {
+export async function redactActivityDetails(db: ActivityDb, details: Record<string, unknown> | null) {
   if (!details) return null;
   return (await createActivityDetailsRedactor(db))(details);
 }
@@ -121,8 +124,7 @@ function readNonEmptyString(value: unknown) {
  * this database (which is what an `x-paperclip-run-id` minted against another instance
  * looks like — and what would otherwise blow up the `activity_log.run_id` foreign key).
  */
-async function lookupActivityRun(db: Db, input: LogActivityInput) {
-
+async function lookupActivityRun(db: ActivityDb, input: LogActivityInput) {
   const runId = readNonEmptyString(input.runId);
   if (!runId || !isUuidLike(runId)) return null;
   const row = await db
@@ -134,7 +136,7 @@ async function lookupActivityRun(db: Db, input: LogActivityInput) {
 }
 
 async function resolveResponsibleUserIdWithRun(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   run: Awaited<ReturnType<typeof lookupActivityRun>>,
 ) {
@@ -212,7 +214,7 @@ export function publishActivity(publication: ActivityPublication) {
 }
 
 async function prepareActivityRow(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   redactor?: ActivityDetailsRedactor,
 ) {
@@ -256,7 +258,7 @@ async function prepareActivityRow(
   return { input, redactedDetails, responsibleUserId, runId, boardApiKeyId };
 }
 
-async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInput) {
+async function notifyIssueActivitySideEffects(runner: ActivityDb, input: LogActivityInput) {
   if (input.entityType !== "issue") return;
   await notifyDeliveryWork(runner, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
   if (
@@ -339,7 +341,7 @@ function buildActivityLogRow(
 }
 
 export async function persistActivity(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   receipt?: { id: string },
   options?: PersistActivityOptions,
@@ -349,12 +351,12 @@ export async function persistActivity(
     input,
     options?.redactor,
   );
-  const insert = (runner: Db) =>
+  const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
       .values(buildActivityLogRow(prepared, receipt))
       .returning({ id: activityLog.id });
-  const insertIssueActivity = async (runner: Db) => {
+  const insertIssueActivity = async (runner: ActivityDb) => {
     await notifyIssueActivitySideEffects(runner, input);
     return insert(runner);
   };
@@ -393,7 +395,7 @@ export async function persistActivity(
  * has actually landed, so subscribers never see an activity for a mutation that rolled back.
  */
 export async function logActivity(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   postCommitPublications?: ActivityPublication[],
   options?: PersistActivityOptions,
@@ -425,7 +427,7 @@ export async function logActivity(
   }
 }
 
-async function persistBestEffortActivity(db: Db, input: LogActivityInput) {
+async function persistBestEffortActivity(db: ActivityDb, input: LogActivityInput) {
   if (!(db instanceof PgTransaction)) return persistActivity(db, input);
   return db.transaction((savepoint) => persistActivity(savepoint as unknown as Db, input));
 }
