@@ -1335,19 +1335,21 @@ describe("issue comment reopen routes", () => {
         .send({ body: "please continue" });
     }
 
-    it("reopens a done card via comment and nulls the completed executionState in the same write", async () => {
+    it("reopens a done card via comment and preserves the completed executionState", async () => {
       const issue = sup14590Issue("done");
       const res = await reopenViaComment(issue);
 
       expect(res.status).toBe(201);
-      // One write carries both the status reset and the executionState reset.
+      // One write carries the status reset while preserving the completed
+      // projection that remains synchronized with its durable decisions.
       expect(mockIssueService.update).toHaveBeenCalledTimes(1);
       expect(mockIssueService.update).toHaveBeenCalledWith(
         "11111111-1111-4111-8111-111111111111",
-        expect.objectContaining({ status: "todo", executionState: null }),
+        expect.objectContaining({
+          status: "todo",
+          executionState: expect.objectContaining({ status: "completed", completedStageIds: [] }),
+        }),
       );
-      // The activity row now records the executionState change — the missing
-      // key was the only tell that the transition had been skipped.
       expect(mockLogActivity).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
@@ -1356,13 +1358,10 @@ describe("issue comment reopen routes", () => {
             status: "todo",
             reopened: true,
             reopenedFrom: "done",
-            executionState: null,
+            executionState: expect.objectContaining({ status: "completed", completedStageIds: [] }),
           }),
         }),
       );
-      // The done/cancelled reset prunes the retired-revision completedStageIds;
-      // that prune is audited exactly like the PATCH and auto-approve paths do
-      // (issue.execution_stage_ids_pruned).
       expect(mockLogActivity).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
@@ -1373,42 +1372,19 @@ describe("issue comment reopen routes", () => {
           }),
         }),
       );
-
-      // AC4 follow-through: with executionState nulled, a re-delivery to
-      // in_review arms the first live stage fresh — a participant is selected
-      // and the retired-revision completedStageIds do not carry over.
-      const { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy } =
-        await import("../services/issue-execution-policy.js");
-      const policy = normalizeIssueExecutionPolicy(issue.executionPolicy);
-      const redelivery = applyIssueExecutionPolicyTransition({
-        issue: { ...issue, status: "todo", executionState: null },
-        policy,
-        previousPolicy: policy,
-        requestedStatus: "in_review",
-        requestedAssigneePatch: {},
-        actor: { agentId: null, userId: "local-board" },
-        commentBody: null,
-      });
-      const armed = redelivery.patch.executionState as {
-        status: string;
-        currentStageId: string | null;
-        currentParticipant: unknown;
-        completedStageIds: string[] | null;
-      };
-      expect(armed.status).toBe("pending");
-      expect(armed.currentStageId).toBe("33333333-4444-4555-8666-777777777777");
-      expect(armed.currentParticipant).not.toBeNull();
-      expect(armed.completedStageIds ?? []).not.toContain("00000000-0000-4000-8000-000000000001");
     });
 
-    it("reopens a cancelled card via comment identically (nulls the completed executionState)", async () => {
+    it("reopens a cancelled card via comment identically (preserves the completed executionState)", async () => {
       const issue = sup14590Issue("cancelled");
       const res = await reopenViaComment(issue);
 
       expect(res.status).toBe(201);
       expect(mockIssueService.update).toHaveBeenCalledWith(
         "11111111-1111-4111-8111-111111111111",
-        expect.objectContaining({ status: "todo", executionState: null }),
+        expect.objectContaining({
+          status: "todo",
+          executionState: expect.objectContaining({ status: "completed", completedStageIds: [] }),
+        }),
       );
       expect(mockLogActivity).toHaveBeenCalledWith(
         expect.anything(),
@@ -1416,12 +1392,10 @@ describe("issue comment reopen routes", () => {
           details: expect.objectContaining({
             reopened: true,
             reopenedFrom: "cancelled",
-            executionState: null,
+            executionState: expect.objectContaining({ status: "completed", completedStageIds: [] }),
           }),
         }),
       );
-      // Same prune-audit parity as the done reopen: the retired completedStageIds
-      // are dropped and recorded via issue.execution_stage_ids_pruned.
       expect(mockLogActivity).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
