@@ -322,9 +322,8 @@ describe("chat publication commit signals", () => {
       "  await db.insert(heartbeatRunEvents).values({ ...sanitizedValues, seq });",
       "}",
       "function emitElsewhere(run, event) {",
-      "  publishLiveEvent({",
-      '    type: "heartbeat.run.event",',
-      "  });",
+      "  publishPersistedRunEvent(run, event,",
+      '    "heartbeat.run.event");',
       "}",
     ].join("\n");
 

@@ -12951,7 +12951,7 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
   // A concurrent writer: updates the issue row and holds its lock until
   // released. Callers release it in `finally`, so a failed assertion cannot
   // leak a held row lock into later tests.
-  async function holdIssueRowLock(issueId: string, write: Partial<typeof issuesTable.$inferInsert>) {
+  async function holdIssueRowLock(issueId: string, write: Partial<typeof issuesTable.$inferInsert>, deferWrite = false) {
     // The server tsconfig lib predates Promise.withResolvers.
     let releaseHolder!: () => void;
     const holderReleased = new Promise<void>((resolve) => {
@@ -12962,9 +12962,11 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
       holderLocked = resolve;
     });
     const holder = db.transaction(async (tx) => {
-      await tx.update(issuesTable).set(write).where(eq(issuesTable.id, issueId));
+      if (deferWrite) await tx.select({ id: issuesTable.id }).from(issuesTable).where(eq(issuesTable.id, issueId)).for("update");
+      else await tx.update(issuesTable).set(write).where(eq(issuesTable.id, issueId));
       holderLocked();
       await holderReleased;
+      if (deferWrite) await tx.update(issuesTable).set(write).where(eq(issuesTable.id, issueId));
     });
     await holderHasLock;
     return async () => {
@@ -13026,7 +13028,7 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
         });
         currentActor = { type: "agent", agentId, companyId, source: "agent_key", runId } as Express.Request["actor"];
       }
-      const release = await holdIssueRowLock(issueId, { status: "todo" });
+      const release = await holdIssueRowLock(issueId, { status: "todo" }, true);
       try {
         const pending = request(app)
           .patch(`/api/issues/${identifier}`)
