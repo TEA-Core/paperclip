@@ -13297,9 +13297,12 @@ export function issueService(
       // opt-in UI for creating isolated worktrees. Public updates still obey
       // the feature gate; only the internal shared-workspace binding bypasses it.
       if (!isolatedWorkspacesEnabled && !options.bindRuntimeSharedWorkspace) {
-        delete issueData.executionWorkspaceId;
-        delete issueData.executionWorkspacePreference;
-        delete issueData.executionWorkspaceSettings;
+        // The gate suppresses isolated-workspace configuration, not cleanup.
+        // Keep explicit nulls so callers can clear every persisted binding and
+        // so source-change validation sees the execution binding clear too.
+        if (issueData.executionWorkspaceId !== null) delete issueData.executionWorkspaceId;
+        if (issueData.executionWorkspacePreference !== null) delete issueData.executionWorkspacePreference;
+        if (issueData.executionWorkspaceSettings !== null) delete issueData.executionWorkspaceSettings;
       }
 
       if (issueData.status) {
