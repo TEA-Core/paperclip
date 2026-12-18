@@ -50,6 +50,8 @@ describe("createPullRequestMergeDetailsResolver", () => {
       headSha: "abc123",
       draft: false,
       baseRef: "master",
+      mergedAt: null,
+      mergeCommitSha: null,
       additions: 10,
       deletions: 2,
       changedFiles: 3,

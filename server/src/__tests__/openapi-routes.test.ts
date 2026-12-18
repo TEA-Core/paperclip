@@ -1223,7 +1223,7 @@ describe("openapi routes", () => {
     const { spec } = loadSpecRoutes();
     const schema =
       spec.paths["/api/issues/{id}"].patch.requestBody.content["application/json"]
-        .schema;
+        .schema.oneOf[0];
 
     expect(schema.additionalProperties).toBe(false);
     expect(schema.required ?? []).not.toContain("rearmExecutionPolicy");
@@ -1239,7 +1239,7 @@ describe("openapi routes", () => {
     const { spec } = loadSpecRoutes();
     const schema =
       spec.paths["/api/issues/{id}"].patch.requestBody.content["application/json"]
-        .schema;
+        .schema.oneOf[0];
 
     expect(schema.additionalProperties).toBe(false);
     for (const name of ["force", "doneTransitionOverride", "deliveryIdentity"]) {
@@ -1305,7 +1305,7 @@ describe("openapi routes", () => {
   it("documents the deliveryIdentity.headSha pattern the live delivery write applies", () => {
     const { spec } = loadSpecRoutes();
     const headSha =
-      spec.paths["/api/issues/{id}"].patch.requestBody.content["application/json"].schema.properties.deliveryIdentity
+      spec.paths["/api/issues/{id}"].patch.requestBody.content["application/json"].schema.oneOf[0].properties.deliveryIdentity
         .properties.headSha;
     const mirror = new RegExp(headSha.pattern);
     const full = "0123456789abcdef0123456789abcdef01234567";

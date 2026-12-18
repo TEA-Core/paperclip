@@ -645,7 +645,7 @@ export function createGitHubExternalObjectProvider(
           };
         }
         const token = credential?.token?.trim() || null;
-        const authenticated = Boolean(token);
+        let authenticated = Boolean(token);
         // A server-environment token is instance-wide, so it can see repositories this
         // company cannot. Only a company-scoped credential may resolve a private
         // repository for company display; a server token is limited to public repos.
@@ -730,7 +730,10 @@ export function createGitHubExternalObjectProvider(
           const { authorization: _dropped, ...anonymousHeaders } = headers;
           try {
             const anonymous = await fetchImpl(url, { headers: anonymousHeaders });
-            if (anonymous.ok) response = anonymous;
+            if (anonymous.ok) {
+              response = anonymous;
+              authenticated = false;
+            }
           } catch {
             // Keep the original 401 response and let it map to auth_required.
           }

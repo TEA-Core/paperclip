@@ -56,6 +56,8 @@ vi.mock("../services/github-fetch.js", () => ({
   ghFetch: mockGhFetch,
   gitHubApiBase: (hostname: string) =>
     hostname === "github.com" ? "https://api.github.com" : `https://${hostname}/api/v3`,
+  gitHubGraphqlUrl: (hostname: string) =>
+    hostname === "github.com" ? "https://api.github.com/graphql" : `https://${hostname}/api/graphql`,
 }));
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EXTERNAL_OBJECTS_TEST_DATABASE_URL");
