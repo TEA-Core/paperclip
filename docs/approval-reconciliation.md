@@ -136,12 +136,8 @@ longer current descendants. Unverifiable ancestry refuses publication and arming
 the stored `current` state is not fresh ancestry proof. Restoring the ancestry
 allows normal verification again. Automatic reparenting recovery is not added.
 
-The historical key remains company, child, pull-request number and head SHA.
-An existing row's provider, repository and ancestor scope cannot be overwritten.
-A colliding scope change refuses and preserves the historical row and decision.
-This is an availability limit: an otherwise matching repository or ancestor move
-cannot create a second history row at the same key. Wider storage design is
-deferred to a follow-up; no index or migration is changed.
+Historical attribution identity and reuse are defined in
+[Child-owned carrier attribution](delivery-identity.md#child-owned-carrier-attribution).
 
 Proof writes compare the observed row or observed absence against the current
 row under a short issue-row write lock. A stale enumerator cannot replace a
