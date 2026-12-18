@@ -3775,6 +3775,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("retires a legacy coalesced GitHub placeholder before replacing its receipt", async () => {
       const f = await publicationRetryFixture();
+      await f.service.execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       const original = { ...[...f.responseComments.values()][0] };
       const [first] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
       const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
@@ -3869,6 +3870,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("retires a legacy GitHub placeholder when its acknowledgement is superseded", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       const original = { ...[...f.responseComments.values()][0] };
       const [first] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
       const duplicateId = 799999;
@@ -3876,12 +3878,6 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         body: original.body.replace(/<!-- paperclip-pr-response:[^>]+ -->\n/, ""),
         html_url: "https://github.com/paperclipai/paperclip/pull/418#issuecomment-799999" });
       await db.update(chatActions).set({ status: "received", result: { ...first.result, id: String(duplicateId) } }).where(eq(chatActions.id, first.id));
-      const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
-      await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
-        trigger: "mention", message: makeMessage({ id: "41802", text: "Review again", userId: "42", userName: "octocat", mentioned: true }) });
-      const links = await db.select().from(chatMessageLinks).where(and(eq(chatMessageLinks.endpointId, f.endpoint.id), eq(chatMessageLinks.direction, "inbound")));
-      const latest = await chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802" });
-      await db.update(heartbeatRuns).set({ contextSnapshot: { ...latest, wakeCommentIds: links.map(link => link.commentId) } }).where(eq(heartbeatRuns.id, f.run.id));
       await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", { body: "Newer progress", idempotencyKey: "latest-progress" });
       await githubResponseCommentService(db, f.providerFetch).tryAcknowledge(first.deliveryId!);
       expect(f.responseComments.get(duplicateId)?.body).toContain("current review");
@@ -3895,7 +3891,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       let unavailable = true;
       let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH")
+          || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           if (unavailable) return new Response("Unavailable", { status: 503, headers: { "retry-after": "120" } });
         }
@@ -3957,7 +3954,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       let unavailable = true;
       let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH")
+          || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           if (unavailable) return new Response("Unavailable", { status: 503, headers: { "retry-after": "120" } });
         }
@@ -3995,7 +3993,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const f = await publicationRetryFixture();
       let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH") || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           return new Response("Rejected", { status });
         }
@@ -4012,7 +4010,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const f = await publicationRetryFixture();
       let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH") || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           return new Response("Unavailable", { status: 503, headers: { "retry-after": "120" } });
         }
@@ -4048,7 +4046,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           checks.push(JSON.parse(String(init.body)));
           return Response.json({ id: 419, html_url: "https://github.com/checks/419" });
         }
-        if (url.includes("/issues/comments/") && init?.method === "PATCH" && ++summaryAttempts === 1)
+        if (((url.includes("/issues/comments/") && init?.method === "PATCH")
+          || (url.includes("/issues/418/comments") && init?.method === "POST")) && ++summaryAttempts === 1)
           return new Response("Temporary provider failure", { status: providerStatus, headers: { "retry-after": "1" } });
         return undefined;
       });
@@ -4301,7 +4300,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           checks.push(JSON.parse(String(init.body)));
           return Response.json({ id: 419, html_url: "https://github.com/checks/419" });
         }
-        if (url.includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((url.includes("/issues/comments/") && init?.method === "PATCH")
+          || (url.includes("/issues/418/comments") && init?.method === "POST")) {
           await new Promise(resolve => setTimeout(resolve, delayMs));
         }
         return undefined;
@@ -4325,7 +4325,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         return action?.status;
       }, { timeout: 15_000 }).toBe("processed");
       expect(f.responseComments.size).toBe(1);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
       expect(checks).toContainEqual(expect.objectContaining({ conclusion: "neutral", status: "completed" }));
       if (timeoutMs === undefined) {
         expect(result).toMatchObject({ value: { status: "completed", result: { data: { status: "processed", score: 5, conclusion: "neutral" } } } });
@@ -4529,7 +4529,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       let attempts = 0;
       let unavailable = true;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH")
+          || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           if (unavailable) return new Response("Unavailable", { status: 503, headers: { "retry-after": "120" } });
         }
@@ -4671,6 +4672,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
 
     it.each(["passive", "missing"] as const)("keeps native presentation idle until its committed GitHub outcome: %s", async outcome => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       await db.update(heartbeatRuns).set({ status: "succeeded", nativePhase: "observed", resultJson: null })
         .where(eq(heartbeatRuns.id, f.run.id));
       const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
@@ -5161,19 +5163,19 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
 
     it.each(["drain", "standby", "shutdown"] as const)("stops GitHub acknowledgement sends at %s between provider requests", async mode => {
-      const f = await reviewBotFixture();
-      f.setSupplementalProviderFetch(async (input, init) => String(input).includes("/issues/418/comments") && init?.method === "POST" ? new Response("unavailable", { status: 503 }) : undefined);
-      const thread = makeThread({ channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:issue:418" }).thread;
-      await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
-        trigger: "mention", message: makeMessage({ id: "41801", text: "Fix this", userId: "42", userName: "octocat", mentioned: true }) });
+      const f = await toolReplyFixture();
+      const reviews = githubChatReviewService(db, f.providerFetch);
+      await reviews.execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
-      expect(action.status).toBe("failed"); expect(action.result?.attempts).toBe(1);
-      await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, action.id));
+      await db.update(chatActions).set({ status: "failed", result: {
+        ...action.result, attempts: 1, retryable: true, retryAt: new Date(0).toISOString(),
+      } }).where(eq(chatActions.id, action.id));
+      await db.update(heartbeatRuns).set({ status: "failed", updatedAt: new Date() }).where(eq(heartbeatRuns.id, f.run.id));
       let release!: () => void, entered!: () => void;
       const held = new Promise<void>(resolve => { release = resolve; });
       const started = new Promise<void>(resolve => { entered = resolve; });
       f.setSupplementalProviderFetch(async input => {
-        if (String(input).includes("/issues/418/comments?")) { entered(); await held; }
+        if (String(input).includes("/issues/418/comments?") || String(input).includes("/issues/comments/")) { entered(); await held; }
         return undefined;
       });
       let canRun = true;
@@ -5186,14 +5188,14 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await started;
         if (mode === "shutdown") stopping = coordinator.stop(); else canRun = false;
         release(); await worker.ready; await stopping;
-        expect(f.responseWrites).toEqual([]);
+        expect(f.responseWrites).toHaveLength(1);
         expect((await db.select().from(chatActions).where(eq(chatActions.id, action.id)))[0].result?.attempts).toBe(1);
         canRun = true;
         if (mode === "shutdown") {
           coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
           worker = f.service.registerGitHubAcknowledgementWork(coordinator, () => true); await worker.ready;
         } else worker.wake();
-        await vi.waitFor(() => { expect(f.responseWrites).toHaveLength(1); expect(coordinator.nextWakeAt()).toBeNull(); }, { timeout: 10_000 });
+        await vi.waitFor(() => { expect(f.responseWrites).toHaveLength(2); expect(coordinator.nextWakeAt()).toBeNull(); }, { timeout: 10_000 });
         expect(errors).toEqual([]);
       } finally { release(); await stopping; await coordinator.stop(); }
     });
@@ -5224,6 +5226,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
 
     it.each(["received", "failed", "cancelled"] as const)("preserves the %s GitHub receipt lifecycle during acknowledgement recovery", async status => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
       expect(action.result?.id).toBeTruthy();
       await db.update(chatActions).set({ status }).where(eq(chatActions.id, action.id));
@@ -5447,10 +5450,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       "updates one GitHub acknowledgement through progress and final answer in %s", async threadId => {
       const f = await toolReplyFixture(threadId);
       const service = githubChatReviewService(db, f.providerFetch);
-      expect(f.responseWrites).toHaveLength(1);
-      expect(f.responseWrites[0]).toMatchObject({ method: "POST", body: expect.stringContaining(
-        threadId === "github:paperclipai/paperclip:418" ? "Review queued" : "Working on this") });
-      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual([]);
+      expect(f.responseWrites).toHaveLength(0);
+      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual([
+        { emoji: "eyes", messageId: "41801", threadId },
+      ]);
       const progress = await service.execute(f.session, "update_comment", { body: "Checking the request", idempotencyKey: "progress-1" });
       expect(progress.status).toBe("processed");
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe("none");
@@ -5459,7 +5462,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const final = await service.execute(f.session, "comment", { body: "Yes, I am here. /\\_/\\", idempotencyKey: "final" });
       expect(final.status).toBe("processed");
       await service.execute(f.session, "comment", { body: "Yes, I am here. /\\_/\\", idempotencyKey: "final" });
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH", "PATCH", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH", "PATCH"]);
       expect(new Set(f.responseWrites.map(write => write.id)).size).toBe(1);
       expect(f.responseComments.size).toBe(1);
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe("confirmed");
@@ -5537,7 +5540,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const f = await toolReplyFixture();
       let unavailable = true;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH" && unavailable) throw new Error("Response lost");
+        if (((String(input).includes("/issues/comments/") && init?.method === "PATCH")
+          || (String(input).includes("/issues/418/comments") && init?.method === "POST")) && unavailable) throw new Error("Response lost");
         return undefined;
       });
       const service = githubChatReviewService(db, f.providerFetch);

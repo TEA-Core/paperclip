@@ -242,18 +242,19 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
     return { ...row, repositoryId, repository: match[1]!, number: Number(match[2]), replyId: match[3] ?? null };
   }
   async function acknowledge(deliveryId: string, finalBody?: string, assertRun?: () => Promise<void>, canContinue = () => true) {
-    if (!canContinue()) return;
+    if (!canContinue()) throw stoppedAcknowledgement;
     const source = await context(deliveryId);
     // Persist before competing for the publication lane. A busy lane leaves
     // durable acknowledgement work for maintenance instead of losing it.
     await stageResponse(db, source);
-    if (!canContinue()) return;
+    if (!canContinue()) throw stoppedAcknowledgement;
     return withGitHubPublicationLease(db, { companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
       repositoryId: source.repositoryId, number: source.number }, (input, init) => {
       if (!canContinue()) throw stoppedAcknowledgement;
       return fetchImpl(input, init);
     }, async lease => {
       const assertCurrent = async () => {
+        if (!canContinue()) throw stoppedAcknowledgement;
         await assertRun?.();
         const current = await context(deliveryId);
         if (generation(current.endpoint) !== generation(source.endpoint) || current.endpoint.assignedAgentId !== source.endpoint.assignedAgentId)
