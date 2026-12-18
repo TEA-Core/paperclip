@@ -611,7 +611,7 @@ describe("IssueChatThread", () => {
     });
 
     expect(container.textContent).toContain(
-      "interrupted by board after 1 minute",
+      "interrupted by a user after 1 minute",
     );
     expect(container.textContent).toContain("cancelled after 1 minute");
     expect(container.textContent).not.toContain("run interrupted");
@@ -2421,9 +2421,8 @@ describe("IssueChatThread", () => {
 
     expect(container.textContent).toContain("CodexCoder is paused");
     expect(container.textContent).toContain(
-      "New runs will not start until the agent is resumed",
+      "Messages won’t get a reply until resumed.",
     );
-    expect(container.textContent).toContain("It was paused manually");
 
     act(() => {
       root.unmount();
@@ -4492,7 +4491,7 @@ describe("IssueAssigneePausedNotice", () => {
     });
 
     expect(container.textContent).toContain(
-      "arrived paused from an organization import",
+      "Imported paused — resume to get replies.",
     );
     const resumeButton = container.querySelector(
       '[data-testid="issue-assignee-paused-resume"]',
@@ -4578,7 +4577,7 @@ describe("IssueAssigneePausedNotice", () => {
       );
     });
 
-    expect(container.textContent).toContain("budget hard stop");
+    expect(container.textContent).toContain("Messages won’t get a reply until this is resolved.");
     expect(
       container.querySelector('[data-testid="issue-assignee-paused-resume"]'),
     ).toBeNull();

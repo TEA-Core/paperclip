@@ -188,7 +188,7 @@ function invalidateScopedByTableKind(
 
 function flushTableKind(db: object, store: MembershipReadCacheStore, kind: MutationTableKind): void {
   const activeScope = scopedInvalidations.getStore();
-  if (activeScope && activeScope.db === db) {
+  if (activeScope && Object.is(activeScope.db, db)) {
     activeScope.touched.add(kind);
     invalidateScopedByTableKind(db, store, kind, activeScope.scope);
     return;
@@ -253,7 +253,7 @@ function installMutationHooks(db: object, store: MembershipReadCacheStore): void
         value(callback: (tx: unknown) => unknown, ...rest: unknown[]) {
           const touched = new Set<MutationTableKind>();
           const activeScope = scopedInvalidations.getStore();
-          const matchingScope = activeScope && activeScope.db === db ? activeScope : null;
+          const matchingScope = activeScope && Object.is(activeScope.db, db) ? activeScope : null;
           const wrapTx = (tx: unknown): unknown => {
             if (!tx || typeof tx !== "object" || !Object.isExtensible(tx)) return tx;
             const txTarget = tx as MutationHooksTarget;

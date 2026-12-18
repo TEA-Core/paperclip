@@ -1024,6 +1024,14 @@ export function AgentDetail() {
             </Link>
           )}
         </AgentActionButtons>}
+        <PluginSlotOutlet
+          slotTypes={["toolbarButton", "contextMenuItem"]}
+          entityType="agent"
+          context={pluginSlotContext}
+          className="flex flex-wrap items-center gap-2"
+          itemClassName="inline-flex"
+          missingBehavior="placeholder"
+        />
       </header>
       <AgentHistoryDialog agent={agent} companyId={resolvedCompanyId ?? undefined} open={historyOpen} onOpenChange={setHistoryOpen} />
       <AlertDialog open={pendingLeave !== null} onOpenChange={(open) => (open ? undefined : setPendingLeave(null))}>

@@ -21,7 +21,7 @@ import { projectSafeChatPublication } from "../../chat-publication-projection.js
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../../question-response-delivery.js";
-import { logActivity } from "../../activity-log.js";
+import { logActivityInTransactionBestEffort } from "../../activity-log.js";
 import {
   readTelegramCallbackProvenance,
   TELEGRAM_CARD_BUSY_NOTICE,
@@ -784,10 +784,11 @@ export function createTelegramInteractions(
                   ),
                 ),
               );
-            await logActivity(tx as unknown as Db, {
+            await logActivityInTransactionBestEffort(tx as unknown as Db, {
               companyId: issue.companyId,
               actorType: "user",
               actorId: principal.userId!,
+              boardApiKeyId: null,
               action: "issue.thread_interaction_answered",
               entityType: "issue",
               entityId: issue.id,

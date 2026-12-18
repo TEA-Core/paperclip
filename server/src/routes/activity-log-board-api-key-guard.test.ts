@@ -144,11 +144,6 @@ const ALLOWLIST: AllowlistEntry[] = [
   // copy these entries to new sites.
   { file: "issue-thread-interactions.ts", action: "`secret.proposal.${outcome.status}`", reason: "known limit: InteractionActor has no boardApiKeyId" },
   { file: "issue-thread-interactions.ts", action: "secret.proposal.rejected", actorType: 'current.resolvedByUserId ? "user" : "system"', reason: "known limit: recordSecretProposalExecutionResult has no actor" },
-// Durable case-handoff delivery replays the actor persisted on the handoff row
-  // (actorType/actorId); the row carries no board key, so the delivering worker
-  // has no request to attribute. The request-time writes pass boardApiKeyId.
-  { file: "case-handoffs.ts", action: "issue.reassigned", actorType: "row.actorType", reason: "request-less durable handoff delivery" },
-  { file: "case-workflows.ts", action: 'row.baseWorkflowDocumentRevisionId ? "issue.document_updated" : "issue.document_created', actorType: "row.actorType", reason: "request-less durable handoff delivery" },
   // Grok management writes require a session / cloud-tenant user
   // (routes/grok-bot.ts `companyScope`), so a board API key cannot reach them.
   { file: "routine.ts", action: "grok.recovery_inspected", actorType: '"user"', reason: "session-only management route" },

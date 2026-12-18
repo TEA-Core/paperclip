@@ -1315,7 +1315,9 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       "AGENT_FILES_CONTRACT", "AgentFileLimitError", "MAX_AGENT_DIRECTORY_BYTES", "MAX_AGENT_DIRECTORY_ENTRIES",
       "MAX_AGENT_FILE_BYTES", "adoptAgentFiles", "agentFilePath",
       "agentFileStore", "agentFileToken", "agentFileTokenFromHash", "agentStorageWarning",
-      "fileHash", "inspectAgentDirectory", "inspectAgentFile", "isAgentFileSaveRecorded",
+      "fileHash", "inspectAgentDirectory",       "inspectAgentFile",
+      "isAgentFilesMigrationRequired",
+      "isAgentFileSaveRecorded",
       "readAgentFile", "snapshotAgentFiles",
     ].sort());
     expect(Object.keys(instructionsExports).sort()).toEqual([

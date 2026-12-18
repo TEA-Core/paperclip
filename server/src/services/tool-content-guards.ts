@@ -455,6 +455,20 @@ export async function validateToolContent(input: {
     findings.push("sensitive_value");
   }
 
+  if (input.direction === "result" && findings.includes("sensitive_value") && isPlainObject(liveValue)) {
+    const redactedResult = isPlainObject(liveValue.result) ? liveValue.result : liveValue;
+    Object.assign(redactedResult, {
+      redacted: true,
+      redactedFields: [...new Set([...(Array.isArray(redactedResult.redactedFields) ? redactedResult.redactedFields : []), ...findings])],
+    });
+    if (isPlainObject(redactedResult.data) && typeof redactedResult.content === "string" && typeof redactedResult.data.hash === "string") {
+      // Keep the plugin-supplied CAS hash; describe the redacted projection separately.
+      redactedResult.data.redacted = true;
+      redactedResult.data.projectedHash = createHash("sha256").update(redactedResult.content, "utf8").digest("hex");
+      redactedResult.data.projectedSizeBytes = Buffer.byteLength(redactedResult.content, "utf8");
+    }
+  }
+
   let promptFindings: string[] = [];
   let detectorMetadata: PromptInjectionDetectorMetadata | undefined;
   if (promptInjectionMode !== "ignore") {

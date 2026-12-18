@@ -304,6 +304,8 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "lifecycle",
   "adapter.invoke",
   "error",
+  "legacy.case_handoff_cleanup_intent",
+  "legacy.case_handoff_cleanup_verified",
 ];
 
 // Keep the set in the leaf module used by recovery without an import cycle.

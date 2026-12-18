@@ -21,7 +21,7 @@ import type { Db } from "@paperclipai/db";
 import { chatActions, chatExternalPrincipals, chatIdentityLinks } from "@paperclipai/db";
 
 import { conflict } from "../../../errors.js";
-import { logActivity } from "../../activity-log.js";
+import { logActivityInTransactionBestEffort } from "../../activity-log.js";
 
 import {
   type ChatSdkCallbackEvent,
@@ -240,7 +240,7 @@ export function createTelegramCommands(db: Db, options: TelegramCommandsOptions)
         }
       }
 
-      await logActivity(tx as unknown as Db, {
+      await logActivityInTransactionBestEffort(tx as unknown as Db, {
         companyId: record.endpoint.companyId,
         actorType: "system",
         actorId: `chat:${principal.principal.id}`,

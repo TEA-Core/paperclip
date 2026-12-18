@@ -446,6 +446,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "ai_connection.settings_updated",
         entityType: "tool_connection",
         entityId: connectionId,

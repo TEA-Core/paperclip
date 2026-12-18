@@ -13,7 +13,7 @@ import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai
 import { notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransactionBestEffort } from "./activity-log.js";
 import type { CompanyActivityActor } from "./companies.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -358,12 +358,13 @@ export async function emergencyStopCompany(
         ),
       );
 
-    await logActivity(tx as unknown as Db, {
+    await logActivityInTransactionBestEffort(tx as unknown as Db, {
       companyId,
       actorType: input.actor.actorType,
       actorId: input.actor.actorId,
       agentId: input.actor.agentId ?? null,
       runId: input.actor.runId ?? null,
+      boardApiKeyId: input.actor.boardApiKeyId ?? null,
       action: "company.emergency_stopped",
       entityType: "company",
       entityId: companyId,
@@ -478,12 +479,13 @@ export async function emergencyResumeCompany(
       })
       .where(eq(companies.id, companyId));
 
-    await logActivity(tx as unknown as Db, {
+    await logActivityInTransactionBestEffort(tx as unknown as Db, {
       companyId,
       actorType: input.actor.actorType,
       actorId: input.actor.actorId,
       agentId: input.actor.agentId ?? null,
       runId: input.actor.runId ?? null,
+      boardApiKeyId: input.actor.boardApiKeyId ?? null,
       action: "company.emergency_resumed",
       entityType: "company",
       entityId: companyId,

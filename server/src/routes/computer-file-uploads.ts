@@ -151,6 +151,7 @@ export function computerFileUploadRoutes(
           actorId: actor.actorId,
           agentId: actor.agentId,
           runId: actor.runId,
+          boardApiKeyId: actor.boardApiKeyId,
           action: "agent.computer_file_uploaded",
           entityType: "agent",
           entityId: agent.id,

@@ -523,6 +523,9 @@ describe("runner backlog task creation", () => {
     "uses a task directory instead of inheriting incompatible plugin project storage when projectId is %s",
     async omittedProjectId => {
       const f = await crossStorageDelegationFixture();
+      // Upstream added this case; the fork requires the calling agent to own the
+      // implicit administrative parent selected by depth flattening.
+      await db.update(issues).set({ assigneeAgentId: f.pluginAgent.id }).where(eq(issues.id, f.adminRootIssue.id));
       const key = `plugin-to-sandbox-${String(omittedProjectId)}`;
       const receipt = await f.pluginAuthority.execute({
         tool: "create_task",

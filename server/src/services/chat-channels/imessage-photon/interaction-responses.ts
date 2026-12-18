@@ -15,7 +15,7 @@ import type {
   IssueThreadInteraction,
 } from "@paperclipai/shared";
 import { HttpError, forbidden } from "../../../errors.js";
-import { logActivity } from "../../activity-log.js";
+import { logActivityInTransactionBestEffort } from "../../activity-log.js";
 import { connectionIntentService } from "../../connection-intents.js";
 import {
   queueIssueAssignmentWakeup,
@@ -465,10 +465,11 @@ export function createPhotonInteractionResponses(
                 .returning({ id: chatActions.id });
               if (!claimed.length)
                 throw forbidden("Photon prompt has already been resolved");
-              await logActivity(tx as unknown as Db, {
+              await logActivityInTransactionBestEffort(tx as unknown as Db, {
                 companyId: endpoint.companyId,
                 actorType: "user",
                 actorId: principal.userId!,
+                boardApiKeyId: null,
                 action: "issue.thread_interaction_answered",
                 entityType: "issue",
                 entityId: issue.id,
@@ -632,10 +633,11 @@ export function createPhotonInteractionResponses(
               .returning({ id: chatActions.id });
             if (!claimed.length)
               throw forbidden("Photon prompt has already been resolved");
-            await logActivity(tx as unknown as Db, {
+            await logActivityInTransactionBestEffort(tx as unknown as Db, {
               companyId: endpoint.companyId,
               actorType: "user",
               actorId: principal.userId!,
+              boardApiKeyId: null,
               action:
                 decision === "accept"
                   ? "issue.thread_interaction_accepted"

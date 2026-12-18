@@ -9,7 +9,7 @@ import {
   type issueRecoveryActions,
   type issues,
 } from "@paperclipai/db";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransactionBestEffort } from "./activity-log.js";
 import { issueService } from "./issues.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
@@ -184,7 +184,7 @@ export async function restoreOwnedNativeFailureBlock(
   const targetStatus = await resolvePriorNonBlockedIssueStatus(tx, scope, ownedFailureBlockHold.evidence);
   const restored = await issueService(tx).update(issue.id, { status: targetStatus }, tx);
   if (!restored) return;
-  await logActivity(tx, {
+  await logActivityInTransactionBestEffort(tx, {
     companyId: scope.companyId,
     actorType: "system",
     actorId: "native-recovery-notices",

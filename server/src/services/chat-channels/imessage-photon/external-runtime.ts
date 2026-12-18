@@ -2,7 +2,7 @@ import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv } f
 import { joinConnectionEventWakeEnrollment } from "../../connection-event-wake.js";
 import { isDeepStrictEqual } from "node:util";
 import type { ConnectionManagementContext } from "../../connection-management.js";
-import { logActivity } from "../../activity-log.js";
+import { logActivityInTransactionBestEffort } from "../../activity-log.js";
 import { forbidden, conflict, notFound } from "../../../errors.js";
 import { notifyChatReceiver } from "../runtime/receiver-work-notifications.js";
 import { PhotonChatAdapter } from "../../photon/adapter.js";
@@ -733,7 +733,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
     if (!current || current.handoffId !== state.handoffId || !isDeepStrictEqual(current.binding, state.binding)) throw conflict("Photon retry owner changed");
     await store.retained(current, value => ({ ...value, failure: value.failure ? { ...value.failure, nextAttemptAt: new Date().toISOString() } : null }), async tx => {
       await management.reauthorize();
-      await logActivity(tx, { ...management.audit, companyId: state.identity.companyId, action: "chat.photon_external_owner.retry",
+      await logActivityInTransactionBestEffort(tx as unknown as Db, { ...management.audit, boardApiKeyId: null, companyId: state.identity.companyId, action: "chat.photon_external_owner.retry",
         entityType: "chat_endpoint", entityId: endpointId, details: { handoffId: actionId, phase: state.phase } });
       await notifyChatReceiver(tx, { id: endpointId, provider: "imessage-photon" });
     });

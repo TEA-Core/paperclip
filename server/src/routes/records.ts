@@ -135,6 +135,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       entityId,
       agentId: actor.agentId,
       runId: verifiedRunId,
+      boardApiKeyId: actor.boardApiKeyId,
       details,
     });
   }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { dotAgentBindings, dotMailboxItems, dotRunnerAssignments, grokBotRoutines, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { and, eq, inArray, isNull, notExists } from "drizzle-orm";
-import { logActivity } from "../../services/activity-log.js";
+import { logActivityInTransactionBestEffort } from "../../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
 
@@ -39,7 +39,7 @@ export async function fenceTerminalDotAssignments(tx: ExternalAdmissionTransacti
     await tx.insert(dotMailboxItems).values({ companyId, bindingId, bindingGeneration: binding.generation,
       assignmentId: assignment.id, kind: "authority_revoked", sourceEventId: randomUUID(),
       references: { assignmentId: assignment.id, runId: assignment.runId, externalStopConfirmed: false } });
-    await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "dot-runner",
+    await logActivityInTransactionBestEffort(tx as unknown as Db, { companyId, actorType: "system", actorId: "dot-runner",
       action: "dot.assignment_fenced", entityType: "agent", entityId: agentId,
       details: { assignmentId: assignment.id, runId: assignment.runId, reason: "run_terminal", externalStopConfirmed: false } });
   }
