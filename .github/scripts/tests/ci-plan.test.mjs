@@ -335,7 +335,7 @@ test("PR workflow keeps Build fast and passes PR-mode context to typecheck and V
   assert.equal(prRunnerDistKey, releaseRunnerDistKey, "runner-dist-v1 reader and writer keys must match exactly");
   assert.equal(prRunnerCache.with["restore-keys"], undefined);
 
-  const prIncPrefix = cache(typecheck, "typecheck-incremental-v1-")?.with.key.replace("-${{ github.event.pull_request.base.sha }}", "");
+  const prIncPrefix = cache(typecheck, "typecheck-incremental-v1-")?.with.key.replace("-${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}", "");
   const releaseIncPrefix = cache(releaseJobs.typecheck, "typecheck-incremental-v1-")?.with.key.replace("-${{ github.sha }}", "");
   assert.ok(prIncPrefix && releaseIncPrefix, "both pr-trusted.yml and release-verify.yml must define typecheck-incremental-v1 prefix");
   assert.equal(prIncPrefix, releaseIncPrefix, "typecheck-incremental-v1 reader and writer prefixes must match exactly");
