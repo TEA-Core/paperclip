@@ -1,5 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, issueChildCarrierAttributions, issues } from "@paperclipai/db";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { activityLog, companies, createDb, issueChildCarrierAttributions, issues, type Db } from "@paperclipai/db";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+  type EmbeddedPostgresTestDatabase,
+} from "../__tests__/helpers/embedded-postgres.js";
 import { HttpError } from "../errors.js";
 import {
   classifyPullRequestLanding,
@@ -325,7 +330,6 @@ function candidateRow(overrides: {
   // statusVersion, for stale-allowance selection tests.
   closeStatusVersion?: number;
   statusVersion?: number;
-  updatedAt?: string;
 } = {}) {
   const createdAt = overrides.createdAt ?? IN_WINDOW;
   const reason = overrides.reason ?? "open_linked_prs_decision_carried:1";
@@ -338,6 +342,7 @@ function candidateRow(overrides: {
       ...(overrides.closeStatusVersion !== undefined ? { closeStatusVersion: overrides.closeStatusVersion } : {}),
     },
     createdAt: new Date(createdAt),
+    legacySkipFresh: true,
     issue: {
       id: overrides.id ?? ISSUE,
       companyId: COMPANY,
@@ -345,7 +350,7 @@ function candidateRow(overrides: {
       identifier: overrides.identifier ?? "SUP-13326",
       assigneeAgentId: overrides.assigneeAgentId === undefined ? AGENT : overrides.assigneeAgentId,
       deliveryRequirement: overrides.deliveryRequirement ?? "repository_delivery",
-      updatedAt: overrides.updatedAt ? new Date(overrides.updatedAt) : CARD_UPDATED_AT,
+      updatedAt: CARD_UPDATED_AT,
       ...(overrides.statusVersion !== undefined ? { statusVersion: overrides.statusVersion } : {}),
     },
   };
@@ -583,6 +588,7 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
       skipReason: "open_linked_prs_decision_carried:1",
     },
     createdAt: new Date("2026-09-04T15:59:15.623Z"),
+    legacySkipFresh: true,
     issue: {
       id: "794fc6b8-7e52-467a-b4d7-99b93ef30f19",
       companyId: COMPANY,
@@ -602,10 +608,6 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     expect(compiled.sql).toContain(
       `"activity_log"."details"->>'reason' LIKE 'open_linked_prs_decision_carried:%'`,
     );
-    // SUP-27411: stamped skips must match the card's current statusVersion;
-    // unstamped legacy skips must predate no newer card update.
-    expect(compiled.sql).toContain(`"activity_log"."details"->>'closeStatusVersion' IS NULL`);
-    expect(compiled.sql).toContain(`"activity_log"."details"->>'closeStatusVersion' = "issues"."status_version"::text`);
     // The arming-refusal arm keys on the explicit refusal action (SUP-14900).
     expect(compiled.params).toContain("issue.merge_arming_refused_on_close");
     expect(compiled.params).toContain("record_only");
@@ -615,7 +617,6 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     expect(compiled.params).toContain("issue");
     expect(compiled.params).toContain("issue.done_transition_guard_skipped");
     expect(compiled.params).toContain("done");
-    expect(compiled.sql).toContain('"issues"."updated_at" <= "activity_log"."created_at"');
     // The time window is bound, not omitted.
     const asMs = (v: unknown) =>
       v instanceof Date ? v.getTime() : typeof v === "string" ? Date.parse(v) : null;
@@ -644,10 +645,7 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
   });
 
   it("selects the verbatim SUP-14959 row through selectLandingCandidates", () => {
-    const selected = selectLandingCandidates([{
-      ...sup14959Row,
-      issue: { ...sup14959Row.issue, updatedAt: new Date("2026-09-04T15:59:15.622Z") },
-    }], windowStart, graceCutoff);
+    const selected = selectLandingCandidates([sup14959Row], windowStart, graceCutoff);
     expect(selected).toHaveLength(1);
     expect(selected[0].issue.id).toBe("794fc6b8-7e52-467a-b4d7-99b93ef30f19");
     expect(selected[0].details as Record<string, unknown>).toMatchObject({
@@ -743,22 +741,12 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     expect(selected[0]!.issue.id).toBe(ISSUE);
   });
 
-  it("rejects an unstamped skip that predates the card's latest status change", () => {
-    const stale = candidateRow({
-      statusVersion: 3,
-      createdAt: "2026-09-04T10:00:00Z",
-      updatedAt: "2026-09-04T11:00:00Z",
-    });
-    expect(selectLandingCandidates([stale], windowStart, graceCutoff)).toHaveLength(0);
-  });
-
-  it("keeps an unstamped skip only when it is newer than the latest status change", () => {
-    const fresh = candidateRow({
-      statusVersion: 3,
-      createdAt: "2026-09-04T12:00:00Z",
-      updatedAt: "2026-09-04T11:00:00Z",
-    });
-    expect(selectLandingCandidates([fresh], windowStart, graceCutoff)).toHaveLength(1);
+  it("rejects an unstamped skip when no freshness evidence was supplied", () => {
+    const unverified = {
+      ...candidateRow({ statusVersion: 3, createdAt: "2026-09-04T10:00:00Z" }),
+      legacySkipFresh: undefined,
+    };
+    expect(selectLandingCandidates([unverified], windowStart, graceCutoff)).toHaveLength(0);
   });
 
   it("picks the newer fresh row over an older stale row on the same card (SUP-25669)", () => {
@@ -802,6 +790,84 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     expect(result.candidates).toBe(1);
     expect(result.confirmed).toBe(1);
     expect(mockResolveLinkedPullRequestsWithState).toHaveBeenCalledTimes(1);
+  });
+});
+
+const freshnessDbSupport = await getEmbeddedPostgresTestSupport();
+describe.skipIf(!freshnessDbSupport.supported)("decision-carried skip freshness oracle", () => {
+  const closeAt = new Date("2026-09-04T10:00:00Z");
+  const laterAt = new Date("2026-09-04T11:00:00Z");
+  const windowStart = new Date("2026-09-01T00:00:00Z");
+  const cutoff = new Date("2026-09-06T00:00:00Z");
+  const cases = [
+    { label: "later status change", transition: true, details: { status: "done", _previous: { status: "in_review" } }, eligible: false },
+    { label: "metadata only", details: { title: "Edited title", _previous: { title: "Old title" } }, eligible: true },
+    { label: "status restatement", details: { status: "done", _previous: { title: "Old title" } }, eligible: true },
+    { label: "no later activity", eligible: true },
+    { label: "JSON null stamp", stamp: null, eligible: true },
+    { label: "matching stamp", stamp: 3, transition: true, details: { status: "done", _previous: { status: "in_review" } }, eligible: true },
+    { label: "stale stamp", stamp: 2, eligible: false },
+  ];
+  let db: Db;
+  let tempDb: EmbeddedPostgresTestDatabase;
+  let inputs: Array<{
+    action: string;
+    details: Record<string, unknown>;
+    createdAt: Date;
+    issue: typeof issues.$inferSelect;
+    legacySkipFresh: boolean;
+  }>;
+  const labelsByIssue = new Map<string, string>();
+  const expected: string[] = [];
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("landing-skip-freshness-");
+    db = createDb(tempDb.connectionString);
+    const [company] = await db.insert(companies).values({ name: "Freshness oracle", issuePrefix: "FSH" }).returning();
+    inputs = [];
+    for (const row of cases) {
+      const [issue] = await db.insert(issues).values({
+        companyId: company!.id,
+        title: row.label,
+        identifier: `FSH-${inputs.length + 1}`,
+        status: "done",
+        deliveryRequirement: "repository_delivery",
+        statusVersion: 3,
+        updatedAt: row.details ? laterAt : closeAt,
+      }).returning();
+      const entity = { companyId: issue!.companyId, entityType: "issue", entityId: issue!.id, actorId: "board" };
+      const input = {
+        action: "issue.done_transition_guard_skipped",
+        details: {
+          reason: "open_linked_prs_decision_carried:1",
+          ...(row.stamp !== undefined ? { closeStatusVersion: row.stamp } : {}),
+        },
+        createdAt: closeAt,
+      };
+      await db.insert(activityLog).values({ ...entity, ...input });
+      if (row.details) {
+        await db.insert(activityLog).values({
+          ...entity, action: "issue.updated", details: row.details, createdAt: laterAt,
+        });
+      }
+      inputs.push({ ...input, issue: issue!, legacySkipFresh: row.stamp == null && !row.transition });
+      labelsByIssue.set(issue!.id, row.label);
+      if (row.eligible) expected.push(row.label);
+    }
+  }, 60_000);
+
+  afterAll(async () => { await tempDb?.cleanup(); });
+
+  it("discovery evaluates the persisted status history", async () => {
+    const rows = await buildDiscoveryQuery(db, windowStart, cutoff);
+    expect(rows.map(({ issue }) => labelsByIssue.get(issue.id)).sort()).toEqual([...expected].sort());
+    const selected = selectLandingCandidates(rows, windowStart, cutoff);
+    expect(selected.map(({ issue }) => labelsByIssue.get(issue.id)).sort()).toEqual([...expected].sort());
+  });
+
+  it("selection evaluates freshness without discovery filtering the input", () => {
+    const candidates = selectLandingCandidates(inputs, windowStart, cutoff);
+    expect(candidates.map(({ issue }) => labelsByIssue.get(issue.id)).sort()).toEqual([...expected].sort());
   });
 });
 

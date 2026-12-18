@@ -168,6 +168,7 @@ function candidateRow(overrides: { identifier?: string | null } = {}) {
       prs: "paperclipai/paperclip#3158",
     },
     createdAt: new Date(IN_WINDOW),
+    legacySkipFresh: true,
     issue: {
       id: ISSUE,
       companyId: COMPANY,
