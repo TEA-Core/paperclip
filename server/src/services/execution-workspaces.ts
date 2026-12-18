@@ -59,7 +59,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, notExists, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -1628,6 +1628,17 @@ export function readExecutionWorkspaceConfig(metadata: Record<string, unknown> |
 
 const LIVE_EXECUTION_RUN_STATUSES = ["queued", "running"] as const;
 
+function liveRunAssociatedWithIssue(): SQL<boolean> {
+  return or(
+    eq(heartbeatRuns.id, issues.checkoutRunId),
+    eq(heartbeatRuns.id, issues.executionRunId),
+    eq(heartbeatRuns.issueId, issues.id),
+    eq(heartbeatRuns.nativeIssueId, issues.id),
+    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issues.id}::text`,
+    sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issues.id}::text`,
+  )!;
+}
+
 /**
  * True when a card bound to this workspace has a queued or running checkout
  * or execution run. The card still needs the workspace; a close must refuse
@@ -1640,14 +1651,7 @@ export async function boundExecutionWorkspaceHasLiveRun(
   const [row] = await db
     .select({ id: issues.id })
     .from(issues)
-    .innerJoin(heartbeatRuns, or(
-      eq(heartbeatRuns.id, issues.checkoutRunId),
-      eq(heartbeatRuns.id, issues.executionRunId),
-      eq(heartbeatRuns.issueId, issues.id),
-      eq(heartbeatRuns.nativeIssueId, issues.id),
-      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issues.id}::text`,
-      sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issues.id}::text`,
-    ))
+    .innerJoin(heartbeatRuns, liveRunAssociatedWithIssue())
     .where(and(
       eq(issues.companyId, input.companyId),
       eq(issues.executionWorkspaceId, input.executionWorkspaceId),
@@ -1697,15 +1701,15 @@ export async function detachIssuesFromClosedExecutionWorkspace(
     recoveringIssueId?: string | null;
   },
 ) {
-  const noLiveRun = sql<boolean>`not exists (
-    select 1 from ${heartbeatRuns} live_run
-    where live_run.company_id = ${issues.companyId}
-      and live_run.status in ('queued', 'running')
-      and (
-        live_run.id = ${issues.checkoutRunId}
-        or live_run.id = ${issues.executionRunId}
-      )
-  )`;
+  const noLiveRun = notExists(
+    db.select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, issues.companyId),
+        inArray(heartbeatRuns.status, [...LIVE_EXECUTION_RUN_STATUSES]),
+        liveRunAssociatedWithIssue(),
+      )),
+  );
   const workspaceStillClosed = sql<boolean>`exists (
     select 1 from ${executionWorkspaces} closed_workspace
     where closed_workspace.id = ${input.executionWorkspaceId}

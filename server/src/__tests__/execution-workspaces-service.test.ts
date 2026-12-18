@@ -9042,7 +9042,7 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
     }).where(eq(executionWorkspaces.id, id));
   }
 
-  async function seedLiveRun(companyId: string) {
+  async function seedLiveRun(companyId: string, input?: { issueId?: string; status?: "queued" | "running" }) {
     const agentId = randomUUID();
     const runId = randomUUID();
     await db.insert(agents).values({
@@ -9060,7 +9060,8 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
       id: runId,
       companyId,
       agentId,
-      status: "running",
+      status: input?.status ?? "running",
+      issueId: input?.issueId,
     });
     return runId;
   }
@@ -9197,6 +9198,40 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
     });
 
     expect(await readIssue(issueId)).toEqual({
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+  });
+
+  it("preserves a sibling whose queued run is not stamped on the issue during recovery", async () => {
+    const seeded = await seed();
+    await archiveWorkspace(seeded.sharedWorkspaceId);
+    const recoveringIssueId = await seedIssue(seeded, {
+      issueNumber: 10,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      status: "in_progress",
+    });
+    const siblingIssueId = await seedIssue(seeded, {
+      issueNumber: 11,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      status: "in_progress",
+    });
+    await seedLiveRun(seeded.companyId, { issueId: siblingIssueId, status: "queued" });
+
+    await detachIssuesFromClosedExecutionWorkspace(db, {
+      companyId: seeded.companyId,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      detachOpenIssues: true,
+      recoveringIssueId,
+    });
+
+    expect(await readIssue(recoveringIssueId)).toEqual({
+      executionWorkspaceId: null,
+      executionWorkspacePreference: null,
+    });
+    expect(await readIssue(siblingIssueId)).toEqual({
       executionWorkspaceId: seeded.sharedWorkspaceId,
       executionWorkspacePreference: "reuse_existing",
     });
