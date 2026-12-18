@@ -394,10 +394,9 @@ export function telegramInboundControls(
       : typeof rawRecord?.caption === "string"
         ? rawRecord.caption.trim()
         : null;
-  const isUnwrappedTaskCommand =
-    rawText !== null &&
-    /^\/task(?:@[\w.-]+)?(?:\s+|$)/i.test(rawText) &&
-    (text.trim() !== rawText || options?.hasAttachments === true);
+  const taskCommandMatch = rawText === null ? null : /^\/task(?:@[\w.-]+)?(?:\s+|$)/i.exec(rawText);
+  const isUnwrappedTaskCommand = taskCommandMatch !== null &&
+    (rawText!.slice(taskCommandMatch[0].length).trim().length > 0 || options?.hasAttachments === true);
   if (isUnwrappedTaskCommand) {
     return {
       controlCommand: null,

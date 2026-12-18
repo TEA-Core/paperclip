@@ -3702,8 +3702,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("adopts an existing GitHub PR placeholder and retires earlier duplicate placeholders", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "current review", idempotencyKey: "initial-progress",
+      });
       const original = [...f.responseComments.values()][0];
-      original.body = original.body.replace(/<!-- paperclip-pr-response:[^>]+ -->\n/, "");
+      const legacyMarker = `<!-- paperclip-pr-response:${createHash("sha256")
+        .update(`${f.companyId}:${f.endpoint.id}:${f.conversation.externalThreadId.toLowerCase()}`).digest("hex")} -->`;
+      original.body = `${original.body.replace(/<!-- paperclip-response:[^>]+ -->\n/, "")}${legacyMarker}\n`;
       await db.delete(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_pr_response_comment")));
       // Reconcile a pre-upgrade acknowledgement before its run completes.
       const [first] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
@@ -4460,7 +4465,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(await gateway.executeTool(input)).toMatchObject({ invocationId: retry.invocationId,
         result: { data: name === "begin_review" ? { reviewedCommit: f.head } : { status: "processed" } } });
       expect(f.responseWrites).toHaveLength(writes);
-      expect(f.responseComments.size).toBe(1);
+      expect(f.responseComments.size).toBe(0);
     });
     it("stages one assessment when the timed-out metadata read completes alongside its retry", async () => {
       const f = await publicationRetryFixture();
@@ -5545,18 +5550,19 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("retries an ambiguous GitHub edit without creating another comment", async () => {
       const f = await toolReplyFixture();
+      const service = githubChatReviewService(db, f.providerFetch);
+      await service.execute(f.session, "update_comment", { body: "Checking details", idempotencyKey: "progress-before-edit" });
       let unavailable = true;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (((String(input).includes("/issues/comments/") && init?.method === "PATCH")
-          || (String(input).includes("/issues/418/comments") && init?.method === "POST")) && unavailable) throw new Error("Response lost");
+        if (String(input).includes("/issues/comments/") && init?.method === "PATCH" && unavailable) throw new Error("Response lost");
         return undefined;
       });
-      const service = githubChatReviewService(db, f.providerFetch);
       const result = await service.execute(f.session, "comment", { body: "Here is your answer", idempotencyKey: "retry-reply" });
       expect(result.status).toBe("failed");
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe("unsettled");
       unavailable = false;
-      const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_publication")));
+      const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_publication"), eq(chatActions.status, "failed")));
       await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, action.id));
       await service.processPending();
       expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
@@ -15227,7 +15233,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     ).resolves.toHaveLength(0);
   });
 
-  it("does not create SDK eyes reactions for accepted GitHub requests", async () => {
+  it("creates an eyes receipt reaction for accepted GitHub comment mentions", async () => {
     const fixture = await seedCompany();
     let reactionTransportCalls = 0;
     const { callbacks, endpoint, runtime } = await configuredGitHubEndpoint(fixture, {
@@ -15243,11 +15249,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       message: makeMessage({ id: "90901", text: "@maya acknowledge this", mentioned: true }),
       trigger: "mention",
     });
-    expect(reactionTransportCalls).toBe(0);
-    expect(runtime.endpoints.get(endpoint.id)?.reactions).toEqual([]);
+    expect(reactionTransportCalls).toBe(1);
+    expect(runtime.endpoints.get(endpoint.id)?.reactions).toEqual([
+      expect.objectContaining({ emoji: "eyes", messageId: "90901" }),
+    ]);
     expect(await db.select().from(chatActions).where(and(
       eq(chatActions.endpointId, endpoint.id), eq(chatActions.kind, "receipt_reaction"),
-    ))).toEqual([]);
+    ))).toHaveLength(1);
   });
 
   it("filters a durably admitted GitHub callback when rotation and reconnect supersede its runtime before deferred processing", async () => {
