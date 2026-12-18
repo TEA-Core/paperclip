@@ -23,6 +23,10 @@ import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { logActivityInTransaction } from "./activity-log.js";
 import { decisionReceipt, runDecisionProvider, type DecisionProviderOutcome } from "./decision-model-provider.js";
 
+function isLegacyDecisionModel(provider: DecisionProvider | null | undefined, model: string | null | undefined) {
+  return provider === "openrouter" && model === "typesafe/jev-1.13";
+}
+
 const registeredFeatures = new WeakSet<object>();
 /** Register once in a server module. Feature handles cannot be supplied over JSON/API. */
 export function defineDecisionFeature(id: string, options: { background?: boolean } = {}) {
@@ -74,11 +78,14 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
     return withAccountingTransaction(db, companyId, async (tx, publications) => {
       const [previous] = await tx.select().from(companyDecisionModels).where(eq(companyDecisionModels.companyId, companyId));
       // Managers can always turn off a broken/revoked connection without acquiring it.
-      const disabling = !data.enabled && previous?.connectionId === data.connectionId && previous?.grantId === data.grantId;
+      const sameBinding = previous?.connectionId === data.connectionId && previous?.grantId === data.grantId;
+      const disabling = !data.enabled && sameBinding;
       const row = !disabling && data.connectionId && data.grantId ? await aiConnectionService(tx).selectDecision({ companyId,
         userId, connectionId: data.connectionId, grantId: data.grantId }) : null;
       const provider = (disabling ? previous?.provider : row?.provider) as DecisionProvider | null | undefined;
-      const values = { ...data, allowBackground: data.allowBackground ?? previous?.allowBackground ?? true, companyId, provider: provider ?? null, model: provider ? DECISION_MODELS[provider].id : null, updatedAt: new Date() };
+      const model = sameBinding && provider === previous?.provider && isLegacyDecisionModel(provider, previous?.model)
+        ? previous.model : provider ? DECISION_MODELS[provider].id : null;
+      const values = { ...data, allowBackground: data.allowBackground ?? previous?.allowBackground ?? true, companyId, provider: provider ?? null, model, updatedAt: new Date() };
       await tx.insert(companyDecisionModels).values(values).onConflictDoUpdate({ target: companyDecisionModels.companyId, set: values });
       await logActivityInTransaction(tx, { companyId, actorType: "user", actorId: userId, boardApiKeyId: actorBoardApiKeyId, action: "decision_model.configured", entityType: "company", entityId: companyId,
         details: { ...data, provider: values.provider, model: values.model } }, publications);
@@ -133,7 +140,10 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
     }
     const connection = await aiConnectionService(executor).selectDecision({ companyId: context.companyId,
       connectionId: config.connectionId, grantId: config.grantId, userId, agentId, sponsoredBackground: actor.type === "system" });
-    if (connection.provider !== config.provider || config.model !== DECISION_MODELS[connection.provider].id) throw new DecisionUnavailable("incompatible_connection");
+    if (connection.provider !== config.provider
+      || (config.model !== DECISION_MODELS[connection.provider].id && !isLegacyDecisionModel(connection.provider, config.model))) {
+      throw new DecisionUnavailable("incompatible_connection");
+    }
     return { config, connection, userId, agentId, runId, identityContextId, issueId, projectId, admissionAgent,
       actorType: actor.type === "board" ? "user" as const : actor.type === "agent" ? "agent" as const : "system" as const,
       actorId: actor.type === "system" ? "paperclip-decisions" : agentId ?? userId! };

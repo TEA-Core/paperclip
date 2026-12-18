@@ -10,7 +10,7 @@ function openaiResponse() {
   ] };
 }
 function openrouterResponse() {
-  return { id: "decision-fixture", model: "typesafe/jev-1.13", usage: { input_tokens: 123, output_tokens: 0, cost: 0.000005166 }, answers: {
+  return { id: "decision-fixture", model: "typesafe/jev-1.16", usage: { input_tokens: 123, output_tokens: 0, cost: 0.000005166 }, answers: {
     billing: { type: "noul", noul: 0.99 }, team: { type: "choice", choice: "billing", confidence: 0.85, probabilities: { billing: 0.9, technical: 0.1 } },
     severity: { type: "score", score: 0.1, probabilities: { "0": 0.9, "1": 0.1, "2": 0 } },
   } };
@@ -28,7 +28,7 @@ describe("decision provider contract", () => {
     expect(result.answers).toMatchObject({ billing: { type: "boolean", probability: 0.99 }, team: { type: "choice", choice: "billing", confidence: provider === "openai" ? 0.9 : 0.85 }, severity: { type: "score", score: 0.1 } });
     expect(result.receipt.costCents).toBe(provider === "openai" ? "0.0012300" : "0.0005166");
     expect(JSON.stringify(result.receipt)).not.toContain("customer");
-    expect(JSON.parse(String(options?.body)).model).toBe(DECISION_MODELS[provider].id);
+    expect(JSON.parse(String(options?.body)).model).toBe(provider === "openai" ? "gpt-6-luna" : "typesafe/jev-1.16");
   });
   it("keeps usage for a charged refusal and never treats it as an answer", async () => {
     const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...openaiResponse(), answers: [{ type: "refusal", name: null }] }));
@@ -42,7 +42,7 @@ describe("decision provider contract", () => {
   });
   it("preserves usage when answer validation fails", async () => {
     const response = openrouterResponse(); response.answers.team.choice = "invented";
-    const result = await runDecisionProvider({ provider: "openrouter", model: "typesafe/jev-1.13", apiKey: "key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: async () => Response.json(response) });
+    const result = await runDecisionProvider({ provider: "openrouter", model: "typesafe/jev-1.16", apiKey: "key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: async () => Response.json(response) });
     expect(result.answers).toBeUndefined(); expect(result.receipt.costStatus).toBe("reported");
   });
   it.each(["openai", "openrouter"] as const)("retains the %s receipt when the SDK rejects malformed wire answers", async provider => {

@@ -6,7 +6,7 @@ vi.mock("./identity-support.js", async importOriginal => ({
   observeIdentity: async () => ({ links: ["/RUN/company/settings/connections"], origin: "https://fixture.test" }), followRenderedLink: async () => {},
 }));
 function valid(scenarioId: string): IdentityObservation {
-  const model = scenarioId === "companies.configure-decision-model" ? "typesafe/jev-1.13" : requestedAuxiliaryServiceModel;
+  const model = scenarioId === "companies.configure-decision-model" ? "typesafe/jev-1.16" : requestedAuxiliaryServiceModel;
   const usage = { inputTokens: 17, outputTokens: 8, costStatus: "reported", costCents: "0.02" };
   const history = { id: "test", connectionId: "shared", model, actorType: "user", responsibleUserId: "alex", feature: "settings.test", finishedAt: "2026-10-26T12:00:00Z", status: "succeeded", ...usage };
   const o: IdentityObservation = { scenarioId, origin: "http://fixture.invalid", companyId: "acorn", leadId: "ceo", company: { id: "acorn" }, companies: [], agents: [], interactions: [], tasks: [], projects: [], goals: [], comments: [], documents: [], revisions: [], activity: [], links: [], runs: [], humanQueries: [],

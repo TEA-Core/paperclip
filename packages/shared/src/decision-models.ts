@@ -3,7 +3,7 @@ import type { AiManagedConnectionSummary } from "./ai-connections.js";
 
 export const DECISION_MODELS = {
   openai: { id: "gpt-6-luna", name: "GPT-6 Luna" },
-  openrouter: { id: "typesafe/jev-1.13", name: "Jev 1.13" },
+  openrouter: { id: "typesafe/jev-1.16", name: "Jev 1.16" },
 } as const;
 export type DecisionProvider = keyof typeof DECISION_MODELS;
 export const updateDecisionModelSchema = z.object({

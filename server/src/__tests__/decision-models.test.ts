@@ -39,13 +39,13 @@ beforeAll(async () => {
 }, 90000);
 afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
 let sequence = 0;
-async function fixture() {
+async function fixture(connectionProvider: "openai" | "openrouter" = "openai") {
   const companyId = randomUUID(), agentId = randomUUID();
   await db.insert(companies).values({ id: companyId, name: "Decision tests", issuePrefix: `DC${++sequence}` });
   await db.insert(agents).values({ id: agentId, companyId, name: "Test agent", adapterType: "codex_local" });
   await db.insert(companyMemberships).values(["alice", "bob"].map(principalId => ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "owner" })));
   const connections = aiConnectionService(db);
-  const binding = await connections.save(companyId, "alice", { provider: "openai", method: "api_key", name: "Decision key", ownership: "shared", apiKey: "fixture-key", agentIds: [], allAgents: true }, "fixture-key");
+  const binding = await connections.save(companyId, "alice", { provider: connectionProvider, method: "api_key", name: "Decision key", ownership: "shared", apiKey: "fixture-key", agentIds: [], allAgents: true }, "fixture-key");
   const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
   const service = decisionModelService(db, { provider });
   const context: DecisionContext = { companyId, feature: settingsDecisionTest,
@@ -55,6 +55,55 @@ async function fixture() {
   return { companyId, agentId, binding, provider, service, context, config, connections };
 }
 describe("company decision service", () => {
+  it("offers and saves Jev 1.16 for a new OpenRouter decision configuration", async () => {
+    const f = await fixture("openrouter");
+    expect(await f.service.choices(f.companyId, "alice")).toEqual([
+      expect.objectContaining({ grantId: f.binding.grantId, decisionModel: "typesafe/jev-1.16" }),
+    ]);
+    expect(await f.service.settings(f.companyId)).toMatchObject({ provider: "openrouter", model: "typesafe/jev-1.16" });
+  });
+
+  it.each([
+    ["openrouter", "openrouter", "typesafe/jev-1.13", true],
+    ["openrouter", "openrouter", "typesafe/jev-1.16", true],
+    ["openrouter", "openrouter", "typesafe/jev-1.12", false],
+    ["openrouter", "openai", "typesafe/jev-1.13", false],
+    ["openai", "openai", "typesafe/jev-1.13", false],
+  ] as const)("validates %s connection with stored %s model %s (available: %s)", async (connectionProvider, provider, model, available) => {
+    const f = await fixture(connectionProvider);
+    await db.update(companyDecisionModels).set({ provider, model }).where(eq(companyDecisionModels.companyId, f.companyId));
+
+    const access = await f.service.availability(f.context);
+    const result = await f.service.decide(f.context, DECISION_TEST_REQUEST);
+    if (available) {
+      expect(access).toEqual({ available: true });
+      expect(result).toMatchObject({ status: "succeeded", answers: outcome.answers });
+      expect(f.provider).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider, model }));
+      expect(await f.service.settings(f.companyId)).toMatchObject({ provider, model });
+    } else {
+      expect(access).toEqual({ available: false, reason: "incompatible_connection" });
+      expect(result).toEqual({ status: "unavailable", reason: "incompatible_connection" });
+      expect(f.provider).not.toHaveBeenCalled();
+    }
+  });
+
+  it("preserves saved Jev 1.13 on edits to the same binding and uses Jev 1.16 for a replacement", async () => {
+    const f = await fixture("openrouter");
+    await db.update(companyDecisionModels).set({ model: "typesafe/jev-1.13" }).where(eq(companyDecisionModels.companyId, f.companyId));
+
+    await f.service.configure(f.companyId, "alice", { ...f.config, enabled: false });
+    expect(await f.service.settings(f.companyId)).toMatchObject({ enabled: false, model: "typesafe/jev-1.13" });
+    await f.service.configure(f.companyId, "alice", { ...f.config, allowBackground: false });
+    expect(await f.service.settings(f.companyId)).toMatchObject({ enabled: true, allowBackground: false, model: "typesafe/jev-1.13" });
+
+    const replacement = await f.connections.save(f.companyId, "alice", {
+      provider: "openrouter", method: "api_key", name: "Replacement key", ownership: "shared", apiKey: "replacement-fixture-key", agentIds: [], allAgents: true,
+    }, "replacement-fixture-key");
+    await f.service.configure(f.companyId, "alice", { ...replacement, enabled: true });
+    expect(await f.service.settings(f.companyId)).toMatchObject({
+      connectionId: replacement.connectionId, grantId: replacement.grantId, model: "typesafe/jev-1.16",
+    });
+  });
   it("returns answers and a committed charge before slow budget stop delivery", async () => {
     const f = await fixture();
     await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
