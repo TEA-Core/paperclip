@@ -6330,20 +6330,27 @@ export function recoveryService(
           const safeChildren = healthyChildren.filter((child) => !reachable.has(child.id));
           cyclicChildBlockersSkipped = safeChildren.length !== healthyChildren.length;
           if (safeChildren.length > 0) {
-            const blockerIds = await existingUnresolvedBlockerIssueIds(
-              issue.companyId,
-              issue.id,
-            );
             try {
-              await issuesSvc.update(issue.id, {
-                status: "blocked",
-                blockedByIssueIds: [
-                  ...new Set([
-                    ...blockerIds,
-                    ...safeChildren.map((child) => child.id),
-                  ]),
-                ],
+              const blockerWriteAllowed = await db.transaction(async (tx) => {
+                const [source] = await tx
+                  .select({ id: issues.id, status: issues.status })
+                  .from(issues)
+                  .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+                  .for("update");
+                const runner = tx as unknown as Db;
+                if (!source || source.status === "done" || source.status === "cancelled" ||
+                  await isRecoveryActionBoardParked(runner, issue.companyId, action.id)) return false;
+                const currentBlockerIds = await existingUnresolvedBlockerIssueIds(issue.companyId, issue.id, runner);
+                await issueService(runner).update(issue.id, {
+                  status: "blocked",
+                  blockedByIssueIds: [...new Set([...currentBlockerIds, ...safeChildren.map((child) => child.id)])],
+                }, runner);
+                return true;
               });
+              if (!blockerWriteAllowed) {
+                result.skipped += 1;
+                continue;
+              }
             } catch (err) {
               logger.warn(
                 { err, issueId: issue.id, actionId: action.id },
