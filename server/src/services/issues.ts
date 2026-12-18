@@ -4127,7 +4127,7 @@ function issueListOrderBy(
   if (sortField === "created") {
     const createdOrder = sortDir === "asc" ? asc(issues.createdAt) : desc(issues.createdAt);
     const idOrder = sortDir === "asc" ? asc(issues.id) : desc(issues.id);
-    return hasSearch ? [asc(searchOrder), createdOrder, idOrder] : [createdOrder, idOrder];
+    return [createdOrder, idOrder];
   }
   const canonicalLastActivityAt = issueCanonicalLastActivityAtExpr(companyId);
   if (sortField === "updated") {
@@ -10167,10 +10167,12 @@ export function issueService(
       // canonical last-activity timestamps when computed), so the select-list
       // subqueries below run only for the returned page instead of every row.
       // SUP-20750: default pages are newest-first, not priority-first.
-      // Created searches rank by score before time, and completed order has
-      // no candidate equivalent. Keep those on the canonical query.
-      const sortField = filters?.sortField ?? "created";
-      const candidateSelection = sortField === "completed" || (sortField === "created" && !participationCandidates && !agentParticipationCandidates)
+      // Default searches rank by score; explicit created/id searches use pure
+      // sort-order candidates. Completed order has no candidate equivalent.
+      const sortField = filters?.sortField ?? (hasSearch ? undefined : "created");
+      const candidateSelection = sortField === "completed"
+        || (sortField === "created" && !participationCandidates && !agentParticipationCandidates && !hasSearch)
+        || (hasSearch && filters?.sortField === undefined)
         ? null
         : await selectIssueListCandidatePage(db, {
             companyId,

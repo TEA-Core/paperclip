@@ -671,7 +671,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       { readCondition, q: "zebraflux repair", listProjection: "index" },
       10,
     );
-    expect(tier3Rare.map((row) => row.id)).toEqual([docOnlyId, commentOnlyId]);
+    expect(new Set(tier3Rare.map((row) => row.id))).toEqual(new Set([docOnlyId, commentOnlyId]));
 
     // Tier 3 fuzzy fallback when literal matches are empty.
     const fuzzy = await assertSearchParity(
@@ -2134,6 +2134,9 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     const activeFilters: IssueFilters = {
       readCondition,
       status: "todo",
+      sortField: "updated",
+      touchedCandidates: "participation",
+      touchedByUserId: userId,
       listProjection: "index",
       includeRoutineExecutions: true,
     };
@@ -2181,7 +2184,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(capped.queries.some((q) => q.query.includes("recent_log_issues AS MATERIALIZED"))).toBe(false);
 
       const narrowQuery = capped.queries.find(
-        (q) => q.query.includes("recent_company_comments AS MATERIALIZED") && q.params.includes("high"),
+        (q) => q.query.includes("recent_company_comments AS MATERIALIZED"),
       );
       expect(narrowQuery).toBeDefined();
       const nodes = await explainGenericPlan(planDb, narrowQuery!);
