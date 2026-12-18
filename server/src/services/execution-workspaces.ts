@@ -107,7 +107,7 @@ import {
   WORKSPACE_PATH_HELD_REMEDIATION,
 } from "./execution-workspace-policy.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
-import { logActivity, logActivityInTransaction } from "./activity-log.js";
+import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort } from "./activity-log.js";
 import {
   createPullRequestMergeDetailsResolver,
   extractGitHubPullRequestReferences,
@@ -1626,8 +1626,36 @@ export function readExecutionWorkspaceConfig(metadata: Record<string, unknown> |
   return hasConfig ? config : null;
 }
 
+const LIVE_EXECUTION_RUN_STATUSES = ["queued", "running"] as const;
+
 /**
- * Detach every issue pointing at a closed execution workspace.
+ * True when a card bound to this workspace has a queued or running checkout
+ * or execution run. The card still needs the workspace; a close must refuse
+ * rather than detach it.
+ */
+export async function boundExecutionWorkspaceHasLiveRun(
+  db: Db,
+  input: { companyId: string; executionWorkspaceId: string },
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: issues.id })
+    .from(issues)
+    .innerJoin(heartbeatRuns, or(
+      eq(heartbeatRuns.id, issues.checkoutRunId),
+      eq(heartbeatRuns.id, issues.executionRunId),
+    ))
+    .where(and(
+      eq(issues.companyId, input.companyId),
+      eq(issues.executionWorkspaceId, input.executionWorkspaceId),
+      eq(heartbeatRuns.companyId, input.companyId),
+      inArray(heartbeatRuns.status, [...LIVE_EXECUTION_RUN_STATUSES]),
+    ))
+    .limit(1);
+  return Boolean(row);
+}
+
+/**
+ * Detach issues pointing at a closed execution workspace.
  *
  * Clearing the id alone would strand `executionWorkspacePreference:
  * "reuse_existing"` with a null id — the unrealizable pair that
@@ -1638,31 +1666,84 @@ export function readExecutionWorkspaceConfig(metadata: Record<string, unknown> |
  * they are mode intents that stay meaningful without an id, and nulling them
  * would silently move where the next run lands.
  *
+ * The write is not a blind clear. A card still needs the workspace when the
+ * row is no longer closed (a reopen won the race), when the card is not
+ * terminal (it was reopened or is still active), or when its checkout or
+ * execution run is queued or running. Those cards are left bound. A deliberate
+ * shared-session archive, reprovision, or unrestorable-directory recovery
+ * passes `detachOpenIssues` so idle open cards are cleared; a live run is
+ * still kept, except `recoveringIssueId`, the run that is about to provision
+ * a fresh workspace. Each detached card gets an activity row so the clear is
+ * visible.
+ *
  * The scope is deliberately mode-agnostic. An isolated workspace is not
  * necessarily owned by a single card: a child can inherit its parent's vehicle
  * under `reuse_existing`, so one workspace row can be pointed at by a whole
- * subtree. Archiving it therefore has to detach every issue that points at it,
- * not only the card whose PATCH triggered the close — otherwise the untouched
- * siblings keep a dangling pointer at a closed row and dispatch throws
- * `inherited_workspace_reuse_unavailable` (SUP-17621).
+ * subtree. Archiving it therefore has to detach every finished issue that
+ * points at it, not only the card whose PATCH triggered the close — otherwise
+ * the untouched siblings keep a dangling pointer at a closed row and dispatch
+ * throws `inherited_workspace_reuse_unavailable` (SUP-17621).
  */
 export async function detachIssuesFromClosedExecutionWorkspace(
   db: Db,
-  input: { companyId: string; executionWorkspaceId: string },
+  input: {
+    companyId: string;
+    executionWorkspaceId: string;
+    detachOpenIssues?: boolean;
+    recoveringIssueId?: string | null;
+  },
 ) {
-  return db
+  const noLiveRun = sql<boolean>`not exists (
+    select 1 from ${heartbeatRuns} live_run
+    where live_run.company_id = ${issues.companyId}
+      and live_run.status in ('queued', 'running')
+      and (
+        live_run.id = ${issues.checkoutRunId}
+        or live_run.id = ${issues.executionRunId}
+      )
+  )`;
+  const workspaceStillClosed = sql<boolean>`exists (
+    select 1 from ${executionWorkspaces} closed_workspace
+    where closed_workspace.id = ${input.executionWorkspaceId}
+      and closed_workspace.company_id = ${input.companyId}
+      and closed_workspace.status in ('archived', 'cleanup_failed')
+  )`;
+  const finishedOrDeliberate = input.detachOpenIssues
+    ? undefined
+    : inArray(issues.status, ["done", "cancelled"]);
+  const eligible = input.recoveringIssueId
+    ? or(eq(issues.id, input.recoveringIssueId), and(finishedOrDeliberate, noLiveRun))
+    : and(finishedOrDeliberate, noLiveRun);
+  const detached = await db
     .update(issues)
     .set({
       executionWorkspaceId: null,
       executionWorkspacePreference: sql`case when ${issues.executionWorkspacePreference} = 'reuse_existing' then null else ${issues.executionWorkspacePreference} end`,
       updatedAt: new Date(),
     })
-    .where(
-      and(
-        eq(issues.companyId, input.companyId),
-        eq(issues.executionWorkspaceId, input.executionWorkspaceId),
-      ),
-    );
+    .where(and(
+      eq(issues.companyId, input.companyId),
+      eq(issues.executionWorkspaceId, input.executionWorkspaceId),
+      workspaceStillClosed,
+      eligible,
+    ))
+    .returning({ id: issues.id });
+  for (const issue of detached) {
+    await logActivityInTransactionBestEffort(db, {
+      companyId: input.companyId,
+      actorType: "system",
+      actorId: "execution_workspace_detach",
+      action: "issue.execution_workspace_detached",
+      entityType: "issue",
+      entityId: issue.id,
+      issueId: issue.id,
+      details: {
+        executionWorkspaceId: input.executionWorkspaceId,
+        reason: "closed_execution_workspace",
+      },
+    });
+  }
+  return detached;
 }
 
 export function mergeExecutionWorkspaceConfig(
@@ -3661,13 +3742,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       });
       if (cleanup.cleaned && workspace.mode === "shared_workspace") {
         await notifyStatusCardIssueChange(tx, workspace.companyId);
-        await tx
-          .update(issues)
-          .set({ executionWorkspaceId: null, updatedAt: now() })
-          .where(and(
-            eq(issues.companyId, workspace.companyId),
-            eq(issues.executionWorkspaceId, workspace.id),
-          ));
+        await detachIssuesFromClosedExecutionWorkspace(cleanupDb, {
+          companyId: workspace.companyId,
+          executionWorkspaceId: workspace.id,
+          detachOpenIssues: true,
+        });
       }
       const cleanupReason = [ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON, ...cleanup.warnings].join(" | ");
       if (!cleanup.cleaned || cleanup.warnings.length > 0) {
@@ -5767,15 +5846,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           logDryRun(workspace, "not_previewed", "opt-in clean worktree cleanup requires fresh remote verification");
           continue;
         }
-        if (workspace.mode !== "shared_workspace") {
-          const [openLink] = await db.select({ id: issues.id }).from(issues).where(and(
-            eq(issues.executionWorkspaceId, workspace.id),
-            sql`${issues.status} NOT IN ('done', 'cancelled')`,
-          )).limit(1);
-          if (openLink) {
-            keep(workspace, "workspace is linked to an open issue", "skippedNonTerminalTree");
-            continue;
-          }
+        const [openLink] = await db.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.companyId, workspace.companyId),
+          eq(issues.executionWorkspaceId, workspace.id),
+          sql`${issues.status} NOT IN ('done', 'cancelled')`,
+        )).limit(1);
+        if (openLink) {
+          keep(workspace, "workspace is linked to an open issue", "skippedNonTerminalTree");
+          continue;
         }
         if (workspace.providerType === "plugin" && isClosedExecutionWorkspaceStatus(workspace.status)) {
           result.eligible += 1;
@@ -5912,13 +5990,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             await tx.execute(sql`LOCK TABLE ${executionWorkspaces}, ${issues} IN SHARE ROW EXCLUSIVE MODE NOWAIT`);
             if (await terminalCleanupReferenceReason(workspace, tx)) return null;
           }
-          if (workspace.mode !== "shared_workspace") {
-            const [openLink] = await tx.select({ id: issues.id }).from(issues).where(and(
-              eq(issues.executionWorkspaceId, workspace.id),
-              sql`${issues.status} NOT IN ('done', 'cancelled')`,
-            )).limit(1);
-            if (openLink) return null;
-          }
+          const boundIssues = await tx.select({ id: issues.id, status: issues.status }).from(issues).where(and(
+            eq(issues.companyId, workspace.companyId),
+            eq(issues.executionWorkspaceId, workspace.id),
+          )).for("update");
+          if (boundIssues.some((issue) => !TERMINAL_ISSUE_STATUSES.has(issue.status))) return null;
           const row = await tx
             .update(executionWorkspaces)
             .set({
@@ -6332,13 +6408,25 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           ))
           .then((rows) => rows[0] ?? null);
         if (!fresh) return { outcome: "missing" as const, workspace: null };
+        await dbOrTx.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.companyId, scope.companyId),
+          eq(issues.executionWorkspaceId, workspaceId),
+        )).for("update");
+        if (await boundExecutionWorkspaceHasLiveRun(dbOrTx as unknown as Db, {
+          companyId: scope.companyId,
+          executionWorkspaceId: workspaceId,
+        })) {
+          return { outcome: "not_live" as const, workspace: toExecutionWorkspace(fresh) };
+        }
         if (isClosedExecutionWorkspaceStatus(fresh.status)) {
           // Already terminal: the vehicle is gone. Still detach every card bound
           // to it so a dangling pointer (and its unrealizable reuse_existing
-          // preference) cannot survive the close (SUP-17621).
+          // preference) cannot survive the close (SUP-17621). A live run was
+          // refused above; idle open siblings are a deliberate abandon.
           await detachIssuesFromClosedExecutionWorkspace(dbOrTx as unknown as Db, {
             companyId: scope.companyId,
             executionWorkspaceId: workspaceId,
+            detachOpenIssues: true,
           });
           return { outcome: "already_closed" as const, workspace: toExecutionWorkspace(fresh) };
         }
@@ -6383,6 +6471,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             await detachIssuesFromClosedExecutionWorkspace(dbOrTx as unknown as Db, {
               companyId: scope.companyId,
               executionWorkspaceId: workspaceId,
+              detachOpenIssues: true,
             });
             return {
               outcome: "already_closed" as const,
@@ -6402,6 +6491,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         await detachIssuesFromClosedExecutionWorkspace(dbOrTx as unknown as Db, {
           companyId: scope.companyId,
           executionWorkspaceId: workspaceId,
+          detachOpenIssues: true,
         });
         return { outcome: "archived" as const, workspace: toExecutionWorkspace(row) };
       };

@@ -29,6 +29,7 @@ import {
 import { resolvePaperclipConfigPath } from "../paths.js";
 import { validate } from "../middleware/validate.js";
 import {
+  boundExecutionWorkspaceHasLiveRun,
   detachIssuesFromClosedExecutionWorkspace,
 } from "../services/execution-workspaces.js";
 import {
@@ -1296,6 +1297,15 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         });
         return;
       }
+      if (await boundExecutionWorkspaceHasLiveRun(db, {
+        companyId: existing.companyId,
+        executionWorkspaceId: existing.id,
+      })) {
+        res.status(409).json({
+          error: "Execution workspace is in use by a live run and cannot be archived",
+        });
+        return;
+      }
 
       if (
         existing.providerType === "git_worktree" &&
@@ -1423,6 +1433,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
           await detachIssuesFromClosedExecutionWorkspace(tx as unknown as Db, {
             companyId: existing.companyId,
             executionWorkspaceId: existing.id,
+            detachOpenIssues: true,
           });
         });
       }

@@ -8088,6 +8088,37 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       await expect(fs.readFile(path.join(seeded.worktreePath, "scratch.txt"), "utf8")).resolves.toBe("untracked\n");
     }, 20_000);
 
+    it("does not archive a shared session while another open card still reuses it", async () => {
+      const seeded = await seedTerminalWorkspace();
+      await markShared(seeded.executionWorkspaceId);
+      const reusedIssueId = randomUUID();
+      await db.insert(issues).values({
+        id: reusedIssueId,
+        companyId: seeded.companyId,
+        projectId: seeded.projectId,
+        title: "Still using the shared session",
+        status: "in_progress",
+        priority: "medium",
+        issueNumber: 2,
+        identifier: `${seeded.identifier}-reuse`,
+        executionWorkspaceId: seeded.executionWorkspaceId,
+        executionWorkspacePreference: "reuse_existing",
+      });
+
+      const sweep = await freshSweep().sweepTerminalWorkspaces();
+
+      expect(sweep.archived).toBe(0);
+      expect((await workspaceStatus(seeded.executionWorkspaceId))?.status).toBe("active");
+      const [reused] = await db.select({
+        executionWorkspaceId: issues.executionWorkspaceId,
+        executionWorkspacePreference: issues.executionWorkspacePreference,
+      }).from(issues).where(eq(issues.id, reusedIssueId));
+      expect(reused).toEqual({
+        executionWorkspaceId: seeded.executionWorkspaceId,
+        executionWorkspacePreference: "reuse_existing",
+      });
+    }, 20_000);
+
     it("does not archive a shared session during cooldown or while a run is active", async () => {
       const cooling = await seedTerminalWorkspace();
       await markShared(cooling.executionWorkspaceId);
@@ -8826,10 +8857,13 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(issues);
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
+    await db.delete(heartbeatRuns);
+    await db.delete(agents);
     await db.delete(companies);
   });
 
@@ -8881,11 +8915,17 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
   }
 
   async function seedIssue(
-    seeded: Awaited<ReturnType<typeof seed>>,
+    seeded: {
+      companyId: string;
+      projectId: string;
+      projectWorkspaceId: string;
+    },
     input: {
       issueNumber: number;
       executionWorkspaceId: string;
       executionWorkspacePreference: string | null;
+      status?: "todo" | "done" | "in_progress";
+      checkoutRunId?: string;
     },
   ) {
     const id = randomUUID();
@@ -8895,14 +8935,45 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
       projectId: seeded.projectId,
       projectWorkspaceId: seeded.projectWorkspaceId,
       title: `Issue ${input.issueNumber}`,
-      status: "todo",
+      status: input.status ?? "todo",
       priority: "medium",
       issueNumber: input.issueNumber,
       identifier: `T-${input.issueNumber}`,
       executionWorkspaceId: input.executionWorkspaceId,
       executionWorkspacePreference: input.executionWorkspacePreference,
+      checkoutRunId: input.checkoutRunId,
     });
     return id;
+  }
+
+  async function archiveWorkspace(id: string) {
+    await db.update(executionWorkspaces).set({
+      status: "archived",
+      closedAt: new Date(),
+    }).where(eq(executionWorkspaces.id, id));
+  }
+
+  async function seedLiveRun(companyId: string) {
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Coder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "running",
+    });
+    return runId;
   }
 
   async function readIssue(id: string) {
@@ -8923,10 +8994,12 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
       executionWorkspaceId: seeded.sharedWorkspaceId,
       executionWorkspacePreference: "reuse_existing",
     });
+    await archiveWorkspace(seeded.sharedWorkspaceId);
 
     await detachIssuesFromClosedExecutionWorkspace(db, {
       companyId: seeded.companyId,
       executionWorkspaceId: seeded.sharedWorkspaceId,
+      detachOpenIssues: true,
     });
 
     expect(await readIssue(issueId)).toEqual({
@@ -8942,10 +9015,12 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
       executionWorkspaceId: seeded.sharedWorkspaceId,
       executionWorkspacePreference: "isolated_workspace",
     });
+    await archiveWorkspace(seeded.sharedWorkspaceId);
 
     await detachIssuesFromClosedExecutionWorkspace(db, {
       companyId: seeded.companyId,
       executionWorkspaceId: seeded.sharedWorkspaceId,
+      detachOpenIssues: true,
     });
 
     expect(await readIssue(issueId)).toEqual({
@@ -8972,6 +9047,137 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
       executionWorkspacePreference: "reuse_existing",
     });
   });
+
+  it("does not detach a card when the workspace is still active", async () => {
+    const seeded = await seed();
+    const issueId = await seedIssue(seeded, {
+      issueNumber: 4,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      status: "done",
+    });
+
+    await detachIssuesFromClosedExecutionWorkspace(db, {
+      companyId: seeded.companyId,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+    });
+
+    expect(await readIssue(issueId)).toEqual({
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+  });
+
+  it("does not detach a non-terminal card that still needs a closed workspace", async () => {
+    const seeded = await seed();
+    await archiveWorkspace(seeded.sharedWorkspaceId);
+    const issueId = await seedIssue(seeded, {
+      issueNumber: 5,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      status: "in_progress",
+    });
+
+    await detachIssuesFromClosedExecutionWorkspace(db, {
+      companyId: seeded.companyId,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+    });
+
+    expect(await readIssue(issueId)).toEqual({
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+  });
+
+  it("does not detach a card whose run is live", async () => {
+    const seeded = await seed();
+    await archiveWorkspace(seeded.sharedWorkspaceId);
+    const runId = await seedLiveRun(seeded.companyId);
+    const issueId = await seedIssue(seeded, {
+      issueNumber: 6,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      status: "done",
+      checkoutRunId: runId,
+    });
+
+    await detachIssuesFromClosedExecutionWorkspace(db, {
+      companyId: seeded.companyId,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      detachOpenIssues: true,
+    });
+
+    expect(await readIssue(issueId)).toEqual({
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+  });
+
+  it("detaches a finished card from a closed workspace and records the detachment", async () => {
+    const seeded = await seed();
+    await archiveWorkspace(seeded.sharedWorkspaceId);
+    const issueId = await seedIssue(seeded, {
+      issueNumber: 7,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      status: "done",
+    });
+
+    await detachIssuesFromClosedExecutionWorkspace(db, {
+      companyId: seeded.companyId,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+    });
+
+    expect(await readIssue(issueId)).toEqual({
+      executionWorkspaceId: null,
+      executionWorkspacePreference: null,
+    });
+    const [activity] = await db.select({
+      action: activityLog.action,
+      entityId: activityLog.entityId,
+    }).from(activityLog).where(eq(activityLog.entityId, issueId));
+    expect(activity).toMatchObject({
+      action: "issue.execution_workspace_detached",
+      entityId: issueId,
+    });
+  });
+
+  it("clears only the recovering issue when a sibling run is still live", async () => {
+    const seeded = await seed();
+    await archiveWorkspace(seeded.sharedWorkspaceId);
+    const recoveringRunId = await seedLiveRun(seeded.companyId);
+    const siblingRunId = await seedLiveRun(seeded.companyId);
+    const recoveringIssueId = await seedIssue(seeded, {
+      issueNumber: 8,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      status: "in_progress",
+      checkoutRunId: recoveringRunId,
+    });
+    const siblingIssueId = await seedIssue(seeded, {
+      issueNumber: 9,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      status: "in_progress",
+      checkoutRunId: siblingRunId,
+    });
+
+    await detachIssuesFromClosedExecutionWorkspace(db, {
+      companyId: seeded.companyId,
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      detachOpenIssues: true,
+      recoveringIssueId: recoveringIssueId,
+    });
+
+    expect(await readIssue(recoveringIssueId)).toEqual({
+      executionWorkspaceId: null,
+      executionWorkspacePreference: null,
+    });
+    expect(await readIssue(siblingIssueId)).toEqual({
+      executionWorkspaceId: seeded.sharedWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+  });
 });
 
 // SUP-17621: a PATCH-driven re-provision closes the card's pinned vehicle, but
@@ -8991,6 +9197,7 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(issues);
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
