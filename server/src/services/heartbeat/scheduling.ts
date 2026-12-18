@@ -1744,13 +1744,11 @@ export function createHeartbeatScheduling(
 
   // A due monitor that is not eligible (an issue in `todo`/`backlog`/a closed
   // status, a human assignee, or no assignee with a non-`wake_owner` policy)
-  // can never fire, and would otherwise stay armed with no activity row at all
-  // (SUP-25400: an agent release moves the issue to `todo` and drops the
-  // assignee but leaves the monitor scheduled). Record one
-  // `issue.monitor_unfireable` row per due schedule so the loss is visible in
-  // the issue activity API. Detection only: the monitor stays armed and no wake
-  // is routed. A due, eligible monitor that only fails the claim check is an
-  // in-flight wake and is not reported.
+  // can never fire, and would otherwise stay armed with no activity row at all.
+  // Record one `issue.monitor_unfireable` row per due schedule so the loss is
+  // visible in the issue activity API. Detection only: the monitor stays armed
+  // and no wake is routed. A due, eligible monitor that only fails the claim
+  // check is an in-flight wake and is not reported.
   //
   // A row whose `details.nextCheckAt` equals the current `monitorNextCheckAt`
   // marks that schedule as reported; a re-arm to another time is reported again
