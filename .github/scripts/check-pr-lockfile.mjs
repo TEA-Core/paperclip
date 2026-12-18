@@ -6,7 +6,7 @@
  * Export: checkLockfile(files, prAuthor, prBranch) → { passed, failures }
  */
 import { fileURLToPath } from 'node:url';
-import { DEPENDABOT_LOGIN, isRefreshPrAuthor, LOCKFILES, REFRESH_BRANCH, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
+import { DEPENDABOT_LOGIN, isRefreshPrAuthor, LOCKFILES, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
 
 // Mirrors the `Block manual lockfile edits` step in pr.yml, which is the gate
 // that actually enforces this policy and exempts branches by name alone. Keying
@@ -39,11 +39,12 @@ export function checkLockfile(files, prAuthor, prBranch) {
   const proofChanged = changed.filter(f => REPORT_LOCK_FILES.includes(f));
   if (lockfilesChanged.length === 0 && proofChanged.length === 0) return { passed: true, failures: [] };
 
-  if (isRefreshPrAuthor(prAuthor) && prBranch === REFRESH_BRANCH) return { passed: true, failures: [] };
+  const isRefreshBranch = prBranch.startsWith(REFRESH_BRANCH_PREFIX);
+  if (isRefreshPrAuthor(prAuthor) && isRefreshBranch) return { passed: true, failures: [] };
   if (prAuthor === DEPENDABOT_LOGIN && proofChanged.length === 0) return { passed: true, failures: [] };
 
   const exempt =
-    prBranch.startsWith(REFRESH_BRANCH_PREFIX) ||
+    (isRefreshBranch && !prAuthor.endsWith('[bot]')) ||
     prBranch.startsWith(FOLD_SYNC_BRANCH_PREFIX) ||
     prBranch.startsWith(FOLD_LAND_BRANCH_PREFIX) ||
     (prBranch.startsWith(OWNER_CARD_PREFIX) && prBranch.includes(OWNER_CARD_FOLD_INFIX));
