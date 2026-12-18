@@ -306,11 +306,16 @@ jobs:
           REUSED_HEAD: ${{ steps.upsert-pr.outputs.reused }}
         run: node .github/scripts/lockfile-refresh-ci.mjs
 
-      - name: Merge lockfile PR
-        if: steps.release-age.outputs.eligible == 'true'
+      - name: Enable auto-merge for lockfile PR
+        if: steps.upsert-pr.outputs.pr_url != '' && startsWith(github.ref_name, 'fold/')
         env:
           GH_TOKEN: ${{ steps.bot-token.outputs.token }}
           PR_URL: ${{ steps.upsert-pr.outputs.pr_url }}
           HEAD_SHA: ${{ steps.upsert-pr.outputs.head_sha }}
+          RELEASE_AGE_ELIGIBLE: ${{ steps.release-age.outputs.eligible }}
         run: |
-          gh pr merge "$PR_URL" --squash --auto --match-head-commit "$HEAD_SHA"
+          if [ "$RELEASE_AGE_ELIGIBLE" != "true" ]; then
+            echo "Lockfile PR held for review by the release-age gate; auto-merge not enabled."
+            exit 0
+          fi
+          gh pr merge --auto --squash "$PR_URL" --match-head-commit "$HEAD_SHA"

@@ -31,15 +31,16 @@ test("the app token is minted after local generation and before publishing the P
   assert.ok(order("Refresh pnpm lockfile") < order("Prepare lockfile commit"));
   assert.ok(order("Prepare lockfile commit") < order("Generate commitperclip token"));
   assert.ok(order("Generate commitperclip token") < order("Create or update pull request"));
-  assert.ok(order("Check release age of added package versions") < order("Merge lockfile PR"));
-  assert.ok(order("Generate commitperclip token") < order("Merge lockfile PR"));
+  assert.ok(order("Check release age of added package versions") < order("Enable auto-merge for lockfile PR"));
+  assert.ok(order("Generate commitperclip token") < order("Enable auto-merge for lockfile PR"));
 });
 
 test("the gate runs only for an open PR, and the bot acts only when the gate passes", () => {
   assert.equal(condition("Check release age of added package versions"), "steps.upsert-pr.outputs.pr_url != ''");
   assert.equal(condition("Hold lockfile PR for review"), "steps.release-age.outputs.eligible == 'false'");
   assert.equal(condition("Generate commitperclip token"), undefined);
-  assert.equal(condition("Merge lockfile PR"), "steps.release-age.outputs.eligible == 'true'");
+  assert.equal(condition("Enable auto-merge for lockfile PR"), "steps.upsert-pr.outputs.pr_url != '' && startsWith(github.ref_name, 'fold/')");
+  assert.match(step("Enable auto-merge for lockfile PR"), /if \[ "\$RELEASE_AGE_ELIGIBLE" != "true" \]; then/);
 });
 
 test("a held refresh keeps its versions through the next master run's artifact", () => {
@@ -68,10 +69,10 @@ test("a held refresh keeps its versions through the next master run's artifact",
 
 test("the bot requests ordinary auto-merge for the published head without bypass", () => {
   assert.match(step("Prepare lockfile commit"), /echo "head_sha=\$\(git rev-parse HEAD\)" >> "\$GITHUB_OUTPUT"/);
-  const merge = step("Merge lockfile PR");
+  const merge = step("Enable auto-merge for lockfile PR");
   assert.match(merge, /HEAD_SHA: \$\{\{ steps\.upsert-pr\.outputs\.head_sha \}\}/);
   assert.match(merge, /GH_TOKEN: \$\{\{ steps\.bot-token\.outputs\.token \}\}/);
-  assert.match(merge, /gh pr merge "\$PR_URL" .*--match-head-commit "\$HEAD_SHA"/);
+  assert.match(merge, /gh pr merge --auto --squash "\$PR_URL" --match-head-commit "\$HEAD_SHA"/);
   assert.match(merge, /--auto/);
   assert.doesNotMatch(merge, /--admin|--delete-branch/);
 });
@@ -82,7 +83,7 @@ test("an eligible reused head retries its age-policy failure before auto-merge",
   assert.match(retry, /GH_TOKEN: \$\{\{ github\.token \}\}/);
   assert.match(retry, /HEAD_SHA: \$\{\{ steps\.upsert-pr\.outputs\.head_sha \}\}/);
   assert.match(workflow, /^      actions: write$/m);
-  assert.ok(stepNames.indexOf("Retry eligible refresh policy") < stepNames.indexOf("Merge lockfile PR"));
+  assert.ok(stepNames.indexOf("Retry eligible refresh policy") < stepNames.indexOf("Enable auto-merge for lockfile PR"));
 });
 
 test("a refresh that renews only the reporting-lock proof still opens a pull request", () => {
@@ -215,10 +216,10 @@ test("the merge step sends normal auto-merge and exact-head arguments to gh", ()
     const record = path.join(root, "args");
     writeFileSync(gh, '#!/bin/sh\nprintf "%s\\n" "$@" > "$GH_RECORD"\nexit "${GH_EXIT:-0}"\n');
     chmodSync(gh, 0o755);
-    const env = { PATH: `${root}:${process.env.PATH}`, GH_RECORD: record, PR_URL: "https://github.com/paperclipai/paperclip/pull/123", HEAD_SHA: "a".repeat(40) };
-    assert.equal(runStep("Merge lockfile PR", root, env).status, 0);
-    assert.deepEqual(readFileSync(record, "utf8").trim().split("\n"), ["pr", "merge", env.PR_URL, "--squash", "--auto", "--match-head-commit", env.HEAD_SHA]);
-    assert.equal(runStep("Merge lockfile PR", root, { ...env, GH_EXIT: "1" }).status, 1);
+    const env = { PATH: `${root}:${process.env.PATH}`, GH_RECORD: record, PR_URL: "https://github.com/paperclipai/paperclip/pull/123", HEAD_SHA: "a".repeat(40), RELEASE_AGE_ELIGIBLE: "true" };
+    assert.equal(runStep("Enable auto-merge for lockfile PR", root, env).status, 0);
+    assert.deepEqual(readFileSync(record, "utf8").trim().split("\n"), ["pr", "merge", "--auto", "--squash", env.PR_URL, "--match-head-commit", env.HEAD_SHA]);
+    assert.equal(runStep("Enable auto-merge for lockfile PR", root, { ...env, GH_EXIT: "1" }).status, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
