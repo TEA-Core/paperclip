@@ -440,6 +440,7 @@ import {
   prepareLandingDebtClose,
   type LandingDebtCloseRow,
   evaluateDoneTierDeclaration,
+  hasCanonicalDoneTierClaim,
   resolveCitedCommits,
   DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS,
   DONE_TIER_STRUCTURED_FORMS,
@@ -6272,8 +6273,8 @@ export function issueRoutes(
   // approval-closed cards closed without merge verification and were invisible to the
   // ghost-PASS census by construction (SUP-13185). The comment auto-approval path never
   // ran them at all. Contract since SUP-13939: a missing close-evidence declaration
-  // rejects with 422 (the delivery guard stays 409), and board actors are exempt from
-  // the tier-evidence check with an audited `board_actor_bypass` row.
+  // rejects with 422 (the delivery guard stays 409). Board actors remain exempt from
+  // the tier-evidence requirement; verified board declarations still count as evidence.
   async function evaluateDoneTransitionGuards(input: {
     issue: Parameters<typeof evaluateDoneTransitionGuard>[1] & { id: string; identifier: string | null };
     override: DoneTransitionOverride | null;
@@ -6496,16 +6497,35 @@ export function issueRoutes(
       };
     }
 
-    if (boardActor) {
-      // SUP-13939: board closes are exempt from the tier-evidence requirement, but the
-      // bypass itself is recorded so board closes stay countable in the ghost-PASS
-      // census (an unexplained "skip" would look exactly like the old silent gap).
+    const boardTierClaim = boardActor && hasCanonicalDoneTierClaim(commentBody);
+    const tierResult = !boardActor || boardTierClaim
+      ? await evaluateDoneTierDeclaration(
+        db,
+        issue,
+        commentBody,
+        runId,
+        (issueId) => svc.listComments(issueId, { order: "desc", limit: 100 }),
+        input.noRepositoryLandingCloser ?? null,
+        input.closingAgentId ?? null,
+        {
+          allowTier0DecisionOnly: override?.disposition === "decision-only-no-repository-deliverable",
+          zeroDeltaRecheckedAtWrite: input.zeroDeltaRecheckedAtWrite === true,
+          recordOnlyReviewDecision:
+            issue.deliveryRequirement === "record_only" &&
+            decisionCarried &&
+            guardResult.skipped &&
+            guardResult.skipReason === "record_only_delivery_skipped",
+        },
+      )
+      : null;
+    if (!tierResult || (boardActor && (!tierResult.allowed || (tierResult.tier !== "tier1" && tierResult.tier !== "tier2")))) {
       const recordBoardBypass = () => {
         recordGuardSkipDisposition();
         void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
           reason: "Board actor bypassed the done-tier close-evidence requirement",
           skipReason: "board_actor_bypass",
           decisionCarried,
+          ...(boardTierClaim ? { tierClaimRejected: true } : {}),
         });
       };
       if (deferAllowedDisposition) {
@@ -6514,25 +6534,6 @@ export function issueRoutes(
       recordBoardBypass();
       return { ok: true, overrideAccepted, closeRowAudits: [], ...landing };
     }
-
-    const tierResult = await evaluateDoneTierDeclaration(
-      db,
-      issue,
-      commentBody,
-      runId,
-      (issueId) => svc.listComments(issueId, { order: "desc", limit: 100 }),
-      input.noRepositoryLandingCloser ?? null,
-      input.closingAgentId ?? null,
-      {
-        allowTier0DecisionOnly: override?.disposition === "decision-only-no-repository-deliverable",
-        zeroDeltaRecheckedAtWrite: input.zeroDeltaRecheckedAtWrite === true,
-        recordOnlyReviewDecision:
-          issue.deliveryRequirement === "record_only" &&
-          decisionCarried &&
-          guardResult.skipped &&
-          guardResult.skipReason === "record_only_delivery_skipped",
-      },
-    );
     if (tierResult.skipped) {
       void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
         reason: tierResult.reason,
@@ -6686,66 +6687,68 @@ export function issueRoutes(
     // citation (Tier 1 carries its own verified landing proof), so a cited SHA
     // that resolves `unverifiable` (ambiguous repository scope, a mangled SHA no
     // repository could be probed for, an outage) is not evidence and refuses the
-    // close with the same code. A card that cites no SHA is unchanged.
-    try {
-      const citedShaResolution = await resolveCitedCommits(db, issue, commentBody);
-      if (citedShaResolution.results.length > 0) {
-        void writeAuditLog(db, issue, "issue.done_transition_cited_sha_resolved", {
-          results: citedShaResolution.results,
-          decisionCarried,
-        });
-      }
-      const nonexistentShas = citedShaResolution.results
-        .filter((result) => result.status === "nonexistent")
-        .map((result) => result.sha);
-      const unverifiableShas = issue.deliveryRequirement === "record_only" && tierResult.tier === "tier2"
-        ? citedShaResolution.results
-            .filter((result) => result.status === "unverifiable")
-            .map((result) => result.sha)
-        : [];
-      const refusedShas = nonexistentShas.length > 0 ? nonexistentShas : unverifiableShas;
-      if (refusedShas.length > 0) {
-        const shaList = refusedShas.join(", ");
-        const single = refusedShas.length === 1;
-        const refusalError = nonexistentShas.length > 0
-          ? single
-            ? `Close comment cites commit SHA ${shaList}, which GitHub reports as not found in every candidate repository (a repository-scoped positive control resolved for each candidate).`
-            : `Close comment cites commit SHAs ${shaList}, which GitHub reports as not found in every candidate repository (repository-scoped positive controls resolved for each candidate).`
-          : `Close comment on a record_only Tier 2 close cites commit ${single ? "SHA" : "SHAs"} ${shaList} that could not be verified in any repository, so the citation is not evidence for this close.`;
-        const remedy = nonexistentShas.length > 0
-          ? `Cite a commit that exists in a candidate repository (or drop the citation) and close again. Only provably nonexistent ${single ? "SHA" : "SHAs"} ${shaList} block this close; SHAs that could not be verified were allowed.`
-          : `Cite the full commit SHA with its owner/repo (or its GitHub commit URL) so it resolves, or drop the citation, and close again. An unverifiable ${single ? "SHA" : "SHAs"} ${shaList} does not count as landing or identity evidence on a record_only Tier 2 close.`;
-        if (persistRefusalComment) {
-          await postTerminalStatusRefusalComment(svc, issue.id, {
-            httpStatus: 422,
-            code: "done_transition_cited_sha_unresolvable",
-            error: refusalError,
-            remedy,
-            runId,
+    // close with the same code. Board closes remain exempt from this separate check.
+    if (!boardActor) {
+      try {
+        const citedShaResolution = await resolveCitedCommits(db, issue, commentBody);
+        if (citedShaResolution.results.length > 0) {
+          void writeAuditLog(db, issue, "issue.done_transition_cited_sha_resolved", {
+            results: citedShaResolution.results,
+            decisionCarried,
           });
         }
-        return {
-          ok: false,
-          status: 422,
-          body: {
-            error: refusalError,
-            code: "done_transition_cited_sha_unresolvable",
-            details: {
-              issueId: issue.id,
-              identifier: issue.identifier ?? null,
-              shas: refusedShas,
-              results: citedShaResolution.results,
-              decisionCarried,
+        const nonexistentShas = citedShaResolution.results
+          .filter((result) => result.status === "nonexistent")
+          .map((result) => result.sha);
+        const unverifiableShas = issue.deliveryRequirement === "record_only" && tierResult.tier === "tier2"
+          ? citedShaResolution.results
+              .filter((result) => result.status === "unverifiable")
+              .map((result) => result.sha)
+          : [];
+        const refusedShas = nonexistentShas.length > 0 ? nonexistentShas : unverifiableShas;
+        if (refusedShas.length > 0) {
+          const shaList = refusedShas.join(", ");
+          const single = refusedShas.length === 1;
+          const refusalError = nonexistentShas.length > 0
+            ? single
+              ? `Close comment cites commit SHA ${shaList}, which GitHub reports as not found in every candidate repository (a repository-scoped positive control resolved for each candidate).`
+              : `Close comment cites commit SHAs ${shaList}, which GitHub reports as not found in every candidate repository (repository-scoped positive controls resolved for each candidate).`
+            : `Close comment on a record_only Tier 2 close cites commit ${single ? "SHA" : "SHAs"} ${shaList} that could not be verified in any repository, so the citation is not evidence for this close.`;
+          const remedy = nonexistentShas.length > 0
+            ? `Cite a commit that exists in a candidate repository (or drop the citation) and close again. Only provably nonexistent ${single ? "SHA" : "SHAs"} ${shaList} block this close; SHAs that could not be verified were allowed.`
+            : `Cite the full commit SHA with its owner/repo (or its GitHub commit URL) so it resolves, or drop the citation, and close again. An unverifiable ${single ? "SHA" : "SHAs"} ${shaList} does not count as landing or identity evidence on a record_only Tier 2 close.`;
+          if (persistRefusalComment) {
+            await postTerminalStatusRefusalComment(svc, issue.id, {
+              httpStatus: 422,
+              code: "done_transition_cited_sha_unresolvable",
+              error: refusalError,
               remedy,
+              runId,
+            });
+          }
+          return {
+            ok: false,
+            status: 422,
+            body: {
+              error: refusalError,
+              code: "done_transition_cited_sha_unresolvable",
+              details: {
+                issueId: issue.id,
+                identifier: issue.identifier ?? null,
+                shas: refusedShas,
+                results: citedShaResolution.results,
+                decisionCarried,
+                remedy,
+              },
             },
-          },
-        };
+          };
+        }
+      } catch (citedShaErr) {
+        logger.warn(
+          { err: citedShaErr, issueId: issue.id, companyId: issue.companyId },
+          "cited-SHA resolution failed; done transition allowed (fail open)",
+        );
       }
-    } catch (citedShaErr) {
-      logger.warn(
-        { err: citedShaErr, issueId: issue.id, companyId: issue.companyId },
-        "cited-SHA resolution failed; done transition allowed (fail open)",
-      );
     }
     // A no-repository close is still re-probed inside the write transaction, so
     // its skip row is handed to the caller to write once that close commits.
