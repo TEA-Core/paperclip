@@ -1,6 +1,6 @@
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
-import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import { claimNativeReviewExecutionLock, isNativeReviewRunBoundToCommitterWake, isNativeReviewWakeProvenance, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -19,10 +19,21 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
   if (typeof issueId !== "string" || !reviewContext) return null;
   return db.transaction(async (tx) => {
     // Match the queue editor's lock order: issue, wake, then run.
-    const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
+    const [issue] = await tx.select({ id: issues.id, executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(and(
       eq(issues.id, issueId), eq(issues.companyId, input.run.companyId),
     )).for("update");
     if (!issue) return null;
+    if (issue.executionWorkspaceId) {
+      const [closedWorkspace] = await tx.select({ id: executionWorkspaces.id })
+        .from(executionWorkspaces)
+        .where(and(
+          eq(executionWorkspaces.id, issue.executionWorkspaceId),
+          eq(executionWorkspaces.companyId, input.run.companyId),
+          inArray(executionWorkspaces.status, ["archived", "cleanup_failed"]),
+        ))
+        .limit(1);
+      if (closedWorkspace) return null;
+    }
     if (input.run.wakeupRequestId) {
       const [wake] = await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.id, input.run.wakeupRequestId),

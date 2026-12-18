@@ -3226,6 +3226,38 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
   });
 
+  it("refuses archive while a bound card has an unstamped queued run", async () => {
+    const seeded = await seedTerminalWorkspace();
+    const agentId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId: seeded.companyId,
+      name: "Queued runner",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      companyId: seeded.companyId,
+      agentId,
+      status: "queued",
+      issueId: seeded.sourceIssueId,
+      contextSnapshot: { issueId: seeded.sourceIssueId },
+    });
+
+    const result = await svc.archiveWorkspaceUnderLifecycleLock({
+      id: seeded.executionWorkspaceId,
+      patch: {},
+      closedAt: new Date(),
+    });
+
+    expect(result).toEqual({ outcome: "live_run" });
+    expect((await workspaceStatus(seeded.executionWorkspaceId))?.status).toBe("active");
+  });
+
   it("skips destructive cleanup when a bound run starts after archive", async () => {
     const seeded = await seedTerminalWorkspace();
     const archived = await svc.archiveWorkspaceUnderLifecycleLock({

@@ -2600,6 +2600,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         statusVersion: issues.statusVersion,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
+        executionWorkspaceId: issues.executionWorkspaceId,
       }).from(issues).where(and(
         eq(issues.id, issueId), eq(issues.companyId, run.companyId),
       )).for("update") : [];
@@ -2612,6 +2613,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
         return { ownsIssue, blocked: true };
       };
+      if (owner?.executionWorkspaceId) {
+        const [closedWorkspace] = await tx.select({ id: executionWorkspaces.id })
+          .from(executionWorkspaces)
+          .where(and(
+            eq(executionWorkspaces.id, owner.executionWorkspaceId),
+            eq(executionWorkspaces.companyId, run.companyId),
+            inArray(executionWorkspaces.status, ["archived", "cleanup_failed"]),
+          ))
+          .limit(1);
+        if (closedWorkspace) return declined("issue_execution_workspace_closed");
+      }
       if (handoff && (handoff.wakeupRequestId !== run.wakeupRequestId || handoff.state === "awaiting_release"))
         return declined("case_handoff_pending");
       if (caseHandoffReceipt) {

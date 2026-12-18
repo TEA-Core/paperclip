@@ -1643,6 +1643,10 @@ export async function boundExecutionWorkspaceHasLiveRun(
     .innerJoin(heartbeatRuns, or(
       eq(heartbeatRuns.id, issues.checkoutRunId),
       eq(heartbeatRuns.id, issues.executionRunId),
+      eq(heartbeatRuns.issueId, issues.id),
+      eq(heartbeatRuns.nativeIssueId, issues.id),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issues.id}::text`,
+      sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issues.id}::text`,
     ))
     .where(and(
       eq(issues.companyId, input.companyId),
