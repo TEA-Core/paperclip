@@ -17,6 +17,7 @@ const mockIssueService = vi.hoisted(() => ({
   create: vi.fn(),
   createChild: vi.fn(),
   addComment: vi.fn(),
+  listComments: vi.fn(async () => []),
   findMentionedAgents: vi.fn(),
   getRelationSummaries: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
@@ -56,6 +57,7 @@ const mockAccessService = vi.hoisted(() => ({
   hasPermission: vi.fn(async () => false),
 }));
 const mockDbSelectWhere = vi.hoisted(() => vi.fn((): Record<string, unknown> => ({
+  leftJoinLateral: () => dbChainNode([]),
   for: () => ({
     then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
       Promise.resolve([{
@@ -81,6 +83,7 @@ const mockDbSelectWhere = vi.hoisted(() => vi.fn((): Record<string, unknown> => 
 // authorization status under test.
 // The landing-debt probe reads activity_log; these fixtures have no debt rows.
 const mockDbSelectFrom = vi.hoisted(() => vi.fn((table?: unknown): Record<string, unknown> => ({
+  leftJoinLateral: () => dbChainNode([]),
   where: (...args: unknown[]) =>
     (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")] === "activity_log"
       ? Promise.resolve([])
@@ -376,10 +379,14 @@ function dbChainNode(rows: unknown[]): Record<string, unknown> {
     for: () => dbChainNode(rows),
     orderBy: () => dbChainNode([]),
     limit: () => dbChainNode([]),
+    as: () => dbChainNode([]),
     offset: () => dbChainNode([]),
     innerJoin: () => dbChainNode([]),
     leftJoin: () => dbChainNode([]),
+    leftJoinLateral: () => dbChainNode([]),
     returning: () => dbChainNode([]),
+    getSelectedFields: () => ({}),
+    addSetOperators: () => dbChainNode([]),
     then: (onFulfilled: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
       Promise.resolve(rows).then(onFulfilled, onRejected),
     catch: (onRejected: (reason: unknown) => unknown) => Promise.resolve(rows).catch(onRejected),
@@ -460,9 +467,9 @@ describe("issue execution policy routes", () => {
       // The landing-debt probe (activity_log) and recorded-decision reads
       // keep their empty fixtures; routing them to the generic where made
       // every close look landing-indebted.
-      if (["activity_log", "issue_execution_decisions"].includes(name)) return { where: () => dbChainNode([]), innerJoin: () => dbChainNode([]) };
-      if (name !== "issues" && name !== "agents") return { where: mockDbSelectWhere, innerJoin: () => dbChainNode([]) };
-      return { where: (condition: SQL) => {
+      if (["activity_log", "issue_execution_decisions"].includes(name)) return { where: () => dbChainNode([]), innerJoin: () => dbChainNode([]), leftJoinLateral: () => dbChainNode([]) };
+      if (name !== "issues" && name !== "agents") return { where: mockDbSelectWhere, innerJoin: () => dbChainNode([]), leftJoinLateral: () => dbChainNode([]) };
+      return { leftJoinLateral: () => dbChainNode([]), where: (condition: SQL) => {
         const ids = [...new Set(new PgDialect().sqlToQuery(condition).params
           .filter((value): value is string => typeof value === "string" && value !== "company-1"))];
         const rows = async () => name === "issues"
@@ -1431,17 +1438,16 @@ describe("issue execution policy routes", () => {
       identifier: "PAP-1006",
       title: "Monitor survives a status PATCH",
       executionPolicy: {
-        version: 1,
         stages: [],
         monitor: {
-          nextCheckAt: "2026-11-01T12:00:00.000Z",
+          nextCheckAt: "2027-01-01T12:00:00.000Z",
           maxAttempts: 3,
           scheduledBy: "assignee",
         },
       },
       executionState: null,
       monitorAttemptCount: 0,
-      monitorNextCheckAt: new Date("2026-11-01T12:00:00.000Z"),
+      monitorNextCheckAt: new Date("2027-01-01T12:00:00.000Z"),
       monitorLastTriggeredAt: null,
       monitorNotes: null,
       monitorScheduledBy: "assignee",
@@ -1463,14 +1469,14 @@ describe("issue execution policy routes", () => {
       .send({
         status: "todo",
         monitor: {
-          nextCheckAt: "2026-11-01T12:00:00.000Z",
+          nextCheckAt: "2027-01-01T12:00:00.000Z",
           maxAttempts: 3,
           scheduledBy: "assignee",
         },
       });
 
-    expect(res.status).toBe(422);
-    expect(res.body.error).toContain("Monitor can only be scheduled");
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error, JSON.stringify(res.body)).toContain("Monitor can only be scheduled");
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 

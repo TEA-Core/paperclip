@@ -639,7 +639,7 @@ describe("issue update comment wakeups", () => {
     expect(res.status).toBe(200);
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
       "run-1",
-      "Interrupted by a user comment",
+      "Interrupted by board comment",
       expect.objectContaining({
         errorCode: "operator_interrupted",
         resultJson: expect.objectContaining({
@@ -742,7 +742,7 @@ describe("issue update comment wakeups", () => {
     expect(res.status).toBe(200);
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
       "run-2",
-      "Interrupted by a user comment",
+      "Interrupted by board comment",
       expect.objectContaining({
         errorCode: "operator_interrupted",
         resultJson: expect.objectContaining({

@@ -24636,6 +24636,7 @@ export function issueRoutes(
         req.body.assigneeUserId !== undefined ||
         Array.isArray(req.body.blockedByIssueIds) ||
         req.body.executionPolicy !== undefined ||
+        monitorAliasRaw !== undefined ||
         explicitMoveToTodoRequested;
       const activeRecoveryActionBeforeUpdate =
         recoveryRelevantSourceMutationRequested
@@ -28494,49 +28495,6 @@ export function issueRoutes(
       }
     }
     let cancelledStatusRunId: string | null = null;
-    if (runToCancelForCancelledStatus) {
-      try {
-        const cancelled = await heartbeat.cancelRun(
-          runToCancelForCancelledStatus.id,
-          "Cancelled because the issue was set to cancelled",
-          {
-            errorCode: "issue_cancelled",
-            eventMessage: "run cancelled because the issue was set to cancelled",
-            eventPayload: { issueId: existing.id },
-          },
-        );
-        if (cancelled) {
-          cancelledStatusRunId = cancelled.id;
-          await logActivity(db, {
-            companyId: cancelled.companyId,
-            actorType: actor.actorType,
-            actorId: actor.actorId,
-            agentId: actor.agentId,
-            runId: actor.runId,
-            agentApiKeyId: actor.agentApiKeyId,
-            boardApiKeyId: actor.boardApiKeyId,
-            action: "heartbeat.cancelled",
-            entityType: "heartbeat_run",
-            entityId: cancelled.id,
-            issueId: existing.id,
-            details: {
-              agentId: cancelled.agentId,
-              source: "issue_status_cancelled",
-              issueId: existing.id,
-            },
-          });
-        }
-      } catch (err) {
-        logger.warn(
-          {
-            err,
-            issueId: existing.id,
-            runId: runToCancelForCancelledStatus.id,
-          },
-          "failed to cancel run for cancelled issue",
-        );
-      }
-    }
 
     // SUP-15257: this issue mutation just committed; if it came from a
     // task-watchdog run, re-derive and advance that run's stop fingerprint so
