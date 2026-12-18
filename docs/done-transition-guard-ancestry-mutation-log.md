@@ -36,28 +36,34 @@ Observed: FAIL on the placement assertion, events=['ancestry'] lacked the requir
 Restored: yes.
 
 (f) Deduplicate before repository filtering
-Mutation: record each SHA's first citation before testing whether that citation applies to the delivery repository.
+Initial non-faithful surrogate: moving insertion before the owner/repo filter without a separate seen set left the SHA eligible for checking; the named test passed. This surrogate is not claimed as a kill or as the specified mutant.
+Final mutation: add a seen set and mark each SHA seen before testing whether its citation applies to the delivery repository, then deduplicate later citations against that set.
 Test selector: checks each distinct applicable SHA once after repository filtering
-Expected kill: a foreign-qualified citation followed by an unqualified citation would incorrectly allow the close.
+Observed: FAIL, a foreign-qualified citation followed by an unqualified citation incorrectly allowed the close; expected allowed=false and citedShas=[sha], received allowed=true. 1 failed, 27 skipped.
+Restored: yes; `git diff --exit-code` and `git status --short` were empty.
 
 (g) Restore the ten-SHA ancestry cap
 Mutation: check only citations.slice(0, 10).
 Test selectors: refuses a non-ancestor citation in position 11, 12, and 50
-Expected kills: each selector would incorrectly allow the close.
+Observed: all 3 tests FAILED; each expected allowed=false with the final cited SHA but received allowed=true. 3 failed, 25 skipped.
+Restored: yes; `git diff --exit-code` and `git status --short` were empty.
 
 (h) Remove the total ancestry deadline
-Mutation: do not abort the shared ancestry controller after 8 seconds.
+Mutation: delay the shared ancestry controller abort from 8 seconds to 60 seconds.
 Test selector: bounds ancestry concurrency and audits every SHA unfinished at the total deadline
-Expected kill: the guard would remain pending after the clock advances.
+Observed: FAIL with TestTimeoutError after 30000ms; the guard remained pending after the fake clock advanced beyond the required 8-second deadline. 1 failed, 27 skipped.
+Restored: yes; `git diff --exit-code` and `git status --short` were empty.
 
 (i) Drop deadline-expired audit results
-Mutation: omit checked SHAs without a completed ancestry outcome from the unmeasured results.
+Mutation: disable the loop that adds checked SHAs without completed outcomes to the unmeasured results.
 Test selector: bounds ancestry concurrency and audits every SHA unfinished at the total deadline
-Expected kill: the close would lack the separate audit results for all 8 unfinished SHAs.
+Observed: FAIL, the audit named only 4 deadline-expired SHAs instead of all 8 expected unfinished SHAs. 1 failed, 27 skipped.
+Restored: yes; `git diff --exit-code` and `git status --short` were empty.
 
 (j) Remove the 200-SHA sanity ceiling
-Mutation: schedule every parsed applicable citation.
+Mutation: schedule every parsed applicable citation instead of slicing checked citations at 200.
 Test selector: audits citations beyond the 200-SHA sanity ceiling as unmeasured
-Expected kill: 201 forge reads would run and no sanity-ceiling audit would be written.
+Observed: FAIL, expected 200 forge reads but received 201. 1 failed, 27 skipped.
+Restored: yes; `git diff --exit-code` and `git status --short` were empty.
 
-Observed kills claimed: 5/5 retained executed mutants (a-e). Mutants f-j are recorded as pending execution and are not claimed.
+Observed kills claimed: 10/10 faithful final mutants (a-j). No survivor is claimed equivalent. The initial non-faithful f surrogate is documented separately and excluded from the tally.
