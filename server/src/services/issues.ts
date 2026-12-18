@@ -2978,9 +2978,8 @@ function createIssueDependencyReadiness(
 }
 
 /**
- * Only a workspace's most recent finalize attempt can hold this barrier.
- * A later failed worktree_prepare must not poison a successful finalize (SUP-9048).
- * Without a recorded finalize attempt there is no barrier.
+ * Returns execution-workspace ids whose most recent operation is NOT a successful
+ * `workspace_finalize`. Workspaces with no recorded operations are finalized.
  */
 export async function listUnfinalizedExecutionWorkspaceIds(
   dbOrTx: Pick<Db, "select">,
@@ -2990,23 +2989,29 @@ export async function listUnfinalizedExecutionWorkspaceIds(
   const unfinalized = new Set<string>();
   if (executionWorkspaceIds.length === 0) return unfinalized;
 
+  // Candidate sets are tiny: one workspace per blocker per readiness call.
   const rows = await dbOrTx
     .select({
       executionWorkspaceId: workspaceOperations.executionWorkspaceId,
+      phase: workspaceOperations.phase,
       status: workspaceOperations.status,
     })
     .from(workspaceOperations)
     .where(and(
       eq(workspaceOperations.companyId, companyId),
-      eq(workspaceOperations.phase, "workspace_finalize"),
       inArray(workspaceOperations.executionWorkspaceId, executionWorkspaceIds),
     ))
     .orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id));
 
+  const latestByWorkspace = new Map<string, { phase: string; status: string }>();
   for (const row of rows) {
     if (!row.executionWorkspaceId) continue;
-    if (row.status === "succeeded") unfinalized.delete(row.executionWorkspaceId);
-    else unfinalized.add(row.executionWorkspaceId);
+    latestByWorkspace.set(row.executionWorkspaceId, { phase: row.phase, status: row.status });
+  }
+  for (const workspaceId of executionWorkspaceIds) {
+    const latest = latestByWorkspace.get(workspaceId);
+    if (!latest || (latest.phase === "workspace_finalize" && latest.status === "succeeded")) continue;
+    unfinalized.add(workspaceId);
   }
 
   return unfinalized;
@@ -10165,7 +10170,7 @@ export function issueService(
       // Created searches rank by score before time, and completed order has
       // no candidate equivalent. Keep those on the canonical query.
       const sortField = filters?.sortField ?? "created";
-      const candidateSelection = sortField === "completed" || (sortField === "created" && !participationCandidates)
+      const candidateSelection = sortField === "completed" || (sortField === "created" && !participationCandidates && !agentParticipationCandidates)
         ? null
         : await selectIssueListCandidatePage(db, {
             companyId,
