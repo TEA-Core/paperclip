@@ -1641,8 +1641,8 @@ function liveRunAssociatedWithIssue(): SQL {
 
 /**
  * True when a card bound to this workspace has a queued or running checkout
- * or execution run. The card still needs the workspace; a close must refuse
- * rather than detach it.
+ * or execution run. The card stays bound. The close may still remove the
+ * working directory; the next run provisions a fresh workspace.
  */
 export async function boundExecutionWorkspaceHasLiveRun(
   db: Db,

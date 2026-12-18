@@ -3462,9 +3462,12 @@ Environment overrides:
   reflog and `FETCH_HEAD`; that fetch predates the record-only archive. Archiving
   also detaches finished cards. Deliberate shared-session and reprovision cleanup
   can detach idle open cards, but a card with a queued or running run remains
-  bound. A later run may reopen a retained closed workspace; if platform cleanup
-  removed its directory, recovery visibly detaches that card and provisions a
-  fresh workspace instead. When a run names the archived workspace and lands in
+  bound. Archive may remove that working directory while those live bindings
+  stay. The next run recovers by provisioning a fresh workspace. If Git still
+  has only that removed worktree registered, recovery drops that one
+  registration first. It does not prune other worktrees, and it does not
+  restore the removed directory. A directory that is still on disk is not
+  recovered this way. When a run names the archived workspace and lands in
   a different checkout, its run log warns that the archived checkout is still on
   disk. A person can reopen
   the work inside this window. The default is `1`. A value of `0` disables the
