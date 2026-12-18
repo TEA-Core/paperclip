@@ -2313,13 +2313,13 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
 
     it.each([201, 502])("voids a possible success instead of confirming release when child-only authority appears during the write (HTTP %s)", async (firstStatus) => {
       const { issueId, companyId } = await seedReleasable();
-      const ancestorId = randomUUID();
+      const childIssueId = randomUUID();
       await db.insert(issues).values({
-        id: ancestorId, companyId, identifier: "SUP-24619-carrier", issueNumber: 24619,
-        title: "Carrier", status: "in_progress", priority: "medium",
+        id: childIssueId, companyId, parentId: issueId, identifier: `SUP-${randomUUID()}`,
+        issueNumber: 24619, title: "Carrier child", status: "cancelled", priority: "medium",
       });
       const [proof] = await db.insert(issueChildCarrierAttributions).values({
-        companyId, childIssueId: issueId, ancestorIssueId: ancestorId, provider: "github",
+        companyId, childIssueId, ancestorIssueId: issueId, provider: "github",
         owner: OWNER.toLowerCase(), repo: REPO.toLowerCase(), pullRequestNumber: PR_NUMBER,
         branchName: DELIVERY_BRANCH, headSha: HEAD_SHA, commitShas: [HEAD_SHA], state: "invalidated",
         writtenByActorType: "system", writtenByActorId: "system:child-carrier-attribution",
@@ -2329,6 +2329,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
         if (url.includes("/statuses/") && init?.method === "POST") {
           await db.update(issueChildCarrierAttributions).set({ state: "current" }).where(eq(issueChildCarrierAttributions.id, proof!.id));
+          await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, childIssueId));
         }
         return transport(url, init);
       });
