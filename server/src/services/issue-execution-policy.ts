@@ -1975,6 +1975,24 @@ export function approvingCurrentStageCompletesLadder(input: {
   return nextPendingStageAfter(policy, activeStage, buildCompletedState(executionState, activeStage)) === null;
 }
 
+/**
+ * A board update can compute `executionState: null` before another writer
+ * commits a completed projection. Under the row lock, drop that clear when a
+ * fresh transition on the locked row would keep the projection.
+ */
+export function retainCompletedProjectionAgainstStaleClear(input: {
+  patch: Record<string, unknown>;
+  fresh: { patch: Record<string, unknown> };
+}): void {
+  if (input.patch.executionState !== null) return;
+  if (input.fresh.patch.executionState === null) return;
+  if (input.fresh.patch.executionState === undefined) {
+    delete input.patch.executionState;
+    return;
+  }
+  input.patch.executionState = input.fresh.patch.executionState;
+}
+
 function applyIssueExecutionStageTransition(input: TransitionInput): TransitionResult {
   const patch: Record<string, unknown> = {};
   const existingState = parseIssueExecutionState(input.issue.executionState);

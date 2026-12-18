@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, durableApprovalHeadMismatches, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, reliedApprovalStageIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
+import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, durableApprovalHeadMismatches, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, reliedApprovalStageIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, retainCompletedProjectionAgainstStaleClear, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
 import { HttpError } from "../errors.js";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 import { buildExecutionPolicy } from "../../../ui/src/lib/issue-execution-policy.ts";
@@ -1916,6 +1916,46 @@ describe("issue execution policy transitions", () => {
         }
       });
 
+      it("keeps the completed projection when a board moves the card to backlog", () => {
+        const result = applyIssueExecutionPolicyTransition({
+          issue: {
+            status: "in_progress",
+            assigneeAgentId: coderAgentId,
+            assigneeUserId: null,
+            executionPolicy: policy,
+            executionState: completedState,
+          },
+          policy,
+          requestedStatus: "backlog",
+          requestedAssigneePatch: {},
+          actor: { userId: boardUserId },
+          allowBoardOverride: true,
+          commentBody: "Send the approved card back to the pool",
+        });
+        expect(result.patch).not.toHaveProperty("executionState");
+        expect(result.decision).toBeUndefined();
+      });
+
+      it("keeps the completed projection on a human reassignment", () => {
+        const humanUserId = "55555555-5555-4555-8555-555555555555";
+        const result = applyIssueExecutionPolicyTransition({
+          issue: {
+            status: "blocked",
+            assigneeAgentId: coderAgentId,
+            assigneeUserId: null,
+            executionPolicy: policy,
+            executionState: completedState,
+          },
+          policy,
+          requestedAssigneePatch: { assigneeAgentId: null, assigneeUserId: humanUserId },
+          actor: { userId: boardUserId },
+          allowBoardOverride: true,
+          commentBody: "Hand the approved card to a person",
+        });
+        expect(result.patch).not.toHaveProperty("executionState");
+        expect(result.decision).toBeUndefined();
+      });
+
       it("keeps the completed projection on a board unassign", () => {
         const result = applyIssueExecutionPolicyTransition({
           issue: {
@@ -2336,6 +2376,73 @@ describe("issue execution policy transitions", () => {
     });
   });
 
+  describe("a stale board clear cannot wipe a completed projection", () => {
+    it("drops a clearing patch computed before the reviewer commits the completed projection", () => {
+      const policy = twoStagePolicy();
+      const pendingIssue = {
+        status: "in_review",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: {
+          status: "pending",
+          currentStageId: policy.stages[0].id,
+          currentStageIndex: 0,
+          currentStageType: policy.stages[0].type,
+          currentParticipant: { type: "agent", agentId: qaAgentId },
+          returnAssignee: { type: "agent", agentId: coderAgentId },
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      };
+      const computedBeforeApproval = applyIssueExecutionPolicyTransition({
+        issue: pendingIssue,
+        policy,
+        requestedStatus: "blocked",
+        requestedAssigneePatch: {},
+        actor: { userId: boardUserId },
+        allowBoardOverride: true,
+        commentBody: "Park the open review",
+      });
+      expect(computedBeforeApproval.patch.executionState).toBeNull();
+
+      const completedAfterApproval = {
+        status: "in_progress",
+        assigneeAgentId: coderAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: {
+          status: "completed",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: { type: "agent", agentId: coderAgentId },
+          completedStageIds: [policy.stages[0].id],
+          lastDecisionId: "9c085e9b-9c08-49c0-89c0-9c085e9b9c08",
+          lastDecisionOutcome: "approved",
+        },
+      };
+      const freshOnLockedRow = applyIssueExecutionPolicyTransition({
+        issue: completedAfterApproval,
+        policy,
+        requestedStatus: "blocked",
+        requestedAssigneePatch: {},
+        actor: { userId: boardUserId },
+        allowBoardOverride: true,
+        commentBody: "Park the open review",
+      });
+      const lockedPatch: Record<string, unknown> = {
+        status: "blocked",
+        executionState: computedBeforeApproval.patch.executionState,
+      };
+      retainCompletedProjectionAgainstStaleClear({ patch: lockedPatch, fresh: freshOnLockedRow });
+      expect(lockedPatch).not.toHaveProperty("executionState");
+      expect(lockedPatch.status).toBe("blocked");
+    });
+  });
+
   describe("reopening from done/cancelled clears active state", () => {
     it("reopening a done issue clears an active execution state", () => {
       const policy = twoStagePolicy();
@@ -2364,6 +2471,36 @@ describe("issue execution policy transitions", () => {
       });
 
       expect(result.patch.executionState).toBeNull();
+    });
+
+    it("reopening a cancelled card with an active workflow still clears execution state", () => {
+      const policy = twoStagePolicy();
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "cancelled",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: policy.stages[0].id,
+            currentStageIndex: 0,
+            currentStageType: policy.stages[0].type,
+            currentParticipant: { type: "agent", agentId: qaAgentId },
+            returnAssignee: { type: "agent", agentId: coderAgentId },
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          },
+        },
+        policy,
+        requestedStatus: "todo",
+        requestedAssigneePatch: {},
+        actor: { userId: boardUserId },
+      });
+
+      expect(result.patch.executionState).toBeNull();
+      expect(result.decision).toBeUndefined();
     });
   });
 
