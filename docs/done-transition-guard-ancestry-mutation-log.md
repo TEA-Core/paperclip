@@ -1,4 +1,5 @@
-SUP-26698 mutation execution log
+# SUP-26698 mutation execution log
+
 Date: 2026-12-18
 Runtime: node:24.22.3-bookworm Docker, --cpus 4, --memory 8g, --user 1000:1000, one job at a time.
 Oracle: existing DB-backed done-transition guard suites with the real service and mocked forge/credential/git boundaries.
