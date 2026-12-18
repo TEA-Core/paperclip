@@ -31209,12 +31209,7 @@ export function issueRoutes(
         agentId: actor.agentId,
         runId: actor.runId,
         userId: actor.actorType === "user" ? actor.actorId : null,
-        authorizationActor: {
-          type: req.actor.type,
-          agentId: req.actor.agentId,
-          companyId: req.actor.companyId,
-          runId: req.actor.runId,
-        },
+        authorizationActor: req.actor,
         resolverPolicyRestriction: resolutionAuthorization.resolverPolicyRestriction,
         suggestedTaskEffectsAuthorized,
       };

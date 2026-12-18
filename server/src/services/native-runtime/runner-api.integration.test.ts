@@ -316,7 +316,14 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       .toMatchObject({ ok: true, status: 200, data: { status: "todo", statusVersion: prepared!.statusVersion + 1 } });
     expect(await update("invalid-completion", { status: "done", expectedStatusVersion: prepared!.statusVersion + 1 }))
       .toMatchObject({ ok: false, status: 422, data: { error: "expectedStatusVersion requires a status-only backlog-to-todo promotion" } });
-    expect(await update("ordinary-completion", { status: "done" }))
+    expect(await update("ordinary-completion", {
+      status: "done",
+      comment: "Closed at Tier 0 (decision-only): API lifecycle fixture has no repository deliverable.",
+      doneTransitionOverride: {
+        disposition: "decision-only-no-repository-deliverable",
+        reason: "Exercises Runner API completion without producing a repository deliverable.",
+      },
+    }))
       .toMatchObject({ ok: true, status: 200, data: { status: "done" } });
     expect((await fixture.snapshot()).issues.find(row => row.id === fixture.blockerId))
       .toMatchObject({ status: "done", statusVersion: prepared!.statusVersion + 2 });

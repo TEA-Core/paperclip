@@ -31,7 +31,8 @@ export async function requestProjectGitAuthorization(db: Db, input: {
   }
   return interactions.create({ id: input.issueId, companyId: input.companyId }, {
     kind: "request_confirmation", resolverPolicy: "human_only", continuationPolicy: "wake_assignee_on_accept",
-    sourceRunId: input.runId, idempotencyKey: input.idempotencyKey ?? `project-git:${input.projectId}:${input.runId}`,
+    sourceRunId: input.runId, addresseeUserId: run.responsibleUserId,
+    idempotencyKey: input.idempotencyKey ?? `project-git:${input.projectId}:${input.runId}`,
     title: `Choose GitHub access for ${project.name}`,
     payload: { version: 1, prompt: "Choose your GitHub connection so Paperclip can prepare this project's private repositories and continue this task.",
       acceptLabel: "Authorize and continue", rejectLabel: "Decline", supersedeOnUserComment: false,

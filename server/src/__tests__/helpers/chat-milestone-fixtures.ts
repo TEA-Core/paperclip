@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import {
   activityLog, agents, agentWakeupRequests, authUsers,
-  companyMemberships, chatActions,
+  companyMemberships, caseHandoffs, cases, chatActions,
   chatConversations, chatEndpoints, chatMessageLinks, chatPublications,
   companies, completionContracts, documentRevisions, documents,
   issueDocuments, type Db, nativeRunFinalizations, nativeRunResults,
@@ -56,6 +56,8 @@ export function createChatMilestoneFixtures(db: Db) {
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
       await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
       await db.delete(completionContracts).where(eq(completionContracts.companyId, companyId));
+      await db.delete(caseHandoffs).where(eq(caseHandoffs.companyId, companyId));
+      await db.delete(cases).where(eq(cases.companyId, companyId));
       await db.delete(issueDocuments).where(eq(issueDocuments.companyId, companyId));
       await db.delete(documentRevisions).where(eq(documentRevisions.companyId, companyId));
       await db.delete(documents).where(eq(documents.companyId, companyId));

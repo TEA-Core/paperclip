@@ -546,7 +546,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         { agentId: f.input.agentId, runId: f.input.runId })).rejects.toThrow();
       await expect(interactions.acceptInteraction(issue, card!.id, {}, { userId: "A" })).rejects.toThrow("Choose one");
       await expect(interactions.acceptInteraction(issue, card!.id, { selectedOptionIds: [f.selected.id] },
-        { userId: "B" })).rejects.toThrow("own active");
+        { userId: "B" })).rejects.toThrow("addressed user");
       expect((await interactions.getById(card!.id))!.status).toBe("pending");
       await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete", resultJson: {
         configurationIncomplete: { reason: "project_git_authorization_required", projectId: f.project.id },

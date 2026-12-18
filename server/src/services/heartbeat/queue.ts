@@ -132,6 +132,8 @@ import {
   agentWakeupRequests,
   activityLog,
   budgetIncidents,
+  caseHandoffs,
+  cases,
   chatConversations,
   chatEndpoints,
   companies,
@@ -2066,6 +2068,37 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // A person's undelivered message rides on this run: it runs as their
         // follow-up, which may reopen the task through the normal path.
         if (closed.kind !== "carries_person_message") return null;
+      }
+    }
+    // A delivered case handoff is executable only at the case's current version.
+    // Cancel a superseded queued wake before any interaction or adapter work.
+    if (run.wakeupRequestId) {
+      const [handoff] = await db.select({ version: caseHandoffs.version, currentVersion: cases.handoffVersion })
+        .from(caseHandoffs)
+        .innerJoin(cases, and(eq(cases.id, caseHandoffs.caseId), eq(cases.companyId, caseHandoffs.companyId)))
+        .where(and(
+          eq(caseHandoffs.companyId, run.companyId),
+          eq(caseHandoffs.wakeupRequestId, run.wakeupRequestId),
+          eq(caseHandoffs.toAgentId, run.agentId),
+        ))
+        .limit(1);
+      if (handoff && handoff.version !== handoff.currentVersion) {
+        const errorCode = "case_handoff_superseded";
+        const cancelled = await cancelRunIfStillQueued(run.id, {
+          finishedAt: new Date(), errorCode, error: "The case handoff was superseded before execution.",
+        });
+        if (cancelled) {
+          await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: cancelled.finishedAt!, error: errorCode });
+          await appendRunEvent(cancelled, { eventType: "lifecycle", stream: "system", level: "warn",
+            message: "Queued case handoff was superseded.", payload: { code: errorCode } });
+          await db.transaction(async (tx) => notifyChatRunMilestones(tx, {
+            companyId: cancelled.companyId,
+            runId: cancelled.id,
+            issueId: cancelled.issueId ?? continuedIssueId ?? undefined,
+          }));
+          await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+        }
+        return null;
       }
     }
     // A failed interaction *lookup* leaves this run queued for the next pass;

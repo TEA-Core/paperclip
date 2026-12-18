@@ -14769,28 +14769,17 @@ export function issueService(
           }
           return out;
         };
-        // The only idle form that may stand in for a stored null state is the
-        // exact normalized blank the monitor transition itself writes.
-        const blankNonMonitorState = nonMonitorState({
-          status: "idle",
-          currentStageId: null,
-          currentStageIndex: null,
-          currentStageType: null,
-          currentParticipant: null,
-          returnAssignee: null,
-          reviewRequest: null,
-          completedStageIds: [],
-          skippedStageIds: [],
-          lastDecisionId: null,
-          lastDecisionOutcome: null,
-        });
+        // A stored null state may be replaced by the transition's idle state.
+        // Accept any schema's neutral fields, not a hardcoded key snapshot.
+        const isBlankNonMonitorState = (raw: unknown): boolean => {
+          const value = nonMonitorState(raw);
+          return value?.status === "idle" && Object.entries(value).every(([key, entry]) =>
+            key === "status" || entry === null || entry === 0 || (Array.isArray(entry) && entry.length === 0));
+        };
         const nonMonitorStateEqual = (incomingRaw: unknown, storedRaw: unknown): boolean => {
           const incoming = nonMonitorState(incomingRaw);
           const stored = nonMonitorState(storedRaw);
-          const incomingComparable =
-            stored === null && canonicalValue(incoming) === canonicalValue(blankNonMonitorState)
-              ? null
-              : incoming;
+          const incomingComparable = stored === null && isBlankNonMonitorState(incomingRaw) ? null : incoming;
           return (
             canonicalValue(incomingComparable) === canonicalValue(stored) &&
             canonicalValue(nonSchemaStateFields(incomingRaw)) ===
