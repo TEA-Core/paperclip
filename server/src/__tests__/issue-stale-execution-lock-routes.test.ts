@@ -14,6 +14,7 @@ import {
   heartbeatRuns,
   issueComments,
   issueRelations,
+  issueTreeHolds,
   issues,
 } from "@paperclipai/db";
 import {
@@ -277,6 +278,196 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       }
     },
   );
+
+  it.each([
+    {
+      label: "a scheduled monitor",
+      title: "keeps in_progress when releasing a card with a live monitor",
+    },
+    {
+      label: "a recorded recovery-carrier park",
+      title: "keeps in_progress when releasing a card with a recorded park",
+    },
+    {
+      label: "a live unblock descriptor",
+      title: "keeps in_progress when releasing a card with a live descriptor",
+    },
+  ])("$title", async ({ label }) => {
+    const { companyId, agentId, currentRunId } = await seedCompanyAgentAndRuns();
+    const issueId = randomUUID();
+    const nextCheckAt = new Date(Date.now() + 60 * 60_000);
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: label,
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      checkoutRunId: currentRunId,
+      executionRunId: currentRunId,
+      executionAgentNameKey: "codexcoder",
+      executionLockedAt: new Date(),
+      ...(label === "a scheduled monitor" ? {
+        monitorNextCheckAt: nextCheckAt,
+        executionPolicy: {
+          monitor: {
+            nextCheckAt: nextCheckAt.toISOString(),
+            notes: "Check the parked deploy",
+            scheduledBy: "assignee",
+          },
+        },
+        executionState: {
+          status: "idle",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: null,
+          reviewRequest: null,
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+          monitor: {
+            status: "scheduled",
+            nextCheckAt: nextCheckAt.toISOString(),
+            lastTriggeredAt: null,
+            attemptCount: 0,
+            notes: "Check the parked deploy",
+            scheduledBy: "assignee",
+            clearedAt: null,
+            clearReason: null,
+          },
+        },
+      } : {}),
+      ...(label === "a live unblock descriptor" ? {
+        unblockDescriptor: { owner: "board", action: "Share the deploy key" },
+      } : {}),
+    });
+    if (label === "a recorded recovery-carrier park") {
+      await db.insert(issueTreeHolds).values({
+        companyId,
+        rootIssueId: issueId,
+        mode: "pause",
+        status: "active",
+        recoveryCarrierPark: {
+          version: 1,
+          sourceIssueId: randomUUID(),
+          recoveryActionId: randomUUID(),
+          decisionInteractionId: randomUUID(),
+          expectedStatus: "in_progress",
+          expectedStatusVersion: 1,
+          expectedAssigneeAgentId: agentId,
+          expectedAssigneeUserId: null,
+          expectedActionUpdatedAt: new Date().toISOString(),
+          expectedDecisionUpdatedAt: new Date().toISOString(),
+          expectedBlockers: [],
+          reason: "Board parked this recovery carrier",
+        },
+      });
+    }
+    await anchorRunToIssue(currentRunId, issueId);
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({
+      status: "in_progress",
+      assigneeAgentId: null,
+      checkoutRunId: null,
+      executionRunId: null,
+    });
+  });
+
+  it("still demotes an in_progress card whose monitor was cleared", async () => {
+    const { companyId, agentId, currentRunId } = await seedCompanyAgentAndRuns();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Cleared monitor is a start-over release",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      checkoutRunId: currentRunId,
+      executionRunId: currentRunId,
+      monitorNextCheckAt: new Date(Date.now() + 60 * 60_000),
+      executionState: {
+        status: "idle",
+        currentStageId: null,
+        currentStageIndex: null,
+        currentStageType: null,
+        currentParticipant: null,
+        returnAssignee: null,
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+        monitor: {
+          status: "cleared",
+          nextCheckAt: null,
+          lastTriggeredAt: null,
+          attemptCount: 0,
+          notes: null,
+          scheduledBy: null,
+          clearedAt: new Date().toISOString(),
+          clearReason: "manual",
+        },
+      },
+    });
+    await anchorRunToIssue(currentRunId, issueId);
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({ status: "todo", assigneeAgentId: null, checkoutRunId: null, executionRunId: null });
+  });
+
+  it("still demotes an in_progress card whose park hold was already released", async () => {
+    const { companyId, agentId, currentRunId } = await seedCompanyAgentAndRuns();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Released park is a start-over release",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      checkoutRunId: currentRunId,
+      executionRunId: currentRunId,
+    });
+    await db.insert(issueTreeHolds).values({
+      companyId,
+      rootIssueId: issueId,
+      mode: "pause",
+      status: "released",
+      recoveryCarrierPark: {
+        version: 1,
+        sourceIssueId: randomUUID(),
+        recoveryActionId: randomUUID(),
+        decisionInteractionId: randomUUID(),
+        expectedStatus: "in_progress",
+        expectedStatusVersion: 1,
+        expectedAssigneeAgentId: agentId,
+        expectedAssigneeUserId: null,
+        expectedActionUpdatedAt: new Date().toISOString(),
+        expectedDecisionUpdatedAt: new Date().toISOString(),
+        expectedBlockers: [],
+        reason: "Park already lifted",
+      },
+    });
+    await anchorRunToIssue(currentRunId, issueId);
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({ status: "todo", assigneeAgentId: null, checkoutRunId: null, executionRunId: null });
+  });
 
   /**
    * A stillborn run — created, `running`, and then never executed. It never reaches a terminal

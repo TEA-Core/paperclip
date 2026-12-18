@@ -7677,6 +7677,55 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
 
 export const MAX_CHILD_ISSUES_CREATED_BY_HELPER = 25;
 
+function hasLiveCheckoutReleaseMonitor(issue: {
+  monitorNextCheckAt: Date | null;
+  executionPolicy: unknown;
+  executionState: unknown;
+}): boolean {
+  if (parseIssueExecutionState(issue.executionState)?.monitor?.status === "cleared") return false;
+  if (issue.monitorNextCheckAt) return true;
+  return Boolean(normalizeIssueExecutionPolicy(issue.executionPolicy ?? null)?.monitor?.nextCheckAt);
+}
+
+function hasLiveCheckoutReleaseDescriptor(issue: {
+  unblockDescriptor: { owner?: unknown; action?: unknown } | null;
+}): boolean {
+  const descriptor = issue.unblockDescriptor;
+  return Boolean(
+    descriptor
+    && descriptor.owner != null
+    && typeof descriptor.action === "string"
+    && descriptor.action.trim().length > 0,
+  );
+}
+
+/** A parked or monitored in_progress card is not the start-over reset of an abandoned checkout. */
+async function checkoutReleasePreservesInProgress(
+  tx: Db | DbTransaction,
+  issue: {
+    id: string;
+    companyId: string;
+    monitorNextCheckAt: Date | null;
+    executionPolicy: unknown;
+    executionState: unknown;
+    unblockDescriptor: { owner?: unknown; action?: unknown } | null;
+  },
+): Promise<boolean> {
+  if (hasLiveCheckoutReleaseMonitor(issue) || hasLiveCheckoutReleaseDescriptor(issue)) return true;
+  const [park] = await tx
+    .select({ id: issueTreeHolds.id })
+    .from(issueTreeHolds)
+    .where(and(
+      eq(issueTreeHolds.companyId, issue.companyId),
+      eq(issueTreeHolds.rootIssueId, issue.id),
+      eq(issueTreeHolds.status, "active"),
+      eq(issueTreeHolds.mode, "pause"),
+      isNotNull(issueTreeHolds.recoveryCarrierPark),
+    ))
+    .limit(1);
+  return Boolean(park);
+}
+
 export function issueService(
   db: Db,
   opts: {
@@ -15751,9 +15800,15 @@ export function issueService(
 
         // Terminal assignment records who owned the work, not a live execution
         // claim. Cleanup must preserve it; unfinished release still relinquishes it.
+        // Plain in_progress is the start-over reset of a checkout that never left
+        // a waiting path. A scheduled monitor, live unblock descriptor, or active
+        // recovery-carrier park means the card was already waiting, so release
+        // clears the lock without demoting that status.
         const isTerminal = existing.status === "done" || existing.status === "cancelled";
+        const preserveInProgress = existing.status === "in_progress"
+          && await checkoutReleasePreservesInProgress(tx, existing);
         const releaseStatus =
-          existing.status === "in_progress" ? "todo" : existing.status;
+          existing.status === "in_progress" && !preserveInProgress ? "todo" : existing.status;
         await notifyTerminalWorkspaceWork(tx, `issue:${id}`);
         await notifyNativeStatusReassessment(tx, { companyId: existing.companyId, issueId: id });
         await notifyIssueAttentionRetentionWork(tx, { companyId: existing.companyId, issueId: id });
