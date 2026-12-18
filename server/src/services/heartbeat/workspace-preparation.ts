@@ -294,6 +294,11 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     existingExecutionWorkspace,
     reusableExistingExecutionWorkspace,
   } = input.reuse;
+  if (detachedCrossStorageReview && !input.reuse.nativeRecoveryExecutionWorkspaceId) {
+    requestedShouldReuseExisting = false;
+    existingExecutionWorkspace = null;
+    reusableExistingExecutionWorkspace = null;
+  }
   const {
     workspaceReuseRequest,
     nativeRecoveryExecutionWorkspaceId,
@@ -370,7 +375,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       },
     );
   }
-  let remoteAuthority = !controllerOnly && shouldUseRemoteWorkspaces({
+  let remoteAuthority = !controllerOnly && !detachedCrossStorageReview && shouldUseRemoteWorkspaces({
     adapterType: agent.adapterType,
     environmentDriver: selectedEnvironmentForConfig?.driver ?? null,
     experimentalEnabled: (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true" || resolvedInstanceSettings.experimental.remoteWorkspaceStorageEnabled) && Boolean(issueId && issueRef)
@@ -423,7 +428,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       throw error;
     }
   };
-  await assertEphemeralExecution();
+  if (!detachedCrossStorageReview) await assertEphemeralExecution();
   const assertRemotePreparationOwned = run.runtimeMode === "native" ? () => assertNativeSessionPreparationAuthority({
     db, companyId: agent.companyId, runId: run.id,
     leaseOwner: runOptions.nativeLeaseOwner ?? runOptions.nativeRestartRecovery?.leaseOwner,

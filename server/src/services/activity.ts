@@ -740,6 +740,10 @@ export function activityService(db: Db) {
               select hr.id from ${heartbeatRuns} hr
               where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
               union
+              select hc.id from ${heartbeatRuns} hc
+              where hc.company_id = ${companyId}
+                and hc.context_snapshot ->> 'issueId' = ${issueId}
+              union
               select al.run_id from ${activityLog} al
               where al.company_id = ${companyId}
                 and al.entity_type = 'issue'

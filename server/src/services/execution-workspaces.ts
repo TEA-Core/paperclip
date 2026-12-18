@@ -2815,13 +2815,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     const inspection = parseObject(parseObject(operation.metadata?.pluginWorkspace).inspection);
     const headSha = readNullableString(inspection.headSha);
     const inspectedBranchName = readNullableString(inspection.branchName);
-    const pinnedBranch = workspace.metadata?.workspaceProviderBranchMode === "existing";
     if (
       !headSha
       || !/^[a-f0-9]{40}$/i.test(headSha)
       || !workspace.branchName
       || !inspectedBranchName
-      || (pinnedBranch && inspectedBranchName !== workspace.branchName)
+      || inspectedBranchName !== workspace.branchName
     ) return null;
     return { operationId: operation.id, headSha: headSha.toLowerCase(), branchName: inspectedBranchName, destinationRef,
       projectSource: { projectId: binding.projectId, workspaceId: binding.projectWorkspaceId } };
