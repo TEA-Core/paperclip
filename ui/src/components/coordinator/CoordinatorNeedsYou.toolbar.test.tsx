@@ -164,7 +164,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     ] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours"]));
-    expect(container.querySelector('[aria-label="Inbox views"] [aria-current="page"]')?.textContent).toBe("Needs attention");
+    expect(container.querySelector('[aria-label="Inbox views"] [aria-current="page"]')?.textContent).toBe("Needs you");
     await choose("Filter decisions by assignee", "All assignees");
     const row = (id: string) => container.querySelector(`[data-attention-card="${id}"]`)!;
     const label = (id: string) => row(id).querySelector("[data-attention-audience]");
@@ -403,7 +403,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     await vi.waitFor(() => expect(cards()).toEqual(["waiting-1"]));
     expect(folderDescription()).toContain("snoozed");
 
-    const needsTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent === "Needs attention")!;
+    const needsTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent === "Needs you")!;
     await act(async () => needsTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["dottas"]));
     expect(assignee().value).toBe("user:dotta");
