@@ -57,6 +57,20 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(overview.items).toEqual(expect.arrayContaining([expect.objectContaining({ workspaceId: f.workspaceId, projectId: null })]));
   });
 
+  it.each(["archived", "cleanup_failed"] as const)("refuses to bind a %s workspace", async status => {
+    const f = await fixture(), svc = executionWorkspaceService(db);
+    await db.update(executionWorkspaces).set({ status }).where(eq(executionWorkspaces.id, f.workspaceId));
+
+    await expect(svc.bindTaskWorkspace(f.companyId, f.issueId, f.workspaceId))
+      .rejects.toThrow("Task workspace is closed and cannot be bound");
+
+    const [issue] = await db.select({
+      executionWorkspaceId: issues.executionWorkspaceId,
+      workspaceBindingRevision: issues.workspaceBindingRevision,
+    }).from(issues).where(eq(issues.id, f.issueId));
+    expect(issue).toEqual({ executionWorkspaceId: null, workspaceBindingRevision: 0 });
+  });
+
   it.each(["replace", "clear"] as const)("retains app-record privacy without physical-root history when an update %ss its source", async action => {
     const f = await fixture(), service = executionWorkspaceService(db);
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "workspace-update-provenance-"));
