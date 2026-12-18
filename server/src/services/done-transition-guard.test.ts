@@ -12951,7 +12951,7 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
   // A concurrent writer: updates the issue row and holds its lock until
   // released. Callers release it in `finally`, so a failed assertion cannot
   // leak a held row lock into later tests.
-  async function holdIssueRowLock(issueId: string, write: Partial<typeof issuesTable.$inferInsert>, deferWrite = false) {
+  async function holdIssueRowLock(issueId: string, write: Partial<typeof issuesTable.$inferInsert>) {
     // The server tsconfig lib predates Promise.withResolvers.
     let releaseHolder!: () => void;
     const holderReleased = new Promise<void>((resolve) => {
@@ -12962,11 +12962,9 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
       holderLocked = resolve;
     });
     const holder = db.transaction(async (tx) => {
-      if (deferWrite) await tx.select({ id: issuesTable.id }).from(issuesTable).where(eq(issuesTable.id, issueId)).for("update");
-      else await tx.update(issuesTable).set(write).where(eq(issuesTable.id, issueId));
+      await tx.update(issuesTable).set(write).where(eq(issuesTable.id, issueId));
       holderLocked();
       await holderReleased;
-      if (deferWrite) await tx.update(issuesTable).set(write).where(eq(issuesTable.id, issueId));
     });
     await holderHasLock;
     return async () => {
@@ -13006,12 +13004,10 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
   });
 
   // The unlocked read sees `done`; a concurrent writer then reopens the card to
-  // `todo` and holds the row lock. The already-done refusal answers at the
-  // request stage, before any write transaction, so the record_only flip
-  // refusal at `locked_recheck` (done_transition_record_only_flip_refused) is
-  // no longer reachable for this interleaving. The request still writes
-  // nothing: the reopened row keeps its stored requirement and no
-  // reclassification is recorded.
+  // `todo`. Hold the already-done audit write as an explicit barrier so the
+  // reopen cannot happen before that request-stage decision. The record_only
+  // flip refusal at `locked_recheck` is unreachable for this interleaving. The
+  // reopened row keeps its stored requirement and no reclassification is recorded.
   it.each(["board", "agent"] as const)(
     "refuses a %s close that the unlocked read saw as already done while the locked row is open again",
     async (closer) => {
@@ -13028,15 +13024,28 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
         });
         currentActor = { type: "agent", agentId, companyId, source: "agent_key", runId } as Express.Request["actor"];
       }
-      const release = await holdIssueRowLock(issueId, { status: "todo" }, true);
+      let markAlreadyDone!: () => void;
+      const alreadyDoneReached = new Promise<void>((resolve) => { markAlreadyDone = resolve; });
+      let releaseAlreadyDone!: () => void;
+      const alreadyDoneReleased = new Promise<void>((resolve) => { releaseAlreadyDone = resolve; });
+      vi.mocked(logActivity).mockImplementation(async (_db, entry) => {
+        const candidate = entry as { action: string; entityId: string; details?: { code?: string } | null };
+        if (candidate.action === "issue.done_transition_refused" && candidate.entityId === issueId &&
+            candidate.details?.code === "done_transition_already_done") {
+          markAlreadyDone();
+          await alreadyDoneReleased;
+        }
+      });
       try {
         const pending = request(app)
           .patch(`/api/issues/${identifier}`)
           .send({ status: "done", deliveryRequirement: "record_only" })
           .then((res) => res);
-        // The refusal's thread record waits for the reopening writer's row lock.
-        await waitForWaitingLocks(1);
-        await release();
+        // A flip-first mutation answers before the already-done barrier and fails
+        // the unchanged assertion below instead of hanging on the latch.
+        await Promise.race([alreadyDoneReached, pending]);
+        await db.update(issuesTable).set({ status: "todo" }).where(eq(issuesTable.id, issueId));
+        releaseAlreadyDone();
         const res = await pending;
         expect(res.status, JSON.stringify(res.body)).toBe(409);
         expect(res.body.code).toBe("done_transition_already_done");
@@ -13044,7 +13053,7 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
         expect(await storedCard(issueId)).toEqual({ status: "todo", deliveryRequirement: "repository_delivery" });
         expect(await reclassifiedRows(issueId)).toEqual([]);
       } finally {
-        await release();
+        releaseAlreadyDone();
       }
     },
   );
