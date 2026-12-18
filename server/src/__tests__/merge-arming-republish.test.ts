@@ -2277,7 +2277,11 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     const requestRows = async () => (await db.select().from(activityLog)).filter((event) => event.action === "issue.merge_release_requested");
     const outcomeRows = async () => (await db.select().from(activityLog)).filter((event) => event.action === "issue.merge_release_outcome");
 
-    it.each(["release", "release-override"] as const)("refuses %s before a status write when child-only attribution already exists", async (route) => {
+    it.each([
+      ["release", "current", "child-carrier-attribution"],
+      ["release-override", "current", "child-carrier-attribution"],
+      ["release", "invalidated", "child-carrier-owner-gate"],
+    ] as const)("refuses %s before a status write when %s child-carrier attribution already exists", async (route, state, gate) => {
       const { issueId, companyId } = await seedReleasable();
       const ancestorId = randomUUID();
       await db.insert(issues).values({
@@ -2287,7 +2291,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       const [proof] = await db.insert(issueChildCarrierAttributions).values({
         companyId, childIssueId: issueId, ancestorIssueId: ancestorId, provider: "github",
         owner: OWNER.toLowerCase(), repo: REPO.toLowerCase(), pullRequestNumber: PR_NUMBER,
-        branchName: DELIVERY_BRANCH, headSha: HEAD_SHA, commitShas: [HEAD_SHA],
+        branchName: DELIVERY_BRANCH, headSha: HEAD_SHA, commitShas: [HEAD_SHA], state,
         writtenByActorType: "system", writtenByActorId: "system:child-carrier-attribution",
       }).returning();
       const body = route === "release" ? { headSha: HEAD_SHA, reason: RELEASE_REASON }
@@ -2295,12 +2299,12 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       installReleaseTransport({ onStatusRead: () => { throw new Error("provider status is unavailable"); } });
       const unavailable = await request(app).post(`/api/issues/${issueId}/merge-arming/${route}`).send(body);
       expect(unavailable.status).toBe(409);
-      expect(unavailable.body.message).toContain("child-carrier-attribution");
+      expect(unavailable.body.message).toContain(gate);
 
       installReleaseTransport();
       const refused = await request(app).post(`/api/issues/${issueId}/merge-arming/${route}`).send(body);
       expect(refused.status).toBe(409);
-      expect(refused.body.message).toContain("child-carrier-attribution");
+      expect(refused.body.message).toContain(gate);
       expect(statusWrites()).toEqual([]);
       expect(markerWrites()).toEqual([]);
       expect(await releaseConfirmationOf(issueId)).toBeUndefined();
@@ -2318,17 +2322,18 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         id: ancestorId, companyId, identifier: "SUP-24619-carrier", issueNumber: 24619,
         title: "Carrier", status: "in_progress", priority: "medium",
       });
-      const [proof] = await db.insert(issueChildCarrierAttributions).values({
-        companyId, childIssueId: issueId, ancestorIssueId: ancestorId, provider: "github",
-        owner: OWNER.toLowerCase(), repo: REPO.toLowerCase(), pullRequestNumber: PR_NUMBER,
-        branchName: DELIVERY_BRANCH, headSha: HEAD_SHA, commitShas: [HEAD_SHA], state: "invalidated",
-        writtenByActorType: "system", writtenByActorId: "system:child-carrier-attribution",
-      }).returning();
       installReleaseTransport({ postStatus: (call) => ({ ok: call !== 1 || firstStatus === 201, status: call === 1 ? firstStatus : 201 }) });
       const transport = mockGhFetch.getMockImplementation()!;
+      let proofInserted = false;
       mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
-        if (url.includes("/statuses/") && init?.method === "POST") {
-          await db.update(issueChildCarrierAttributions).set({ state: "current" }).where(eq(issueChildCarrierAttributions.id, proof!.id));
+        if (!proofInserted && url.includes("/statuses/") && init?.method === "POST") {
+          proofInserted = true;
+          await db.insert(issueChildCarrierAttributions).values({
+            companyId, childIssueId: issueId, ancestorIssueId: ancestorId, provider: "github",
+            owner: OWNER.toLowerCase(), repo: REPO.toLowerCase(), pullRequestNumber: PR_NUMBER,
+            branchName: DELIVERY_BRANCH, headSha: HEAD_SHA, commitShas: [HEAD_SHA], state: "current",
+            writtenByActorType: "system", writtenByActorId: "system:child-carrier-attribution",
+          });
         }
         return transport(url, init);
       });
