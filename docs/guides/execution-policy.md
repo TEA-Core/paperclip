@@ -132,7 +132,7 @@ interface IssueExecutionDecision {
 
 ### Durable Approvals Across a Reopen
 
-Each stage decision is also stored as a row in `issue_execution_decisions`. A reopen (`done` or `cancelled` back to an open status) sets `executionState` to `null`, but the decision rows stay. A `done` request on a card with no active stage (`PATCH /api/issues/:id`, or a recovery-action resolve to `done`) reads these rows. For that request, a stage is decided when its latest decision row is `approved` and that row still holds under the current policy:
+Each stage decision is also stored as a row in `issue_execution_decisions`. A reopen (`done` or `cancelled` back to an open status) sets an active or otherwise non-completed `executionState` to `null`, but keeps a completed projection and the decision rows. A `done` request on a card with no active stage (`PATCH /api/issues/:id`, or a recovery-action resolve to `done`) reads these rows. For that request, a stage is decided when its latest decision row is `approved` and that row still holds under the current policy:
 
 - The row's stage type is the stage's current type.
 - The decider is a current participant of the stage. For a board stage decision, the participant that the board decided for must still be a participant of the stage. This membership compare is exact, as for the other membership compares (see the case-fold boundary below): an agent id that matches a participant only by letter case is not a participant.
