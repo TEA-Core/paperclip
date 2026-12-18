@@ -1640,29 +1640,6 @@ function liveRunAssociatedWithIssue(): SQL {
 }
 
 /**
- * True when a card bound to this workspace has a queued or running checkout
- * or execution run. The card stays bound. The close may still remove the
- * working directory; the next run provisions a fresh workspace.
- */
-export async function boundExecutionWorkspaceHasLiveRun(
-  db: Db,
-  input: { companyId: string; executionWorkspaceId: string },
-): Promise<boolean> {
-  const [row] = await db
-    .select({ id: issues.id })
-    .from(issues)
-    .innerJoin(heartbeatRuns, liveRunAssociatedWithIssue())
-    .where(and(
-      eq(issues.companyId, input.companyId),
-      eq(issues.executionWorkspaceId, input.executionWorkspaceId),
-      eq(heartbeatRuns.companyId, input.companyId),
-      inArray(heartbeatRuns.status, [...LIVE_EXECUTION_RUN_STATUSES]),
-    ))
-    .limit(1);
-  return Boolean(row);
-}
-
-/**
  * Detach issues pointing at a closed execution workspace.
  *
  * Clearing the id alone would strand `executionWorkspacePreference:
