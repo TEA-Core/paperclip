@@ -368,4 +368,3 @@ Common error responses:
 - `413`: File exceeds maximum upload size.
 - `422`: Agent does not have an active Paperclip Computer environment, checksum/size mismatch, or invalid gzip stream.
 - `429`: Per-company active upload session or byte quota exceeded.
-

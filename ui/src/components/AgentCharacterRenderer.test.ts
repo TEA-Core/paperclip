@@ -24,4 +24,3 @@ it("ignores a context restore on a canvas whose WebGL renderer failed to start",
   }
   expect(errors).toEqual([]);
 });
-
