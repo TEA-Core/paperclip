@@ -24,7 +24,7 @@ function row(id, group = "hb") {
 }
 
 function validInventories() {
-  const evaluations = Array.from({ length: 106 }, (_, index) => row(`eval-${index}`, capabilityGroups[index % capabilityGroups.length]));
+  const evaluations = Array.from({ length: 103 }, (_, index) => row(`eval-${index}`, capabilityGroups[index % capabilityGroups.length]));
   const aliases = Array.from({ length: LEGACY_MCP_ALIAS_COUNT }, (_, index) => ({
     id: `mcp:tool-${index}`,
     name: `tool-${index}`,

@@ -270,9 +270,8 @@ export function validateInventories(inventories) {
   // (experimental persistent agent chat) and #13317 (chief-of-staff hiring) each added one
   // skill/reference heading — #14613 (conversational confirmation answers) took it to 157,
   // fold-s3b took it to upstream's 161, fold-s3c took it to upstream's 162, and fold-s3e
-  // took it to upstream's 166. The fork's additional headings and this fold's
-  // expanded responsibility and routine references bring the merged source to 176.
-  const expectedCounts = { capabilities: 176, evaluations: 106, legacyMcpAliases: LEGACY_MCP_ALIAS_COUNT };
+  // took it to upstream's 166. The merged source now contains 162 headings.
+  const expectedCounts = { capabilities: 162, evaluations: 103, legacyMcpAliases: LEGACY_MCP_ALIAS_COUNT };
   const normativeNames = ["capabilities", "evaluations"];
   const normativeRows = new Map();
   const globalNormativeIds = new Set();

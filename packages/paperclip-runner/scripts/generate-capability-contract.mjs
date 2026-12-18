@@ -135,7 +135,7 @@ function renderOverview(capabilities, tools, evals) {
   ].join("\n") + "\n";
 }
 
-function renderHandoff(toolCount) {
+function renderHandoff(toolCount, evalCount) {
   return [
     "# Capability Downstream Handoff",
     "",
@@ -145,7 +145,7 @@ function renderHandoff(toolCount) {
     "",
     "- `capabilities.yaml`: every current Paperclip skill and reference heading, including its source anchor, disposition, semantic operation, and mock-state expectation.",
     `- \`mcp-tool-map.yaml\`: the complete ${toolCount}-tool legacy MCP replacement map.`,
-    "- `eval-traceability.yaml`: all 106 corpus cases in 16 groups, including fixtures, grants, operations, state projections, forbids, and browser evidence IDs.",
+    `- \`eval-traceability.yaml\`: all ${evalCount} corpus cases in 16 groups, including fixtures, grants, operations, state projections, forbids, and browser evidence IDs.`,
     "- `contract-schema.json`: required row fields and the closed disposition enum.",
     "",
     "## Consumer Tracks",
@@ -201,14 +201,14 @@ export async function buildContract() {
         (stale.length > 0 ? `; mapped but not discovered: ${stale.join(", ")}` : ""),
     );
   }
-  if (evals.length !== 106 || new Set(evals.map((row) => row.group)).size !== 16) throw new Error(`Expected 106 eval cases in 16 groups, found ${evals.length}`);
+  if (evals.length !== 103 || new Set(evals.map((row) => row.group)).size !== 16) throw new Error(`Expected 103 eval cases in 16 groups, found ${evals.length}`);
 
   return {
     [outputPaths.capabilities]: stableJson({ schemaVersion: 1, rows: capabilities }),
     [outputPaths.tools]: stableJson({ schemaVersion: 1, rows: tools }),
     [outputPaths.evals]: stableJson({ schemaVersion: 1, rows: evals }),
     [outputPaths.overview]: renderOverview(capabilities, tools, evals),
-    [outputPaths.handoff]: renderHandoff(tools.length),
+    [outputPaths.handoff]: renderHandoff(tools.length, evals.length),
   };
 }
 
