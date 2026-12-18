@@ -904,6 +904,7 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       {
         kind: "request_checkbox_confirmation",
         continuationPolicy: "wake_assignee",
+        addresseeUserId: ctx.linkedUserId,
         title: "Archive candidates",
         payload: {
           version: 1,
@@ -968,6 +969,7 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
         {
           kind: "request_item_verdicts",
           continuationPolicy: "wake_assignee",
+          addresseeUserId: ctx.linkedUserId,
           title: "Review audit items",
           payload: {
             version: 1,
@@ -1007,6 +1009,7 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       {
         kind: "suggest_tasks",
         continuationPolicy: "none",
+        addresseeUserId: ctx.linkedUserId,
         title: "Follow-up tasks",
         payload: {
           version: 1,

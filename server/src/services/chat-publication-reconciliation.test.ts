@@ -57,13 +57,8 @@ function locateAppendRunEventOrder(source: string) {
   const bodyOpen = signatureEnd === -1 ? -1 : signatureEnd + 2;
   const appendRunEventEnd =
     bodyOpen === -1 ? -1 : matchingBrace(source, bodyOpen);
-  // FORK DIVERGENCE (heartbeat_run_events `error` column, slice 2d): upstream routes every
-  // event through `appendHeartbeatRunEvent`; the fork routes only the retry-exhaustion event
-  // there (upstream 667c79ded's idempotent receipt, adopted verbatim) and keeps a direct
-  // insert for every other event, because buildRunEventInsertValues also persists the `error`
-  // column (#565 / SUP-15431) that `AppendHeartbeatRunEventInput` does not carry. Both arms
-  // are durable writes, so anchor on the LATER of the two: the live emit must follow every
-  // durable write, not merely the first one.
+  // The shared appendHeartbeatRunEvent helper now carries the fork's error column.
+  // Anchor on the durable helper write and require the live emit inside appendRunEvent.
   const exhaustionWrite = source.indexOf(
     "await appendHeartbeatRunEvent(db, {",
     appendRunEventStart,
@@ -73,7 +68,7 @@ function locateAppendRunEventOrder(source: string) {
     appendRunEventStart,
   );
   const persistedEvent = Math.max(exhaustionWrite, directWrite);
-  const emittedEvent = source.indexOf("publishLiveEvent({", persistedEvent);
+  const emittedEvent = source.indexOf("publishPersistedRunEvent(", persistedEvent);
   return {
     appendRunEventStart,
     appendRunEventEnd,
@@ -284,18 +279,8 @@ describe("chat publication commit signals", () => {
       new URL("./heartbeat/run-lifecycle.ts", import.meta.url),
       "utf8",
     );
-    // Fork divergence (heartbeat_run_events error column, slice 2c): upstream
-    // 51ad751e0 (#12616) routes appendRunEvent's write through the shared
-    // `appendHeartbeatRunEvent` helper, and 889947c23 (#13038) pins that literal
-    // here. The fork's appendRunEvent keeps the allocate+insert shape for every
-    // event except retry-exhaustion (slice 2d adopted upstream 667c79ded's
-    // idempotent receipt for that one arm) — `allocateHeartbeatRunEventSeq` +
-    // `buildRunEventInsertValues` + a direct insert — because
-    // `AppendHeartbeatRunEventInput` has no `error` field and
-    // the helper would drop the driver error the fork stores in that column
-    // (#565, migration 0245; kept over upstream's helper by the slice 2b fold
-    // e5d442a8b). Only the literal changes: this still asserts the durable
-    // heartbeat_run_events write lands before the live emit.
+    // The shared appendHeartbeatRunEvent helper persists the fork's error
+    // column; this asserts that durable write lands before the live emit.
     const {
       appendRunEventStart,
       appendRunEventEnd,

@@ -83,12 +83,16 @@ export function isAiAuthenticationActionRequired(run: AuthenticationFailure | nu
   return isAiAuthenticationRepairable(run) || failure?.category === "authentication";
 }
 
+/** A structured provider authentication or permission refusal, excluding legacy error-code-only signals. */
+export function isProviderAccessFailure(run: AuthenticationFailure | null | undefined): boolean {
+  const failure = readProviderFailure(record(run?.resultJson)?.providerFailure);
+  return Boolean(failure && (PROVIDER_ACCESS_FAILURE_CATEGORIES as readonly string[]).includes(failure.category));
+}
+
 /** Any provider authentication or permission refusal requires user action before retrying. */
 export function isProviderAccessActionRequired(run: AuthenticationFailure | null | undefined): boolean {
   if (!run) return false;
-  const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
-  if (failure && (PROVIDER_ACCESS_FAILURE_CATEGORIES as readonly string[]).includes(failure.category)) return true;
-  return isAiAuthenticationRepairable(run);
+  return isProviderAccessFailure(run) || isAiAuthenticationRepairable(run);
 }
 
 /** SQL twin for `result_json.providerFailure.category` access refusals in automatic-continuation queries. */

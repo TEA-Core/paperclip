@@ -1723,6 +1723,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           .then((rows) => rows[0] ?? null);
 
         if (!deferred) break;
+        if (options.suppressImmediateRecovery && deferred.idempotencyKey?.startsWith("chat-inbound:")) {
+          // The caller suppressing recovery owns the next admission attempt.
+          // Preserve the saved input instead of promoting it during release.
+          preservedWakeIds.push(deferred.id);
+          continue;
+        }
 
         // Fold 2c / Q2 (operator decision 2026-09-15, FENCE): upstream #13038 re-checks an exact
         // failed-chat retry's live authority at promotion (wake-queue findNextDeferredWake,

@@ -180,7 +180,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       const replacementRuns = async () => (await db.select().from(heartbeatRuns)
         .where(eq(heartbeatRuns.wakeupRequestId, wake.id))).map(run => run.status);
       if (outcome === "retry") {
-        const saved = await readWake();
+        const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
         expect(saved).toMatchObject({ id: wake.id, status: "deferred_issue_execution", runId: null, error: "wake_owner_busy",
           payload: { chatResume: { attempts: 1, reason: "wake_owner_busy" } } });
         expect(Date.parse(String((saved?.payload?.chatResume as { nextAttemptAt: string }).nextAttemptAt))).toBeGreaterThan(Date.now());

@@ -33,7 +33,7 @@ import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
-import { isAiAuthenticationBlocked, isProviderAccessActionRequired } from "../ai-auth-failure.js";
+import { isAiAuthenticationBlocked, isProviderAccessFailure } from "../ai-auth-failure.js";
 import {
   CLAUDE_CODE_VERSION_FAILURE,
   describeClaudeCodeVersionFailure,
@@ -1142,7 +1142,7 @@ export function classifyContinuationFailure(
       errorCode,
     };
   }
-  if (isAiAuthenticationBlocked(latestRun) || isProviderAccessActionRequired(latestRun) || isProviderQuotaActionRequired(latestRun)
+  if (isAiAuthenticationBlocked(latestRun) || isProviderAccessFailure(latestRun) || isProviderQuotaActionRequired(latestRun)
       || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode))) {
     return {
       kind: "non_retryable",
@@ -6329,7 +6329,7 @@ export function recoveryService(
           }
           const safeChildren = healthyChildren.filter((child) => !reachable.has(child.id));
           cyclicChildBlockersSkipped = safeChildren.length !== healthyChildren.length;
-          if (safeChildren.length === 0) {
+          if (safeChildren.length === 0 && action.ownerType !== "board") {
             result.skipped += 1;
             sourceBlockRetryAt ??= Date.now() + SOURCE_BLOCK_UPDATE_RETRY_MS;
             continue;
