@@ -2326,6 +2326,44 @@ describeEmbeddedPostgres("summary slot service", () => {
       await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toEqual([]);
     });
 
+    it("keeps an archived runtime-created summary workspace while its run is active", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const agentId = await seedPlainAgent(companyId);
+      const issueId = randomUUID();
+      const runId = await seedRun(companyId, agentId, issueId);
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Cancelled summary with active run",
+        status: "cancelled",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+        checkoutRunId: runId,
+      });
+      const cwd = path.join(tmpdir(), "paperclip-summary-nongit", companyId, issueId);
+      await mkdir(cwd, { recursive: true });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Active summary workspace",
+        status: "archived",
+        cwd,
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+
+      const sweep = await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces();
+
+      expect(sweep).toMatchObject({ archived: 0, skippedActiveRun: 1 });
+      await expect(stat(cwd)).resolves.toBeDefined();
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+    });
+
     it("restores an unowned archived summary without making archive cleanup own it", async () => {
       const companyId = await seedCompany();
       const projectId = await seedProject(companyId);

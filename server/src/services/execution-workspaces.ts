@@ -5221,6 +5221,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           sourceIssueStatus: candidate.sourceIssueStatus,
         };
         if (await summaryNonGitReclaimAllowed(workspace, db) && isClosedExecutionWorkspaceStatus(workspace.status)) {
+          if (pageActiveRunWorkspaces.has(workspace.id)) {
+            keep(workspace, "active run", "skippedActiveRun");
+            terminalWorkspaceDeadlines.delete(workspace.id);
+            continue;
+          }
           if (dryRun) {
             logDryRun(workspace, "archive_record_only", "runtime-created summary directory");
             continue;
