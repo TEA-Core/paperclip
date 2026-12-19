@@ -22,7 +22,12 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import type { ChatProvider } from "@paperclipai/shared";
-import { enqueueIssueInteractionChatPublications, enqueueTerminalIssueInteractionChatPublications } from "../services/chat-interaction-publications.js";
+import {
+  cancelPendingIssueInteractionChatPublications,
+  enqueueIssueInteractionChatPublications,
+  enqueueTerminalIssueInteractionChatPublications,
+} from "../services/chat-interaction-publications.js";
+import * as publicationLockOrder from "../services/chat-publication-lock-order.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
 import { createChatInteractionContinuations } from "../services/chat-channels/interactions/continuations.js";
@@ -489,7 +494,7 @@ describeEmbeddedPostgres(
     });
 
     it("delivers native checkbox reviews in Slack", async () => {
-      const fixture = await seedBoundIssue();
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
       const interaction = await issueThreadInteractionService(db).create(
         { id: fixture.issueId, companyId: fixture.companyId },
         {
@@ -525,7 +530,7 @@ describeEmbeddedPostgres(
       { kind: "suggest_tasks" as const, payload: { version: 1 as const, tasks: [{ clientKey: "docs", title: "Review the migration", description: "Verify preserved configuration" }] }, expected: "Review the migration" },
       { kind: "request_item_verdicts" as const, payload: { version: 1 as const, prompt: "Review each change", items: [{ id: "docs", label: "Migration notes", description: "Verify preserved configuration" }] }, expected: "Migration notes" },
     ])("delivers and settles $kind reviews in Slack", async ({ kind, payload, expected }) => {
-      const fixture = await seedBoundIssue();
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
       const service = issueThreadInteractionService(db);
       const issue = { id: fixture.issueId, companyId: fixture.companyId };
       const interaction = await service.create(issue, { kind, payload,
@@ -564,7 +569,7 @@ describeEmbeddedPostgres(
     });
 
     it.each(["decline", "reassign"] as const)("delivers, deduplicates and settles an addressed connection request on %s without a second wake owner", async outcome => {
-      const fixture = await seedBoundIssue();
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
       const sourceRunId = randomUUID();
       await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId: fixture.companyId, agentId: fixture.agentId, status: "running", responsibleUserId: "board-user", contextSnapshot: { issueId: fixture.issueId } });
       const service = issueThreadInteractionService(db);
@@ -1193,6 +1198,80 @@ describeEmbeddedPostgres(
           row.payload.card?.actions?.some((action) => action.type === "callback"),
         ),
       ).toBe(true);
+    });
+
+    it("locks superseded publications before expiring their actions and rolls both back together", async () => {
+      const { companyId, issueId, endpointIds } = await seedBoundIssue(["telegram"]);
+      const endpointId = endpointIds.telegram!;
+      const [conversation] = await db.select({ id: chatConversations.id })
+        .from(chatConversations).where(eq(chatConversations.endpointId, endpointId));
+      const scope = { companyId, endpointId, conversationId: conversation!.id };
+      const interactionId = randomUUID();
+      const unrelatedId = randomUUID();
+      const kinds = [
+        "question_answer", "question_form_open", "question_form_submit", "confirmation_response",
+        "photon_interaction", "telegram_card_control", "telegram_reply_question", "telegram_reply_prompt",
+      ];
+      await db.insert(chatActions).values([
+        ...kinds.map((kind) => ({
+          ...scope, kind, providerActionId: kind, payload: { interactionId }, status: "issued",
+        })),
+        { ...scope, kind: "question_answer", providerActionId: "unrelated",
+          payload: { interactionId: unrelatedId }, status: "issued" },
+        { ...scope, kind: "question_answer", providerActionId: "processed",
+          payload: { interactionId }, status: "processed" },
+      ]);
+      await db.insert(chatPublications).values([
+        { ...scope, issueId, idempotencyKey: "pending", state: "pending", payload: { text: "pending", interactionId } },
+        { ...scope, issueId, idempotencyKey: "retry", state: "retry", payload: { text: "retry", interactionId } },
+        { ...scope, issueId, idempotencyKey: "started", state: "streaming", payload: { text: "started", interactionId } },
+        { ...scope, issueId, idempotencyKey: "unrelated", state: "pending", payload: { text: "unrelated", interactionId: unrelatedId } },
+      ]);
+
+      const readActions = async (reader: Pick<typeof db, "select">) => Object.fromEntries(
+        (await reader.select({ key: chatActions.providerActionId, status: chatActions.status })
+          .from(chatActions).where(eq(chatActions.companyId, companyId)))
+          .map(({ key, status }) => [key, status]),
+      );
+      const readPublications = async (reader: Pick<typeof db, "select">) => Object.fromEntries(
+        (await reader.select({ key: chatPublications.idempotencyKey, state: chatPublications.state })
+          .from(chatPublications).where(eq(chatPublications.companyId, companyId)))
+          .map(({ key, state }) => [key, state]),
+      );
+      const issued = { ...Object.fromEntries(kinds.map((kind) => [kind, "issued"])), unrelated: "issued", processed: "processed" };
+      const expired = { ...Object.fromEntries(kinds.map((kind) => [kind, "expired"])), unrelated: "issued", processed: "processed" };
+      const original = { pending: "pending", retry: "retry", started: "streaming", unrelated: "pending" };
+      const cancelled = { pending: "cancelled", retry: "cancelled", started: "streaming", unrelated: "pending" };
+      const input = { companyId, issueId, interactionIds: [interactionId] };
+      const lockScopes = publicationLockOrder.lockPublicationScopes;
+      let actionsBeforePublicationLock: Awaited<ReturnType<typeof readActions>> | undefined;
+      const lock = vi.spyOn(publicationLockOrder, "lockPublicationScopes").mockImplementationOnce(async (tx, ...args) => {
+        actionsBeforePublicationLock = await readActions(tx);
+        return lockScopes(tx, ...args);
+      });
+
+      const abort = new Error("abort supersession after both writes");
+      let actionsBeforeRollback: Awaited<ReturnType<typeof readActions>> | undefined;
+      let publicationsBeforeRollback: Awaited<ReturnType<typeof readPublications>> | undefined;
+      try {
+        await expect(db.transaction(async (tx) => {
+          await cancelPendingIssueInteractionChatPublications(tx, input);
+          actionsBeforeRollback = await readActions(tx);
+          publicationsBeforeRollback = await readPublications(tx);
+          throw abort;
+        })).rejects.toBe(abort);
+      } finally {
+        lock.mockRestore();
+      }
+      expect(actionsBeforePublicationLock, "actions before publication lock acquisition").toEqual(issued);
+      expect(actionsBeforeRollback, "actions inside the supersession transaction").toEqual(expired);
+      expect(publicationsBeforeRollback).toEqual(cancelled);
+      expect(await readActions(db)).toEqual(issued);
+      expect(await readPublications(db)).toEqual(original);
+
+      await cancelPendingIssueInteractionChatPublications(db, input);
+      expect(await readActions(db)).toEqual(expired);
+      expect(await readPublications(db)).toEqual(cancelled);
     });
 
     it("settles visible question cards when a newer interaction supersedes them", async () => {

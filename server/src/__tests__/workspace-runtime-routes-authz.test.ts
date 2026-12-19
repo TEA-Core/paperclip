@@ -3,6 +3,9 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
+import { errorHandler } from "../middleware/index.js";
+import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
+import { projectRoutes } from "../routes/projects.js";
 
 // Isolate runtime-management guards; real database privacy is covered by
 // privacy-production-review.test.ts.

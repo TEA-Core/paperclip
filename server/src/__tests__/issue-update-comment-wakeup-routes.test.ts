@@ -9,6 +9,11 @@ vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => 
   readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
 }));
 
+vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/claude-code-version-failure.js")>(),
+  readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
+}));
+
 vi.mock("../services/activity-log.js", () => ({
   logActivity: vi.fn(async () => undefined),
   // Fork in-transaction audit writes (fate-sharing variants).
@@ -644,7 +649,7 @@ describe("issue update comment wakeups", () => {
           interruptionSource: "issue_comment_interrupt",
           interruptedIssueId: existing.id,
         }),
-        eventMessage: "run interrupted by board comment",
+        eventMessage: "run interrupted by a user comment",
         eventPayload: expect.objectContaining({
           issueId: existing.id,
           source: "issue_comment_interrupt",
@@ -747,7 +752,7 @@ describe("issue update comment wakeups", () => {
           interruptionSource: "issue_comment_interrupt",
           interruptedIssueId: existing.id,
         }),
-        eventMessage: "run interrupted by board comment",
+        eventMessage: "run interrupted by a user comment",
       }),
     );
     await new Promise<void>((resolve) => setImmediate(resolve));

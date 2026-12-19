@@ -428,8 +428,8 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     const summary = await metered(() => attentionService(db).summary(company.companyId, options));
     // Exact operation-count pins include the blocked-root monitor fields and
     // one company roster read; a per-card query breaks the pin.
-    expect(list.statements).toBe(63);
-    expect(summary.statements).toBe(50);
+    expect(list.statements).toBe(62);
+    expect(summary.statements).toBe(49);
 
     meter.startLog();
     const roster = await listBlockedAttentionAgentRoster(db, company.companyId);

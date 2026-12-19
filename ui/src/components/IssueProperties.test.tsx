@@ -842,9 +842,7 @@ describe("IssueProperties", () => {
 
     for (const label of ["Labels", "Blocked by", "Subtasks"]) {
       const trigger = findRowTrigger(container, label);
-      const chipStack = label === "Labels"
-        ? trigger?.querySelector("div")
-        : trigger?.closest('[data-property-value="true"]')?.querySelector(".flex-col");
+      const chipStack = trigger?.closest('[data-property-value="true"]')?.querySelector(".flex-col");
       expect(chipStack?.classList).toContain("flex-col");
       expect(chipStack?.classList).toContain("items-start");
     }
@@ -1355,7 +1353,7 @@ describe("IssueProperties", () => {
       "ClaudeCoder is running",
     );
     expect(container.textContent).toContain("Agents");
-    expect(container.textContent).toContain("Board users");
+    expect(container.textContent).toContain("Users");
 
     // Picking a different agent mid-run stages a confirm rather than applying.
     const qaOption = Array.from(container.querySelectorAll("button")).find(
@@ -2405,17 +2403,16 @@ describe("IssueProperties", () => {
     expect(container.querySelector('input[placeholder="Search labels..."]')).toBeNull();
     const labelsTrigger = findRowTrigger(container, "Labels");
     expect(labelsTrigger?.textContent).toContain("Bug");
-    const labelChip = labelsTrigger?.querySelector<HTMLElement>('[title="Bug"]');
-    expect(labelChip?.classList).toContain("border-0");
-    expect(labelChip?.style.borderColor).toBe("");
-    expect(labelChip?.style.color).not.toBe("");
+    const labelChip = labelsTrigger?.closest('[data-property-row="true"]')?.querySelector<HTMLElement>('[data-pill-kind="tag"]');
+    expect(labelChip?.classList).toContain("unified-label-tinted");
+    expect(labelChip?.getAttribute("data-label-swatch")).toBe("coral");
 
     await act(async () => {
-      labelsTrigger!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      (container.querySelector<HTMLButtonElement>('[data-testid="issue-unified-labels-add-trigger"]')!).click();
     });
     await flush();
 
-    expect(container.querySelector('input[placeholder="Search labels..."]')).not.toBeNull();
+    expect(document.querySelector('input[aria-label="Search labels or type key=value"]')).not.toBeNull();
     expect(container.querySelector('button[title="Delete Bug"]')).toBeNull();
 
     act(() => root.unmount());
@@ -2670,11 +2667,11 @@ describe("IssueProperties", () => {
     const labelsTrigger = findRowTrigger(container, "Labels");
     expect(labelsTrigger?.textContent).toContain("Bug");
     await act(async () => {
-      labelsTrigger!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      (container.querySelector<HTMLButtonElement>('[data-testid="issue-unified-labels-add-trigger"]')!).click();
     });
     await flush();
 
-    const labelButtons = Array.from(container.querySelectorAll("button"))
+    const labelButtons = Array.from(document.querySelectorAll("button"))
       .filter((button) => button.textContent?.includes("Bug") || button.textContent?.includes("Feature"));
     const bugButton = labelButtons.find((button) => button.textContent?.includes("Bug") && button.querySelector("svg"));
     const featureButton = labelButtons.find((button) => button.textContent?.includes("Feature"));

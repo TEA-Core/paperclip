@@ -42,6 +42,25 @@ const support = await getEmbeddedPostgresTestSupport();
     return { companyId, issueId, workspaceId, actor: { type: "board" as const, source: "local_implicit" as const, isInstanceAdmin: true } };
   }
 
+  it("preserves an intervening task workspace binding during repository admission", async () => {
+    const f = await fixture();
+    const owner = executionWorkspaceService(db);
+    const [before] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(before.executionWorkspaceId).toBeNull();
+
+    const [selected] = await db.insert(executionWorkspaces).values({
+      companyId: f.companyId, projectId: null, sourceIssueId: f.issueId,
+      mode: "shared_workspace", strategyType: "project_primary",
+      name: "Selected task workspace", cwd: `/tmp/selected-${f.issueId}`,
+    }).returning();
+    await owner.bindTaskWorkspace(f.companyId, f.issueId, selected.id);
+
+    await expect(owner.bindTaskWorkspace(f.companyId, f.issueId, f.workspaceId, {}, null, true))
+      .rejects.toMatchObject({ status: 409, message: "Task workspace binding changed" });
+    const [after] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(after).toMatchObject({ executionWorkspaceId: selected.id, workspaceBindingRevision: before.workspaceBindingRevision + 1 });
+  });
+
   it("persists a projectless binding, preserves it on project edits, and lists it in overview", async () => {
     const f = await fixture(), svc = executionWorkspaceService(db);
     await svc.bindTaskWorkspace(f.companyId, f.issueId, f.workspaceId);

@@ -240,7 +240,6 @@ import {
   parseTeamsPersonalRecipientBinding,
   type TeamsPersonalRecipientAdmission,
 } from "../services/chat-teams-personal-recipient.js";
-import * as discordQuestionForms from "../services/chat-discord-question-forms.js";
 import { issueService } from "../services/issues.js";
 import { resumeSlackConversation } from "../services/slack-conversation-state.js";
 import { retryChatControlAdmission } from "../services/chat-control-admission-retry.js";
@@ -3206,6 +3205,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const f = await subscribedGitHubFixture(threadId);
       await addPeerGitHubBot(f);
       const wakeCount = f.wakeup.mock.calls.length;
+      const reactionsBefore = [...(f.runtime.endpoints.get(f.endpoint.id)?.reactions ?? [])];
       const message = makeMessage({ id: "41902", text: "@GONZO[bot] tell me a joke", userId: "42", userName: "octocat" });
       const send = () => deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread: f.thread, trigger: "subscribed_message", message });
       await send(); await send();
@@ -3216,8 +3216,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(JSON.stringify(rows[0].normalizedEvent)).not.toContain("tell me a joke");
       expect(await readIssueCommentsByIssueId(f.conversation.issueId!)).toHaveLength(1);
       expect(f.wakeup).toHaveBeenCalledTimes(wakeCount);
-      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual([]);
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual(reactionsBefore);
+      expect(f.responseWrites).toHaveLength(0);
       expect(await f.service.listActivity(f.endpoint.id)).toEqual(expect.arrayContaining([
         expect.objectContaining({ status: "filtered", detail: "GitHub message explicitly addresses a different recipient" }),
       ]));
@@ -3330,8 +3330,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         chatEndpointResources, chatGitHubConfigurations, chatExternalPrincipals, chatIdentityLinks,
         companyMemberships, chatActions, heartbeatRuns }, capture);
       try {
-        const receipt = await githubResponseCommentService(db, f.providerFetch).tryAcknowledge(delivery.id);
-        expect(receipt?.id).toBeTruthy();
+        await githubResponseCommentService(db, f.providerFetch).tryAcknowledge(delivery.id);
+        const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, delivery.id),
+          eq(chatActions.kind, "github_response_comment")));
+        expect(response).toMatchObject({ status: "processed", result: { final: false, code: "deferred_until_result" } });
       } finally { capture.flush(); }
       expect(Number(events.at(-1)?.responseValueBytes)).toBeLessThan(24_000);
       expect(events.filter(event => event.table === "chat_message_links").length).toBeGreaterThan(0);
@@ -3595,6 +3597,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("keeps per-request passive response waits quiet outside the main GitHub PR thread", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Current response", idempotencyKey: "current-response",
+      });
       const originalBody = [...f.responseComments.values()][0].body;
       const writes = f.responseWrites.length;
       await db.update(heartbeatRuns).set({ status: "succeeded", nativePhase: "committed", resultJson: {
@@ -3653,7 +3658,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(delivery.state).toBe("filtered");
       expect(f.wakeup).toHaveBeenCalledTimes(wakeCount);
       expect(await readIssueCommentsByIssueId(f.conversation.issueId!)).toHaveLength(1);
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.responseWrites).toHaveLength(0);
     });
     it("retains a provider-verified GitHub mention when its plain text uses an alias", async () => {
       const f = await subscribedGitHubFixture("github:paperclipai/paperclip:419");
@@ -3699,8 +3704,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("adopts an existing GitHub PR placeholder and retires earlier duplicate placeholders", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "current review", idempotencyKey: "initial-progress",
+      });
       const original = [...f.responseComments.values()][0];
-      original.body = original.body.replace(/<!-- paperclip-pr-response:[^>]+ -->\n/, "");
+      const legacyMarker = `<!-- paperclip-pr-response:${createHash("sha256")
+        .update(`${f.companyId}:${f.endpoint.id}:${f.conversation.externalThreadId.toLowerCase()}`).digest("hex")} -->`;
+      original.body = `${original.body.replace(/<!-- paperclip-response:[^>]+ -->\n/, "")}${legacyMarker}\n`;
       await db.delete(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_pr_response_comment")));
       // Reconcile a pre-upgrade acknowledgement before its run completes.
       const [first] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
@@ -3766,15 +3776,15 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       }
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
       await githubResponseCommentService(db, f.providerFetch).processPending();
-      const body = [...f.responseComments.values()][0].body;
-      expect(body).not.toMatch(/Review queued|Working on this/);
-      expect(body).toContain("paperclip-response-state:final");
+      expect(f.responseComments.size).toBe(0);
+      expect(f.responseWrites).toEqual([]);
       const responses = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
       expect(responses.length).toBeGreaterThan(0);
       for (const receipt of responses) expect(await chatHistoryActionBlocks(db, receipt.id)).toBe(false);
     });
     it("retires a legacy coalesced GitHub placeholder before replacing its receipt", async () => {
       const f = await publicationRetryFixture();
+      await f.service.execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       const original = { ...[...f.responseComments.values()][0] };
       const [first] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
       const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
@@ -3869,6 +3879,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("retires a legacy GitHub placeholder when its acknowledgement is superseded", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       const original = { ...[...f.responseComments.values()][0] };
       const [first] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
       const duplicateId = 799999;
@@ -3876,12 +3887,6 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         body: original.body.replace(/<!-- paperclip-pr-response:[^>]+ -->\n/, ""),
         html_url: "https://github.com/paperclipai/paperclip/pull/418#issuecomment-799999" });
       await db.update(chatActions).set({ status: "received", result: { ...first.result, id: String(duplicateId) } }).where(eq(chatActions.id, first.id));
-      const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
-      await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
-        trigger: "mention", message: makeMessage({ id: "41802", text: "Review again", userId: "42", userName: "octocat", mentioned: true }) });
-      const links = await db.select().from(chatMessageLinks).where(and(eq(chatMessageLinks.endpointId, f.endpoint.id), eq(chatMessageLinks.direction, "inbound")));
-      const latest = await chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802" });
-      await db.update(heartbeatRuns).set({ contextSnapshot: { ...latest, wakeCommentIds: links.map(link => link.commentId) } }).where(eq(heartbeatRuns.id, f.run.id));
       await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", { body: "Newer progress", idempotencyKey: "latest-progress" });
       await githubResponseCommentService(db, f.providerFetch).tryAcknowledge(first.deliveryId!);
       expect(f.responseComments.get(duplicateId)?.body).toContain("current review");
@@ -3895,7 +3900,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       let unavailable = true;
       let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH")
+          || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           if (unavailable) return new Response("Unavailable", { status: 503, headers: { "retry-after": "120" } });
         }
@@ -3945,7 +3951,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const result = await f.service.execute(f.session, "submit_review", { ...f.assessment,
         findings: [{ key: "note", path: "src/math.ts", line: 1, side: "RIGHT", severity: "error", category: "correctness", body: "Example finding" }],
       }, "lost-receipts");
-      expect(result).toMatchObject({ status: "processed", score: 3, conclusion: "neutral" });
+      expect(result).toMatchObject({ status: "failed", score: 3, conclusion: "neutral" });
+      const pending = await f.action();
+      await db.update(chatActions).set({ result: { ...pending.result, retryAt: new Date(0).toISOString() } })
+        .where(eq(chatActions.id, pending.id));
+      await f.service.processPending();
       expect(f.inline).toHaveLength(1);
       expect(f.checks).toHaveLength(1);
       expect(f.writes.filter(write => write.method === "POST")).toHaveLength(2);
@@ -3957,7 +3967,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       let unavailable = true;
       let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH")
+          || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           if (unavailable) return new Response("Unavailable", { status: 503, headers: { "retry-after": "120" } });
         }
@@ -3995,7 +4006,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const f = await publicationRetryFixture();
       let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH") || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           return new Response("Rejected", { status });
         }
@@ -4012,7 +4023,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const f = await publicationRetryFixture();
       let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH") || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           return new Response("Unavailable", { status: 503, headers: { "retry-after": "120" } });
         }
@@ -4048,7 +4059,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           checks.push(JSON.parse(String(init.body)));
           return Response.json({ id: 419, html_url: "https://github.com/checks/419" });
         }
-        if (url.includes("/issues/comments/") && init?.method === "PATCH" && ++summaryAttempts === 1)
+        if (((url.includes("/issues/comments/") && init?.method === "PATCH")
+          || (url.includes("/issues/418/comments") && init?.method === "POST")) && ++summaryAttempts === 1)
           return new Response("Temporary provider failure", { status: providerStatus, headers: { "retry-after": "1" } });
         return undefined;
       });
@@ -4301,7 +4313,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           checks.push(JSON.parse(String(init.body)));
           return Response.json({ id: 419, html_url: "https://github.com/checks/419" });
         }
-        if (url.includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((url.includes("/issues/comments/") && init?.method === "PATCH")
+          || (url.includes("/issues/418/comments") && init?.method === "POST")) {
           await new Promise(resolve => setTimeout(resolve, delayMs));
         }
         return undefined;
@@ -4325,7 +4338,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         return action?.status;
       }, { timeout: 15_000 }).toBe("processed");
       expect(f.responseComments.size).toBe(1);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
       expect(checks).toContainEqual(expect.objectContaining({ conclusion: "neutral", status: "completed" }));
       if (timeoutMs === undefined) {
         expect(result).toMatchObject({ value: { status: "completed", result: { data: { status: "processed", score: 5, conclusion: "neutral" } } } });
@@ -4384,9 +4397,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         const invalidCoverage = await gateway.executeTool({ sessionToken: session.token, tool: tool.name,
           parameters: { ...parameters, coverage: { ...parameters.coverage!, reviewedPaths: ["outside-this-pr.ts"] } } })
           .then(() => null, error => error);
-        expect(invalidCoverage).toMatchObject({ status: 409,
+        expect(invalidCoverage).toMatchObject({ status: 409, reasonCode: "github_review_path_not_in_pr",
           message: "Assessment coverage and findings must refer to this PR's allowed changed files" });
-        expect(invalidCoverage).not.toHaveProperty("reasonCode");
       }
       await db.insert(toolPolicies).values({ companyId: f.companyId, name: "Revoke publication", policyType: "block", priority: 0,
         selectors: { catalogEntryId: tool.catalogEntryId! } });
@@ -4459,7 +4471,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(await gateway.executeTool(input)).toMatchObject({ invocationId: retry.invocationId,
         result: { data: name === "begin_review" ? { reviewedCommit: f.head } : { status: "processed" } } });
       expect(f.responseWrites).toHaveLength(writes);
-      expect(f.responseComments.size).toBe(1);
+      expect(f.responseComments.size).toBe(name === "submit_review" ? 1 : 0);
     });
     it("stages one assessment when the timed-out metadata read completes alongside its retry", async () => {
       const f = await publicationRetryFixture();
@@ -4491,7 +4503,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(actions).toHaveLength(1);
       expect(actions[0].status).toBe("processed");
       expect(f.responseComments.size).toBe(1);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
     }, 60_000);
     it("rejects changed requests and revoked access before repeating an unstaged review", async () => {
       const f = await publicationRetryFixture();
@@ -4522,14 +4534,15 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await expect(gateway.executeTool(input)).rejects.toThrow();
       expect(await f.action()).toBeUndefined();
       expect(metadataReads).toBe(failedReads);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual([]);
     });
     it("reads pending GitHub receipts without dispatch and refuses a missing publication", async () => {
       const f = await publicationRetryFixture();
       let attempts = 0;
       let unavailable = true;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/comments/") && init?.method === "PATCH") {
+        if ((String(input).includes("/issues/comments/") && init?.method === "PATCH")
+          || (String(input).includes("/issues/418/comments") && init?.method === "POST")) {
           attempts++;
           if (unavailable) return new Response("Unavailable", { status: 503, headers: { "retry-after": "120" } });
         }
@@ -4655,7 +4668,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           eq(chatActions.kind, "github_response_comment")));
         expect(denied).toMatchObject({ status: "cancelled", result: { retryable: false, code: "authorization_changed" } });
         expect(invalid.responseWrites).toHaveLength(invalidWrites);
-        expect(valid.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+        expect(valid.responseWrites.map(write => write.method)).toEqual(["POST"]);
         await expect.poll(() => ({ next: coordinator.nextWakeAt(), active: idleWorkSnapshot().active }),
           { timeout: 5000 }).toEqual({ next: null, active: 0 });
         vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
@@ -4663,7 +4676,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         try {
           await vi.advanceTimersByTimeAsync(120_000);
           expect(reads).not.toHaveBeenCalled(); expect(writes).not.toHaveBeenCalled();
-          expect(valid.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+          expect(valid.responseWrites.map(write => write.method)).toEqual(["POST"]);
         } finally { reads.mockRestore(); writes.mockRestore(); }
         expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
@@ -4671,6 +4684,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
 
     it.each(["passive", "missing"] as const)("keeps native presentation idle until its committed GitHub outcome: %s", async outcome => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       await db.update(heartbeatRuns).set({ status: "succeeded", nativePhase: "observed", resultJson: null })
         .where(eq(heartbeatRuns.id, f.run.id));
       const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
@@ -5049,8 +5063,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           expect((await db.select().from(chatActions).where(eq(chatActions.id, action.id)))[0].status).toBe("processed");
           expect(idleWorkSnapshot().active).toBe(0); expect(coordinator.nextWakeAt()).toBeNull();
         }, { timeout: 10_000 });
-        expect(f.responseWrites).toHaveLength(1);
-        expect(f.responseWrites[0].body).toContain("Working on this");
+        expect(f.responseWrites).toEqual([]);
         const settledReads = vi.spyOn(db, "select"), settledWrites = vi.spyOn(db, "transaction");
         await vi.advanceTimersByTimeAsync(120_000);
         expect(settledReads).not.toHaveBeenCalled(); expect(settledWrites).not.toHaveBeenCalled();
@@ -5112,7 +5125,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           expect(idleWorkSnapshot().active).toBe(0); expect(coordinator.nextWakeAt()).toBeNull();
         }, { timeout: 10_000 });
         if (outcome !== "expiry" && outcome !== "streaming quarantine") expect(processedAt).toBeLessThan(job.expiresAt.getTime());
-        expect(f.responseWrites).toHaveLength(["failure", "expiry"].includes(outcome) ? 1 : 0);
+        expect(f.responseWrites).toHaveLength(0);
         const reads = vi.spyOn(db, "select"), writes = vi.spyOn(db, "transaction");
         await vi.advanceTimersByTimeAsync(120_000);
         expect(reads).not.toHaveBeenCalled(); expect(writes).not.toHaveBeenCalled();
@@ -5152,28 +5165,31 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await db.transaction(skip);
         await vi.waitFor(async () => {
           await vi.advanceTimersByTimeAsync(10);
-          expect(f.responseWrites).toHaveLength(1);
+          expect(f.responseWrites).toEqual([]);
           expect(coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0);
         }, { timeout: 10_000 });
+        const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+          eq(chatActions.kind, "github_response_comment")));
+        expect(action).toMatchObject({ status: "processed", result: { final: false, code: "deferred_until_result" } });
         expect(Date.now()).toBeLessThan(job.expiresAt.getTime());
         expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
     });
 
     it.each(["drain", "standby", "shutdown"] as const)("stops GitHub acknowledgement sends at %s between provider requests", async mode => {
-      const f = await reviewBotFixture();
-      f.setSupplementalProviderFetch(async (input, init) => String(input).includes("/issues/418/comments") && init?.method === "POST" ? new Response("unavailable", { status: 503 }) : undefined);
-      const thread = makeThread({ channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:issue:418" }).thread;
-      await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
-        trigger: "mention", message: makeMessage({ id: "41801", text: "Fix this", userId: "42", userName: "octocat", mentioned: true }) });
+      const f = await toolReplyFixture();
+      const reviews = githubChatReviewService(db, f.providerFetch);
+      await reviews.execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
-      expect(action.status).toBe("failed"); expect(action.result?.attempts).toBe(1);
-      await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, action.id));
+      await db.update(chatActions).set({ status: "failed", result: {
+        ...action.result, attempts: 1, retryable: true, retryAt: new Date(0).toISOString(),
+      } }).where(eq(chatActions.id, action.id));
+      await db.update(heartbeatRuns).set({ status: "failed", updatedAt: new Date() }).where(eq(heartbeatRuns.id, f.run.id));
       let release!: () => void, entered!: () => void;
       const held = new Promise<void>(resolve => { release = resolve; });
       const started = new Promise<void>(resolve => { entered = resolve; });
       f.setSupplementalProviderFetch(async input => {
-        if (String(input).includes("/issues/418/comments?")) { entered(); await held; }
+        if (String(input).includes("/issues/418/comments?") || String(input).includes("/issues/comments/")) { entered(); await held; }
         return undefined;
       });
       let canRun = true;
@@ -5186,23 +5202,23 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await started;
         if (mode === "shutdown") stopping = coordinator.stop(); else canRun = false;
         release(); await worker.ready; await stopping;
-        expect(f.responseWrites).toEqual([]);
+        expect(f.responseWrites).toHaveLength(1);
         expect((await db.select().from(chatActions).where(eq(chatActions.id, action.id)))[0].result?.attempts).toBe(1);
         canRun = true;
         if (mode === "shutdown") {
           coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
           worker = f.service.registerGitHubAcknowledgementWork(coordinator, () => true); await worker.ready;
         } else worker.wake();
-        await vi.waitFor(() => { expect(f.responseWrites).toHaveLength(1); expect(coordinator.nextWakeAt()).toBeNull(); }, { timeout: 10_000 });
+        await vi.waitFor(() => { expect(f.responseWrites).toHaveLength(2); expect(coordinator.nextWakeAt()).toBeNull(); }, { timeout: 10_000 });
         expect(errors).toEqual([]);
       } finally { release(); await stopping; await coordinator.stop(); }
     });
 
-    it("retries a failed GitHub acknowledgement at its saved deadline", async () => {
+    it("defers a GitHub acknowledgement without a provider retry before a result", async () => {
       const f = await reviewBotFixture();
-      let unavailable = true, attempts = 0;
+      let attempts = 0;
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (String(input).includes("/issues/418/comments") && init?.method === "POST") { attempts++; if (unavailable) return new Response("unavailable", { status: 503 }); }
+        if (String(input).includes("/issues/418/comments") && init?.method === "POST") attempts++;
         return undefined;
       });
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
@@ -5213,17 +5229,16 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
           trigger: "mention", message: makeMessage({ id: "41801", text: "Fix this", userId: "42", userName: "octocat", mentioned: true }) });
         const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
-        expect(action.status).toBe("failed"); expect(attempts).toBe(1);
-        await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(10); expect(coordinator.nextWakeAt()).toBe(Date.parse(String(action.result?.retryAt))); });
-        unavailable = false;
-        await vi.advanceTimersByTimeAsync(Math.max(0, coordinator.nextWakeAt()! - Date.now()));
-        await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(10); expect(f.responseWrites).toHaveLength(1); expect(coordinator.nextWakeAt()).toBeNull(); }, { timeout: 10_000 });
-        expect(attempts).toBe(2);
+        expect(action).toMatchObject({ status: "processed", result: { final: false, code: "deferred_until_result" } });
+        expect(attempts).toBe(0); expect(f.responseWrites).toEqual([]);
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(attempts).toBe(0); expect(coordinator.nextWakeAt()).toBeNull();
       } finally { await coordinator.stop(); vi.useRealTimers(); }
     });
 
     it.each(["received", "failed", "cancelled"] as const)("preserves the %s GitHub receipt lifecycle during acknowledgement recovery", async status => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", { body: "Progress", idempotencyKey: "progress" });
       const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
       expect(action.result?.id).toBeTruthy();
       await db.update(chatActions).set({ status }).where(eq(chatActions.id, action.id));
@@ -5281,8 +5296,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await db.update(chatPublications).set({ state: "delivery_unknown" }).where(eq(chatPublications.idempotencyKey, `fast-response:${job.id}`));
       } else await f.service.processPendingPublications();
       await githubResponseCommentService(db, f.providerFetch).processPending();
-      if (outcome === "failed") expect(f.responseWrites).toEqual([expect.objectContaining({ body: expect.stringContaining("Working on this") })]);
-      else expect(f.responseWrites).toEqual([]);
+      expect(f.responseWrites).toEqual([]);
       if (outcome === "published") {
         expect(f.runtime.endpoints.get(f.endpoint.id)!.posts).toContainEqual({ threadId: thread.id, text: "I’ll check the border styling." });
         const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
@@ -5309,14 +5323,26 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await f.service.processPendingDeliveries(1, action.deliveryId!);
       const [accepted] = await readChatActionsById(action.id);
       expect(accepted.status).toBe("processed");
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
-      expect([...f.responseComments.values()][0].body).toContain("Working on this");
+      expect(f.responseWrites).toEqual([]);
+      const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, action.deliveryId!),
+        eq(chatActions.kind, "github_response_comment")));
+      expect(response).toMatchObject({ status: "processed", result: { final: false, code: "deferred_until_result" } });
     });
     it("finalizes every working comment in a coalesced GitHub run", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "First working", idempotencyKey: "first-working",
+      });
       const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
       await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
         trigger: "mention", message: makeMessage({ id: "41802", text: "And this too", userId: "42", userName: "octocat", mentioned: true }) });
+      const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await chatWakeContext({
+          endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802",
+        }) }).returning();
+      await githubChatReviewService(db, f.providerFetch).execute({ ...f.session, runId: next.id }, "update_comment", {
+        body: "Second working", idempotencyKey: "second-working",
+      });
       // Acknowledgements use a best-effort publication lane. Establish both
       // working comments before testing their coalesced completion cleanup.
       await expect.poll(async () => {
@@ -5333,9 +5359,19 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("settles a deleted coalesced working comment without blocking the current GitHub response", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "First working", idempotencyKey: "first-working",
+      });
       const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
       await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
         trigger: "mention", message: makeMessage({ id: "41802", text: "And this too", userId: "42", userName: "octocat", mentioned: true }) });
+      const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await chatWakeContext({
+          endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802",
+        }) }).returning();
+      await githubChatReviewService(db, f.providerFetch).execute({ ...f.session, runId: next.id }, "update_comment", {
+        body: "Second working", idempotencyKey: "second-working",
+      });
       await expect.poll(async () => { await githubResponseCommentService(db, f.providerFetch).processPending(); return f.responseComments.size; }, { timeout: 10_000 }).toBe(2);
       const firstId = [...f.responseComments.keys()][0];
       f.responseComments.delete(firstId);
@@ -5366,7 +5402,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(f.responseComments.size).toBe(1);
       expect([...f.responseComments.values()][0].body).toContain("without publishing a final response");
       expect([...f.responseComments.values()][0].body).toContain("paperclip-response-state:final");
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
     });
     it("parks a GitHub acknowledgement until native presentation commits", async () => {
       const f = await toolReplyFixture();
@@ -5397,22 +5433,22 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           } finally { reads.mockRestore(); writes.mockRestore(); }
         };
         await quiet();
-        expect(f.responseWrites).toHaveLength(1);
+        expect(f.responseWrites).toHaveLength(0);
         await expect(db.transaction(async tx => {
           await commit(tx as unknown as typeof db);
           expect((await readHeartbeatRunsById(f.run.id))[0].resultJson?.presentationDecision).toBeUndefined();
           throw new Error("rollback presentation");
         })).rejects.toThrow("rollback presentation");
         await quiet();
-        expect(f.responseWrites).toHaveLength(1);
+        expect(f.responseWrites).toHaveLength(0);
         await commit(db);
         await vi.waitFor(async () => {
           await vi.advanceTimersByTimeAsync(10);
           expect((await db.select().from(chatActions).where(eq(chatActions.id, action.id)))[0])
             .toMatchObject({ status: "processed", result: { final: true } });
         }, { timeout: 10_000 });
-        expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
-        expect(f.responseWrites[1].body).toContain("without publishing a final response");
+        expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
+        expect(f.responseWrites[0].body).toContain("without publishing a final response");
         await quiet();
         expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
@@ -5447,10 +5483,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       "updates one GitHub acknowledgement through progress and final answer in %s", async threadId => {
       const f = await toolReplyFixture(threadId);
       const service = githubChatReviewService(db, f.providerFetch);
-      expect(f.responseWrites).toHaveLength(1);
-      expect(f.responseWrites[0]).toMatchObject({ method: "POST", body: expect.stringContaining(
-        threadId === "github:paperclipai/paperclip:418" ? "Review queued" : "Working on this") });
-      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual([]);
+      expect(f.responseWrites).toHaveLength(0);
+      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual([
+        { emoji: "eyes", messageId: "41801", threadId },
+      ]);
       const progress = await service.execute(f.session, "update_comment", { body: "Checking the request", idempotencyKey: "progress-1" });
       expect(progress.status).toBe("processed");
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe("none");
@@ -5459,7 +5495,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const final = await service.execute(f.session, "comment", { body: "Yes, I am here. /\\_/\\", idempotencyKey: "final" });
       expect(final.status).toBe("processed");
       await service.execute(f.session, "comment", { body: "Yes, I am here. /\\_/\\", idempotencyKey: "final" });
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH", "PATCH", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH", "PATCH"]);
       expect(new Set(f.responseWrites.map(write => write.id)).size).toBe(1);
       expect(f.responseComments.size).toBe(1);
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe("confirmed");
@@ -5473,6 +5509,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it.each([false, true])("finishes the same GitHub working comment after an authorized same-App reconnect (legacy: %s)", async legacy => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Progress", idempotencyKey: "progress-before-reconnect",
+      });
       const originalId = f.responseWrites[0].id;
       if (legacy) await db.update(chatActions).set({ payload: { runtimeGeneration: (f.endpoint.setup as InternalSetupState).runtimeGeneration ?? 0, agentId: f.assignedAgentId } })
         .where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment")));
@@ -5487,6 +5526,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("still fences a GitHub publication when reconnect races the provider read", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Progress", idempotencyKey: "progress-before-reconnect",
+      });
       let reconnected = false;
       f.setSupplementalProviderFetch(async (input, init) => {
         if (!reconnected && String(input).includes("/issues/comments/") && (!init?.method || init.method === "GET")) {
@@ -5512,6 +5554,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("recovers an acknowledgement whose local receipt was lost without posting another comment", async () => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Progress", idempotencyKey: "initial-progress",
+      });
       const originalId = f.responseWrites[0].id;
       await db.update(chatActions).set({ result: {}, status: "received" }).where(and(
         eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_response_comment"),
@@ -5531,21 +5576,23 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await expect(service.execute(f.session, "update_comment", { body: "Checking", idempotencyKey: "progress", commentId: "123" })).rejects.toThrow();
       await db.update(chatIdentityLinks).set({ status: "revoked" }).where(eq(chatIdentityLinks.endpointId, f.endpoint.id));
       await expect(service.execute(f.session, "update_comment", { body: "Checking", idempotencyKey: "progress" })).rejects.toThrow();
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.responseWrites).toHaveLength(0);
     });
     it("retries an ambiguous GitHub edit without creating another comment", async () => {
       const f = await toolReplyFixture();
+      const service = githubChatReviewService(db, f.providerFetch);
+      await service.execute(f.session, "update_comment", { body: "Checking details", idempotencyKey: "progress-before-edit" });
       let unavailable = true;
       f.setSupplementalProviderFetch(async (input, init) => {
         if (String(input).includes("/issues/comments/") && init?.method === "PATCH" && unavailable) throw new Error("Response lost");
         return undefined;
       });
-      const service = githubChatReviewService(db, f.providerFetch);
       const result = await service.execute(f.session, "comment", { body: "Here is your answer", idempotencyKey: "retry-reply" });
       expect(result.status).toBe("failed");
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe("unsettled");
       unavailable = false;
-      const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_publication")));
+      const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_publication"), eq(chatActions.status, "failed")));
       await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, action.id));
       await service.processPending();
       expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
@@ -5554,6 +5601,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it.each(["human", "missing_marker"])("does not edit a %s replacement of the bound GitHub comment", async kind => {
       const f = await toolReplyFixture();
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Checking details", idempotencyKey: "progress-before-replacement",
+      });
       const comment = [...f.responseComments.values()][0];
       if (kind === "human") comment.user.login = "octocat";
       else comment.body = "unrelated comment";
@@ -5566,15 +5616,25 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const service = githubChatReviewService(db, f.providerFetch);
       await service.execute(f.session, "comment", { body: "Done", idempotencyKey: "answer" });
       await service.execute(f.session, "update_comment", { body: "Still working", idempotencyKey: "late-progress" });
-      expect(f.responseWrites).toHaveLength(2);
+      expect(f.responseWrites).toHaveLength(1);
       expect([...f.responseComments.values()][0].body).toContain("Done");
     });
     it.each([false, true])("closes an inline-only GitHub review when an earlier working comment was deleted: %s", async deletedSibling => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "First working", idempotencyKey: "first-inline-working",
+      });
       if (deletedSibling) {
         const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
         await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
           trigger: "mention", message: makeMessage({ id: "41802", text: "Review this too", userId: "42", userName: "octocat", mentioned: true }) });
+        const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+          status: "running", runtimeMode: "native", contextSnapshot: await chatWakeContext({
+            endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802",
+          }) }).returning();
+        await githubChatReviewService(db, f.providerFetch).execute({ ...f.session, runId: next.id }, "update_comment", {
+          body: "Second working", idempotencyKey: "second-inline-working",
+        });
         await expect.poll(async () => { await githubResponseCommentService(db, f.providerFetch).processPending(); return f.responseWrites.length; }, { timeout: 10_000 }).toBe(2);
         f.responseComments.delete([...f.responseComments.keys()][0]);
         const links = await db.select().from(chatMessageLinks).where(and(eq(chatMessageLinks.endpointId, f.endpoint.id), eq(chatMessageLinks.direction, "inbound")));
@@ -5622,6 +5682,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it.each(["during_summary", "after_summary"] as const)("keeps partial review delivery authoritative when the head changes %s", async phase => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment", {
+        body: "Progress", idempotencyKey: "progress-before-summary",
+      });
       const original = "b".repeat(40);
       let head = original;
       let summaryDelivered = false;
@@ -5652,7 +5715,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         findings: phase === "after_summary" ? [{ key: "note", path: "src/math.ts", line: 1, side: "RIGHT", severity: "error", category: "correctness", body: "Example finding" }] : [],
       }, `head-change-${phase}`);
       expect(summaryDelivered).toBe(true);
-      const [publication] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_publication")));
+      const [publication] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_publication"), sql`${chatActions.payload}->>'operation' = 'assessment'`));
       expect(publication.status).toBe("cancelled");
       expect(publication.result?.replyWriteStarted).toBe(true);
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe(phase === "after_summary" ? "confirmed" : "unsettled");
@@ -5684,8 +5748,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await expect(resolveChatRunPresentationAuthorizationReason(db, f.session)).resolves.toBe("internal_agent_write");
       await enqueueChatRunMilestones(db); await f.service.processPendingPublications();
       expect(f.runtime.endpoints.get(f.endpoint.id)?.posts).toEqual([]);
-      expect(f.responseWrites).toHaveLength(2);
-      expect(f.responseWrites[1]).toMatchObject({ method: "PATCH", body: expect.stringContaining("without publishing a final response") });
+      expect(f.responseWrites).toHaveLength(1);
+      expect(f.responseWrites[0]).toMatchObject({ method: "POST", body: expect.stringContaining("without publishing a final response") });
     });
     it.each(["none", "confirmed", "unsettled", "check_only", "different_run", "different_company", "wrong_agent", "denied", "ambiguous_exhausted", "cancelled_after_ambiguous", "missing_receipt"] as const)(
       "GitHub failure fallback respects exact tool delivery state: %s", async scenario => {
@@ -5712,8 +5776,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await enqueueChatRunMilestones(db); await f.service.processPendingPublications();
         const posts = f.runtime.endpoints.get(f.endpoint.id)?.posts ?? [];
         expect(posts).toHaveLength(0);
-        expect(f.responseWrites).toHaveLength(expected === "none" ? 2 : 1);
-        if (expected === "none") expect(f.responseWrites[1]).toMatchObject({ method: "PATCH", body: expect.stringContaining(
+        expect(f.responseWrites).toHaveLength(expected === "none" ? 1 : 0);
+        if (expected === "none") expect(f.responseWrites[0]).toMatchObject({ method: "POST", body: expect.stringContaining(
           scenario === "different_run" ? "See the [latest response](https://github.com/paperclipai/paperclip/issues/418)" : "stopped before completing this turn") });
         const [fallback] = await db.select().from(chatPublications).where(and(eq(chatPublications.endpointId, f.endpoint.id),
           eq(chatPublications.idempotencyKey, `run:${f.run.id}:failed:${f.endpoint.id}`)));
@@ -8214,7 +8278,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     it("backs off remote head polls while an unresolved GitHub review check cannot change", async () => {
       const f = await unresolvedReviewCheckPasses();
       await f.pass();
-      expect(f.writes).toEqual([expect.objectContaining({ status: "queued" })]);
+      expect(f.writes).toEqual([expect.objectContaining({ status: "in_progress" })]);
       const idle = await f.window(600);
       expect(idle.pulls).toBeLessThanOrEqual(7);
       expect(idle.states).toBeLessThanOrEqual(21);
@@ -9382,20 +9446,29 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"], shouldAdvanceTime: true });
       const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
       let reads: ReturnType<typeof vi.spyOn> | undefined;
+      let writes: ReturnType<typeof vi.spyOn> | undefined;
+      let replacements: ReturnType<typeof vi.spyOn> | undefined;
       try {
         await f.configure(); await f.service.registerReceiverWork(coordinator, () => true).ready;
         await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); expect(coordinator.nextWakeAt()).toBeNull(); });
         const owned = f.runtime.get(f.endpoint.id)!;
         reads = vi.spyOn(db, "select");
+        replacements = vi.spyOn(f.runtime, "replaceEndpoint");
         await db.transaction(async tx => {
           await notifyChatCompanyConfiguration(tx, f.fixture.companyId);
           await tx.delete(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
         });
         await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); expect(coordinator.nextWakeAt()).toBeNull(); });
         expect(owned.shutdown).toHaveBeenCalledOnce();
-        expect(reads).toHaveBeenCalledOnce(); expect(onError).not.toHaveBeenCalled();
+        expect(reads.mock.calls.length).toBeGreaterThan(0); expect(onError).not.toHaveBeenCalled();
+        const settledReads = reads.mock.calls.length;
+        writes = vi.spyOn(db, "transaction");
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(reads).toHaveBeenCalledTimes(settledReads); expect(writes).not.toHaveBeenCalled();
+        expect(replacements).not.toHaveBeenCalled(); expect(owned.shutdown).toHaveBeenCalledOnce();
+        expect(coordinator.nextWakeAt()).toBeNull(); expect(onError).not.toHaveBeenCalled();
       } finally {
-        reads?.mockRestore(); await coordinator.stop(); vi.useRealTimers(); await f.service.shutdown();
+        reads?.mockRestore(); writes?.mockRestore(); replacements?.mockRestore(); await coordinator.stop(); vi.useRealTimers(); await f.service.shutdown();
         await db.update(chatEndpoints).set({ status: "archived" }).where(eq(chatEndpoints.id, f.endpoint.id));
       }
     });
@@ -9841,13 +9914,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       eq(chatDeliveries.providerEventId, `${input.thread.id}:${input.message.id}`),
     ));
     if (!delivery) throw new Error("Expected admitted legacy GitHub delivery");
-    const fence = delivery.normalizedEvent.runtimeContext as { generation: number; credentialFingerprint: string };
-    const [action] = await db.insert(chatActions).values({ companyId: delivery.companyId,
-      endpointId: input.endpointId, deliveryId: delivery.id, kind: "receipt_reaction",
-      providerActionId: `receipt_reaction:${delivery.id}`, status: "received",
-      payload: { version: 1, operation: "add", threadId: input.thread.id, messageId: input.message.id,
-        reaction: "eyes", runtimeGeneration: fence.generation, credentialFingerprint: fence.credentialFingerprint },
-    }).returning();
+    const [action] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, delivery.id),
+      eq(chatActions.kind, "receipt_reaction")));
+    if (!action) throw new Error("Expected durable legacy GitHub receipt reaction");
     await service.processPendingReceiptReactions(1, action.id);
   }
 
@@ -15211,7 +15280,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     ).resolves.toHaveLength(0);
   });
 
-  it("does not create SDK eyes reactions for accepted GitHub requests", async () => {
+  it("creates an eyes receipt reaction for accepted GitHub comment mentions", async () => {
     const fixture = await seedCompany();
     let reactionTransportCalls = 0;
     const { callbacks, endpoint, runtime } = await configuredGitHubEndpoint(fixture, {
@@ -15227,11 +15296,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       message: makeMessage({ id: "90901", text: "@maya acknowledge this", mentioned: true }),
       trigger: "mention",
     });
-    expect(reactionTransportCalls).toBe(0);
-    expect(runtime.endpoints.get(endpoint.id)?.reactions).toEqual([]);
+    expect(reactionTransportCalls).toBe(1);
+    expect(runtime.endpoints.get(endpoint.id)?.reactions).toEqual([
+      expect.objectContaining({ emoji: "eyes", messageId: "90901" }),
+    ]);
     expect(await db.select().from(chatActions).where(and(
       eq(chatActions.endpointId, endpoint.id), eq(chatActions.kind, "receipt_reaction"),
-    ))).toEqual([]);
+    ))).toHaveLength(1);
   });
 
   it("filters a durably admitted GitHub callback when rotation and reconnect supersede its runtime before deferred processing", async () => {
@@ -21186,6 +21257,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       });
       expect(observedCommands).toEqual({
         commands: [
+          {
+            command: "connect",
+            description: "Link your Telegram account to Paperclip",
+          },
           {
             command: "task",
             description: "Start or continue a Paperclip task",
@@ -41899,635 +41974,6 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     }
   });
 
-  it.each(["identical", "different"])(
-    "opens and corrects an actual Discord modal through current service authority exactly once (%s concurrent answers)",
-    async (concurrentMode) => {
-      const fixture = await seedCompany();
-      let holdConcurrentAnswers = false;
-      let answerWaiters = 0;
-      let releaseAnswers!: () => void;
-      const answersReady = new Promise<void>((resolve) => {
-        releaseAnswers = resolve;
-      });
-      const { callbacks, endpoint, runtime, service, wakeup } =
-        await configuredDiscordEndpoint(fixture, {
-          questionResolutionPersistBarrier: async () => {
-            if (!holdConcurrentAnswers) return;
-            if (++answerWaiters === 2) releaseAnswers();
-            await answersReady;
-          },
-        });
-      let pinned: ReturnType<typeof createChatSdkEndpointRuntime> | undefined;
-      let cleanupSpy: ReturnType<typeof vi.spyOn> | undefined;
-      try {
-        const guildId = "1457808928258658549";
-        const channelId = "333333333333333333";
-        const rootMessageId = "555555555555555615";
-        const externalUserId = "444444444444444415";
-        const threadId = `discord:${guildId}:${channelId}:${rootMessageId}`;
-        if (
-          !callbacks.onDiscordRootMentionAdmission ||
-          !callbacks.onAction ||
-          !callbacks.onModalSubmit
-        )
-          throw new Error("Discord callbacks unavailable");
-        await callbacks.onDiscordRootMentionAdmission({
-          endpointId: endpoint.id,
-          guildId,
-          channelId,
-          messageId: rootMessageId,
-          message: {
-            ...makeMessage({
-              id: rootMessageId,
-              text: "@maya collect deployment details",
-              mentioned: true,
-              userId: externalUserId,
-            }),
-            threadId,
-          } as Message,
-          threadId,
-          userId: externalUserId,
-        });
-        const delivery = await db
-          .select()
-          .from(chatDeliveries)
-          .where(
-            and(
-              eq(chatDeliveries.endpointId, endpoint.id),
-              eq(
-                chatDeliveries.providerEventId,
-                `${threadId}:${rootMessageId}`,
-              ),
-            ),
-          )
-          .then((rows) => rows[0]);
-        if (!delivery) throw new Error("Discord delivery absent");
-        await service.processPendingDeliveries(25, delivery.id);
-        await qualifySetupRoundTrip(service, endpoint.id, externalUserId);
-        await service.test(endpoint.id);
-        const [conversation] = await service.listConversations(endpoint.id);
-        const active = await service.get(endpoint.id);
-        if (!conversation || !active.providerAccountId)
-          throw new Error("Discord setup incomplete");
-        expect(active.capabilities.modals).toBe(true);
-        const linkedUserId = `discord-modal-${randomUUID()}`;
-        const now = new Date();
-        await db.insert(authUsers).values({
-          id: linkedUserId,
-          name: "Discord Modal Operator",
-          email: `${linkedUserId}@example.com`,
-          emailVerified: true,
-          createdAt: now,
-          updatedAt: now,
-        });
-        await db.insert(companyMemberships).values({
-          companyId: fixture.companyId,
-          principalType: "user",
-          principalId: linkedUserId,
-          status: "active",
-          membershipRole: "operator",
-        });
-        const principal = await db
-          .select()
-          .from(chatExternalPrincipals)
-          .where(
-            and(
-              eq(chatExternalPrincipals.companyId, fixture.companyId),
-              eq(chatExternalPrincipals.provider, "discord"),
-              eq(
-                chatExternalPrincipals.providerAccountId,
-                active.providerAccountId,
-              ),
-              eq(chatExternalPrincipals.externalId, externalUserId),
-            ),
-          )
-          .then((rows) => rows[0]);
-        if (!principal) throw new Error("Discord principal absent");
-        const intent = await service.createLinkIntent(
-          endpoint.id,
-          principal.id,
-          1800,
-        );
-        const linkToken = new URL(intent.confirmationUrl).searchParams.get(
-          "token",
-        )!;
-        await service.confirmIdentityLink(linkToken, linkedUserId);
-        const onAction = vi.fn(callbacks.onAction);
-        const onModalSubmit = vi.fn(callbacks.onModalSubmit);
-        const configuration = runtime.configurations.get(endpoint.id)!;
-        pinned = createChatSdkEndpointRuntime({
-          ...configuration,
-          callbacks: { onMessage() {}, onAction, onModalSubmit },
-          enableDiscordGateway: false,
-          logger: "silent",
-        });
-        await pinned.initialize();
-        const adapter = pinned.getProviderAdapter() as unknown as {
-          handleGatewayInteraction(input: unknown): Promise<void>;
-          fetchMessage(...args: unknown[]): Promise<unknown>;
-          buildMessagePayload(input: unknown): {
-            payload: Record<string, unknown>;
-          };
-        };
-        // Provider HTTP/socket are the only transport doubles; modal source,
-        // typed callback, token authorization, answers and wake ledger are real.
-        adapter.fetchMessage = vi.fn().mockResolvedValue(null);
-        const sourceRunId = randomUUID();
-        await db.insert(heartbeatRuns).values({
-          id: sourceRunId,
-          companyId: fixture.companyId,
-          agentId: fixture.assignedAgentId,
-          status: "succeeded",
-          contextSnapshot: {
-            issueId: conversation.issueId,
-            taskId: conversation.issueId,
-            source: "automation",
-          },
-        });
-        const interaction = await issueThreadInteractionService(db).create(
-          { id: conversation.issueId, companyId: fixture.companyId },
-          {
-            kind: "ask_user_questions",
-            continuationPolicy: "wake_assignee",
-            sourceRunId,
-            title: "Deployment details",
-            payload: {
-              version: 1,
-              title: "Deployment details",
-              questions: [
-                {
-                  id: "environment",
-                  prompt: "Environment",
-                  selectionMode: "single",
-                  required: true,
-                  allowOther: false,
-                  options: [
-                    { id: "staging", label: "Staging" },
-                    { id: "production", label: "Production" },
-                  ],
-                },
-                {
-                  id: "note",
-                  prompt: "Release note",
-                  selectionMode: "single",
-                  required: true,
-                  allowOther: true,
-                  options: [
-                    {
-                      id: "__paperclip_text__",
-                      label: "Type an answer",
-                      freeText: true,
-                    },
-                  ],
-                },
-              ],
-              questionSet: {
-                schema: "paperclip.question_set.v1",
-                title: "Deployment details",
-                questions: [
-                  {
-                    id: "environment",
-                    prompt: "Environment",
-                    required: true,
-                    answerMode: "single_select",
-                    options: [
-                      { id: "staging", label: "Staging" },
-                      { id: "production", label: "Production" },
-                    ],
-                  },
-                  {
-                    id: "note",
-                    prompt: "Release note",
-                    required: true,
-                    answerMode: "text",
-                    textValidation: { minLength: 3, maxLength: 4000 },
-                  },
-                ],
-              },
-            },
-          },
-          { agentId: fixture.assignedAgentId, runId: sourceRunId },
-        );
-        await service.processPendingPublications(1000);
-        const publication = await db
-          .select()
-          .from(chatPublications)
-          .where(
-            and(
-              eq(chatPublications.endpointId, endpoint.id),
-              eq(chatPublications.issueId, conversation.issueId),
-            ),
-          )
-          .then((rows) =>
-            rows.find((row) => row.payload.interactionId === interaction.id),
-          );
-        if (!publication?.providerMessageId)
-          throw new Error("Discord question not published");
-        const open = publication.payload.card?.actions?.find(
-          (action) =>
-            action.type === "callback" && action.actionId.startsWith("pcf:"),
-        );
-        if (!open || open.type !== "callback")
-          throw new Error("Native Discord form was not projected");
-        type NativeModal = {
-          custom_id: string;
-          title: string;
-          components: Array<{
-            type: number;
-            label: string;
-            component: {
-              type: number;
-              custom_id: string;
-              max_length?: number;
-              value?: string;
-              options?: Array<{
-                label: string;
-                value: string;
-                default?: boolean;
-              }>;
-            };
-          }>;
-        };
-        const click = (
-          customId: string,
-          id: string,
-          message = publication.providerMessageId!,
-        ) => ({
-          applicationId: "123456789012345678",
-          channel: { id: rootMessageId, parentId: channelId, type: 11 },
-          channelId: rootMessageId,
-          componentType: 2,
-          customId,
-          guildId,
-          id,
-          type: 3,
-          version: 1,
-          isChatInputCommand: () => false,
-          isMessageComponent: () => true,
-          isModalSubmit: () => false,
-          message: { id: message },
-          token: "synthetic-modal-token-never-persist",
-          user: {
-            id: externalUserId,
-            username: "operator",
-            globalName: "Operator",
-            bot: false,
-          },
-          showModal: vi
-            .fn<(modal: NativeModal) => Promise<void>>()
-            .mockResolvedValue(undefined),
-          deferUpdate: vi.fn().mockResolvedValue(undefined),
-          reply: vi.fn().mockResolvedValue(undefined),
-        });
-        const first = click(
-          `${open.actionId}\n${interaction.id}`,
-          "777777777777777720",
-        );
-        wakeup.mockClear();
-        await adapter.handleGatewayInteraction(first);
-        expect(first.showModal).toHaveBeenCalledOnce();
-        expect(first.deferUpdate).not.toHaveBeenCalled();
-        const duplicateOpen = click(
-          `${open.actionId}\n${interaction.id}`,
-          first.id,
-        );
-        await adapter.handleGatewayInteraction(duplicateOpen);
-        expect(duplicateOpen.showModal).not.toHaveBeenCalled();
-        expect(duplicateOpen.deferUpdate).not.toHaveBeenCalled();
-        expect(duplicateOpen.reply).not.toHaveBeenCalled();
-        const uncertainOpen = click(
-          `${open.actionId}\n${interaction.id}`,
-          "777777777777777729",
-        );
-        uncertainOpen.showModal.mockRejectedValue(
-          new Error("synthetic lost modal response"),
-        );
-        await adapter.handleGatewayInteraction(uncertainOpen);
-        expect(uncertainOpen.showModal).toHaveBeenCalledOnce();
-        expect(uncertainOpen.deferUpdate).not.toHaveBeenCalled();
-        const uncertainReplay = click(
-          `${open.actionId}\n${interaction.id}`,
-          uncertainOpen.id,
-        );
-        await adapter.handleGatewayInteraction(uncertainReplay);
-        expect(uncertainReplay.showModal).not.toHaveBeenCalled();
-        expect(uncertainReplay.deferUpdate).not.toHaveBeenCalled();
-        expect(uncertainReplay.reply).not.toHaveBeenCalled();
-        const modal = first.showModal.mock.calls[0]![0];
-        expect(modal.components).toHaveLength(2);
-        const select = modal.components.find(
-          (field) => field.component.type === 3,
-        )!.component;
-        const text = modal.components.find(
-          (field) => field.component.type === 4,
-        )!.component;
-        expect(text.max_length).toBe(4000);
-        const stagingValue = select.options!.find(
-          (option) => option.label === "Staging",
-        )!.value;
-        const submission = (
-          id: string,
-          note: string,
-          customId = modal.custom_id,
-        ) => ({
-          ...click(customId, id),
-          type: 5,
-          isMessageComponent: () => false,
-          isModalSubmit: () => true,
-          components: [
-            {
-              type: 18,
-              component: {
-                type: 3,
-                customId: select.custom_id,
-                values: [stagingValue],
-              },
-            },
-            {
-              type: 18,
-              component: { type: 4, customId: text.custom_id, value: note },
-            },
-          ],
-        });
-        const invalid = submission("777777777777777721", "");
-        await adapter.handleGatewayInteraction(invalid);
-        expect(onModalSubmit).toHaveBeenCalledOnce();
-        expect(onModalSubmit.mock.calls[0]![0].event.relatedThread?.id).toBe(
-          threadId,
-        );
-        expect(invalid.showModal).not.toHaveBeenCalled();
-        expect(invalid.reply).toHaveBeenCalledOnce();
-        const correction = invalid.reply.mock.calls[0]![0] as {
-          content: string;
-          flags: number;
-          components: Array<{ components: Array<{ custom_id: string }> }>;
-        };
-        expect(correction.content).toContain("Release note");
-        expect(correction.content).not.toContain(text.custom_id);
-        expect(correction.flags).toBe(64);
-        const reopenId = correction.components[0]!.components[0]!.custom_id;
-        expect(reopenId).toMatch(/^pcfr:[\w-]{43}$/);
-        const readState = () =>
-          db
-            .select()
-            .from(chatSdkState)
-            .where(eq(chatSdkState.endpointId, endpoint.id));
-        const invalidState = await readState();
-        expect(JSON.stringify(invalidState)).not.toContain(first.token);
-        expect(
-          invalidState.filter((row) =>
-            row.stateKey.startsWith("discord-question-correction:"),
-          ),
-        ).toHaveLength(1);
-
-        // The correction button belongs to a different ephemeral message. It
-        // must reauthorize the original published source and current actor.
-        await db
-          .update(companyMemberships)
-          .set({ membershipRole: "viewer" })
-          .where(
-            and(
-              eq(companyMemberships.companyId, fixture.companyId),
-              eq(companyMemberships.principalId, linkedUserId),
-            ),
-          );
-        const denied = click(
-          reopenId,
-          "777777777777777722",
-          "888888888888888888",
-        );
-        await adapter.handleGatewayInteraction(denied);
-        expect(denied.showModal).not.toHaveBeenCalled();
-        expect(denied.deferUpdate).not.toHaveBeenCalled();
-        expect(denied.reply).toHaveBeenCalledWith(
-          expect.objectContaining({
-            flags: 64,
-            content: expect.stringContaining("no longer available"),
-          }),
-        );
-        await db
-          .update(companyMemberships)
-          .set({ membershipRole: "operator" })
-          .where(
-            and(
-              eq(companyMemberships.companyId, fixture.companyId),
-              eq(companyMemberships.principalId, linkedUserId),
-            ),
-          );
-        const wrongThread = click(
-          reopenId,
-          "777777777777777730",
-          "888888888888888888",
-        );
-        wrongThread.channelId = "555555555555555999";
-        wrongThread.channel.id = wrongThread.channelId;
-        await adapter.handleGatewayInteraction(wrongThread);
-        expect(wrongThread.showModal).not.toHaveBeenCalled();
-        expect(wrongThread.deferUpdate).not.toHaveBeenCalled();
-        const wrongActor = click(
-          reopenId,
-          "777777777777777731",
-          "888888888888888888",
-        );
-        wrongActor.user.id = "444444444444444999";
-        await adapter.handleGatewayInteraction(wrongActor);
-        expect(wrongActor.showModal).not.toHaveBeenCalled();
-        await db
-          .update(chatPublications)
-          .set({ providerMessageId: "999999999999999999" })
-          .where(eq(chatPublications.id, publication.id));
-        const changedSource = click(
-          reopenId,
-          "777777777777777732",
-          "888888888888888888",
-        );
-        await adapter.handleGatewayInteraction(changedSource);
-        expect(changedSource.showModal).not.toHaveBeenCalled();
-        expect(changedSource.deferUpdate).not.toHaveBeenCalled();
-        await db
-          .update(chatPublications)
-          .set({ providerMessageId: publication.providerMessageId })
-          .where(eq(chatPublications.id, publication.id));
-        const reopened = click(
-          reopenId,
-          "777777777777777723",
-          "888888888888888888",
-        );
-        await adapter.handleGatewayInteraction(reopened);
-        expect(reopened.showModal).toHaveBeenCalledOnce();
-        expect(reopened.deferUpdate).not.toHaveBeenCalled();
-        const edited = reopened.showModal.mock.calls[0]![0];
-        expect(
-          edited.components[0]!.component.options?.find(
-            (option) => option.default,
-          )?.value,
-        ).toBe(stagingValue);
-        expect(edited.components[1]!.component.value).toBe("");
-        expect(edited.custom_id.split(":").slice(0, 2).join(":")).toBe(
-          modal.custom_id.split(":").slice(0, 2).join(":"),
-        );
-        const corrected = submission(
-          "777777777777777724",
-          "Ship safely",
-          edited.custom_id,
-        );
-        corrected.message.id = "888888888888888888";
-        const competingOpen = click(
-          `${open.actionId}\n${interaction.id}`,
-          "777777777777777734",
-        );
-        await adapter.handleGatewayInteraction(competingOpen);
-        expect(competingOpen.showModal).toHaveBeenCalledOnce();
-        const competingText =
-          concurrentMode === "identical" ? "Ship safely" : "Ship Friday";
-        const competing = submission(
-          "777777777777777735",
-          competingText,
-          competingOpen.showModal.mock.calls[0]![0].custom_id,
-        );
-        cleanupSpy = vi
-          .spyOn(discordQuestionForms, "deleteDiscordQuestionFormCorrection")
-          .mockRejectedValueOnce(new Error("synthetic draft cleanup failure"));
-        holdConcurrentAnswers = true;
-        await Promise.all([
-          adapter.handleGatewayInteraction(corrected),
-          adapter.handleGatewayInteraction(competing),
-        ]);
-        expect(answerWaiters).toBe(2);
-        expect(cleanupSpy).toHaveBeenCalledTimes(
-          concurrentMode === "identical" ? 2 : 1,
-        );
-        const [answered] = await db
-          .select()
-          .from(issueThreadInteractions)
-          .where(eq(issueThreadInteractions.id, interaction.id));
-        const winnerText = (
-          answered!.result as {
-            answers: Array<{ questionId: string; otherText?: string }>;
-          }
-        ).answers.find((answer) => answer.questionId === "note")!.otherText!;
-        expect(["Ship safely", competingText]).toContain(winnerText);
-        for (const [callback, submittedText] of [
-          [corrected, "Ship safely"],
-          [competing, competingText],
-        ] as const) {
-          expect(callback.reply).toHaveBeenCalledOnce();
-          expect(callback.reply.mock.calls[0]![0].content).toBe(
-            submittedText === winnerText
-              ? "Your response was received."
-              : "This response was not accepted. Open the linked Paperclip task or reopen the question to try again.",
-          );
-        }
-        expect(answered).toMatchObject({
-          status: "answered",
-          resolvedByUserId: linkedUserId,
-          result: {
-            answers: [
-              { questionId: "environment", optionIds: ["staging"] },
-              { questionId: "note", optionIds: [], otherText: winnerText },
-            ],
-          },
-        });
-        await waitFor(async () => {
-          const [response] = await db
-            .select()
-            .from(issueQuestionResponseDeliveries)
-            .where(
-              eq(issueQuestionResponseDeliveries.interactionId, interaction.id),
-            );
-          expect(response?.status).toBe("fallback_queued");
-        });
-        const continuationWakeCount = wakeup.mock.calls.filter(
-          ([, options]) =>
-            options.contextSnapshot?.source === "issue.interaction.respond",
-        ).length;
-        expect(continuationWakeCount).toBe(1);
-        expect(
-          (await readState()).filter((row) =>
-            row.stateKey.startsWith("discord-question-correction:"),
-          ),
-        ).toHaveLength(concurrentMode === "identical" ? 0 : 1);
-        const duplicate = submission(
-          "777777777777777725",
-          winnerText,
-          edited.custom_id,
-        );
-        await adapter.handleGatewayInteraction(duplicate);
-        expect(
-          onModalSubmit.mock.calls.at(-1)![0].event.relatedThread,
-        ).toBeUndefined();
-        expect(duplicate.reply).toHaveBeenCalledWith(
-          expect.objectContaining({ content: "Your response was received." }),
-        );
-        expect(
-          (await readState()).filter((row) =>
-            row.stateKey.startsWith("discord-question-correction:"),
-          ),
-        ).toHaveLength(0);
-        expect(
-          wakeup.mock.calls.filter(
-            ([, options]) =>
-              options.contextSnapshot?.source === "issue.interaction.respond",
-          ),
-        ).toHaveLength(1);
-        const differentAnswer = submission(
-          "777777777777777733",
-          "Ship something else",
-          edited.custom_id,
-        );
-        await adapter.handleGatewayInteraction(differentAnswer);
-        expect(differentAnswer.reply).toHaveBeenCalledWith(
-          expect.objectContaining({
-            content: expect.stringContaining("not accepted"),
-            flags: 64,
-          }),
-        );
-        expect(differentAnswer.reply.mock.calls[0]![0]).not.toHaveProperty(
-          "components",
-        );
-        expect(
-          wakeup.mock.calls.filter(
-            ([, options]) =>
-              options.contextSnapshot?.source === "issue.interaction.respond",
-          ),
-        ).toHaveLength(1);
-        const stale = click(
-          reopenId,
-          "777777777777777726",
-          "888888888888888888",
-        );
-        await adapter.handleGatewayInteraction(stale);
-        expect(stale.showModal).not.toHaveBeenCalled();
-        expect(stale.deferUpdate).not.toHaveBeenCalled();
-        const unknown = submission(
-          "777777777777777727",
-          "Ship safely",
-          `pcfs:${"Z".repeat(22)}:${randomUUID()}`,
-        );
-        await adapter.handleGatewayInteraction(unknown);
-        expect(unknown.reply).toHaveBeenCalledWith(
-          expect.objectContaining({
-            content: expect.stringContaining("not accepted"),
-            flags: 64,
-          }),
-        );
-        expect(unknown.reply.mock.calls[0]![0]).not.toHaveProperty(
-          "components",
-        );
-        // Scheduler is simulated: this proves wake_fallback exactly once, not a
-        // model turn or a live Discord login/modal interaction.
-      } finally {
-        releaseAnswers();
-        cleanupSpy?.mockRestore();
-        try {
-          await pinned?.shutdown();
-        } finally {
-          await retirePublicationFixture(service, endpoint.id);
-        }
-      }
-    },
-  );
-
   it.each([
     "warm",
     "cold",
@@ -60191,7 +59637,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         /^Send a direct message to start work with Maya\. In a group, use \/task@paperclip_\d+_bot followed by your request\./,
       ),
       expect.stringMatching(
-        /^Available commands: \/task@paperclip_\d+_bot followed by your request, \/status, \/new, and \/close\.$/,
+        /^Available commands: \/connect, \/task@paperclip_\d+_bot followed by your request, \/status, \/new, and \/close\.$/,
       ),
     ]);
     expect(wakeup).not.toHaveBeenCalled();
@@ -61201,8 +60647,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           .filter(({ method }) => method === "sendMessage")
           .map(({ body }) => (JSON.parse(body) as { text?: string }).text),
       ).toEqual([
-        "Send a direct message to start work with Maya. In a group, use /task@paperclip_guidance_test_bot followed by your request. Use /status, /new, or /close to manage the active task in this chat.",
-        "Available commands: /task@paperclip_guidance_test_bot followed by your request, /status, /new, and /close.",
+      "Send a direct message to start work with Maya. In a group, use /task@paperclip_guidance_test_bot followed by your request. Use /connect to link your Paperclip account, or /status, /new, and /close to manage the active task.",
+      "Available commands: /connect, /task@paperclip_guidance_test_bot followed by your request, /status, /new, and /close.",
       ]);
 
       await service.update(

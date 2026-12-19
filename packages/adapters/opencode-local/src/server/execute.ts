@@ -1744,6 +1744,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             ...(reconciled.issues.length > 0 ? { usageIssues: reconciled.issues } : {}),
           }
         : {};
+      const parsedError = typeof attempt.parsed.errorMessage === "string" ? attempt.parsed.errorMessage.trim() : "";
+      const incompleteStreamError = describeIncompleteOpenCodeStream(attempt.parsed.finalStepReason) ?? "";
+      const effectiveParsedError = parsedError || incompleteStreamError;
+      const rawExitCode = attempt.proc.exitCode;
+      const failedForOverride = Boolean(errorMessageOverride) && (rawExitCode ?? 0) === 0;
+      const synthesizedExitCode =
+        failedForOverride || (effectiveParsedError && (rawExitCode ?? 0) === 0) ? 1 : rawExitCode;
+
       const terminalBillingError = isOpenCodeTerminalBillingError(
         "",
         attempt.proc.stderr,
@@ -1773,6 +1781,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             stderr: attempt.proc.stderr,
             paperclipToolCallCount: attempt.parsed.paperclipToolCallCount,
             ...usageResultFields,
+            ...(synthesizedExitCode === 0 && !attempt.proc.signal && attempt.parsed.finalResponseText
+              ? { finalResponse: { disposition: "final", text: attempt.parsed.finalResponseText } }
+              : {}),
           },
           summary: attempt.parsed.summary,
           clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),
@@ -1848,19 +1859,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         return result;
       }
 
-      const parsedError = typeof attempt.parsed.errorMessage === "string" ? attempt.parsed.errorMessage.trim() : "";
-      // A stream that stopped early exits 0 and reports no error, so without this it reaches
-      // the heartbeat as exitCode 0 + no errorMessage and is recorded `succeeded`.
-      const incompleteStreamError = describeIncompleteOpenCodeStream(attempt.parsed.finalStepReason) ?? "";
-      const effectiveParsedError = parsedError || incompleteStreamError;
       const stderrLine = firstNonEmptyLine(attempt.proc.stderr);
-      const rawExitCode = attempt.proc.exitCode;
-      // We terminate a guard-tripped run with SIGTERM, which leaves exitCode
-      // null; without this it would be reported as a success or an opaque
-      // signal death rather than the failure the adapter deliberately caused.
-      const failedForOverride = Boolean(errorMessageOverride) && (rawExitCode ?? 0) === 0;
-      const synthesizedExitCode =
-        failedForOverride || (effectiveParsedError && (rawExitCode ?? 0) === 0) ? 1 : rawExitCode;
       const fallbackErrorMessage =
         effectiveParsedError ||
         (stderrLine

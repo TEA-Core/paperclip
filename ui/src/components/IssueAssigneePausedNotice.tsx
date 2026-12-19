@@ -74,17 +74,13 @@ export function IssueAssigneePausedNotice({
     </>
   );
 
-  const pauseDetail = isBudgetPause
-    ? "It was paused by a budget hard stop."
+  const body = isBudgetPause
+    ? "Messages won’t get a reply until this is resolved."
     : agent.pauseReason === "company_archived"
-      ? "It was paused because its company is archived."
+      ? "Messages won’t get a reply while this company is archived."
       : agent.pauseReason === "import"
-        ? "It arrived paused from an organization import."
-        : agent.pauseReason === "system"
-          ? "It was paused by the system."
-          : agent.pauseReason === "manual"
-            ? "It was paused manually."
-            : null;
+        ? "Imported paused — resume to get replies."
+        : "Messages won’t get a reply until resumed.";
 
   const actions = isBudgetPause ? (
     <Button size="sm" variant="outline" asChild>
@@ -113,8 +109,7 @@ export function IssueAssigneePausedNotice({
         title={title}
         actions={actions}
       >
-        {pauseDetail && `${pauseDetail} `}
-        Messages won’t get a reply. New runs will not start until the agent is resumed.
+        {body}
       </InlineBanner>
     </div>
   );

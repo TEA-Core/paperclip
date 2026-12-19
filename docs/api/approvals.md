@@ -3,7 +3,7 @@ title: Approvals
 summary: Approval workflow endpoints
 ---
 
-Approvals gate certain actions (agent hiring, CEO strategy) behind board review.
+Approvals gate certain actions (agent hiring, CEO strategy) behind review.
 
 Endpoints under `/api/approvals/{approvalId}` require a UUID approval ID.
 After authentication and request-origin checks, a malformed ID returns `404`

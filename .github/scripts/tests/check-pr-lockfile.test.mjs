@@ -78,6 +78,13 @@ test('fails when lockfile changed on a land/ branch that is not a fold', () => {
   assert.equal(result.passed, false);
 });
 
+test('applies the advisory refresh exception by branch, not app identity', () => {
+  const files = makeFiles(['pnpm-lock.yaml', 'tests/runner-e2e/report-lock.patch']);
+  assert.equal(checkLockfile(files, 'paperclip-lockfile-bot[bot]', 'chore/refresh-lockfile').passed, true);
+  assert.equal(checkLockfile(files, 'paperclip-lockfile-bot[bot]', 'fix/other').passed, false);
+  assert.equal(checkLockfile(files, 'another-app[bot]', 'chore/refresh-lockfile').passed, true);
+});
+
 test('fails when lockfile changed by regular user', () => {
   const result = checkLockfile(makeFiles(['pnpm-lock.yaml']), 'someuser', 'fix/bug');
   assert.equal(result.passed, false);

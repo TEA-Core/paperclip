@@ -6,8 +6,8 @@ import { describe, expect, it } from "vitest";
 /**
  * Regression guard for SUP-17957.
  *
- * The `Create or update pull request` step in refresh-lockfile.yml carries a
- * PR-body heredoc (`PR_BODY=$(cat <<EOF ... EOF)`) inside its `run: |` block.
+ * The `Prepare lockfile commit` step in refresh-lockfile.yml carries a
+ * PR-body heredoc (`cat > "$pr_body_file" <<'PR_BODY'`) inside its `run: |` block.
  * The heredoc body was once pasted at column 1; a YAML block scalar ends at
  * the first non-empty line indented less than the block, so the scalar
  * terminated early and GitHub failed to parse the workflow at startup (zero
@@ -57,8 +57,8 @@ describe("refresh-lockfile workflow structure (SUP-17957)", () => {
     }
   });
 
-  it("keeps the upsert-pr run block out of column 1", () => {
-    const block = stepRunBlock("Create or update pull request");
+  it("keeps the PR-body run block out of column 1", () => {
+    const block = stepRunBlock("Prepare lockfile commit");
     for (let i = 0; i < block.length; i++) {
       const line = block[i];
       if (line.length > 0) {
@@ -70,13 +70,13 @@ describe("refresh-lockfile workflow structure (SUP-17957)", () => {
     }
   });
 
-  it("keeps the PR-body heredoc fully inside the upsert-pr run block", () => {
-    const block = stepRunBlock("Create or update pull request");
+  it("keeps the PR-body heredoc fully inside the prepare run block", () => {
+    const block = stepRunBlock("Prepare lockfile commit");
     const text = block.join("\n");
-    expect(text, "heredoc opener must sit inside the run block").toContain("PR_BODY=$(cat <<EOF");
-    expect(block.some((l) => l === "          EOF"), "heredoc terminator must stay inside the run block").toBe(true);
+    expect(text, "heredoc opener must sit inside the run block").toContain("cat > \"$pr_body_file\" <<'PR_BODY'");
+    expect(block.some((l) => l === "          PR_BODY"), "heredoc terminator must stay inside the run block").toBe(true);
     expect(text, "heredoc body must stay inside the run block").toContain("## Thinking Path");
-    expect(text, "post-heredoc push logic must stay inside the run block").toContain('push --force origin "$BRANCH"');
-    expect(text, "post-heredoc PR create must stay inside the run block").toContain("--body \"$PR_BODY\"");
+    expect(text, "post-heredoc head proof must stay inside the run block").toContain('echo "head_sha=$(git rev-parse HEAD)"');
+    expect(workflow, "the Node publisher must remain the PR writer").toContain("run: node .github/scripts/lockfile-refresh-pr.mjs");
   });
 });

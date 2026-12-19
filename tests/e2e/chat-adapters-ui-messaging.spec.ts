@@ -416,7 +416,7 @@ test.describe("Board send delivery refresh", () => {
       for (const action of [
         banner.getByRole("link", { name: "Open Discord", exact: true }),
         banner.getByRole("button", { name: "Send to channel", exact: true }),
-        banner.getByRole("link", { name: "Connection", exact: true }),
+        banner.getByRole("link", { name: "Connection settings", exact: true }),
       ]) {
         await expect(action).toBeVisible();
         const box = await action.boundingBox();
@@ -544,7 +544,7 @@ test.describe("Board send delivery refresh", () => {
       ),
     ).toHaveLength(0);
     await page
-      .getByRole("textbox", { name: "Board update", exact: true })
+      .getByRole("textbox", { name: "Task update", exact: true })
       .fill("Publish these two synthetic files.");
     await page
       .getByRole("button", { name: "Send to channel", exact: true })
@@ -685,7 +685,7 @@ test.describe("Board send delivery refresh", () => {
     // The real TX/idempotency and delete/retry behavior are covered in PostgreSQL.
     const draft =
       "Share the verified result, without the private Board comment.";
-    await banner.getByRole("textbox", { name: "Board update" }).fill(draft);
+    await banner.getByRole("textbox", { name: "Task update" }).fill(draft);
     await banner
       .getByRole("button", { name: "Send to channel", exact: true })
       .last()
@@ -695,7 +695,7 @@ test.describe("Board send delivery refresh", () => {
       banner.getByText("Sending when reconnected…", { exact: true }),
     ).toBeVisible();
     await expect(
-      banner.getByRole("textbox", { name: "Board update" }),
+      banner.getByRole("textbox", { name: "Task update" }),
     ).toBeDisabled();
     await expect.poll(() => sends.length).toBe(2);
     releaseResend();
@@ -708,7 +708,7 @@ test.describe("Board send delivery refresh", () => {
       banner.getByText("Update was not sent", { exact: true }),
     ).toBeVisible();
     await expect(
-      banner.getByRole("textbox", { name: "Board update" }),
+      banner.getByRole("textbox", { name: "Task update" }),
     ).toHaveValue(draft);
     expect(sends).toHaveLength(2);
     await banner.screenshot({
@@ -718,7 +718,7 @@ test.describe("Board send delivery refresh", () => {
       .getByRole("button", { name: "Edit rejected send", exact: true })
       .click();
     await expect(
-      banner.getByRole("textbox", { name: "Board update" }),
+      banner.getByRole("textbox", { name: "Task update" }),
     ).toBeEnabled();
     await expect(
       banner.getByText(/Attach a new copy or share the task link/),
@@ -729,7 +729,7 @@ test.describe("Board send delivery refresh", () => {
       .last()
       .click();
     await expect(
-      banner.getByRole("textbox", { name: "Board update" }),
+      banner.getByRole("textbox", { name: "Task update" }),
     ).toHaveCount(0);
     expect(sends).toHaveLength(3);
     expect(sends[2]!.body).toBe(draft);
@@ -891,7 +891,7 @@ test.describe("Board send delivery refresh", () => {
       });
       expect(posts).toHaveLength(0);
       await banner
-        .getByRole("textbox", { name: "Board update", exact: true })
+        .getByRole("textbox", { name: "Task update", exact: true })
         .fill("Please review these two files.");
       await banner
         .getByRole("button", { name: "Send to channel", exact: true })
@@ -926,7 +926,7 @@ test.describe("Board send delivery refresh", () => {
         ),
       ).toBe(true);
       await expect(
-        banner.getByRole("textbox", { name: "Board update", exact: true }),
+        banner.getByRole("textbox", { name: "Task update", exact: true }),
       ).toBeDisabled();
       await expect(
         banner.getByLabel("Attach file to channel update", { exact: true }),
@@ -1002,10 +1002,10 @@ test.describe("Board send delivery refresh", () => {
         .getByRole("button", { name: "Dismiss delivery receipt", exact: true })
         .click();
       await expect(
-        banner.getByRole("textbox", { name: "Board update", exact: true }),
+        banner.getByRole("textbox", { name: "Task update", exact: true }),
       ).toHaveValue("");
       await expect(
-        banner.getByRole("textbox", { name: "Board update", exact: true }),
+        banner.getByRole("textbox", { name: "Task update", exact: true }),
       ).toBeEnabled();
       await expect(
         banner
@@ -1025,7 +1025,7 @@ test.describe("Board send delivery refresh", () => {
         ).not.toBeChecked();
       }
       await banner
-        .getByRole("textbox", { name: "Board update", exact: true })
+        .getByRole("textbox", { name: "Task update", exact: true })
         .fill("A separate text-only update.");
       expect(posts).toHaveLength(1);
       await banner
@@ -1212,7 +1212,7 @@ test.describe("Board send delivery refresh", () => {
         .getByRole("button", { name: "Send to channel", exact: true })
         .click();
       await page
-        .getByRole("textbox", { name: "Board update", exact: true })
+        .getByRole("textbox", { name: "Task update", exact: true })
         .fill("Board batch must finish all files.");
       await page.getByRole("checkbox", { name: "board-send-test.txt" }).check();
       await page
@@ -1251,7 +1251,7 @@ test.describe("Board send delivery refresh", () => {
           page.getByText("Delivery result not confirmed", { exact: true }),
         ).toBeVisible();
         await expect(
-          page.getByRole("textbox", { name: "Board update", exact: true }),
+          page.getByRole("textbox", { name: "Task update", exact: true }),
         ).toBeDisabled();
         await expectRetainedFiles();
         expect(sends).toBe(2);
@@ -1283,15 +1283,15 @@ test.describe("Board send delivery refresh", () => {
       await expect.poll(() => reads, { timeout: 8_000 }).toBeGreaterThan(0);
       await expectRetainedFiles();
       await expect(
-        page.getByRole("textbox", { name: "Board update", exact: true }),
+        page.getByRole("textbox", { name: "Task update", exact: true }),
       ).toHaveValue("Board batch must finish all files.");
       await expect(
-        page.getByRole("textbox", { name: "Board update", exact: true }),
+        page.getByRole("textbox", { name: "Task update", exact: true }),
       ).toBeDisabled();
       status = outcome === "response_lost" ? "published" : outcome;
       if (status === "published") {
         await expect(
-          page.getByRole("textbox", { name: "Board update", exact: true }),
+          page.getByRole("textbox", { name: "Task update", exact: true }),
         ).toHaveCount(0, { timeout: 8_000 });
         await expect(
           page.getByText("Sent to channel", { exact: true }),
@@ -1306,7 +1306,7 @@ test.describe("Board send delivery refresh", () => {
           ),
         ).toBeVisible({ timeout: 8_000 });
         await expect(
-          page.getByRole("textbox", { name: "Board update", exact: true }),
+          page.getByRole("textbox", { name: "Task update", exact: true }),
         ).toHaveValue("Board batch must finish all files.");
         await expect(
           page
@@ -1319,7 +1319,7 @@ test.describe("Board send delivery refresh", () => {
         // An explicit resolution elsewhere may complete the batch; this surface only reads it.
         status = "published";
         await expect(
-          page.getByRole("textbox", { name: "Board update", exact: true }),
+          page.getByRole("textbox", { name: "Task update", exact: true }),
         ).toHaveCount(0, { timeout: 8_000 });
       }
       // response_lost: the lost send, its automatic resend, and the explicit

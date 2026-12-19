@@ -20,7 +20,6 @@ import { issueContextUsage } from "../services/issue-context-usage.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
-import { caseActivityReadSqlCondition } from "../services/case-activity-access.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -169,19 +168,15 @@ export function activityRoutes(db: Db) {
   }
 
   function hasAttributionFilters(query: z.infer<typeof agentActionAuditQuerySchema>) {
-    // Case history is available to the case's ordinary readers. Its public
-    // dimensions do not expose run/responsible-person attribution; the case
-    // predicate still filters every row before pagination and enrichment.
-    const caseScope = query.entityType === "case" || query.action?.startsWith("case.");
     return query.agentId !== undefined
       || query.responsibleUserId !== undefined
       || query.runId !== undefined
-      || (!caseScope && (query.entityType !== undefined
-        || query.entityId !== undefined
-        || query.action !== undefined
-        || query.actorType !== undefined
-        || query.from !== undefined
-        || query.to !== undefined));
+      || query.entityType !== undefined
+      || query.entityId !== undefined
+      || query.action !== undefined
+      || query.actorType !== undefined
+      || query.from !== undefined
+      || query.to !== undefined;
   }
 
   function stripAuditAttribution<T extends {
@@ -290,7 +285,6 @@ export function activityRoutes(db: Db) {
       to: parsedQuery.data.to,
       readCondition: await issueReadSqlCondition(db, req.actor),
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
-      caseReadCondition: await caseActivityReadSqlCondition(db, req.actor),
     };
     const result = await svc.list(filters);
     res.json(await svc.withActorNames(result));
@@ -317,8 +311,7 @@ export function activityRoutes(db: Db) {
     }
     if (parsedQuery.data.actorScope === "agents") {
       const result = await agentAudit.list({ companyId, ...parsedQuery.data,
-        dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
-        caseReadCondition: await caseActivityReadSqlCondition(db, req.actor) });
+        dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
       res.json({ ...result, accessTier: "full" });
       return;
     }
@@ -328,8 +321,7 @@ export function activityRoutes(db: Db) {
       throw forbidden("Audit filters require permission: audit:view_agent_actions");
     }
     const result = await agentAudit.list({ companyId, ...parsedQuery.data,
-      dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
-      caseReadCondition: await caseActivityReadSqlCondition(db, req.actor) });
+      dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
     res.json({
       ...(canViewAttribution ? result : stripAuditAttribution(result)),
       accessTier: canViewAttribution ? "full" : "basic",
@@ -346,11 +338,10 @@ export function activityRoutes(db: Db) {
     // Drive our own pagination for the export; a client-supplied cursor/limit
     // would silently truncate the export, so ignore them.
     const { cursor: _cursor, limit: _limit, ...filters } = parsedQuery.data;
-    const caseReadCondition = await caseActivityReadSqlCondition(db, req.actor);
     const rows: Awaited<ReturnType<typeof agentAudit.list>>["items"] = [];
     let cursor: string | undefined;
     do {
-      const page = await agentAudit.list({ companyId, ...filters, cursor, limit: AUDIT_CSV_PAGE_SIZE, dashboardUserId: req.actor.userId, caseReadCondition });
+      const page = await agentAudit.list({ companyId, ...filters, cursor, limit: AUDIT_CSV_PAGE_SIZE, dashboardUserId: req.actor.userId });
       for (const item of page.items) {
         if (rows.length >= AUDIT_CSV_EXPORT_MAX_ROWS) break;
         rows.push(item);

@@ -26,9 +26,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROUTES_DIR = path.resolve(__dirname, "../routes");
 
 const apiPrefixes: Record<string, string> = {
-  "cases.ts": "/api",
-  "case-handoffs.ts": "/api",
-  "workflows.ts": "/api",
   "smoke-lab.ts": "/api",
   "access.ts": "/api",
   "activity.ts": "/api",
@@ -67,6 +64,7 @@ const apiPrefixes: Record<string, string> = {
   "companies.ts": "/api/companies",
   "company-skills.ts": "/api",
   "company-skill-policy.ts": "/api",
+  "computer-file-uploads.ts": "/api",
   "connection-intents.ts": "/api",
   "connection-event-wake.ts": "/",
   "ephemeral-enrollment.ts": "/api",
@@ -124,6 +122,7 @@ const apiPrefixes: Record<string, string> = {
   "recent-tasks.ts": "/api",
   "summary-slots.ts": "/api",
   "status-cards.ts": "/api",
+  "records.ts": "/api",
   "tailscale-connections.ts": "/api",
   "responsibilities.ts": "/api",
   "responsibility-areas.ts": "/api",
@@ -406,7 +405,7 @@ describe("openapi routes", () => {
   it("tells agents managed-agent profiles are created with the CLI, not a web page", () => {
     const route = buildOpenApiSpec().paths["/api/companies/{companyId}/managed-agent-profiles"];
     for (const operation of [route.get, route.post]) {
-      expect(operation.description).toContain("Board only");
+      expect(operation.description).toContain("Users only");
       expect(operation.description).toContain("There is no web page");
     }
     expect(route.post.description).toContain("paperclipai managed-agent setup --company-id <companyId>");
@@ -475,6 +474,7 @@ describe("openapi routes", () => {
       ["/api/agent-setup-progress/{id}/checklist", "put"],
       ["/api/agent-setup-progress/{id}/items/{key}", "post"],
       ["/api/agent-setup-progress/{id}/finish", "post"],
+      ["/api/agent-setup-progress/{id}/oauth-client", "post"],
     ] as const) {
       const operation = spec.paths[path][method];
       expect(operation.security, `${method} ${path}`).toEqual([{ AgentSetupTokenAuth: [] }]);
@@ -548,6 +548,8 @@ describe("openapi routes", () => {
     ["post", "/api/agents/{id}/runtime-state/reset-session"],
     ["get", "/api/agents/{id}/task-sessions"],
     ["post", "/api/issues/{id}/stalled-review-decision"],
+    ["post", "/api/companies/{companyId}/agents/connect"],
+    ["patch", "/api/companies/{companyId}/agent-identity-policy"],
   ])("documents %s %s as board-only", (method, path) => {
     const spec = buildOpenApiSpec() as any;
     const operation = spec.paths[path][method];
@@ -642,20 +644,10 @@ describe("openapi routes", () => {
     }
   });
 
-  it("removes Pipelines discovery while retaining Cases and Routines", () => {
+  it("removes Pipelines, Cases, and Case Workflows discovery while retaining Routines", () => {
     const spec = buildOpenApiSpec() as any;
     const paths = Object.keys(spec.paths);
-    expect(paths.filter((path) => /pipelines|review-cases|case-events/.test(path))).toEqual([]);
-    // Standalone handoffs also use caseId; that parameter name no longer
-    // identifies a removed Pipeline operation. Retain only their live paths.
-    expect(paths.filter((path) => path.startsWith("/api/cases/{caseId}")).sort()).toEqual([
-      "/api/cases/{caseId}/handoffs",
-      "/api/cases/{caseId}/handoffs/{handoffId}/cancel",
-      "/api/cases/{caseId}/handoffs/{handoffId}/retry",
-    ]);
-    expect(spec.paths["/api/companies/{companyId}/cases"].post).toBeDefined();
-    expect(spec.paths["/api/companies/{companyId}/case-handoffs"].post).toBeDefined();
-    expect(spec.paths["/api/cases/{id}"].get).toBeDefined();
+    expect(paths.filter((path) => /pipelines|review-cases|case-events|\/cases(\/|$)|case-handoffs|\/workflows(\/|$)/.test(path))).toEqual([]);
     expect(spec.paths["/api/routines/{id}/run"].post).toBeDefined();
   });
 
@@ -819,7 +811,7 @@ describe("openapi routes", () => {
     for (const operation of [experimental.get, experimental.patch]) {
       expect(operation.description).toContain("[Experimental settings](/<prefix>/company/settings/instance/experimental)");
       expect(operation.description).toContain("Agent credentials cannot read or change these settings");
-      expect(operation.description).toContain("Cases via enableCases");
+      expect(operation.description).toContain("Decisions via enableDecisions");
     }
   });
 
@@ -1038,8 +1030,16 @@ describe("openapi routes", () => {
   it("advertises the guarded prepared-task promotion contract to API clients", async () => {
     const res = await request(createApp()).get("/api/openapi.json");
     const patch = res.body.paths["/api/issues/{id}"].patch;
-    expect(patch.requestBody.content["application/json"].schema.properties.expectedStatusVersion)
-      .toMatchObject({ type: "integer", minimum: 0 });
+    const [ordinaryUpdate, promotion] = patch.requestBody.content["application/json"].schema.oneOf;
+    expect(ordinaryUpdate.properties).not.toHaveProperty("expectedStatusVersion");
+    expect(promotion).toMatchObject({
+      properties: {
+        status: { enum: ["todo"] },
+        expectedStatusVersion: { type: "integer", minimum: 0 },
+      },
+      required: ["status", "expectedStatusVersion"],
+      additionalProperties: false,
+    });
     expect(patch.responses["409"]).toBeDefined();
     expect(patch.description).toContain("send exactly status=todo and expectedStatusVersion");
   });
@@ -1225,7 +1225,7 @@ describe("openapi routes", () => {
     const { spec } = loadSpecRoutes();
     const schema =
       spec.paths["/api/issues/{id}"].patch.requestBody.content["application/json"]
-        .schema;
+        .schema.oneOf[0];
 
     expect(schema.additionalProperties).toBe(false);
     expect(schema.required ?? []).not.toContain("rearmExecutionPolicy");
@@ -1241,7 +1241,7 @@ describe("openapi routes", () => {
     const { spec } = loadSpecRoutes();
     const schema =
       spec.paths["/api/issues/{id}"].patch.requestBody.content["application/json"]
-        .schema;
+        .schema.oneOf[0];
 
     expect(schema.additionalProperties).toBe(false);
     for (const name of ["force", "doneTransitionOverride", "deliveryIdentity"]) {
@@ -1307,7 +1307,7 @@ describe("openapi routes", () => {
   it("documents the deliveryIdentity.headSha pattern the live delivery write applies", () => {
     const { spec } = loadSpecRoutes();
     const headSha =
-      spec.paths["/api/issues/{id}"].patch.requestBody.content["application/json"].schema.properties.deliveryIdentity
+      spec.paths["/api/issues/{id}"].patch.requestBody.content["application/json"].schema.oneOf[0].properties.deliveryIdentity
         .properties.headSha;
     const mirror = new RegExp(headSha.pattern);
     const full = "0123456789abcdef0123456789abcdef01234567";

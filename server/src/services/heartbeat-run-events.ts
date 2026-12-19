@@ -26,6 +26,7 @@ export interface AppendHeartbeatRunEventInput {
   level?: string | null;
   color?: string | null;
   message?: string | null;
+  error?: string | null;
   payload?: Record<string, unknown> | null;
   /** Reuse an existing exhaustion receipt, including receipts from older builds. */
   retryExhaustion?: {
@@ -214,7 +215,8 @@ async function appendRunEventBatch(
     assertWritable?.();
     const rows = JSON.stringify(inputs.map(input => ({
       eventType: input.eventType, stream: input.stream ?? null, level: input.level ?? null, color: input.color ?? null,
-      message: input.message ?? null, payload: input.payload ? heartbeatRunEvents.payload.mapToDriverValue(input.payload) : null,
+      message: input.message ?? null, error: input.error ?? null,
+      payload: input.payload ? heartbeatRunEvents.payload.mapToDriverValue(input.payload) : null,
     })));
     const inserted = await db.execute<Record<string, unknown>>(sql`
       with allocated_run_events as (
@@ -225,10 +227,10 @@ async function appendRunEventBatch(
         returning company_id, id as run_id, agent_id, next_event_seq - ${inputs.length}::integer as first_seq
       )
       insert into heartbeat_run_events
-        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
+        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, error, payload)
       select allocated.company_id, allocated.run_id, allocated.agent_id, allocated.first_seq + event.ordinal - 1,
         event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
-        event.value ->> 'message', (event.value ->> 'payload')::jsonb
+        event.value ->> 'message', event.value ->> 'error', (event.value ->> 'payload')::jsonb
       from allocated_run_events allocated cross join jsonb_array_elements(${rows}::jsonb) with ordinality as event(value, ordinal)
       order by event.ordinal
       returning *
@@ -279,6 +281,7 @@ async function appendRunEventBatch(
     const rows = JSON.stringify(inputs.map(input => ({
       eventType: input.eventType, stream: input.stream ?? null, level: input.level ?? null, color: input.color ?? null,
       message: input.message ?? null,
+      error: input.error ?? null,
       payload: input.payload ? heartbeatRunEvents.payload.mapToDriverValue(input.payload) : null,
       sourceEventId: input.nativeSource!.sourceEventId, sourceSeq: input.nativeSource!.sourceSeq,
       sourcePayloadSha256: nativeSha256(input.nativeSource!.canonicalPayload),
@@ -296,11 +299,11 @@ async function appendRunEventBatch(
         returning next_event_seq - ${inputs.length}::integer as first_seq
       )
       insert into heartbeat_run_events
-        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
+        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, error, payload,
           source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
       select ${first.companyId}::uuid, ${first.runId}::uuid, ${first.agentId}::uuid, allocated.first_seq + event.ordinal - 1,
         event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
-        event.value ->> 'message', (event.value ->> 'payload')::jsonb,
+        event.value ->> 'message', event.value ->> 'error', (event.value ->> 'payload')::jsonb,
         ${source.sourceInstanceId}::text, event.value ->> 'sourceEventId', (event.value ->> 'sourceSeq')::bigint,
         event.value ->> 'sourcePayloadSha256', (event.value ->> 'protocolSchemaVersion')::integer
       from allocated cross join jsonb_array_elements(${rows}::jsonb) with ordinality as event(value, ordinal)
@@ -340,11 +343,11 @@ const APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL = `
     returning next_event_seq - $6::integer as first_seq
   )
   insert into heartbeat_run_events
-    (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
+    (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, error, payload,
       source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
   select $2::uuid, $1::uuid, $3::uuid, allocated.first_seq + event.ordinal - 1,
     event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
-    event.value ->> 'message', (event.value ->> 'payload')::jsonb,
+    event.value ->> 'message', event.value ->> 'error', (event.value ->> 'payload')::jsonb,
     $4::text, event.value ->> 'sourceEventId', $5::bigint - 1 + event.ordinal,
     event.value ->> 'sourcePayloadSha256', (event.value ->> 'protocolSchemaVersion')::integer
   from allocated cross join jsonb_array_elements($9::jsonb) with ordinality as event(value, ordinal)
@@ -376,11 +379,11 @@ const APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL = `
       ${BOUND_RUN_ISSUE_ID_SQL} as wake_issue_id
   ), inserted as (
     insert into heartbeat_run_events
-      (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
+        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, error, payload,
         source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
     select $2::uuid, $1::uuid, $3::uuid, allocated.first_seq + event.ordinal - 1,
       event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
-      event.value ->> 'message', (event.value ->> 'payload')::jsonb,
+      event.value ->> 'message', event.value ->> 'error', (event.value ->> 'payload')::jsonb,
       $4::text, event.value ->> 'sourceEventId', $5::bigint - 1 + event.ordinal,
       event.value ->> 'sourcePayloadSha256', (event.value ->> 'protocolSchemaVersion')::integer
     from allocated cross join jsonb_array_elements($9::jsonb) with ordinality as event(value, ordinal)
@@ -407,6 +410,7 @@ async function appendNewNativeSourceEvents(
   const rows = JSON.stringify(inputs.map(input => ({
     eventType: input.eventType, stream: input.stream ?? null, level: input.level ?? null, color: input.color ?? null,
     message: input.message ?? null,
+    error: input.error ?? null,
     payload: input.payload ? heartbeatRunEvents.payload.mapToDriverValue(input.payload) : null,
     sourceEventId: input.nativeSource.sourceEventId,
     sourcePayloadSha256: nativeSha256(input.nativeSource.canonicalPayload),
@@ -556,11 +560,11 @@ async function appendNativeSourceEvent(
       returning next_event_seq - 1 as seq
     ), appended as (
       insert into heartbeat_run_events
-        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
+        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, error, payload,
           source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
       select ${input.companyId}::uuid, ${input.runId}::uuid, ${input.agentId}::uuid, seq,
         ${input.eventType}::text, ${input.stream ?? null}::text, ${input.level ?? null}::text,
-        ${input.color ?? null}::text, ${input.message ?? null}::text,
+        ${input.color ?? null}::text, ${input.message ?? null}::text, ${input.error ?? null}::text,
         ${sql.param(input.payload ?? null, heartbeatRunEvents.payload)}::jsonb,
         ${source.sourceInstanceId}::text, ${source.sourceEventId}::text, ${source.sourceSeq}::bigint,
         ${sourceHash}::text, ${source.protocolSchemaVersion}::integer
@@ -666,6 +670,7 @@ async function appendLockedEvent(
     level: input.level ?? null,
     color: input.color ?? null,
     message: input.message ?? null,
+    error: input.error ?? null,
     payload: input.payload ?? null,
   }).returning();
   if (!row) throw new Error("heartbeat_run_event_not_persisted");

@@ -13037,12 +13037,10 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
   });
 
   // The unlocked read sees `done`; a concurrent writer then reopens the card to
-  // `todo` and holds the row lock. The already-done refusal answers at the
-  // request stage, before any write transaction, so the record_only flip
-  // refusal at `locked_recheck` (done_transition_record_only_flip_refused) is
-  // no longer reachable for this interleaving. The request still writes
-  // nothing: the reopened row keeps its stored requirement and no
-  // reclassification is recorded.
+  // `todo`. Hold the already-done audit write as an explicit barrier so the
+  // reopen cannot happen before that request-stage decision. The record_only
+  // flip refusal at `locked_recheck` is unreachable for this interleaving. The
+  // reopened row keeps its stored requirement and no reclassification is recorded.
   it.each(["board", "agent"] as const)(
     "refuses a %s close that the unlocked read saw as already done while the locked row is open again",
     async (closer) => {
@@ -13059,15 +13057,28 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
         });
         currentActor = { type: "agent", agentId, companyId, source: "agent_key", runId } as Express.Request["actor"];
       }
-      const release = await holdIssueRowLock(issueId, { status: "todo" });
+      let markAlreadyDone!: () => void;
+      const alreadyDoneReached = new Promise<void>((resolve) => { markAlreadyDone = resolve; });
+      let releaseAlreadyDone!: () => void;
+      const alreadyDoneReleased = new Promise<void>((resolve) => { releaseAlreadyDone = resolve; });
+      vi.mocked(logActivity).mockImplementation(async (_db, entry) => {
+        const candidate = entry as { action: string; entityId: string; details?: { code?: string } | null };
+        if (candidate.action === "issue.done_transition_refused" && candidate.entityId === issueId &&
+            candidate.details?.code === "done_transition_already_done") {
+          markAlreadyDone();
+          await alreadyDoneReleased;
+        }
+      });
       try {
         const pending = request(app)
           .patch(`/api/issues/${identifier}`)
           .send({ status: "done", deliveryRequirement: "record_only" })
           .then((res) => res);
-        // The refusal's thread record waits for the reopening writer's row lock.
-        await waitForWaitingLocks(1);
-        await release();
+        // A flip-first mutation answers before the already-done barrier and fails
+        // the unchanged assertion below instead of hanging on the latch.
+        await Promise.race([alreadyDoneReached, pending]);
+        await db.update(issuesTable).set({ status: "todo" }).where(eq(issuesTable.id, issueId));
+        releaseAlreadyDone();
         const res = await pending;
         expect(res.status, JSON.stringify(res.body)).toBe(409);
         expect(res.body.code).toBe("done_transition_already_done");
@@ -13075,7 +13086,7 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
         expect(await storedCard(issueId)).toEqual({ status: "todo", deliveryRequirement: "repository_delivery" });
         expect(await reclassifiedRows(issueId)).toEqual([]);
       } finally {
-        await release();
+        releaseAlreadyDone();
       }
     },
   );
@@ -13165,29 +13176,50 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
       membershipRole: "owner",
       updatedAt: new Date(),
     });
-    // A holder takes the row lock, so both requests read repository_delivery
-    // unlocked and queue on the lock: the flip first, then the second write.
-    const release = await holdIssueRowLock(issueId, { priority: "medium" });
+    let flipPid: number | undefined;
+    let releaseFlip!: () => void;
+    const flipHeld = new Promise<void>((resolve) => { releaseFlip = resolve; });
+    mockIssueServiceAddComment.mockImplementation(async (realAddComment: AddCommentFn, ...args: unknown[]) => {
+      if (args[0] === issueId && typeof args[1] === "string" && args[1].includes("Delivery requirement reclassified")) {
+        const tx = args[4] as Db;
+        const [session] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        flipPid = session!.pid;
+        await flipHeld;
+      }
+      return realAddComment(...args);
+    });
+
+    currentActor = boardActor(companyId, "cloud-user-1");
+    const flip = request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ deliveryRequirement: "record_only" })
+      .then((res) => res);
+    let second: typeof flip | undefined;
     try {
-      currentActor = boardActor(companyId, "cloud-user-1");
-      const flip = request(app)
-        .patch(`/api/issues/${identifier}`)
-        .send({ deliveryRequirement: "record_only" })
-        .then((res) => res);
-      await waitForWaitingLocks(1);
+      const holderPid = await vi.waitFor(() => {
+        if (flipPid === undefined) throw new Error("The first flip has not reached its locked reclassification audit");
+        return flipPid;
+      }, { timeout: 5_000, interval: 25 });
       currentActor = boardActor(companyId, "cloud-user-2");
-      const second = request(app)
+      second = request(app)
         .patch(`/api/issues/${identifier}`)
         .send(secondBody)
         .then((res) => res);
-      await waitForWaitingLocks(2);
-      await release();
+      await expect.poll(async () => {
+        const [waiter] = await db.execute<{ blocked: boolean }>(sql`select exists (
+          select 1 from pg_stat_activity
+          where datname = current_database() and ${holderPid} = any(pg_blocking_pids(pid))
+        ) as blocked`);
+        return waiter!.blocked;
+      }, { timeout: 5_000 }).toBe(true);
+      releaseFlip();
 
-      const [flipRes, secondRes] = [await flip, await second];
+      const [flipRes, secondRes] = await Promise.all([flip, second]);
       expect(flipRes.status, JSON.stringify(flipRes.body)).toBe(200);
       expect(secondRes.status, JSON.stringify(secondRes.body)).toBe(200);
     } finally {
-      await release();
+      releaseFlip();
+      await Promise.allSettled([flip, second]);
     }
     expect(await storedCard(issueId)).toEqual({ status: "in_progress", deliveryRequirement: "record_only" });
     const reclassified = await reclassifiedRows(issueId);
@@ -13196,6 +13228,9 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
     const comments = await systemCommentsFor(issueId);
     expect(comments).toHaveLength(1);
     expect(comments[0]).toContain("by user `cloud-user-1`");
+    const secondUpdate = activityFor(issueId).find((entry) =>
+      entry.action === "issue.updated" && entry.details?.title === secondBody.title);
+    expect(secondUpdate).toMatchObject({ actorType: "user", actorId: "cloud-user-2" });
   });
 
   it("returns the updatedAt the reclassification comment wrote, so the next expectedUpdatedAt write succeeds", async () => {

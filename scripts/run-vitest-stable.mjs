@@ -146,17 +146,11 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/plugin-runner-eviction-claude-retired.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts",
 ];
-// Under a workflow named PR, general-server-without-chat leaves these suites to
-// the native-runner group. This fork's pr.yml runs that group in its own server
-// (native-runner) lane. Upstream's pr-trusted.yml (reusable workflows inherit
-// the caller's GITHUB_WORKFLOW) runs it in the last Verify Paperclip Runner
-// vitest shard, which restores the shared release-runner-v2 Rust cache (see
-// packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs). Every other
-// caller of the same group keeps the suites in the server shards, so a renamed
-// or unknown workflow degrades to today's slower-but-covered behavior rather
-// than dropping them.
-const prWorkflowName = "PR";
-const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === prWorkflowName;
+// Both callers of pr-trusted.yml run the native suites in dedicated Runner
+// lanes that restore the Rust cache. Reusable workflows inherit the caller's
+// GITHUB_WORKFLOW. Other callers keep these suites in the general server group.
+const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === PR_WORKFLOW_NAME
+  || process.env.GITHUB_WORKFLOW === "Merge queue checks";
 const nightlyOnlySuitesPath = resolveNightlyOnlySuitesPath({ repoRoot });
 const strictlySerialServerTests = new Set([]);
 

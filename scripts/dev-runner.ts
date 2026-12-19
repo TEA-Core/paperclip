@@ -11,6 +11,15 @@ import {
   resolveNativeRunnerDevBinary,
   resolveNativeRunnerRequirement,
 } from "./dev-runner-native-binary.mjs";
+import {
+  describeConfiguredDevMode,
+  formatIgnoredDeploymentEnvWarning,
+  ignoredDeploymentEnvKeys,
+  pickDeploymentEnv,
+  readConfiguredDevDeployment,
+  resolveDevRunnerConfigPath,
+  resolveServerCwdEnvPath,
+} from "./dev-runner-deployment.ts";
 import { applyDevRunnerOptions } from "./dev-runner-options.ts";
 import { collectWatchedSnapshot as collectDevServerWatchedSnapshot, diffSnapshots } from "./dev-runner-snapshot.mjs";
 import { createDevServiceIdentity, repoRoot } from "./dev-service-profile.ts";
@@ -46,6 +55,7 @@ try {
 
 captureOperatorEnv(process.env);
 const childOperatorEnv = operatorEnvForChild();
+const shellDeploymentEnv = pickDeploymentEnv(process.env);
 const worktreeEnvBootstrap = bootstrapDevRunnerWorktreeEnv(repoRoot, process.env);
 if (worktreeEnvBootstrap.missingEnv) {
   console.error(
@@ -194,6 +204,12 @@ if (mode === "watch") {
   env.PAPERCLIP_MIGRATION_AUTO_APPLY ??= "true";
 }
 
+const devRunnerConfigPath = resolveDevRunnerConfigPath(env, repoRoot);
+const configuredDevDeployment = readConfiguredDevDeployment(
+  devRunnerConfigPath,
+  resolveServerCwdEnvPath(env, repoRoot),
+);
+
 if (tailscaleAuth || bindMode) {
   const effectiveBind = bindMode ?? "lan";
   if (tailscaleAuth) {
@@ -209,7 +225,9 @@ if (tailscaleAuth || bindMode) {
     delete env.PAPERCLIP_DEPLOYMENT_MODE;
     delete env.PAPERCLIP_DEPLOYMENT_EXPOSURE;
     delete env.PAPERCLIP_AUTH_BASE_URL_MODE;
-    console.log("[paperclip] dev mode: local_trusted (bind=loopback)");
+    console.log(
+      `[paperclip] dev mode: ${describeConfiguredDevMode(configuredDevDeployment, "local_trusted (bind=loopback)")}`,
+    );
   } else {
     env.PAPERCLIP_DEPLOYMENT_MODE = "authenticated";
     env.PAPERCLIP_DEPLOYMENT_EXPOSURE = "private";
@@ -224,8 +242,14 @@ if (tailscaleAuth || bindMode) {
   delete env.PAPERCLIP_DEPLOYMENT_MODE;
   delete env.PAPERCLIP_DEPLOYMENT_EXPOSURE;
   delete env.PAPERCLIP_AUTH_BASE_URL_MODE;
-  console.log("[paperclip] dev mode: local_trusted (default)");
+  console.log(`[paperclip] dev mode: ${describeConfiguredDevMode(configuredDevDeployment)}`);
 }
+
+const ignoredDeploymentEnvWarning = formatIgnoredDeploymentEnvWarning(
+  ignoredDeploymentEnvKeys(shellDeploymentEnv, env, configuredDevDeployment),
+  devRunnerConfigPath,
+);
+if (ignoredDeploymentEnvWarning) console.warn(ignoredDeploymentEnvWarning);
 
 const serverPort = Number.parseInt(env.PORT ?? process.env.PORT ?? "3100", 10) || 3100;
 const devService = createDevServiceIdentity({

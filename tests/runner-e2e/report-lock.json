@@ -1,6 +1,6 @@
 {
-  "inputSha256": "ce46c3c0cc6afcd2c8b90e8220f4f671e5bda0a64df8311bbc132be221654dce",
-  "outputSha256": "edd2c99b4db7c0524f5cc8dd3c43652cb4bab08755fb90ce36927cdc965bfffe",
-  "patchSha256": "b8e03058791f1b83a3ba5a3a1f6ee47d4f1a2de9d4008f211921834efcd598e8",
-  "basis": "Generated with the trusted master lockfile refresh. Review this offline correction and its hashes with the dependency changes."
+  "inputSha256": "f20f66663af237582d36e28ac642dc20fea3d30b5e800a345b48133a420627c3",
+  "outputSha256": "f20f66663af237582d36e28ac642dc20fea3d30b5e800a345b48133a420627c3",
+  "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "basis": "Admitted after the fold's frozen offline install verified the merged lockfile. No correction is needed."
 }
