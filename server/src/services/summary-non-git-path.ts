@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { realpath } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaces, type Db } from "@paperclipai/db";
+import { executionWorkspaces, issues, type Db } from "@paperclipai/db";
 
 /** OS temp namespace for project-summary directories. Never a child of the instance root. */
 export const SUMMARY_NONGIT_NAMESPACE = "paperclip-summary-nongit";
@@ -48,16 +48,24 @@ export async function isRealSummaryNonGitWorkspacePath(candidate: string): Promi
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-/** Both the runtime-created marker and a path inside the summary temp namespace. */
+/** Marker, namespace path, and a terminal source issue. One rule for sweep, route, and helper. */
 export async function summaryNonGitReclaimAllowed(workspace: {
   providerType?: string | null;
   metadata?: Record<string, unknown> | null;
   cwd?: string | null;
-}): Promise<boolean> {
+  sourceIssueId?: string | null;
+  companyId?: string | null;
+}, db: Db): Promise<boolean> {
   if (workspace.providerType != null && workspace.providerType !== "local_fs") return false;
   if (workspace.metadata?.[SUMMARY_NONGIT_CREATED_BY_RUNTIME] !== true) return false;
   if (workspace.metadata?.[SUMMARY_NONGIT_METADATA_KEY] !== true) return false;
-  return typeof workspace.cwd === "string" && await isRealSummaryNonGitWorkspacePath(workspace.cwd);
+  if (typeof workspace.cwd !== "string" || !(await isRealSummaryNonGitWorkspacePath(workspace.cwd))) return false;
+  if (!workspace.sourceIssueId || !workspace.companyId) return false;
+  const [issue] = await db.select({ status: issues.status }).from(issues).where(and(
+    eq(issues.id, workspace.sourceIssueId),
+    eq(issues.companyId, workspace.companyId),
+  ));
+  return issue?.status === "done" || issue?.status === "cancelled";
 }
 
 /** Deletes the workspace row after runtime cleanup removed its directory. */
@@ -65,7 +73,7 @@ export async function deleteReclaimedSummaryWorkspaceRow(
   db: Db,
   workspace: { id: string; companyId: string; providerType?: string | null; metadata?: Record<string, unknown> | null; cwd?: string | null },
 ): Promise<void> {
-  if (!(await summaryNonGitReclaimAllowed(workspace))) return;
+  if (!(await summaryNonGitReclaimAllowed(workspace, db))) return;
   await db.delete(executionWorkspaces).where(and(
     eq(executionWorkspaces.id, workspace.id),
     eq(executionWorkspaces.companyId, workspace.companyId),

@@ -2319,7 +2319,7 @@ describeEmbeddedPostgres("summary slot service", () => {
         repoUrl: null,
         metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
       }).returning();
-      const cleanup = await cleanupExecutionWorkspaceArtifacts({ workspace });
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({ db, workspace });
       expect(cleanup.cleaned).toBe(true);
       await expect(stat(cwd)).rejects.toThrow();
       await deleteReclaimedSummaryWorkspaceRow(db, workspace);

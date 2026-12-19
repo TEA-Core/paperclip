@@ -348,12 +348,78 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     const prepared = await preparedSummaryWorkspace(f);
     expect(prepared.workspace.metadata?.createdByRuntime).toBe(true);
     await writeFile(join(prepared.workspace.cwd!, "note.txt"), "summary\n");
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.issue.id));
     const res = await request(archiveApp(prepared.companyId))
       .patch(`/api/execution-workspaces/${prepared.workspace.id}`)
       .send({ status: "archived" });
     expect(res.status).toBe(200);
     await expect(stat(prepared.workspace.cwd!)).rejects.toThrow();
     await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspace.id))).resolves.toEqual([]);
+  });
+
+  it("reclaims a cancelled summary through the archive route", async () => {
+    const f = await fixture();
+    const prepared = await preparedSummaryWorkspace(f);
+    await writeFile(join(prepared.workspace.cwd!, "note.txt"), "summary\n");
+    await db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(eq(issues.id, f.issue.id));
+    const res = await request(archiveApp(prepared.companyId))
+      .patch(`/api/execution-workspaces/${prepared.workspace.id}`)
+      .send({ status: "archived" });
+    expect(res.status).toBe(200);
+    await expect(stat(prepared.workspace.cwd!)).rejects.toThrow();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspace.id))).resolves.toEqual([]);
+  });
+
+  async function activeGeneratedSummary(f: Awaited<ReturnType<typeof fixture>>) {
+    const companyId = f.input.agent.companyId;
+    const issue = f.issue;
+    const cwd = join(tmpdir(), "paperclip-summary-nongit", companyId, issue.id);
+    await mkdir(cwd, { recursive: true });
+    await writeFile(join(cwd, "keep.txt"), "keep\n");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.input.run.id));
+    await db.update(issues).set({
+      status: "in_progress",
+      checkoutRunId: null,
+      executionRunId: null,
+    }).where(eq(issues.id, issue.id));
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId,
+      projectId: issue.projectId,
+      sourceIssueId: issue.id,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      name: "Active summary",
+      status: "active",
+      cwd,
+      branchName: null,
+      metadata: { createdByRuntime: true, paperclipSummaryNonGit: true },
+    }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issue.id));
+    return { companyId, cwd, workspace: workspace! };
+  }
+
+  it("keeps an active generated summary on the archive route", async () => {
+    const f = await fixture();
+    const { companyId, cwd, workspace } = await activeGeneratedSummary(f);
+    const res = await request(archiveApp(companyId))
+      .patch(`/api/execution-workspaces/${workspace.id}`)
+      .send({ status: "archived" });
+    expect(res.status).toBe(200);
+    await expect(stat(join(cwd, "keep.txt"))).resolves.toBeTruthy();
+    const [retained] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+    expect(retained?.status).toBe("archived");
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it("keeps an active generated summary when the reclaim helper is called directly", async () => {
+    const f = await fixture();
+    const { cwd, workspace } = await activeGeneratedSummary(f);
+    const cleanup = await reclaimRuntimeCreatedSummaryWorkspace(db, { workspace });
+    expect(cleanup.cleaned).toBe(false);
+    await expect(stat(join(cwd, "keep.txt"))).resolves.toBeTruthy();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+    await rm(cwd, { recursive: true, force: true });
   });
 
   it("keeps an in-namespace directory that has the runtime flag but no summary marker", async () => {
@@ -436,6 +502,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     const f = await fixture();
     const prepared = await preparedSummaryWorkspace(f);
     await writeFile(join(prepared.workspace.cwd!, "note.txt"), "summary\n");
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.issue.id));
     await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() }).where(eq(executionWorkspaces.id, prepared.workspace.id));
     const swept = await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces(20);
     expect(swept.archived).toBeGreaterThan(0);
@@ -487,6 +554,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     const f = await fixture();
     const prepared = await preparedSummaryWorkspace(f);
     await writeFile(join(prepared.workspace.cwd!, "note.txt"), "summary\n");
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.issue.id));
     const swept = await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces(20);
     expect(swept.archived).toBeGreaterThan(0);
     await expect(stat(prepared.workspace.cwd!)).rejects.toThrow();
@@ -634,6 +702,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     const row = await restoreArchivedSummary(f, { createdByRuntime: true, paperclipSummaryNonGit: true });
     expect(row.metadata?.createdByRuntime).toBe(true);
     await writeFile(join(row.cwd!, "note.txt"), "summary\n");
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.issue.id));
     const res = await request(archiveApp(f.input.agent.companyId))
       .patch(`/api/execution-workspaces/${row.id}`)
       .send({ status: "archived" });
@@ -645,6 +714,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
   it("deletes a marked in-namespace summary row when reclaim is allowed", async () => {
     const f = await fixture();
     const workspace = await boundSummaryRow(f);
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.issue.id));
     await deleteReclaimedSummaryWorkspaceRow(db, workspace);
     await expect(stat(workspace.cwd!)).resolves.toBeTruthy();
     await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toEqual([]);

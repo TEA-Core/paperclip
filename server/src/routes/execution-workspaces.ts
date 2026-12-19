@@ -1482,6 +1482,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               return { cleaned: true, warnings: [] };
             }
             const cleanupInput = {
+              db,
               workspace: existing,
               projectWorkspace,
               teardownCommand: configForCleanup?.teardownCommand ?? projectPolicy?.workspaceStrategy?.teardownCommand ?? null,
@@ -1491,7 +1492,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                 executionWorkspaceId: existing.id,
               }),
             };
-            if (await summaryNonGitReclaimAllowed(existing)) {
+            if (await summaryNonGitReclaimAllowed(existing, db)) {
               return reclaimRuntimeCreatedSummaryWorkspace(db, cleanupInput);
             }
             return cleanupExecutionWorkspaceArtifacts(cleanupInput);

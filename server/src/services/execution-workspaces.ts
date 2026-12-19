@@ -3678,6 +3678,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         workspaceCwd: workspace.cwd,
       });
       const cleanup = await cleanupExecutionWorkspaceArtifacts({
+        db: cleanupDb,
         workspace,
         projectWorkspace,
         cleanupCommand: config?.cleanupCommand ?? null,
@@ -5219,7 +5220,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           ...await releaseEndedTerminalHold(candidate.workspace),
           sourceIssueStatus: candidate.sourceIssueStatus,
         };
-        if (await summaryNonGitReclaimAllowed(workspace) && isClosedExecutionWorkspaceStatus(workspace.status)) {
+        if (await summaryNonGitReclaimAllowed(workspace, db) && isClosedExecutionWorkspaceStatus(workspace.status)) {
           if (dryRun) {
             logDryRun(workspace, "archive_record_only", "runtime-created summary directory");
             continue;
@@ -6108,7 +6109,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           },
         });
         if (recordOnlyReason && !cleanupRecordOnly) {
-          if (await summaryNonGitReclaimAllowed(archived)) {
+          if (await summaryNonGitReclaimAllowed(archived, db)) {
             try {
               const cleanup = await reclaimArchivedSummaryWorkspace(archived);
               if (cleanup.skippedReopened) {
