@@ -147,6 +147,22 @@ export function statusCasGuard(proof: StatusCasProof): StatusCasGuard {
   return { kind: "status-cas", proof };
 }
 
+async function withRegisteredIssueLockToken<T>(
+  tx: LiveRunDb,
+  companyId: string,
+  issueId: string,
+  callback: (token: IssueLockToken) => Promise<T>,
+): Promise<T> {
+  if (!isTransactionHandle(tx)) throw new LiveRunInsertRefusedError("transaction_required");
+  const token = new IssueLockTokenValue();
+  issueLocks.set(token, { tx, companyId, issueId: canonicalIssueIdentity(issueId) });
+  try {
+    return await callback(token);
+  } finally {
+    issueLocks.delete(token);
+  }
+}
+
 /**
  * Mint an issue-lock guard when the resolved binding is already one of the
  * held issue ids. Does not lock a different issue. No binding returns the
@@ -169,7 +185,7 @@ export async function withAlreadyHeldIssueGuard<T>(
     if (!heldIssueIds.some((issueId) => typeof issueId === "string" && canonicalIssueIdentity(issueId) === binding.issueId)) {
       throw new LiveRunInsertRefusedError("held_issue_binding_mismatch");
     }
-    return lockIssueForLiveRunInsert(tx, companyId, binding.issueId, (token) => callback({ kind: "issue-lock", token }));
+    return withRegisteredIssueLockToken(tx, companyId, binding.issueId, (token) => callback({ kind: "issue-lock", token }));
   }
   return callback(unboundLiveRun(binding.kind === "unsupported" ? "unsupported_nested_binding" : "no_issue_binding"));
 }
@@ -187,13 +203,7 @@ export async function lockIssueForLiveRunInsert<T>(
     .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
     .for("update");
   if (!row) throw new LiveRunInsertRefusedError("issue_not_found");
-  const token = new IssueLockTokenValue();
-  issueLocks.set(token, { tx, companyId, issueId: canonicalIssueIdentity(issueId) });
-  try {
-    return await callback(token);
-  } finally {
-    issueLocks.delete(token);
-  }
+  return withRegisteredIssueLockToken(tx, companyId, issueId, callback);
 }
 
 function mintStatusCasProof(
