@@ -3130,6 +3130,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       });
 
       it("keeps the native close when locked shadow observation throws", async () => {
+        const logged = vi.spyOn(logger, "error").mockImplementation(() => undefined);
         const { issueId, accept } = await seedNativeReview("NATSHADOWTHROW", "legacy");
         beforeTierEvaluation.mockImplementationOnce(() => {
           throw new Error("injected native shadow observation failure");
@@ -3140,7 +3141,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
           eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
         ))).toEqual([]);
-        expect(logger.error).toHaveBeenCalledWith(
+        expect(logged).toHaveBeenCalledWith(
           expect.objectContaining({ issueId }),
           "board close shadow observation failed; close proceeds unchanged",
         );
