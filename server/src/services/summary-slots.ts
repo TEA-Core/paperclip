@@ -882,12 +882,25 @@ export function summarySlotService(db: Db) {
       created.id === generationIssueId &&
       projectId
     ) {
-      generationIssue = await bindDedicatedNonGitSummaryWorkspace(db, issuesSvc.update, {
-        companyId: sel.companyId,
-        projectId,
-        issueId: created.id,
-        assigneeAgentId: summarizerAgentId,
-      });
+      try {
+        generationIssue = await bindDedicatedNonGitSummaryWorkspace(db, issuesSvc.update, {
+          companyId: sel.companyId,
+          projectId,
+          issueId: created.id,
+          assigneeAgentId: summarizerAgentId,
+        });
+      } catch (error) {
+        const persisted = await issuesSvc.getById(created.id);
+        if (
+          persisted?.assigneeAgentId === summarizerAgentId &&
+          persisted.executionWorkspaceId
+        ) {
+          generationIssue = persisted;
+        } else {
+          await issuesSvc.remove(created.id);
+          throw error;
+        }
+      }
     }
     if (created.id !== generationIssueId) {
       // Idempotency dedup returned a pre-existing issue; backfill its own id into

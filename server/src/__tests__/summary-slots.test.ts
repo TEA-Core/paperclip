@@ -2215,7 +2215,7 @@ describeEmbeddedPostgres("summary slot service", () => {
       }
     });
 
-    it("keeps the generation card unassigned when dedicated workspace provisioning fails", async () => {
+    it("cleans a failed generation card so dedicated workspace provisioning can retry", async () => {
       const checkout = await gitCheckout();
       const previousHome = process.env.PAPERCLIP_HOME;
       const previousTmpdir = process.env.TMPDIR;
@@ -2235,7 +2235,17 @@ describeEmbeddedPostgres("summary slot service", () => {
             eq(issues.companyId, companyId),
             eq(issues.projectId, projectId),
           ));
-          expect(issueRow).toMatchObject({ status: "todo", assigneeAgentId: null });
+          expect(issueRow).toBeUndefined();
+          if (previousTmpdir === undefined) delete process.env.TMPDIR;
+          else process.env.TMPDIR = previousTmpdir;
+          const retried = await summarySlotService(db).generate(
+            projectSelector(companyId, projectId),
+            { userId: "board-user" },
+          );
+          expect(retried.generatingIssue.assigneeAgentId).toBeTruthy();
+          expect(await realizedSummaryCwd(retried.generatingIssue.id)).toMatchObject({
+            issueRow: { executionWorkspacePreference: "reuse_existing" },
+          });
         } finally {
           await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
         }

@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, projects } from "@paperclipai/db";
+import { agents, executionWorkspaces, issues, projects } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
@@ -142,56 +142,79 @@ export async function bindDedicatedNonGitSummaryWorkspace(
   input: { companyId: string; projectId: string; issueId: string; assigneeAgentId: string },
 ): Promise<{ executionWorkspaceId: string | null }> {
   const cwd = await provisionNonGitSummaryDirectory(input.companyId, input.issueId);
-  const workspace = await executionWorkspaceService(db).create({
-    companyId: input.companyId,
-    projectId: input.projectId,
-    projectWorkspaceId: null,
-    sourceIssueId: null,
-    mode: "shared_workspace",
-    strategyType: "project_primary",
-    name: "Summary workspace",
-    status: "active",
-    cwd,
-    repoUrl: null,
-    branchName: null,
-    providerType: "local_fs",
-  });
-  if (!workspace) {
-    throw unprocessable("Summary workspace was not created", { code: "summary_workspace_create_failed" });
-  }
-  const bound = await updateIssue(
-    input.issueId,
-    {
-      executionWorkspaceId: workspace.id,
+  let workspaceId: string | null = null;
+  const cleanup = async () => {
+    if (workspaceId) {
+      await db.delete(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+    }
+    await rm(cwd, { recursive: true, force: true });
+  };
+  try {
+    const workspace = await executionWorkspaceService(db).create({
+      companyId: input.companyId,
+      projectId: input.projectId,
       projectWorkspaceId: null,
-      executionWorkspacePreference: "reuse_existing",
-      executionWorkspaceSettings: { mode: "shared_workspace" },
-      systemWorkspaceBinding: true,
-    },
-    db,
-    undefined,
-    undefined,
-    { bindRuntimeSharedWorkspace: true },
-  );
-  if (!bound || bound.executionWorkspaceId !== workspace.id) {
-    throw unprocessable("Summary workspace binding did not land", {
-      code: "summary_workspace_bind_failed",
-      issueId: input.issueId,
+      sourceIssueId: null,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      name: "Summary workspace",
+      status: "active",
+      cwd,
+      repoUrl: null,
+      branchName: null,
+      providerType: "local_fs",
     });
-  }
-  const owned = await executionWorkspaceService(db).update(workspace.id, {
-    sourceIssueId: input.issueId,
-  });
-  if (!owned || owned.sourceIssueId !== input.issueId) {
-    throw unprocessable("Summary workspace was not owned by the generation card", {
-      code: "summary_workspace_owner_failed",
-      issueId: input.issueId,
+    if (!workspace) {
+      throw unprocessable("Summary workspace was not created", { code: "summary_workspace_create_failed" });
+    }
+    workspaceId = workspace.id;
+    const bound = await updateIssue(
+      input.issueId,
+      {
+        executionWorkspaceId: workspace.id,
+        projectWorkspaceId: null,
+        executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: { mode: "shared_workspace" },
+        systemWorkspaceBinding: true,
+      },
+      db,
+      undefined,
+      undefined,
+      { bindRuntimeSharedWorkspace: true },
+    );
+    if (!bound || bound.executionWorkspaceId !== workspace.id) {
+      throw unprocessable("Summary workspace binding did not land", {
+        code: "summary_workspace_bind_failed",
+        issueId: input.issueId,
+      });
+    }
+    const owned = await executionWorkspaceService(db).update(workspace.id, {
+      sourceIssueId: input.issueId,
     });
+    if (!owned || owned.sourceIssueId !== input.issueId) {
+      throw unprocessable("Summary workspace was not owned by the generation card", {
+        code: "summary_workspace_owner_failed",
+        issueId: input.issueId,
+      });
+    }
+  } catch (error) {
+    await cleanup();
+    throw error;
   }
-  const assigned = await updateIssue(input.issueId, {
-    assigneeAgentId: input.assigneeAgentId,
-  });
+  let assigned: { executionWorkspaceId: string | null } | null;
+  try {
+    assigned = await updateIssue(input.issueId, {
+      assigneeAgentId: input.assigneeAgentId,
+    });
+  } catch (error) {
+    const [persisted] = await db.select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(eq(issues.id, input.issueId));
+    if (persisted?.assigneeAgentId !== input.assigneeAgentId) await cleanup();
+    throw error;
+  }
   if (!assigned) {
+    await cleanup();
     throw unprocessable("Summary generation card assignment did not land", {
       code: "summary_workspace_assignment_failed",
       issueId: input.issueId,
