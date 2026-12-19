@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import express from "express";
+import request from "supertest";
 import { captureDirectorySnapshot, directorySnapshotSha256, serializeDirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agentWakeupRequests, heartbeatRunEvents, companyObservability, issueRecoveryActions, agents, authUsers, companyMemberships, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,   executionWorkspaces, executionWorkspaceRepositoryAccess, heartbeatRuns, issues, issueAccessGrants, nativeRunFinalizations, plugins, projects, projectWorkspaces, summarySlots, workspaceOperations, type Db } from "@paperclipai/db";
@@ -16,6 +18,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { heartbeatService } from "../heartbeat.js";
+import { executionWorkspaceRoutes } from "../../routes/execution-workspaces.js";
+import { errorHandler } from "../../middleware/index.js";
+import { bindDedicatedNonGitSummaryWorkspace } from "../summary-slot-workspace.js";
+import { issueService } from "../issues.js";
+import { reclaimRuntimeCreatedSummaryWorkspace } from "../workspace-runtime.js";
 import { registerServerAdapter, getServerAdapter, type AdapterExecutionContext } from "../../adapters/index.js";
 import { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { environmentService } from "../environments.js";
@@ -233,6 +240,143 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(rows).toHaveLength(1);
     expect(rows[0]?.id).toBe(workspace.id);
     expect(rows[0]?.metadata?.lifecycleGeneration).toBe(5);
+  });
+
+  async function preparedSummaryWorkspace(f: Awaited<ReturnType<typeof fixture>>) {
+    const companyId = f.input.agent.companyId;
+    const issue = f.issue;
+    await db.insert(summarySlots).values({
+      companyId,
+      scopeKind: "project",
+      scopeId: issue.projectId!,
+      slotKey: "header",
+      generatingIssueId: issue.id,
+    });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.input.run.id));
+    await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, issue.id));
+    await bindDedicatedNonGitSummaryWorkspace(db, issueService(db).update, {
+      companyId,
+      projectId: issue.projectId!,
+      issueId: issue.id,
+      assigneeAgentId: f.input.agent.id,
+    });
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issue.id));
+    const [freshIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    const [bound] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, freshIssue!.executionWorkspaceId!));
+    f.input.task.issueRef = freshIssue!;
+    const boundWorkspace = toExecutionWorkspace(bound!);
+    f.input.reuse = {
+      ...f.input.reuse,
+      requestedShouldReuseExisting: true,
+      existingExecutionWorkspace: boundWorkspace,
+      reusableExistingExecutionWorkspace: boundWorkspace,
+    };
+    const prepared = await prepareHeartbeatWorkspace(db, f.input);
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, freshIssue!.executionWorkspaceId!));
+    return { companyId, issue: freshIssue!, workspace: workspace!, cwd: prepared.executionWorkspace.cwd };
+  }
+
+  function archiveApp(companyId: string) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      Object.assign(req, {
+        actor: {
+          type: "board",
+          userId: "board-1",
+          companyIds: [companyId],
+          source: "local_implicit",
+          isInstanceAdmin: true,
+        },
+      });
+      next();
+    });
+    app.use("/api", executionWorkspaceRoutes(db));
+    app.use(errorHandler);
+    return app;
+  }
+
+  it("reclaims a prepared summary workspace through the archive route", async () => {
+    const f = await fixture();
+    const prepared = await preparedSummaryWorkspace(f);
+    expect(prepared.workspace.metadata?.createdByRuntime).toBe(true);
+    await writeFile(join(prepared.workspace.cwd!, "note.txt"), "summary\n");
+    const res = await request(archiveApp(prepared.companyId))
+      .patch(`/api/execution-workspaces/${prepared.workspace.id}`)
+      .send({ status: "archived" });
+    expect(res.status).toBe(200);
+    await expect(stat(prepared.workspace.cwd!)).rejects.toThrow();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspace.id))).resolves.toEqual([]);
+  });
+
+  it("reclaims an already-archived summary workspace through the sweep", async () => {
+    const f = await fixture();
+    const prepared = await preparedSummaryWorkspace(f);
+    await writeFile(join(prepared.workspace.cwd!, "note.txt"), "summary\n");
+    await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() }).where(eq(executionWorkspaces.id, prepared.workspace.id));
+    const swept = await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces(20);
+    expect(swept.archived).toBeGreaterThan(0);
+    await expect(stat(prepared.workspace.cwd!)).rejects.toThrow();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspace.id))).resolves.toEqual([]);
+  });
+
+  it("reclaims an open non-git summary workspace through the record-only sweep path", async () => {
+    const f = await fixture();
+    const prepared = await preparedSummaryWorkspace(f);
+    await writeFile(join(prepared.workspace.cwd!, "note.txt"), "summary\n");
+    const swept = await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces(20);
+    expect(swept.archived).toBeGreaterThan(0);
+    await expect(stat(prepared.workspace.cwd!)).rejects.toThrow();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspace.id))).resolves.toEqual([]);
+  });
+
+  it("does not reclaim a non-summary local directory", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "operator-local-"));
+    await writeFile(join(cwd, "keep.txt"), "keep\n");
+    const f = await fixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: f.input.agent.companyId,
+      projectId: f.issue.projectId,
+      sourceIssueId: f.issue.id,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      name: "Operator storage",
+      status: "archived",
+      cwd,
+      branchName: null,
+      repoUrl: null,
+      metadata: { createdByRuntime: false },
+    }).returning();
+    const swept = await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces(20);
+    expect(swept.checked).toBe(0);
+    await expect(stat(join(cwd, "keep.txt"))).resolves.toBeTruthy();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it("refuses to reclaim a marked directory outside the summary temp namespace", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "outside-summary-"));
+    await writeFile(join(cwd, "keep.txt"), "keep\n");
+    const cleanup = await reclaimRuntimeCreatedSummaryWorkspace(db, {
+      workspace: {
+        id: randomUUID(),
+        companyId: randomUUID(),
+        cwd,
+        providerType: "local_fs",
+        providerRef: null,
+        branchName: null,
+        repoUrl: null,
+        baseRef: null,
+        projectId: null,
+        projectWorkspaceId: null,
+        sourceIssueId: null,
+        metadata: { createdByRuntime: true, paperclipSummaryNonGit: true },
+      },
+    });
+    expect(cleanup.cleaned).toBe(false);
+    await expect(stat(join(cwd, "keep.txt"))).resolves.toBeTruthy();
+    await rm(cwd, { recursive: true, force: true });
   });
 
   it("does not restore a project summary workspace deleted by lifecycle cleanup", async () => {

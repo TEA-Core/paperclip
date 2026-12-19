@@ -10,7 +10,7 @@ import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
 import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
-import { isSummaryNonGitWorkspacePath } from "./summary-non-git-path.js";
+import { deleteReclaimedSummaryWorkspaceRow, isSummaryNonGitWorkspacePath, summaryNonGitReclaimAllowed } from "./summary-non-git-path.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
@@ -8599,6 +8599,19 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
     cleaned,
     warnings,
   };
+}
+
+/** Directory plus row reclaim for a runtime-created summary workspace. Refuses anything else. */
+export async function reclaimRuntimeCreatedSummaryWorkspace(
+  db: Db,
+  input: Parameters<typeof cleanupExecutionWorkspaceArtifacts>[0],
+) {
+  if (!summaryNonGitReclaimAllowed(input.workspace)) {
+    return { cleaned: false, warnings: ["summary workspace reclaim refused"] };
+  }
+  const cleanup = await cleanupExecutionWorkspaceArtifacts(input);
+  if (cleanup.cleaned) await deleteReclaimedSummaryWorkspaceRow(db, input.workspace);
+  return cleanup;
 }
 
 /**

@@ -127,7 +127,8 @@ import {
   listCurrentRuntimeServicesForProjectWorkspaces,
   selectConfiguredRuntimeServiceRows,
 } from "./workspace-runtime-read-model.js";
-import { detectDefaultBranch, normalizeDefaultBranchForComparison } from "./workspace-runtime.js";
+import { detectDefaultBranch, normalizeDefaultBranchForComparison, reclaimRuntimeCreatedSummaryWorkspace } from "./workspace-runtime.js";
+import { summaryNonGitReclaimAllowed } from "./summary-non-git-path.js";
 
 export type TaskWorkspaceBindingPatch = Partial<Pick<typeof issues.$inferInsert,
   "executionWorkspaceId" | "projectWorkspaceId" | "executionWorkspacePreference" | "executionWorkspaceSettings"
@@ -4911,6 +4912,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           sql`(${executionWorkspaces.metadata}->'isolatedRepositoryRehome') IS NOT NULL`,
           sql`(${executionWorkspaces.metadata}->'isolatedRepositoryRehome'->>'cleanedAt') IS NULL`) : undefined,
         opts.taskDirectoryRetention ? taskDirectoryCandidateFilter() : undefined,
+        and(
+          eq(executionWorkspaces.status, "archived"),
+          eq(executionWorkspaces.providerType, "local_fs"),
+          sql`${executionWorkspaces.metadata}->>'createdByRuntime' = 'true'`,
+          sql`${executionWorkspaces.metadata}->>'paperclipSummaryNonGit' = 'true'`,
+        ),
       );
       const openCandidateFilter = and(
         sql<boolean>`${executionWorkspaces.sourceIssueId} IS NOT NULL`,
@@ -5171,6 +5178,20 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           ...await releaseEndedTerminalHold(candidate.workspace),
           sourceIssueStatus: candidate.sourceIssueStatus,
         };
+        if (summaryNonGitReclaimAllowed(workspace) && isClosedExecutionWorkspaceStatus(workspace.status)) {
+          if (dryRun) {
+            logDryRun(workspace, "archive_record_only", "runtime-created summary directory");
+            continue;
+          }
+          try {
+            const cleanup = await reclaimRuntimeCreatedSummaryWorkspace(db, { workspace });
+            if (cleanup.cleaned) result.archived += 1;
+            else result.cleanupFailed += 1;
+          } catch {
+            result.cleanupFailed += 1;
+          }
+          continue;
+        }
         // Trash deletion is part of compaction, so a sweep that skips compaction
         // also leaves leftover trash for a later sweep.
         if (options.compact !== false && !dryRun) await purgeCompactionTrashIfDue(workspace);
@@ -6045,6 +6066,18 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           },
         });
         if (recordOnlyReason && !cleanupRecordOnly) {
+          if (summaryNonGitReclaimAllowed(archived)) {
+            try {
+              const cleanup = await reclaimRuntimeCreatedSummaryWorkspace(db, { workspace: archived });
+              if (!cleanup.cleaned) {
+                result.cleanupFailed += 1;
+                continue;
+              }
+            } catch {
+              result.cleanupFailed += 1;
+              continue;
+            }
+          }
           result.archived += 1;
           continue;
         }

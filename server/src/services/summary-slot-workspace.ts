@@ -128,16 +128,15 @@ export async function provisionNonGitSummaryDirectory(
   issueId: string,
   options?: { unique?: boolean },
 ): Promise<string> {
-  const root = path.dirname(summaryNonGitDirectory(companyId, issueId));
   if (await cwdIsGitRepo(os.tmpdir())) {
     throw unprocessable("Cannot provision a non-git summary workspace: temp directory is inside a git checkout", {
       code: "summary_workspace_git_cwd",
     });
   }
-  await mkdir(root, { recursive: true });
   const cwd = options?.unique
     ? await mkdtemp(`${summaryNonGitDirectory(companyId, issueId)}-`)
-    : path.join(root, companyId, issueId);
+    : summaryNonGitDirectory(companyId, issueId);
+  await mkdir(path.dirname(cwd), { recursive: true });
   if (!options?.unique) await mkdir(cwd, { recursive: true, mode: 0o700 });
   if (await cwdIsGitRepo(cwd)) {
     throw unprocessable("Provisioned summary workspace is inside a git checkout", {

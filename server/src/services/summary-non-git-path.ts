@@ -36,6 +36,18 @@ export function isSummaryNonGitWorkspaceRecord(workspace: {
     || (typeof workspace.cwd === "string" && isSummaryNonGitWorkspacePath(workspace.cwd));
 }
 
+/** Both the runtime-created marker and a path inside the summary temp namespace. */
+export function summaryNonGitReclaimAllowed(workspace: {
+  providerType?: string | null;
+  metadata?: Record<string, unknown> | null;
+  cwd?: string | null;
+}): boolean {
+  if (workspace.providerType != null && workspace.providerType !== "local_fs") return false;
+  if (workspace.metadata?.[SUMMARY_NONGIT_CREATED_BY_RUNTIME] !== true) return false;
+  if (workspace.metadata?.[SUMMARY_NONGIT_METADATA_KEY] !== true) return false;
+  return typeof workspace.cwd === "string" && isSummaryNonGitWorkspacePath(workspace.cwd);
+}
+
 /** Deletes the workspace row after runtime cleanup removed its directory. */
 export async function deleteReclaimedSummaryWorkspaceRow(
   db: Db,
