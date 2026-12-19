@@ -753,10 +753,13 @@ workspace is provisioned into its own isolated `git_worktree` at create time
 applies only when the project policy is enabled, allows issue override, does
 not already default to isolation, names no strategy other than `git_worktree`,
 and the project workspace is Git-backed; otherwise the project default stands.
-Project-scoped summary-generation cards never use the project's shared checkout.
-They use `agent_default` only when its realized cwd is outside a Git repository;
-otherwise the creator binds a dedicated non-Git directory before assigning the
-card. This does not change the project's workspace policy or migrate live cards.
+Project-scoped summary-generation cards do not run in the project's shared checkout.
+They use `agent_default` only when that realized cwd is outside a Git repository
+and the preference can be stored. Otherwise the creator binds a dedicated non-Git
+directory before assigning the card. If that directory is later removed, the next
+wake restores a fresh non-Git directory on the same workspace row. It does not
+bind the shared checkout. This does not change the project's workspace policy
+or migrate cards that already finished.
 Provisioning an isolated Git worktree records the canonical Git admin-directory
 pathname and device/inode in workspace metadata; reuse retains that baseline,
 never learns a replacement from mutable Git files. Ordinary agent keys cannot

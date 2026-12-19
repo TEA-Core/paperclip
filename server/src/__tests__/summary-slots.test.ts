@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -42,6 +42,8 @@ import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.ts";
 import { issueService } from "../services/issues.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import { cwdIsGitRepo, realizedAgentDefaultCwd } from "../services/summary-slot-workspace.ts";
+import { cleanupExecutionWorkspaceArtifacts } from "../services/workspace-runtime.ts";
+import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY } from "../services/summary-non-git-path.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -2256,6 +2258,71 @@ describeEmbeddedPostgres("summary slot service", () => {
         else process.env.TMPDIR = previousTmpdir;
         await rm(checkout, { recursive: true, force: true });
       }
+    });
+
+    it("uses agent_default when the realized home is not a git repo", async () => {
+      const home = await mkdtemp(path.join(tmpdir(), "summary-safe-home-"));
+      const previousHome = process.env.PAPERCLIP_HOME;
+      process.env.PAPERCLIP_HOME = home;
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        await seedSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const issueRow = await db.select().from(issues).where(eq(issues.id, result.generatingIssue.id)).then((rows) => rows[0]!);
+          expect(issueRow.executionWorkspacePreference).toBe("agent_default");
+          expect(issueRow.executionWorkspaceId).toBeNull();
+          expect(issueRow.projectWorkspaceId).toBeNull();
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousHome;
+        await rm(checkout, { recursive: true, force: true });
+        await rm(home, { recursive: true, force: true });
+      }
+    });
+
+    it("cleanup of an archived runtime-created summary workspace removes the directory and the row", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Archived summary",
+        status: "done",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+      });
+      const cwd = path.join(tmpdir(), "paperclip-summary-nongit", companyId, issueId);
+      await mkdir(cwd, { recursive: true });
+      await writeFile(path.join(cwd, "note.txt"), "summary\n");
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Summary workspace",
+        status: "archived",
+        cwd,
+        branchName: null,
+        repoUrl: null,
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({ workspace });
+      expect(cleanup.cleaned).toBe(true);
+      await expect(stat(cwd)).rejects.toThrow();
+      await deleteReclaimedSummaryWorkspaceRow(db, workspace);
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toEqual([]);
     });
 
     it("omitting workspace keys on a record-only create assigns git_worktree", async () => {

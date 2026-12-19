@@ -5,12 +5,18 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, executionWorkspaces, issues, projects } from "@paperclipai/db";
+import { agents, executionWorkspaces, issues, projects, summarySlots } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import {
+  SUMMARY_NONGIT_CREATED_BY_RUNTIME,
+  SUMMARY_NONGIT_METADATA_KEY,
+  isSummaryNonGitWorkspacePath,
+  summaryNonGitDirectory,
+} from "./summary-non-git-path.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -95,8 +101,26 @@ export async function chooseProjectSummaryWorkspace(
  * Directory outside any checkout. The instance root can itself be a git repo,
  * so a child of it is not sufficient.
  */
+/** Same predicate the creator uses: a project-scoped summary slot owns this generation card. */
+export async function isProjectSummaryGenerationIssue(
+  db: Db,
+  companyId: string,
+  issueId: string,
+): Promise<boolean> {
+  const [slot] = await db
+    .select({ id: summarySlots.id })
+    .from(summarySlots)
+    .where(and(
+      eq(summarySlots.companyId, companyId),
+      eq(summarySlots.generatingIssueId, issueId),
+      eq(summarySlots.scopeKind, "project"),
+    ))
+    .limit(1);
+  return Boolean(slot);
+}
+
 export async function provisionNonGitSummaryDirectory(companyId: string, issueId: string): Promise<string> {
-  const root = path.join(os.tmpdir(), "paperclip-summary-nongit");
+  const root = path.dirname(summaryNonGitDirectory(companyId, issueId));
   if (await cwdIsGitRepo(os.tmpdir())) {
     throw unprocessable("Cannot provision a non-git summary workspace: temp directory is inside a git checkout", {
       code: "summary_workspace_git_cwd",
@@ -163,6 +187,10 @@ export async function bindDedicatedNonGitSummaryWorkspace(
       repoUrl: null,
       branchName: null,
       providerType: "local_fs",
+      metadata: {
+        [SUMMARY_NONGIT_CREATED_BY_RUNTIME]: true,
+        [SUMMARY_NONGIT_METADATA_KEY]: true,
+      },
     });
     if (!workspace) {
       throw unprocessable("Summary workspace was not created", { code: "summary_workspace_create_failed" });
@@ -220,6 +248,53 @@ export async function bindDedicatedNonGitSummaryWorkspace(
       issueId: input.issueId,
     });
   }
+}
+
+/**
+ * Re-open the same workspace row onto a fresh non-git directory. Does not insert
+ * a row. Returns false when the issue is not a project summary card.
+ */
+export async function restoreArchivedProjectSummaryWorkspace(
+  db: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    workspaceId: string;
+  },
+): Promise<boolean> {
+  if (!(await isProjectSummaryGenerationIssue(db, input.companyId, input.issueId))) return false;
+  const [workspace] = await db
+    .select()
+    .from(executionWorkspaces)
+    .where(and(
+      eq(executionWorkspaces.id, input.workspaceId),
+      eq(executionWorkspaces.companyId, input.companyId),
+    ));
+  if (!workspace || workspace.status !== "archived") return false;
+  const cwd = await provisionNonGitSummaryDirectory(input.companyId, input.issueId);
+  const metadata = {
+    ...(workspace.metadata ?? {}),
+    [SUMMARY_NONGIT_CREATED_BY_RUNTIME]: true,
+    [SUMMARY_NONGIT_METADATA_KEY]: true,
+  };
+  const [updated] = await db
+    .update(executionWorkspaces)
+    .set({
+      status: "active",
+      cwd,
+      providerType: "local_fs",
+      strategyType: "project_primary",
+      branchName: null,
+      repoUrl: null,
+      mode: "shared_workspace",
+      cleanupReason: null,
+      closedAt: null,
+      metadata,
+      updatedAt: new Date(),
+    })
+    .where(eq(executionWorkspaces.id, workspace.id))
+    .returning({ id: executionWorkspaces.id });
+  return Boolean(updated) && isSummaryNonGitWorkspacePath(cwd);
 }
 
 function readConfiguredCwd(adapterConfig: unknown): string | null {

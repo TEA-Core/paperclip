@@ -10,6 +10,7 @@ import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
 import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
+import { isSummaryNonGitWorkspacePath } from "./summary-non-git-path.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
@@ -8316,10 +8317,13 @@ async function findGitMarkerEntry(root: string): Promise<string | null> {
 
 function isInsideLocalWorkspaceManagedRoot(candidate: string): boolean {
   const instanceRoot = resolvePaperclipInstanceRoot();
-  return ["workspaces", "projects"].some((segment) => {
+  if (["workspaces", "projects"].some((segment) => {
     const rel = path.relative(path.resolve(instanceRoot, segment), candidate);
     return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-  });
+  })) return true;
+  // Summary cards keep their directory in the OS temp namespace. That namespace
+  // is the only temp path this check admits.
+  return isSummaryNonGitWorkspacePath(candidate);
 }
 
 export async function cleanupExecutionWorkspaceArtifacts(input: {

@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { captureDirectorySnapshot, directorySnapshotSha256, serializeDirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agentWakeupRequests, heartbeatRunEvents, companyObservability, issueRecoveryActions, agents, authUsers, companyMemberships, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, executionWorkspaceRepositoryAccess, heartbeatRuns, issues, issueAccessGrants, nativeRunFinalizations, plugins, projects, projectWorkspaces, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, companyObservability, issueRecoveryActions, agents, authUsers, companyMemberships, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,   executionWorkspaces, executionWorkspaceRepositoryAccess, heartbeatRuns, issues, issueAccessGrants, nativeRunFinalizations, plugins, projects, projectWorkspaces, summarySlots, workspaceOperations, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -137,6 +137,100 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     };
     return { input, source, issue, run, envOrchestrator };
   }
+  it("restores a fresh non-git directory when an archived project summary workspace is gone", async () => {
+    const f = await fixture();
+    const companyId = f.input.agent.companyId;
+    const issue = f.issue;
+    await db.insert(summarySlots).values({
+      companyId,
+      scopeKind: "project",
+      scopeId: issue.projectId,
+      slotKey: "header",
+      generatingIssueId: issue.id,
+    });
+    const cwd = join(tmpdir(), "paperclip-summary-nongit", companyId, issue.id);
+    await mkdir(cwd, { recursive: true });
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId,
+      projectId: issue.projectId,
+      sourceIssueId: issue.id,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      name: "Summary workspace",
+      status: "active",
+      cwd,
+      branchName: null,
+      repoUrl: null,
+      metadata: { createdByRuntime: true, paperclipSummaryNonGit: true },
+    }).returning();
+    await db.update(issues).set({
+      executionWorkspaceId: workspace.id,
+      executionWorkspacePreference: "reuse_existing",
+      executionWorkspaceSettings: { mode: "shared_workspace" },
+      projectWorkspaceId: null,
+      deliveryRequirement: "record_only",
+    }).where(eq(issues.id, issue.id));
+    await db.update(executionWorkspaces).set({ status: "archived", cleanupReason: "directory removed" }).where(eq(executionWorkspaces.id, workspace.id));
+    await rm(cwd, { recursive: true, force: true });
+    const [freshIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    const selection = await selectHeartbeatEnvironment(db, {
+      run: f.input.run,
+      agent: f.input.agent,
+      task: {
+        issueRef: freshIssue,
+        issueContext: freshIssue,
+        issueId: freshIssue.id,
+        context: f.input.task.context,
+        executionProjectId: freshIssue.projectId,
+        workspaceProjectContext: { hasWorkspace: true },
+        boundSourceWorkspace: null,
+        hasSelectedWorkspaceSource: true,
+        taskWorkspaceIntent: null,
+        responsibleUserId: null,
+        freshWorkspace: null,
+      },
+      policy: {
+        trustPreset: f.input.policy.trustPreset,
+        requestedExecutionWorkspaceMode: "shared_workspace",
+        isolatedWorkspacesEnabled: true,
+        projectExecutionWorkspacePolicy: null,
+        issueExecutionWorkspaceSettings: { mode: "shared_workspace" },
+      },
+      config: {
+        config: {},
+        sourceWorkspaceConfig: {},
+        issueAssigneeOverrides: null,
+      },
+      services: {
+        environmentsSvc: environmentService(db),
+        executionWorkspacesSvc: executionWorkspaceService(db),
+        instanceSettings: instanceSettingsService(db),
+        findSharedWorkspaceHolder: async () => null,
+        findExecutionWorkspaceHolder: async () => null,
+      },
+    });
+    if (selection.deferred) throw new Error("summary recovery deferred");
+    f.input.task.issueRef = freshIssue;
+    f.input.reuse = {
+      ...f.input.reuse,
+      requestedShouldReuseExisting: selection.requestedShouldReuseExisting,
+      existingExecutionWorkspace: selection.existingExecutionWorkspace,
+      reusableExistingExecutionWorkspace: selection.reusableExistingExecutionWorkspace,
+      workspaceReuseRequest: selection.workspaceReuseRequest,
+      existingExecutionWorkspaceDirectoryExists: selection.existingExecutionWorkspaceDirectoryExists,
+    };
+    const prepared = await prepareHeartbeatWorkspace(db, f.input);
+    expect(prepared.executionWorkspace.cwd).not.toBe(f.source);
+    expect(prepared.executionWorkspace.cwd.startsWith(`${f.source}/`)).toBe(false);
+    await expect(execFile("git", ["-C", prepared.executionWorkspace.cwd, "rev-parse", "--git-dir"])).rejects.toThrow();
+    const [after] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(after?.projectWorkspaceId).not.toBe(f.issue.projectWorkspaceId);
+    const rows = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, issue.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.id).toBe(workspace.id);
+  });
+
   it("waits for the actual managed project source fence before admitting a new issue", async () => {
     const f = await fixture();
     const companyId = f.input.agent.companyId, projectId = f.issue.projectId!;
