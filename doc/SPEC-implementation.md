@@ -759,7 +759,12 @@ and the preference can be stored. Otherwise the creator binds a dedicated non-Gi
 directory before assigning the card. If that directory is later removed, the next
 wake restores a fresh non-Git directory on the same workspace row. It does not
 bind the shared checkout. This does not change the project's workspace policy
-or migrate cards that already finished.
+or migrate cards that already finished. Ordinary preparation preserves cleanup
+ownership only when the stored row is runtime-created, carries the summary marker,
+and its canonical path remains inside the summary temporary namespace; it never
+promotes an unowned row. Archiving and the archived-workspace sweep remove both
+the directory and row only under those same conditions, with restoration and
+reclamation serialized by the workspace lifecycle lock.
 Provisioning an isolated Git worktree records the canonical Git admin-directory
 pathname and device/inode in workspace metadata; reuse retains that baseline,
 never learns a replacement from mutable Git files. Ordinary agent keys cannot
