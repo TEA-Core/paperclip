@@ -8488,7 +8488,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               agent.companyId, issueId, agentId, adoptedCommentIds);
           }
           await notifyChatRunMilestones(tx, { companyId: agent.companyId, issueId: issueId ?? undefined });
-          const newRun = await lockIssueForLiveRunInsert(tx, agent.companyId, issueId, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
+          const newRun = await lockIssueForLiveRunInsert(tx, agent.companyId, issueId, async (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
               ...(explicitContinuation ? { id: explicitContinuationRunId } : {}),
               companyId: agent.companyId,
               agentId,
@@ -8518,7 +8518,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 scheduledRetryAttempt: reconciledRestoreRetryCount,
                 scheduledRetryReason: "transient_failure",
               } : {}),
-            });
+            }));
 
           if (ownsReconstructionContinuation) {
             await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
@@ -9175,7 +9175,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 updatedAt: new Date(),
               })
               .where(eq(agentWakeupRequests.id, candidate.id));
-          }));
+          });
           recovered += 1;
           continue;
         }
