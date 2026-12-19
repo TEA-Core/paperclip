@@ -30944,15 +30944,15 @@ export function issueRoutes(
           }
         }
       }
-      const nativeCompletionShadowAudit = req.actor.type === "board" && isNativeCompletionReview(current)
-        ? await observeBoardCloseAsAgent({
-            issue,
+      const nativeCompletionShadowObservation = req.actor.type === "board" && isNativeCompletionReview(current)
+        ? (deliveryRequirement: IssueDeliveryRequirement) => observeBoardCloseAsAgent({
+            issue: { ...issue, deliveryRequirement },
             override: null,
             commentBody: null,
             runId: actor.runId ?? null,
             decisionCarried: true,
             boardActor: true,
-            storedDeliveryRequirement: issue.deliveryRequirement,
+            storedDeliveryRequirement: deliveryRequirement,
           })
         : null;
       const { interaction, createdIssues, continuationIssue, closeOnAccept } = reviewEscalationAccept
@@ -31026,10 +31026,10 @@ export function issueRoutes(
             })
           : await interactionSvc.acceptInteraction(
               ...acceptArgs,
-              ...(finalizeLandingProof || nativeCompletionShadowAudit
+              ...(finalizeLandingProof || nativeCompletionShadowObservation
                 ? [{
                     ...(finalizeLandingProof ? { finalizeLandingProof } : {}),
-                    ...(nativeCompletionShadowAudit ? { nativeCompletionShadowAudit } : {}),
+                    ...(nativeCompletionShadowObservation ? { nativeCompletionShadowObservation } : {}),
                   }] as const
                 : []),
             );

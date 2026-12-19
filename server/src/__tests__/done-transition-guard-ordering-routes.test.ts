@@ -3108,10 +3108,13 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         });
       });
 
-      it("writes the locked delivery requirement when classification changes before native acceptance", async () => {
+      it("observes the locked classification when it changes before native acceptance", async () => {
         const { issueId, accept } = await seedNativeReview("NATSHADOWLOCK", "legacy");
-        beforeTierEvaluation.mockImplementationOnce(async () => {
+        mockEvaluateDoneTransitionGuard.mockImplementationOnce(async (
+          ...args: Parameters<typeof evaluateDoneTransitionGuardType>
+        ) => {
           await db.update(issues).set({ deliveryRequirement: "repository_delivery" }).where(eq(issues.id, issueId));
+          return realEvaluateGuardRef.current!(...args);
         });
         const accepted = await accept({ landingDebtCloseNote: "Landed out of band." });
         expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
@@ -3119,7 +3122,28 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
         ));
         expect(shadows).toHaveLength(1);
-        expect(shadows[0]?.details?.deliveryRequirement).toBe("repository_delivery");
+        expect(shadows[0]?.details).toMatchObject({
+          outcome: "wouldRefuse",
+          refusalCode: "done_transition_missing_tier_declaration",
+          deliveryRequirement: "repository_delivery",
+        });
+      });
+
+      it("keeps the native close when locked shadow observation throws", async () => {
+        const { issueId, accept } = await seedNativeReview("NATSHADOWTHROW", "legacy");
+        beforeTierEvaluation.mockImplementationOnce(() => {
+          throw new Error("injected native shadow observation failure");
+        });
+        const accepted = await accept({ landingDebtCloseNote: "Landed out of band." });
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("done");
+        expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+          eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
+        ))).toEqual([]);
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.objectContaining({ issueId }),
+          "board close shadow observation failed; close proceeds unchanged",
+        );
       });
 
       it("leaves no shadow row when the native completion close rolls back", async () => {
