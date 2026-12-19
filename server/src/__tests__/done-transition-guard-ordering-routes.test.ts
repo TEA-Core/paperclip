@@ -70,7 +70,7 @@ const closeLockOrder = vi.hoisted(() => ({
 }));
 const mockEvaluateDoneTransitionGuard = vi.hoisted(() => vi.fn());
 const realEvaluateGuardRef = vi.hoisted(() => ({ current: null as ((...args: any[]) => any) | null }));
-const beforeTierEvaluation = vi.hoisted(() => vi.fn<() => void>());
+const beforeTierEvaluation = vi.hoisted(() => vi.fn<() => void | Promise<void>>());
 
 vi.mock("../services/secrets.js", () => ({
   secretService: () => ({
@@ -133,7 +133,7 @@ vi.mock("../services/done-transition-guard.js", async (importOriginal) => {
     ...actual,
     evaluateDoneTransitionGuard: mockEvaluateDoneTransitionGuard,
     evaluateDoneTierDeclaration: async (...args: Parameters<typeof actual.evaluateDoneTierDeclaration>) => {
-      beforeTierEvaluation();
+      await beforeTierEvaluation();
       return actual.evaluateDoneTierDeclaration(...args);
     },
   };
@@ -3106,6 +3106,20 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           refusalCode: "done_transition_missing_tier_declaration",
           deliveryRequirement: "record_only",
         });
+      });
+
+      it("writes the locked delivery requirement when classification changes before native acceptance", async () => {
+        const { issueId, accept } = await seedNativeReview("NATSHADOWLOCK", "legacy");
+        beforeTierEvaluation.mockImplementationOnce(async () => {
+          await db.update(issues).set({ deliveryRequirement: "repository_delivery" }).where(eq(issues.id, issueId));
+        });
+        const accepted = await accept({ landingDebtCloseNote: "Landed out of band." });
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        const shadows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+          eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
+        ));
+        expect(shadows).toHaveLength(1);
+        expect(shadows[0]?.details?.deliveryRequirement).toBe("repository_delivery");
       });
 
       it("leaves no shadow row when the native completion close rolls back", async () => {

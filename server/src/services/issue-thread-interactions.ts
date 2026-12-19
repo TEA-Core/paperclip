@@ -3,7 +3,7 @@ import { appendBoardEvent, publishCommittedBoardEvent } from "./headless-common.
 import { listIssueDependencyReadinessMap } from "./issues.js";
 import { emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit, emitPlanApprovedAfterCommit } from "./product-telemetry.js";
 import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
-import type { BoardEventView } from "@paperclipai/shared";
+import type { BoardEventView, IssueDeliveryRequirement } from "@paperclipai/shared";
 import { randomUUID } from "node:crypto";
 import { completionReviewStageEntry } from "./issue-execution-policy.js";
 import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
@@ -608,6 +608,7 @@ type IssueResolutionContext = {
   identifier?: string | null;
   channelId?: string | null;
   status: string;
+  deliveryRequirement: IssueDeliveryRequirement;
   executionRunId: string | null;
   hiddenAt?: Date | null;
   workMode: string;
@@ -3679,6 +3680,7 @@ export function issueThreadInteractionService(
           identifier: issues.identifier,
           channelId: issues.channelId,
           status: issues.status,
+          deliveryRequirement: issues.deliveryRequirement,
           executionRunId: issues.executionRunId,
           hiddenAt: issues.hiddenAt,
           workMode: issues.workMode,
@@ -3974,9 +3976,16 @@ export function issueThreadInteractionService(
           }
         }
         if (completedIssue?.status === "done" && args.mutationOptions?.nativeCompletionShadowAudit) {
+          const nativeCompletionShadowAudit = {
+            ...args.mutationOptions.nativeCompletionShadowAudit,
+            details: {
+              ...args.mutationOptions.nativeCompletionShadowAudit.details,
+              deliveryRequirement: issueContext.deliveryRequirement,
+            },
+          };
           await logActivityInTransactionBestEffort(
             tx as unknown as Db,
-            args.mutationOptions.nativeCompletionShadowAudit,
+            nativeCompletionShadowAudit,
             postCommitActivityPublications,
           );
         }
@@ -4166,6 +4175,7 @@ export function issueThreadInteractionService(
           identifier: issues.identifier,
           channelId: issues.channelId,
           status: issues.status,
+          deliveryRequirement: issues.deliveryRequirement,
           executionRunId: issues.executionRunId,
           workMode: issues.workMode,
           assigneeAgentId: issues.assigneeAgentId,
