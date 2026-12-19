@@ -812,8 +812,7 @@ export async function reconcileSafeNativeReplacements(
           .returning();
         await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyScheduledRetryDispatch(tx, { companyId: run.companyId, runId: run.id });
-        const issueLock = await lockIssueForLiveRunInsert(tx, run.companyId, task.id);
-        await insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
+        await lockIssueForLiveRunInsert(tx, run.companyId, task.id, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
           id: successorRunId,
           companyId: run.companyId,
           agentId: run.agentId,
@@ -828,7 +827,7 @@ export async function reconcileSafeNativeReplacements(
           scheduledRetryAt: dueAt,
           scheduledRetryAttempt: preClaim ? 1 : current.attempt,
           scheduledRetryReason: NATIVE_SAFE_REPLACEMENT_REASON,
-        });
+        }));
         options.failpoint?.("successor_inserted");
         await tx
           .update(agentWakeupRequests)

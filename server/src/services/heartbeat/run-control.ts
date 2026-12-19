@@ -2624,8 +2624,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           );
         }
         const now = new Date();
-        const issueLock = await lockIssueForLiveRunInsert(tx, issue.companyId, issue.id);
-        const newRun = await insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
+        const newRun = await lockIssueForLiveRunInsert(tx, issue.companyId, issue.id, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
             companyId: deferredAgent.companyId,
             agentId: deferredAgent.id,
             invocationSource: promotedSource,
@@ -2636,7 +2635,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             responsibleUserId: promotedResponsibleUserId,
             sessionIdBefore: sessionBefore,
             continuationAttempt: promotedContinuationAttempt,
-        });
+        }));
 
         await tx
           .update(agentWakeupRequests)
@@ -2934,8 +2933,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           .returning()
           .then((rows) => rows[0]);
 
-        const issueLock = await lockIssueForLiveRunInsert(tx, issue.companyId, issue.id);
-        const queuedRun = await insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
+        const queuedRun = await lockIssueForLiveRunInsert(tx, issue.companyId, issue.id, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
             companyId: issue.companyId,
             agentId: recoveryAgent.id,
             invocationSource: "automation",
@@ -2960,7 +2958,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             sessionIdBefore: recoverySessionBefore,
             retryOfRunId: run.id,
             updatedAt: now,
-        });
+        }));
 
         await tx
           .update(agentWakeupRequests)
@@ -3210,8 +3208,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         .returning()
         .then((rows) => rows[0]);
 
-      const issueLock = await lockIssueForLiveRunInsert(tx, issue.companyId, issue.id);
-      const queuedRun = await insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
+      const queuedRun = await lockIssueForLiveRunInsert(tx, issue.companyId, issue.id, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
           companyId: issue.companyId,
           agentId: recoveryAgent.id,
           invocationSource: "automation",
@@ -3223,7 +3220,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           sessionIdBefore: recoverySessionBefore,
           retryOfRunId: run.id,
           updatedAt: now,
-      });
+      }));
 
       await tx
         .update(agentWakeupRequests)

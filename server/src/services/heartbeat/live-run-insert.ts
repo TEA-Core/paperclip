@@ -2,6 +2,7 @@ import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
+import { isTransactionHandle } from "../db-handle.js";
 
 /**
  * Application-writer guard for a live heartbeat_runs insert.
@@ -146,7 +147,7 @@ export function statusCasGuard(proof: StatusCasProof): StatusCasGuard {
  * held issue ids. Does not lock a different issue. No binding returns the
  * matching unbound exemption.
  */
-export async function guardAlreadyHeldIssue(
+export async function withAlreadyHeldIssueGuard<T>(
   tx: LiveRunDb,
   companyId: string,
   heldIssueIds: readonly (string | null | undefined)[],
@@ -155,21 +156,24 @@ export async function guardAlreadyHeldIssue(
     issueId?: string | null;
     contextSnapshot?: Record<string, unknown> | null;
   },
-): Promise<LiveRunInsertGuard> {
+  callback: (guard: LiveRunInsertGuard) => Promise<T>,
+): Promise<T> {
   const binding = resolveLiveRunIssueBinding(values);
   if (binding.kind === "conflict") throw new LiveRunInsertRefusedError("binding_conflict");
   if (binding.kind === "issue") {
     if (!heldIssueIds.includes(binding.issueId)) throw new LiveRunInsertRefusedError("held_issue_binding_mismatch");
-    return { kind: "issue-lock", token: await lockIssueForLiveRunInsert(tx, companyId, binding.issueId) };
+    return lockIssueForLiveRunInsert(tx, companyId, binding.issueId, (token) => callback({ kind: "issue-lock", token }));
   }
-  return unboundLiveRun(binding.kind === "unsupported" ? "unsupported_nested_binding" : "no_issue_binding");
+  return callback(unboundLiveRun(binding.kind === "unsupported" ? "unsupported_nested_binding" : "no_issue_binding"));
 }
 
-export async function lockIssueForLiveRunInsert(
+export async function lockIssueForLiveRunInsert<T>(
   tx: LiveRunDb,
   companyId: string,
   issueId: string,
-): Promise<IssueLockToken> {
+  callback: (token: IssueLockToken) => Promise<T>,
+): Promise<T> {
+  if (!isTransactionHandle(tx)) throw new LiveRunInsertRefusedError("transaction_required");
   const [row] = await tx
     .select({ id: issues.id })
     .from(issues)
@@ -178,7 +182,11 @@ export async function lockIssueForLiveRunInsert(
   if (!row) throw new LiveRunInsertRefusedError("issue_not_found");
   const token = new IssueLockTokenValue();
   issueLocks.set(token, { tx, companyId, issueId });
-  return token;
+  try {
+    return await callback(token);
+  } finally {
+    issueLocks.delete(token);
+  }
 }
 
 function mintStatusCasProof(

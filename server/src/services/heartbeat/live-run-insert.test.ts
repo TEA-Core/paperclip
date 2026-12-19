@@ -70,14 +70,13 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
 
   it("inserts a live run only with a lock token from the same transaction", async () => {
     const { company, agent, issue } = await fixture();
-    const run = await db.transaction(async (tx) => {
-      const token = await lockIssueForLiveRunInsert(tx, company.id, issue.id);
-      return insertLiveRun(tx, { kind: "issue-lock", token }, values(company.id, agent.id, {
+    const run = await db.transaction((tx) => lockIssueForLiveRunInsert(tx, company.id, issue.id, (token) =>
+      insertLiveRun(tx, { kind: "issue-lock", token }, values(company.id, agent.id, {
         scopeKind: "issue",
         issueId: issue.id,
         contextSnapshot: { issueId: issue.id },
-      }));
-    });
+      })),
+    ));
     const [stored] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     expect(stored?.status).toBe("queued");
     expect(stored?.issueId).toBe(issue.id);
@@ -92,38 +91,50 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
       values(company.id, agent.id, { issueId: issue.id, contextSnapshot: { issueId: issue.id } }),
     ))).rejects.toMatchObject({ name: "LiveRunInsertRefusedError", code: "forged_issue_lock" });
 
-    const foreign = await db.transaction(async (tx) => lockIssueForLiveRunInsert(tx, company.id, issue.id));
+    const foreign = await db.transaction((tx) => lockIssueForLiveRunInsert(tx, company.id, issue.id, async (token) => token));
     await expect(db.transaction(async (tx) => insertLiveRun(
       tx,
       { kind: "issue-lock", token: foreign },
       values(company.id, agent.id, { issueId: issue.id, contextSnapshot: { issueId: issue.id } }),
-    ))).rejects.toMatchObject({ code: "token_transaction_mismatch" });
+    ))).rejects.toMatchObject({ code: "forged_issue_lock" });
 
-    await expect(db.transaction(async (tx) => {
-      const token = await lockIssueForLiveRunInsert(tx, company.id, other.id);
-      return insertLiveRun(tx, { kind: "issue-lock", token }, values(company.id, agent.id, {
+    await expect(db.transaction((tx) => lockIssueForLiveRunInsert(tx, company.id, other.id, (token) =>
+      insertLiveRun(tx, { kind: "issue-lock", token }, values(company.id, agent.id, {
         issueId: issue.id,
         contextSnapshot: { issueId: issue.id },
-      }));
-    })).rejects.toMatchObject({ code: "token_issue_mismatch" });
+      })),
+    ))).rejects.toMatchObject({ code: "token_issue_mismatch" });
   });
 
   it("refuses a missing issue, a company mismatch, and an issue lock with no binding", async () => {
     const { company, agent, issue } = await fixture();
-    await expect(lockIssueForLiveRunInsert(db, company.id, randomUUID()))
+    await expect(db.transaction((tx) => lockIssueForLiveRunInsert(tx, company.id, randomUUID(), async () => undefined)))
       .rejects.toMatchObject({ code: "issue_not_found" });
-    await expect(db.transaction(async (tx) => {
-      const token = await lockIssueForLiveRunInsert(tx, company.id, issue.id);
-      return insertLiveRun(tx, { kind: "issue-lock", token }, values(company.id, agent.id));
-    })).rejects.toMatchObject({ code: "issue_lock_without_binding" });
+    await expect(db.transaction((tx) => lockIssueForLiveRunInsert(tx, company.id, issue.id, (token) =>
+      insertLiveRun(tx, { kind: "issue-lock", token }, values(company.id, agent.id)),
+    ))).rejects.toMatchObject({ code: "issue_lock_without_binding" });
     const [otherCompany] = await db.insert(companies).values({ name: "Other co", issuePrefix: "OC" }).returning();
-    await expect(db.transaction(async (tx) => {
-      const token = await lockIssueForLiveRunInsert(tx, company.id, issue.id);
-      return insertLiveRun(tx, { kind: "issue-lock", token }, values(otherCompany.id, agent.id, {
+    await expect(db.transaction((tx) => lockIssueForLiveRunInsert(tx, company.id, issue.id, (token) =>
+      insertLiveRun(tx, { kind: "issue-lock", token }, values(otherCompany.id, agent.id, {
+        issueId: issue.id,
+        contextSnapshot: { issueId: issue.id },
+      })),
+    ))).rejects.toMatchObject({ code: "token_company_mismatch" });
+  });
+
+  it("refuses an autocommit client before issuing a lock token", async () => {
+    const { company, agent, issue } = await fixture();
+    let callbackCalled = false;
+    await expect(lockIssueForLiveRunInsert(db, company.id, issue.id, async (token) => {
+      callbackCalled = true;
+      return insertLiveRun(db, { kind: "issue-lock", token }, values(company.id, agent.id, {
         issueId: issue.id,
         contextSnapshot: { issueId: issue.id },
       }));
-    })).rejects.toMatchObject({ code: "token_company_mismatch" });
+    })).rejects.toMatchObject({ code: "transaction_required" });
+    expect(callbackCalled).toBe(false);
+    const stored = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issue.id));
+    expect(stored).toHaveLength(0);
   });
 
   it("refuses disagreeing UUID bindings and classifies non-UUID nested bindings", () => {
@@ -180,7 +191,7 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
     });
     expect(run.status).toBe("running");
 
-    const forged = {} as unknown as StatusCasProof;
+    const forged = { id: issue.id, companyId: company.id } as unknown as StatusCasProof;
     await expect(db.transaction(async (tx) => insertLiveRun(
       tx,
       { kind: "status-cas", proof: forged },
@@ -221,19 +232,19 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
     // Real lock_timeout: the waiter must block on the row lock, which fake timers cannot advance.
     const locked = defer();
     const release = defer();
-    const holder = db.transaction(async (tx) => {
-      await lockIssueForLiveRunInsert(tx, company.id, issue.id);
+    const holder = db.transaction((tx) => lockIssueForLiveRunInsert(tx, company.id, issue.id, async () => {
       locked.resolve();
       await release.promise;
-    });
+    }));
     await locked.promise;
     await expect(db.transaction(async (tx) => {
       await tx.execute(sql`set local lock_timeout = '200ms'`);
-      const token = await lockIssueForLiveRunInsert(tx, company.id, issue.id);
-      return insertLiveRun(tx, { kind: "issue-lock", token }, values(company.id, agent.id, {
+      return lockIssueForLiveRunInsert(tx, company.id, issue.id, (token) =>
+        insertLiveRun(tx, { kind: "issue-lock", token }, values(company.id, agent.id, {
         issueId: issue.id,
         contextSnapshot: { issueId: issue.id },
-      }));
+        })),
+      );
     })).rejects.toMatchObject({ cause: { code: "55P03" } });
     release.resolve();
     await holder;

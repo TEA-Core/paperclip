@@ -21,7 +21,7 @@ import {
   readWorkspaceValidationPayloadFromRun,
 } from "./workspaces.js";
 import { isUuidLike } from "@paperclipai/shared";
-import { guardAlreadyHeldIssue, insertLiveRun } from "./live-run-insert.js";
+import { insertLiveRun, withAlreadyHeldIssueGuard } from "./live-run-insert.js";
 import { DISPATCH_UNLAUNCHED_ERROR_CODE } from "../heartbeat-stop-metadata.js";
 import { admitExplicitContinuationRetry } from "../explicit-native-continuation.js";
 import {
@@ -1443,9 +1443,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             ),
             updatedAt: now,
         };
-        const scheduledRun = await insertLiveRun(tx, await guardAlreadyHeldIssue(
+        const scheduledRun = await withAlreadyHeldIssueGuard(
           tx, run.companyId, [issueId, nestedIssueLockId], scheduledRunValues,
-        ), scheduledRunValues);
+          (guard) => insertLiveRun(tx, guard, scheduledRunValues),
+        );
 
         await tx
           .update(agentWakeupRequests)

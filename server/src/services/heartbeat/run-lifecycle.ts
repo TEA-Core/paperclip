@@ -2906,8 +2906,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         .then((rows) => rows[0]);
 
       await notifyRunDispatch(tx, { companyId: run.companyId, issueId });
-      const issueLock = await lockIssueForLiveRunInsert(tx, run.companyId, issueId);
-      const queuedRun = await insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
+      const queuedRun = await lockIssueForLiveRunInsert(tx, run.companyId, issueId, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
           companyId: run.companyId,
           agentId: run.agentId,
           scopeKind: "issue",
@@ -2922,7 +2921,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           retryOfRunId: run.id,
           issueCommentStatus: "not_applicable",
           updatedAt: now,
-      });
+      }));
 
       await tx
         .update(agentWakeupRequests)

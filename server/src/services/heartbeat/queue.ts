@@ -18,7 +18,7 @@ import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, reche
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
-import { guardAlreadyHeldIssue, insertLiveRun, lockIssueForLiveRunInsert } from "./live-run-insert.js";
+import { insertLiveRun, lockIssueForLiveRunInsert, withAlreadyHeldIssueGuard } from "./live-run-insert.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
@@ -8488,8 +8488,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               agent.companyId, issueId, agentId, adoptedCommentIds);
           }
           await notifyChatRunMilestones(tx, { companyId: agent.companyId, issueId: issueId ?? undefined });
-          const issueLock = await lockIssueForLiveRunInsert(tx, agent.companyId, issueId);
-          const newRun = await insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
+          const newRun = await lockIssueForLiveRunInsert(tx, agent.companyId, issueId, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
               ...(explicitContinuation ? { id: explicitContinuationRunId } : {}),
               companyId: agent.companyId,
               agentId,
@@ -8901,9 +8900,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           sessionIdBefore: await resolveSessionBefore(tx as unknown as Db),
           continuationAttempt,
       };
-      const newRun = await insertLiveRun(tx, await guardAlreadyHeldIssue(
+      const newRun = await withAlreadyHeldIssueGuard(
         tx, agent.companyId, [nestedIssueId && isUuidLike(nestedIssueId) ? nestedIssueId : null], queuedRunValues,
-      ), queuedRunValues);
+        (guard) => insertLiveRun(tx, guard, queuedRunValues),
+      );
 
       const continuedIssueId = readNonEmptyString(enrichedContextSnapshot.issueId);
       if (continuedIssueId && readNonEmptyString(enrichedContextSnapshot.freshContinuationIsolation)) {
@@ -9175,7 +9175,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 updatedAt: new Date(),
               })
               .where(eq(agentWakeupRequests.id, candidate.id));
-          });
+          }));
           recovered += 1;
           continue;
         }

@@ -1,5 +1,5 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
-import { guardAlreadyHeldIssue, insertLiveRun } from "../../../services/heartbeat/live-run-insert.js";
+import { insertLiveRun, withAlreadyHeldIssueGuard } from "../../../services/heartbeat/live-run-insert.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
@@ -634,9 +634,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           sessionIdBefore: input.sessionBefore,
           continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
       };
-      const newRun = await insertLiveRun(tx, await guardAlreadyHeldIssue(
+      const newRun = await withAlreadyHeldIssueGuard(
         tx, input.companyId, [input.issue.id], promotedValues,
-      ), promotedValues);
+        (guard) => insertLiveRun(tx, guard, promotedValues),
+      );
 
       // `claimDeferredWakeForPromotion` already moved this row off
       // `deferred_issue_execution` inside this same transaction, so no
@@ -806,9 +807,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           retryOfRunId: finishingRun.id,
           updatedAt: now,
       };
-      const queuedRun = await insertLiveRun(tx, await guardAlreadyHeldIssue(
+      const queuedRun = await withAlreadyHeldIssueGuard(
         tx, companyId, [issue.id], reviewValues,
-      ), reviewValues);
+        (guard) => insertLiveRun(tx, guard, reviewValues),
+      );
 
       await tx
         .update(agentWakeupRequests)
@@ -871,9 +873,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           retryOfRunId: finishingRun.id,
           updatedAt: now,
       };
-      const queuedRun = await insertLiveRun(tx, await guardAlreadyHeldIssue(
+      const queuedRun = await withAlreadyHeldIssueGuard(
         tx, companyId, [issue.id], immediateValues,
-      ), immediateValues);
+        (guard) => insertLiveRun(tx, guard, immediateValues),
+      );
 
       await tx
         .update(agentWakeupRequests)
@@ -1761,9 +1764,10 @@ export function createFreshIssueRunStore(
     },
     async insertQueuedRun(seed) {
       const liveValues = { ...seed, companyId, status: "queued" as const };
-      return insertLiveRun(tx, await guardAlreadyHeldIssue(
+      return withAlreadyHeldIssueGuard(
         tx, companyId, [heldIssueId, seed.issueId], liveValues,
-      ), liveValues);
+        (guard) => insertLiveRun(tx, guard, liveValues),
+      );
     },
     async bindReceipts({ wakeId, runId, failedChatRetryReceiptId, adopted }) {
       const inCompany = eq(agentWakeupRequests.companyId, companyId);
