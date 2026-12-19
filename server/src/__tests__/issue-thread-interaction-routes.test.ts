@@ -4527,7 +4527,6 @@ describe("issue thread interaction routes", () => {
         closeIssueOnAccept: true,
         closeOnAcceptGuardSnapshot: "guard-snapshot",
         closeOnAcceptFinalizeLandingDebt: expect.any(Function),
-        closeOnAcceptCloseRowAudits: expect.any(Array),
       });
       expect(mockDestroyReusableSandboxLeases).toHaveBeenCalledWith({
         companyId: "company-1",
@@ -4785,7 +4784,6 @@ describe("issue thread interaction routes", () => {
           { userId: "local-board", boardApiKeyId: null },
           "guard-snapshot",
           expect.any(Function),
-          expect.any(Array),
         );
         expect(mockInteractionService.acceptInteraction).not.toHaveBeenCalled();
         expect(mockIssueService.update).not.toHaveBeenCalled();

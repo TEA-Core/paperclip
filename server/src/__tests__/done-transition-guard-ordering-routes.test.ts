@@ -73,7 +73,7 @@ const closeLockOrder = vi.hoisted(() => ({
 }));
 const mockEvaluateDoneTransitionGuard = vi.hoisted(() => vi.fn());
 const realEvaluateGuardRef = vi.hoisted(() => ({ current: null as ((...args: any[]) => any) | null }));
-const beforeTierEvaluation = vi.hoisted(() => vi.fn<() => void | Promise<void>>());
+const beforeTierEvaluation = vi.hoisted(() => vi.fn<(handle: Db) => void | Promise<void>>());
 
 vi.mock("../services/secrets.js", () => ({
   secretService: () => ({
@@ -136,7 +136,7 @@ vi.mock("../services/done-transition-guard.js", async (importOriginal) => {
     ...actual,
     evaluateDoneTransitionGuard: mockEvaluateDoneTransitionGuard,
     evaluateDoneTierDeclaration: async (...args: Parameters<typeof actual.evaluateDoneTierDeclaration>) => {
-      await beforeTierEvaluation();
+      await beforeTierEvaluation(args[0]);
       return actual.evaluateDoneTierDeclaration(...args);
     },
   };
@@ -2015,18 +2015,27 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         expect(await census(issueId)).toEqual([]);
       });
 
-      it("keeps the board close when shadow evaluation throws and leaks nothing into the response", async () => {
+      it.each(["evaluator", "database"] as const)("keeps the board close after a shadow %s failure and leaks nothing into the response", async (failure) => {
         const { issueId, identifier } = await seedIssue("SHADOWTHROW");
         const logged = vi.spyOn(logger, "error").mockImplementation(() => undefined);
-        beforeTierEvaluation.mockImplementation(() => {
-          throw new Error("injected shadow observation failure");
+        beforeTierEvaluation.mockImplementation(async (handle) => {
+          if (failure === "database") {
+            await handle.execute(sql`select 1 / 0`);
+          } else {
+            throw new Error("injected shadow observation failure");
+          }
         });
         try {
           const res = await patch(identifier, {});
           expect(res.status, JSON.stringify(res.body)).toBe(200);
           expect(JSON.stringify(res.body)).not.toContain("injected shadow observation failure");
+          expect(JSON.stringify(res.body)).not.toContain("division by zero");
           expect(res.body).toMatchObject({ status: "done" });
-          const bypass = await census(issueId);
+          const bypass = await vi.waitFor(async () => {
+            const rows = await census(issueId);
+            expect(rows).toHaveLength(1);
+            return rows;
+          });
           expect(bypass).toHaveLength(1);
           expect(bypass[0]?.details?.skipReason).toBe("board_actor_bypass");
           expect(await shadowRows(issueId)).toEqual([]);
@@ -2435,7 +2444,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(statusRows[0]?.status).toBe("in_review");
     });
 
-    it("decision-carrying record-only agent close with no tier declaration keeps the live refusal", async () => {
+    it("decision-carrying record-only agent close with a review comment records the merge-base skip", async () => {
       const { companyId, reviewerAgentId, issueId, identifier } = await seedDecisionClose("RODEC");
       await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, issueId));
       currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
@@ -2447,15 +2456,20 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           comment: "kind: review\ndecision: approved\nLooks good.",
         });
 
-      expect(res.status, JSON.stringify(res.body)).toBe(422);
-      expect(res.body.code).toBe("done_transition_missing_tier_declaration");
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect((await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)))[0]?.status)
-        .toBe("in_review");
-      const skips = await db.select({ details: activityLog.details }).from(activityLog).where(and(
-        eq(activityLog.entityId, issueId),
-        eq(activityLog.action, "issue.done_tier_declaration_skipped"),
-      ));
-      expect(skips).toEqual([]);
+        .toBe("done");
+      await vi.waitFor(async () => {
+        const skips = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+          eq(activityLog.entityId, issueId),
+          eq(activityLog.action, "issue.done_tier_declaration_skipped"),
+        ));
+        expect(skips).toHaveLength(1);
+        expect(skips[0]?.details).toMatchObject({
+          skipReason: "record_only_review_decision",
+          decisionCarried: true,
+        });
+      });
       expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
         eq(activityLog.entityId, issueId),
         eq(activityLog.action, "issue.board_close_shadow"),
@@ -2852,7 +2866,8 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         expect(response.status, JSON.stringify(response.body)).toBe(door === "approval-comment" ? 201 : 200);
         const [closed] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
         expect(closed?.status).toBe("done");
-        expect(citedCompares.length).toBeGreaterThan(0);
+        if (door === "approval-comment") expect(citedCompares.length).toBeGreaterThan(0);
+        else expect(citedCompares).toHaveLength(1);
         const audits = await vi.waitFor(async () => {
           const found = await db.select({ action: activityLog.action, details: activityLog.details })
             .from(activityLog)

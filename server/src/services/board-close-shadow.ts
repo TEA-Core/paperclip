@@ -3,7 +3,7 @@ import { issueComments, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueDeliveryRequirement } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { logActivityInTransactionBestEffort, type ActivityPublication } from "./activity-log.js";
-import { evaluateDoneTierDeclaration } from "./done-transition-guard.js";
+import { evaluateDoneTierDeclaration, type DoneTierDeclarationResult } from "./done-transition-guard.js";
 
 // One observer for every service that commits a board actor's transition to
 // done. It calls the agent tier evaluator and attempts the measurement on the
@@ -21,6 +21,7 @@ export async function recordBoardCloseShadow(
     deliveryRequirement?: IssueDeliveryRequirement | null;
   },
   input: {
+    tierResult?: DoneTierDeclarationResult;
     commentBody?: string | null;
     runId?: string | null;
     decisionCarried?: boolean;
@@ -30,13 +31,13 @@ export async function recordBoardCloseShadow(
   postCommitPublications: ActivityPublication[],
 ): Promise<void> {
   try {
-    const tierResult = await evaluateDoneTierDeclaration(
-      tx,
+    const tierResult = input.tierResult ?? await tx.transaction((savepoint) => evaluateDoneTierDeclaration(
+      savepoint as unknown as Db,
       issue,
       input.commentBody ?? null,
       input.runId ?? null,
       async (issueId) => {
-        const rows = await tx.select({
+        const rows = await savepoint.select({
           id: issueComments.id,
           body: issueComments.body,
           createdByRunId: issueComments.createdByRunId,
@@ -54,7 +55,7 @@ export async function recordBoardCloseShadow(
         shadowNoCommentReviewDecision:
           issue.deliveryRequirement === "record_only" && input.decisionCarried === true,
       },
-    );
+    ));
     const wouldAccept = tierResult.allowed && (
       tierResult.tier === "tier0" || tierResult.tier === "tier1" || tierResult.tier === "tier2" || tierResult.skipped
     );

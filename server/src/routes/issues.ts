@@ -6210,6 +6210,8 @@ export function issueRoutes(
     };
   }
 
+  type BoardCloseGuardEvidence = { tierResult?: DoneTierDeclarationResult };
+
   type DoneTransitionGuardOutcome =
     | {
         ok: true;
@@ -6320,6 +6322,7 @@ export function issueRoutes(
     // whose request can change it. The guard's record-only skip then applies
     // only when this is record_only too.
     storedDeliveryRequirement?: IssueDeliveryRequirement | null;
+    boardCloseEvidence?: BoardCloseGuardEvidence;
     // SUP-24788: a door that can still refuse after the guard allowed (the
     // close-on-accept lock re-check) defers the board path's "transition
     // allowed" rows; the guard returns them as recordGuardSkipDisposition for
@@ -6347,6 +6350,7 @@ export function issueRoutes(
       storedDeliveryRequirement,
       deferAllowedDisposition = false,
     } = input;
+
     // Fresh-create IDs cannot carry pre-existing debt.
     const debt = await prepareLandingDebtClose(db, issue, input.createDoor);
     const guardResult = await evaluateDoneTransitionGuard(
@@ -6518,13 +6522,21 @@ export function issueRoutes(
         {
           allowTier0DecisionOnly: override?.disposition === "decision-only-no-repository-deliverable",
           zeroDeltaRecheckedAtWrite: input.zeroDeltaRecheckedAtWrite === true,
+          recordOnlyReviewDecision:
+            issue.deliveryRequirement === "record_only" &&
+            decisionCarried &&
+            guardResult.skipped &&
+            guardResult.skipReason === "record_only_delivery_skipped",
         },
       )
       : null;
+    if (boardActor && input.boardCloseEvidence && tierResult) {
+      input.boardCloseEvidence.tierResult = tierResult;
+    }
     if (!tierResult || (boardActor && (!tierResult.allowed || (tierResult.tier !== "tier1" && tierResult.tier !== "tier2")))) {
-      const recordBoardBypass = async () => {
+      const recordBoardBypass = () => {
         recordGuardSkipDisposition();
-        await writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
+        void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
           reason: "Board actor bypassed the done-tier close-evidence requirement",
           skipReason: "board_actor_bypass",
           decisionCarried,
@@ -6532,9 +6544,9 @@ export function issueRoutes(
         });
       };
       if (deferAllowedDisposition) {
-        return { ok: true, overrideAccepted, recordGuardSkipDisposition: () => recordBoardBypass(), closeRowAudits: [], ...landing };
+        return { ok: true, overrideAccepted, recordGuardSkipDisposition: recordBoardBypass, closeRowAudits: [], ...landing };
       }
-      await recordBoardBypass();
+      recordBoardBypass();
       return { ok: true, overrideAccepted, closeRowAudits: [], ...landing };
     }
     if (tierResult.skipped) {
@@ -17884,6 +17896,8 @@ export function issueRoutes(
       // read pre-tx; it stays board-gated by assertBoard.
       let doneTierResolutionNote = resolutionNote ?? null;
       let structuredDoneTierRendered = false;
+      const recoveryBoardCloseEvidence: BoardCloseGuardEvidence | undefined =
+        sourceIssueStatus === "done" && req.actor.type === "board" ? {} : undefined;
       let recoveryCloseDecisionCarried = false;
       let recoveryOverrideAccepted = false;
       let pendingRecoveryCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
@@ -17983,6 +17997,7 @@ export function issueRoutes(
           closingAgentId: actor.agentId ?? null,
           decisionCarried: !!doneCarryTransition.decision,
           boardActor: req.actor.type === "board",
+          boardCloseEvidence: recoveryBoardCloseEvidence,
         });
         if (!recoveryDoneOutcome.ok) {
           res.status(recoveryDoneOutcome.status).json(recoveryDoneOutcome.body);
@@ -18603,7 +18618,8 @@ export function issueRoutes(
             actorAgentId: actor.agentId ?? null,
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
             boardApiKeyId: actor.actorType === "user" ? actor.boardApiKeyId : null,
-            ...(sourceIssueStatus === "done" ? {
+            ...(sourceIssueStatus === "done" && recoveryBoardCloseEvidence ? {
+              boardCloseTierResult: recoveryBoardCloseEvidence.tierResult,
               boardCloseCommentBody: doneTierResolutionNote,
               boardCloseRunId: resolvedRecoveryRunId,
               boardCloseDecisionCarried: recoveryCloseDecisionCarried,
@@ -21808,18 +21824,16 @@ export function issueRoutes(
         },
       };
       const createAcceptedIssue = (data: typeof createInput) => {
-        const needsFastResponse = actor.actorType === "user" && !isOnboardingFirstTask && Boolean(data.assigneeAgentId)
-          && !["backlog", "done", "cancelled"].includes(data.status ?? "");
-        if (!needsFastResponse) {
+        if (actor.actorType !== "user" || isOnboardingFirstTask || !data.assigneeAgentId || ["backlog", "done", "cancelled"].includes(data.status ?? "")) {
           return svc.create(companyId, data);
         }
         return db.transaction(async tx => {
-          const created = await svc.create(companyId, data, tx);
-          if (!deduplicationReason && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
-            await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
-              responsibleUserId: actor.actorId, sourceKey: `issue:${created.id}`, acceptedAt: new Date(created.createdAt) });
-          }
-          return created;
+        const created = await svc.create(companyId, data, tx);
+        if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
+          await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
+            responsibleUserId: actor.actorId, sourceKey: `issue:${created.id}`, acceptedAt: new Date(created.createdAt) });
+        }
+        return created;
         });
       };
       let issue: Awaited<ReturnType<typeof svc.create>>;
@@ -26205,6 +26219,8 @@ export function issueRoutes(
     // SUP-23925: close rows deferred by the guard evaluator; persisted on the
     // same transaction as the terminal write below.
     let pendingCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+    const patchBoardCloseEvidence: BoardCloseGuardEvidence | undefined =
+      isDoneRequest && req.actor.type === "board" ? {} : undefined;
     let finalizePatchLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
     let patchApprovalStampHeadSha: string | undefined;
     // SUP-22570: the closer of an accepted record_only no-repository close; the
@@ -26450,6 +26466,7 @@ export function issueRoutes(
           || null,
         decisionCarried: !!transition.decision,
         boardActor: req.actor.type === "board",
+        boardCloseEvidence: patchBoardCloseEvidence,
         caller: refusalCaller,
         closingAgentId: actor.agentId ?? null,
         noRepositoryLandingCloser: closingActor,
@@ -26994,7 +27011,8 @@ export function issueRoutes(
       actorUserId: actor.actorType === "user" ? actor.actorId : null,
       actorAgentApiKeyId: actor.agentApiKeyId ?? null,
       boardApiKeyId: actor.actorType === "user" ? actor.boardApiKeyId : null,
-      ...(req.actor.type === "board" && updateFields.status === "done" ? {
+      ...(patchBoardCloseEvidence && updateFields.status === "done" ? {
+        boardCloseTierResult: patchBoardCloseEvidence.tierResult,
         boardCloseCommentBody: commentBody ?? null,
         boardCloseRunId: actor.runId ?? null,
         boardCloseDecisionCarried: !!transition.decision,
@@ -30803,7 +30821,6 @@ export function issueRoutes(
       let closeOnAcceptGuardSnapshot: string | undefined;
       let recordCloseOnAcceptGuardDisposition: (() => void) | undefined;
       let closeOnAcceptFinalizeLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
-      let closeOnAcceptCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
       if (closeIssueOnAccept) {
         // Snapshot first, then let the guard read a fresh row: any change after
         // the snapshot refuses under the lock instead of being baked into it.
@@ -30824,7 +30841,6 @@ export function issueRoutes(
           }
           recordCloseOnAcceptGuardDisposition = closeOutcome.recordGuardSkipDisposition;
           closeOnAcceptFinalizeLandingDebt = closeOutcome.finalizeLandingDebt;
-          closeOnAcceptCloseRowAudits = closeOutcome.closeRowAudits;
         }
       }
       const acceptActor = {
@@ -30940,15 +30956,11 @@ export function issueRoutes(
               closeOnAcceptGuardSnapshot,
               // The close runs the same landing-debt finalize as every other done door.
               closeOnAcceptFinalizeLandingDebt,
-              closeOnAcceptCloseRowAudits,
             })
-          : await interactionSvc.acceptInteraction(
-              ...acceptArgs,
-              ...(finalizeLandingProof ? [{ finalizeLandingProof }] : []),
-            );
+          : await interactionSvc.acceptInteraction(...acceptArgs, ...(finalizeLandingProof ? [{ finalizeLandingProof }] as const : []));
       for (const publication of deferredPostCommit.activityPublications) publishActivity(publication);
       await flushIssuePostCommitActions(deferredPostCommit.postCommitActions);
-      if (closeOnAccept) await recordCloseOnAcceptGuardDisposition?.();
+      if (closeOnAccept) recordCloseOnAcceptGuardDisposition?.();
       await runCloseOnAcceptTerminalEffects(closeOnAccept, actor);
       let resolvedContinuationIssue = continuationIssue;
       // SUP-14919: accepting a review round-cap escalation resolves the stage as
@@ -31310,10 +31322,9 @@ export function issueRoutes(
         { userId, boardApiKeyId: getActorInfo(req).boardApiKeyId },
         guardSnapshot,
         closeOutcome.finalizeLandingDebt,
-        closeOutcome.closeRowAudits,
       );
       if (reconciled.outcome === "applied") {
-        await closeOutcome.recordGuardSkipDisposition?.();
+        closeOutcome.recordGuardSkipDisposition?.();
         await runCloseOnAcceptTerminalEffects(reconciled.closeOnAccept, getActorInfo(req));
       }
       res.json({
@@ -32922,6 +32933,7 @@ export function issueRoutes(
     const currentExecutionState = parseIssueExecutionState(currentIssue.executionState);
     const currentExecutionPolicy = normalizeIssueExecutionPolicy(currentIssue.executionPolicy ?? null);
     let pendingAutoApproveCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+    let approvalCommentBoardCloseEvidence: BoardCloseGuardEvidence | undefined;
     let finalizeAutoApproveLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
     let autoApproveApprovalStampHeadSha: string | undefined;
     // SUP-24233: a final-stage approval comment that closes the card rests on
@@ -32984,6 +32996,7 @@ export function issueRoutes(
         if (transition.decision) transition.decision.body = commentBody;
       }
       if (autoApproveEffectiveStatus === "done" && currentIssue.status !== "done") {
+        if (req.actor.type === "board") approvalCommentBoardCloseEvidence = {};
         if (transition.decision && currentExecutionPolicy?.stages.length) {
           autoApproveRecordedClose = {
             policy: currentExecutionPolicy,
@@ -33006,6 +33019,7 @@ export function issueRoutes(
           closingAgentId: actor.agentId ?? null,
           decisionCarried: !!transition.decision,
           boardActor: req.actor.type === "board",
+          boardCloseEvidence: approvalCommentBoardCloseEvidence,
           caller: {
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
@@ -33070,7 +33084,8 @@ export function issueRoutes(
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
         actorAgentApiKeyId: actor.agentApiKeyId ?? null,
         boardApiKeyId: actor.actorType === "user" ? actor.boardApiKeyId : null,
-        ...(req.actor.type === "board" ? {
+        ...(approvalCommentBoardCloseEvidence ? {
+          boardCloseTierResult: approvalCommentBoardCloseEvidence.tierResult,
           boardCloseCommentBody: commentBody ?? null,
           boardCloseRunId: actor.runId ?? null,
           boardCloseDecisionCarried: !!transition.decision,

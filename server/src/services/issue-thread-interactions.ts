@@ -3,7 +3,7 @@ import { appendBoardEvent, publishCommittedBoardEvent } from "./headless-common.
 import { listIssueDependencyReadinessMap } from "./issues.js";
 import { emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit, emitPlanApprovedAfterCommit } from "./product-telemetry.js";
 import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
-import type { BoardEventView, IssueDeliveryRequirement } from "@paperclipai/shared";
+import type { BoardEventView } from "@paperclipai/shared";
 import { randomUUID } from "node:crypto";
 import { completionReviewStageEntry } from "./issue-execution-policy.js";
 import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
@@ -172,7 +172,7 @@ import {
   TARGET_BOUND_INTERACTION_KINDS,
   USER_COMMENT_SUPERSEDABLE_INTERACTION_KINDS,
 } from "./issue-interaction-kinds.js";
-import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { LADDERED_CHILD_CARVE_OUT_LABEL_NAMES } from "./laddered-child-eligibility.js";
 import { getNativeReviewAssignment } from "./native-runtime/native-review-participant.js";
@@ -307,8 +307,6 @@ export type InteractionResolutionMutationOptions = {
    * close runs it on the closed row in the acceptance transaction, as every
    * other done door does; a close-on-accept without it refuses. */
   closeOnAcceptFinalizeLandingDebt?: CloseOnAcceptFinalizeLandingDebt;
-  /** Guard rows the preflight deferred onto the acceptance transaction. */
-  closeOnAcceptCloseRowAudits?: Array<Parameters<typeof logActivity>[1]>;
   /** Native completion review only: server-verified landing proof, finalized under the issue lock after the done write. */
   finalizeLandingProof?: (tx: Db, locked: LandingDebtCloseRow) => Promise<void>;
   /** Set by accept doors (external chat) that can neither measure landing proof nor carry a close note. */
@@ -605,7 +603,6 @@ type IssueResolutionContext = {
   identifier?: string | null;
   channelId?: string | null;
   status: string;
-  deliveryRequirement: IssueDeliveryRequirement;
   executionRunId: string | null;
   hiddenAt?: Date | null;
   workMode: string;
@@ -1579,7 +1576,6 @@ async function closeIssueForAcceptedConfirmation(args: {
   // Required on every call. A missing finalize refuses the close, so no
   // close-on-accept skips the landing-debt check.
   finalizeLandingDebt: CloseOnAcceptFinalizeLandingDebt | undefined;
-  closeRowAudits?: Array<Parameters<typeof logActivity>[1]>;
 }): Promise<CloseOnAcceptResult> {
   const finalizeLandingDebt = args.finalizeLandingDebt;
   if (!finalizeLandingDebt) {
@@ -1650,9 +1646,6 @@ async function closeIssueForAcceptedConfirmation(args: {
       throw closeOnAcceptRefusedError("done_transition_refused", "The execution stage decision did not close the issue");
     }
     await finalizeLandingDebt(args.tx, closed);
-    for (const audit of args.closeRowAudits ?? []) {
-      await logActivityInTransactionBestEffort(args.tx, audit, args.deferredPostCommit.activityPublications);
-    }
     return {
       issue: closed,
       previous: locked,
@@ -1682,9 +1675,6 @@ async function closeIssueForAcceptedConfirmation(args: {
     throw closeOnAcceptRefusedError("done_transition_refused", "The done transition did not close the issue");
   }
   await finalizeLandingDebt(args.tx, closed);
-  for (const audit of args.closeRowAudits ?? []) {
-    await logActivityInTransactionBestEffort(args.tx, audit, args.deferredPostCommit.activityPublications);
-  }
   return { issue: closed, previous: locked, decision: null };
 }
 
@@ -3681,7 +3671,6 @@ export function issueThreadInteractionService(
           identifier: issues.identifier,
           channelId: issues.channelId,
           status: issues.status,
-          deliveryRequirement: issues.deliveryRequirement,
           executionRunId: issues.executionRunId,
           hiddenAt: issues.hiddenAt,
           workMode: issues.workMode,
@@ -3884,7 +3873,6 @@ export function issueThreadInteractionService(
             postCommitActions,
           },
           finalizeLandingDebt: args.mutationOptions?.closeOnAcceptFinalizeLandingDebt,
-          closeRowAudits: args.mutationOptions?.closeOnAcceptCloseRowAudits,
         });
         continuationIssue = {
           id: closeOnAccept.issue.id,
@@ -4163,7 +4151,6 @@ export function issueThreadInteractionService(
           identifier: issues.identifier,
           channelId: issues.channelId,
           status: issues.status,
-          deliveryRequirement: issues.deliveryRequirement,
           executionRunId: issues.executionRunId,
           workMode: issues.workMode,
           assigneeAgentId: issues.assigneeAgentId,
@@ -6815,7 +6802,6 @@ export function issueThreadInteractionService(
       actor: { userId: string; boardApiKeyId?: string | null },
       guardSnapshot?: string,
       finalizeLandingDebt?: CloseOnAcceptFinalizeLandingDebt,
-      closeRowAudits?: Array<Parameters<typeof logActivity>[1]>,
     ): Promise<
       | { outcome: "already_applied" }
       | { outcome: "applied"; closeOnAccept: CloseOnAcceptResult }
@@ -6895,7 +6881,6 @@ export function issueThreadInteractionService(
           },
           deferredPostCommit: { activityPublications, postCommitActions },
           finalizeLandingDebt,
-          closeRowAudits,
         });
         await logActivityInTransaction(
           txDb,
@@ -8324,7 +8309,6 @@ export function issueThreadInteractionService(
           id: issues.id,
           companyId: issues.companyId,
           status: issues.status,
-          deliveryRequirement: issues.deliveryRequirement,
           executionRunId: issues.executionRunId,
           workMode: issues.workMode,
           assigneeAgentId: issues.assigneeAgentId,

@@ -243,7 +243,6 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
   async function seedIssueAwaitingReview(issuePrefix: string, opts: { stageCount?: 1 | 2; deliveryRequirement?: "repository_delivery" | "record_only" } = {}) {
     const stageCount = opts.stageCount ?? 1;
-    const uniqueIssuePrefix = `${issuePrefix}${randomUUID().replaceAll("-", "").slice(0, 12).toUpperCase()}`;
     const companyId = randomUUID();
     const reviewerAgentId = randomUUID();
     const implementerAgentId = randomUUID();
@@ -254,7 +253,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     const projectWorkspaceId = randomUUID();
     const firstStageId = randomUUID();
     const secondStageId = randomUUID();
-    const identifier = `${uniqueIssuePrefix}-1`;
+    const identifier = `${issuePrefix}-1`;
     const branchName = `${identifier}-test-branch`;
     const repoUrl = "https://github.com/TEA-Core/paperclip";
     const defaultRef = "fold/tea-patches-v2026.722.0";
@@ -263,7 +262,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     await db.insert(companies).values({
       id: companyId,
       name: "Paperclip",
-      issuePrefix: uniqueIssuePrefix,
+      issuePrefix,
       requireBoardApprovalForNewAgents: false,
     });
     await db.insert(companyMemberships).values({
@@ -415,7 +414,6 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     issuePrefix: string,
     opts: { ladderedChildren: number; excludedChildren: number; completedWorkflow?: boolean },
   ) {
-    const uniqueIssuePrefix = `${issuePrefix}${randomUUID().replaceAll("-", "").slice(0, 12).toUpperCase()}`;
     const companyId = randomUUID();
     const supportQaeAgentId = randomUUID();
     const coderLeAgentId = randomUUID();
@@ -428,7 +426,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     const projectWorkspaceId = randomUUID();
     const reviewStageId = randomUUID();
     const approvalStageId = randomUUID();
-    const identifier = `${uniqueIssuePrefix}-1`;
+    const identifier = `${issuePrefix}-1`;
     const branchName = `${identifier}-test-branch`;
     const repoUrl = "https://github.com/TEA-Core/paperclip";
     const defaultRef = "fold/tea-patches-v2026.722.0";
@@ -437,7 +435,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     await db.insert(companies).values({
       id: companyId,
       name: "Paperclip",
-      issuePrefix: uniqueIssuePrefix,
+      issuePrefix,
       requireBoardApprovalForNewAgents: false,
     });
     await db.insert(companyMemberships).values({
@@ -590,7 +588,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       const excluded = i >= opts.ladderedChildren;
       const childId = randomUUID();
       const childStageId = randomUUID();
-      const childIdentifier = `${uniqueIssuePrefix}-${i + 2}`;
+      const childIdentifier = `${issuePrefix}-${i + 2}`;
       await db.insert(issues).values({
         id: childId,
         companyId,
@@ -1014,7 +1012,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(rows).toHaveLength(0);
   });
 
-  it("PATCH: record_only participant close without probe evidence remains refused (SUP-23347)", async () => {
+  it("PATCH: record_only participant close without probe evidence records its decision and audited skip (SUP-23347)", async () => {
     const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D23347A", { deliveryRequirement: "record_only" });
     await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
     currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
@@ -1026,15 +1024,29 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         comment: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
       });
 
-    expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(res.body.code).toBe("done_transition_missing_tier_declaration");
-    expect(await statusOf(issueId)).toBe("in_review");
-    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    const stateRows = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+    const state = stateRows[0]?.executionState as { completedStageIds?: string[]; lastDecisionOutcome?: string } | null;
+    expect(state?.lastDecisionOutcome).toBe("approved");
+    expect(state?.completedStageIds).toHaveLength(1);
+    const decisions = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]?.stageId).toBe(state?.completedStageIds?.[0]);
+    expect(decisions[0]?.actorAgentId).toBe(reviewerAgentId);
+    expect(decisions[0]?.outcome).toBe("approved");
     expect(await db.select().from(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId))).toHaveLength(0);
-    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    const rows = await vi.waitFor(async () => {
+      const found = await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped");
+      if (found.length === 0) throw new Error("waiting for audit row");
+      return found;
+    });
+    expect(rows).toHaveLength(1);
+    expect((rows[0]?.details as Record<string, unknown>).skipReason).toBe("record_only_review_decision");
+    expect((rows[0]?.details as Record<string, unknown>).decisionCarried).toBe(true);
   });
 
-  it("POST comment: record_only auto-approval without probe evidence remains refused (SUP-23347)", async () => {
+  it("POST comment: record_only auto-approval without probe evidence records its decision and audited skip (SUP-23347)", async () => {
     const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D23347C", { deliveryRequirement: "record_only" });
     await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
     currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
@@ -1043,11 +1055,20 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       .post(`/api/issues/${identifier}/comments`)
       .send({ body: "## Review: APPROVED\n\nReviewed the host repair and its verification record; no consumer probe exists." });
 
-    expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(res.body.code).toBe("done_transition_missing_tier_declaration");
-    expect(await statusOf(issueId)).toBe("in_review");
-    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
-    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(await statusOf(issueId)).toBe("done");
+    const decisions = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]?.actorAgentId).toBe(reviewerAgentId);
+    expect(decisions[0]?.outcome).toBe("approved");
+    const rows = await vi.waitFor(async () => {
+      const found = await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped");
+      if (found.length === 0) throw new Error("waiting for audit row");
+      return found;
+    });
+    expect(rows).toHaveLength(1);
+    expect((rows[0]?.details as Record<string, unknown>).skipReason).toBe("record_only_review_decision");
+    expect((rows[0]?.details as Record<string, unknown>).decisionCarried).toBe(true);
   });
 
   it("PATCH: record_only participant close without any comment still refuses (SUP-23347)", async () => {

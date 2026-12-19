@@ -529,7 +529,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
             postCommitActivityPublications,
             postCommitIssueActions,
           );
-          if (comment) await svc.addComment(target.id, comment, { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
+          if (comment !== undefined) await svc.addComment(target.id, comment, { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
           result = { issueId: updated?.id, status: updated?.status };
         } else if (effect.type === "assign_issue") {
           // Board ruling 2026-11-27: the same seat rule as a PATCH reassign.

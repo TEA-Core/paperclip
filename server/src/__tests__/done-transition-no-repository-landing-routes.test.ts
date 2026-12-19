@@ -665,9 +665,9 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       } else {
         expect(shadows).toEqual([]);
       }
-      expect(mockDeliveryGuard).not.toHaveBeenCalled();
       expect(await db.select().from(issueDeliveryReceipts).where(eq(issueDeliveryReceipts.sourceIssueId, fixture.issueId))).toEqual([]);
       expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, fixture.issueId))).toEqual([]);
+      expect(mockDeliveryGuard).not.toHaveBeenCalled();
       expect(mockGhFetch).not.toHaveBeenCalled();
       expect(git(fixture.worktree, "rev-parse", "--is-inside-work-tree")).toBe("true");
     });

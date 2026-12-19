@@ -33,6 +33,7 @@ import { assertOnboardingFirstTaskCreationAllowed, assertOnboardingFirstTaskDepe
 import { readPersistedConfirmationDecision } from "./confirmation-decision.js";
 import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuationWake } from "./chat-interaction-continuation.js";
 import { recordBoardCloseShadow } from "./board-close-shadow.js";
+import type { DoneTierDeclarationResult } from "./done-transition-guard.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
@@ -13123,6 +13124,8 @@ export function issueService(
          * tree changed since that check) is rejected instead of written.
          */
         expectedParentId?: string | null;
+        /** Internal only. Tier evidence already evaluated by the live guard, when available. */
+        boardCloseTierResult?: DoneTierDeclarationResult;
         /** Internal only. Comment the board close is carrying, when it is not yet stored. */
         boardCloseCommentBody?: string | null;
         boardCloseRunId?: string | null;
@@ -13236,6 +13239,7 @@ export function issueService(
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
         expectedParentId: _expectedParentId,
+        boardCloseTierResult,
         boardCloseCommentBody,
         boardCloseRunId,
         boardCloseDecisionCarried,
@@ -14391,6 +14395,7 @@ export function issueService(
         if (updated.status === "done" && receiptExisting.status !== "done" && actorUserId && !actorAgentId) {
           const shadowTx = tx as unknown as Db;
           await recordBoardCloseShadow(shadowTx, updated, {
+            tierResult: boardCloseTierResult,
             commentBody: boardCloseCommentBody,
             runId: boardCloseRunId,
             decisionCarried: boardCloseDecisionCarried,

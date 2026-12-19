@@ -416,11 +416,13 @@ describeEmbeddedPostgres("close-on-accept parity on a canonical todo card with a
       refusalCode: "done_transition_missing_tier_declaration",
       deliveryRequirement: "record_only",
     });
-    expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
-      eq(activityLog.entityId, seeded.issueId),
-      eq(activityLog.action, "issue.done_tier_declaration_skipped"),
-      sql`${activityLog.details}->>'skipReason' = 'board_actor_bypass'`,
-    ))).toHaveLength(1);
+    await vi.waitFor(async () => {
+      expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.entityId, seeded.issueId),
+        eq(activityLog.action, "issue.done_tier_declaration_skipped"),
+        sql`${activityLog.details}->>'skipReason' = 'board_actor_bypass'`,
+      ))).toHaveLength(1);
+    });
   });
 
   it("close-on-accept keeps waking later dependents and the parent when one wake is refused", async () => {
