@@ -259,6 +259,7 @@ function registerRouteMocks() {
 
   vi.doMock("../services/activity-log.js", () => ({
     logActivity: mockLogActivity,
+    logActivityInTransactionBestEffort: vi.fn(async () => undefined),
     logActivityInTransaction: mockLogActivity,
   }));
 
@@ -390,6 +391,7 @@ function registerRouteMocks() {
     issueThreadInteractionService: () => mockIssueThreadInteractionService,
     taskWatchdogService: () => mockTaskWatchdogService,
     logActivity: mockLogActivity,
+    logActivityInTransactionBestEffort: vi.fn(async () => undefined),
     logActivityInTransaction: mockLogActivity,
     projectService: () => mockProjectService,
     routineService: () => ({

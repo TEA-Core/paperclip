@@ -156,6 +156,38 @@ describePg("decisionService", () => {
     expect(wakes).toHaveLength(1);
   });
 
+  it("uses the persisted decision comment when observing a board close", async () => {
+    await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, targetIssueId));
+    const comment = "Closed at Tier 2 (live): record-only probe `curl -fsS https://ops.example.com/healthz` target https://ops.example.com observed {{input.observedAt}} result: pass exit 0 decision close probe returned healthy.";
+    const observedAt = new Date().toISOString();
+    const created = await service().create({
+      companyId,
+      actor: agentActor(),
+      agentId,
+      runId,
+      title: "Close?",
+      body: "Body",
+      inputs: [{ id: "observedAt", label: "Observed at", required: true }],
+      options: [{ id: "yes", label: "Yes", effects: [{
+        type: "update_issue_status",
+        targetIssueId,
+        staleness: "lenient",
+        status: "done",
+        comment,
+      }] }],
+    });
+
+    await service().decide({ id: created.id, optionId: "yes", inputValues: { observedAt }, decidedByUserId, userActor: boardActor() });
+
+    const [savedComment] = await db.select().from(issueComments).where(eq(issueComments.issueId, targetIssueId));
+    expect(savedComment).toMatchObject({
+      body: comment.replace("{{input.observedAt}}", observedAt),
+      createdByRunId: runId,
+    });
+    const [shadow] = await db.select().from(activityLog).where(eq(activityLog.action, "issue.board_close_shadow"));
+    expect(shadow?.details).toMatchObject({ outcome: "wouldAccept", refusalCode: null });
+  });
+
   it("allows one double-decide winner and rejects the loser", async () => {
     // Repeating the same option is a valid replay if the first request already
     // won. Distinct choices exercise contention regardless of query scheduling.

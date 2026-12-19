@@ -156,6 +156,7 @@ const createServicesMock = vi.hoisted(() => () => ({
   issueService: () => mockIssueService,
   issueThreadInteractionService: () => mockIssueThreadInteractionService,
   logActivity: vi.fn(async () => undefined),
+  logActivityInTransactionBestEffort: vi.fn(async () => undefined),
   projectService: () => ({}),
   questionResponseDeliveryService: () => ({
     deliver: vi.fn(async () => undefined),
@@ -237,6 +238,7 @@ function registerModuleMocks() {
   issueService: () => mockIssueService,
     issueThreadInteractionService: () => mockIssueThreadInteractionService,
     logActivity: vi.fn(async () => undefined),
+    logActivityInTransactionBestEffort: vi.fn(async () => undefined),
     projectService: () => ({}),
     questionResponseDeliveryService: () => ({
       deliver: vi.fn(async () => undefined),

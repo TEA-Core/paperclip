@@ -827,6 +827,9 @@ interface DoneTierDeclarationOptions {
   // comment with no tier declaration text at all is then an audited skip
   // (record_only_review_decision); a malformed or refused tier line still refuses.
   recordOnlyReviewDecision?: boolean;
+  // Shadow-only. A record-only review decision with no comment and no run is
+  // still a live missing-declaration refusal. Only the shadow observer sets this.
+  shadowNoCommentReviewDecision?: boolean;
 }
 
 function appendSkipReason(current: string | null, piece: string): string {
@@ -4646,6 +4649,9 @@ const NO_WORKSPACE_ALLOWED_ACTIVITY_ACTIONS: ReadonlySet<string> = new Set([
   "issue.done_transition_guard_skipped",
   "issue.done_tier_declaration_skipped",
   "issue.done_transition_tier1_close",
+  // Slice-1 observation only. A later no-repository scan must not treat the
+  // measurement row as repository evidence or as a new refusal.
+  "issue.board_close_shadow",
   "issue.document_locked",
   "issue.document_unlocked",
   "issue.checked_out",
@@ -5968,6 +5974,14 @@ export async function evaluateDoneTierDeclaration(
         `${tier1Forms}` +
         ` — per SUP-12693.`,
       describeTierRejection(tier2, tier1, tier2Forms, tier1Forms),
+    );
+  }
+
+  if (options.shadowNoCommentReviewDecision) {
+    return fallback(
+      "Record-only participant review decision carried the close without consumer probe evidence",
+      true,
+      "record_only_review_decision",
     );
   }
 

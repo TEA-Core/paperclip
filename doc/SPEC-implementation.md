@@ -625,6 +625,9 @@ bindings require a board delivery receipt. An existing receipt for the PR must
 still authorize the published head. A later head on the certified PR may be
 re-stamped only after Guard A verifies unchanged content.
 
+The board-close declaration, bypass, and shadow-activity contract is documented
+in [`docs/api/issues.md`](../docs/api/issues.md).
+
 ### Board record-only disposition
 
 A write-capable board operator can call
@@ -654,7 +657,8 @@ reclaim is enabled; otherwise the archive keeps both. Reusable sandbox leases an
 wakes, recovery actions, routine runs and agent goals also behave as after an
 ordinary terminal close. The audit records
 the actor, reason, workspace and before/after status versions; done dispositions
-also enter the existing board-bypass tier census. The board's disposition does
+also enter the existing board-bypass tier census and follow the board-close
+shadow contract linked above. The board's disposition does
 not create a review decision, repository delivery or tier evidence. It does not
 call the delivery guard or alter the review ladder. Existing required human
 quality-review checks still apply. The board UI action is a separate follow-up;
