@@ -9,7 +9,11 @@ import { agents, executionWorkspaces, issues, projects, summarySlots } from "@pa
 import { unprocessable } from "../errors.js";
 import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
-import { executionWorkspaceService } from "./execution-workspaces.js";
+import {
+  bumpExecutionWorkspaceLifecycleGeneration,
+  executionWorkspaceService,
+} from "./execution-workspaces.js";
+import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import {
   SUMMARY_NONGIT_CREATED_BY_RUNTIME,
@@ -262,39 +266,56 @@ export async function restoreArchivedProjectSummaryWorkspace(
     workspaceId: string;
   },
 ): Promise<boolean> {
-  if (!(await isProjectSummaryGenerationIssue(db, input.companyId, input.issueId))) return false;
-  const [workspace] = await db
-    .select()
-    .from(executionWorkspaces)
-    .where(and(
-      eq(executionWorkspaces.id, input.workspaceId),
-      eq(executionWorkspaces.companyId, input.companyId),
-    ));
-  if (!workspace || workspace.status !== "archived") return false;
-  const cwd = await provisionNonGitSummaryDirectory(input.companyId, input.issueId);
-  const metadata = {
-    ...(workspace.metadata ?? {}),
-    [SUMMARY_NONGIT_CREATED_BY_RUNTIME]: true,
-    [SUMMARY_NONGIT_METADATA_KEY]: true,
-  };
-  const [updated] = await db
-    .update(executionWorkspaces)
-    .set({
-      status: "active",
-      cwd,
-      providerType: "local_fs",
-      strategyType: "project_primary",
-      branchName: null,
-      repoUrl: null,
-      mode: "shared_workspace",
-      cleanupReason: null,
-      closedAt: null,
-      metadata,
-      updatedAt: new Date(),
-    })
-    .where(eq(executionWorkspaces.id, workspace.id))
-    .returning({ id: executionWorkspaces.id });
-  return Boolean(updated) && isSummaryNonGitWorkspacePath(cwd);
+  let provisionedCwd: string | null = null;
+  try {
+    const restored = await withExecutionWorkspaceLifecycleLock(db, input.workspaceId, async (tx) => {
+      if (!(await isProjectSummaryGenerationIssue(tx as unknown as Db, input.companyId, input.issueId))) return false;
+      const [workspace] = await tx
+        .select()
+        .from(executionWorkspaces)
+        .where(and(
+          eq(executionWorkspaces.id, input.workspaceId),
+          eq(executionWorkspaces.companyId, input.companyId),
+          eq(executionWorkspaces.sourceIssueId, input.issueId),
+        ));
+      if (!workspace || workspace.status !== "archived") return false;
+      provisionedCwd = await provisionNonGitSummaryDirectory(input.companyId, input.issueId);
+      const metadata = {
+        ...bumpExecutionWorkspaceLifecycleGeneration(workspace.metadata),
+        [SUMMARY_NONGIT_CREATED_BY_RUNTIME]: true,
+        [SUMMARY_NONGIT_METADATA_KEY]: true,
+      };
+      const [updated] = await tx
+        .update(executionWorkspaces)
+        .set({
+          status: "active",
+          cwd: provisionedCwd,
+          providerType: "local_fs",
+          strategyType: "project_primary",
+          branchName: null,
+          repoUrl: null,
+          mode: "shared_workspace",
+          cleanupReason: null,
+          closedAt: null,
+          metadata,
+          updatedAt: new Date(),
+        })
+        .where(and(
+          eq(executionWorkspaces.id, workspace.id),
+          eq(executionWorkspaces.companyId, input.companyId),
+          eq(executionWorkspaces.status, "archived"),
+        ))
+        .returning({ id: executionWorkspaces.id });
+      return Boolean(updated) && isSummaryNonGitWorkspacePath(provisionedCwd);
+    });
+    if (!restored && provisionedCwd) {
+      await rm(provisionedCwd, { recursive: true, force: true });
+    }
+    return restored;
+  } catch (error) {
+    if (provisionedCwd) await rm(provisionedCwd, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 function readConfiguredCwd(adapterConfig: unknown): string | null {

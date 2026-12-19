@@ -53,6 +53,8 @@ import { currentNativeControllerIdentity } from "../native-runtime/native-restar
 import { projectService } from "../projects.js";
 import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS, WorkspaceBusyDeferral } from "./retries.js";
 import { withWorkspaceSourceLocks } from "../workspace-source-lock.js";
+import { withExecutionWorkspaceLifecycleLock } from "../execution-workspace-lifecycle-lock.js";
+import { restoreArchivedProjectSummaryWorkspace } from "../summary-slot-workspace.js";
 import { resolveDefaultAgentWorkspaceDir, resolveManagedProjectWorkspaceDir } from "../../home-paths.js";
 
 const execFile = promisify(execFileCallback);
@@ -162,7 +164,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       cwd,
       branchName: null,
       repoUrl: null,
-      metadata: { createdByRuntime: true, paperclipSummaryNonGit: true },
+      metadata: { createdByRuntime: true, paperclipSummaryNonGit: true, lifecycleGeneration: 4 },
     }).returning();
     await db.update(issues).set({
       executionWorkspaceId: workspace.id,
@@ -229,6 +231,68 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     const rows = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, issue.id));
     expect(rows).toHaveLength(1);
     expect(rows[0]?.id).toBe(workspace.id);
+    expect(rows[0]?.metadata?.lifecycleGeneration).toBe(5);
+  });
+
+  it("does not restore a project summary workspace deleted by lifecycle cleanup", async () => {
+    const f = await fixture();
+    const companyId = f.input.agent.companyId;
+    const issue = f.issue;
+    await db.insert(summarySlots).values({
+      companyId,
+      scopeKind: "project",
+      scopeId: issue.projectId,
+      slotKey: "header",
+      generatingIssueId: issue.id,
+    });
+    const cwd = join(tmpdir(), "paperclip-summary-nongit", companyId, issue.id);
+    await rm(cwd, { recursive: true, force: true });
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId,
+      projectId: issue.projectId,
+      sourceIssueId: issue.id,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      name: "Summary workspace",
+      status: "archived",
+      cwd,
+      branchName: null,
+      repoUrl: null,
+      metadata: { createdByRuntime: true, paperclipSummaryNonGit: true, lifecycleGeneration: 2 },
+    }).returning();
+    await db.update(issues).set({
+      executionWorkspaceId: workspace.id,
+      executionWorkspacePreference: "reuse_existing",
+      projectWorkspaceId: null,
+      deliveryRequirement: "record_only",
+    }).where(eq(issues.id, issue.id));
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const cleanup = withExecutionWorkspaceLifecycleLock(db, workspace.id, async (tx) => {
+      entered();
+      await pending;
+      await tx.delete(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+    });
+    await started;
+    const restore = restoreArchivedProjectSummaryWorkspace(db, {
+      companyId,
+      issueId: issue.id,
+      workspaceId: workspace.id,
+    });
+    try {
+      await vi.waitFor(async () => {
+        const rows = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
+        expect(rows[0].n).toBeGreaterThan(0);
+      });
+    } finally {
+      release();
+      await cleanup;
+    }
+    await expect(restore).resolves.toBe(false);
+    await expect(access(cwd)).rejects.toThrow();
   });
 
   it("waits for the actual managed project source fence before admitting a new issue", async () => {
