@@ -23,6 +23,7 @@ import {
   issueWorkProducts,
   issueRelations,
   issues,
+  issueThreadInteractions,
   plugins,
   projectWorkspaces,
   projects,
@@ -33,6 +34,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
+import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { issueRoutes } from "../routes/issues.js";
 import { agentRoutes } from "../routes/agents.js";
 import { projectRoutes } from "../routes/projects.js";
@@ -214,6 +216,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       next();
     });
     app.use("/api", issueRoutes(db, {} as any));
+    app.use("/api", headlessQueuesEventsRoutes(db));
     app.use("/api", agentRoutes(db));
     app.use("/api", projectRoutes(db));
     app.use(errorHandler);
@@ -2130,6 +2133,19 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(actions.filter((row) => row.action === "issue.board_close_shadow")).toEqual([]);
     });
 
+    it("writes a shadow row when a board actor completes through the headless claim route", async () => {
+      const { issueId } = await seedIssue("SHADOWHEADLESS");
+      currentActor = boardActor();
+      const res = await request(app).post(`/api/issues/${issueId}/claim/complete`).send({
+        message: "Independent board completion.",
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("done");
+      expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
+      ))).toHaveLength(1);
+    });
+
     it("writes a shadow row in the create transaction when a board actor creates an issue already done", async () => {
       const { companyId } = await seedIssue("SHADOWCREATE");
       currentActor = boardActor();
@@ -2159,6 +2175,43 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         sql`${activityLog.details}->>'skipReason' = 'board_actor_bypass'`,
       ))).toHaveLength(1);
     });
+    it("leaves no shadow row when a board create-as-done transaction rolls back", async () => {
+      const { companyId } = await seedIssue("SHADOWCREATEROLL");
+      currentActor = boardActor();
+      await db.execute(sql`create sequence test_board_shadow_create_attempt`);
+      await db.execute(sql`create function test_fail_board_shadow_create() returns trigger language plpgsql as $$
+        begin
+          if exists (select 1 from activity_log where entity_id = NEW.id::text
+            and action = 'issue.board_close_shadow') then
+            perform nextval('test_board_shadow_create_attempt');
+          end if;
+          raise exception 'injected late board create failure';
+        end $$`);
+      await db.execute(sql`create constraint trigger test_fail_board_shadow_create
+        after insert on issues deferrable initially deferred
+        for each row when (NEW.status = 'done')
+        execute function test_fail_board_shadow_create()`);
+      try {
+        const before = await db.select({ id: activityLog.id }).from(activityLog).where(
+          eq(activityLog.action, "issue.board_close_shadow"),
+        );
+        const res = await request(app).post(`/api/companies/${companyId}/issues`).send({
+          title: "Created already done",
+          status: "done",
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(500);
+        expect(await db.select({ id: activityLog.id }).from(activityLog).where(
+          eq(activityLog.action, "issue.board_close_shadow"),
+        )).toEqual(before);
+        expect(await db.execute(sql`select is_called from test_board_shadow_create_attempt`))
+          .toMatchObject([{ is_called: true }]);
+      } finally {
+        await db.execute(sql`drop trigger test_fail_board_shadow_create on issues`);
+        await db.execute(sql`drop function test_fail_board_shadow_create()`);
+        await db.execute(sql`drop sequence test_board_shadow_create_attempt`);
+      }
+    });
+
     it("writes no shadow row when a board actor cancels instead of closing", async () => {
       const { issueId, identifier } = await seedIssue("SHADOWCANCEL");
       currentActor = boardActor();
@@ -3092,6 +3145,24 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         });
         return { ...fixture, accept, state };
       }
+
+      it("writes a shadow row when native acceptance is invoked on the service, outside the router", async () => {
+        const fixture = await seedNativeReview("NATSHADOWSVC", "legacy");
+        const [interaction] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+          .where(eq(issueThreadInteractions.issueId, fixture.issueId));
+        const [stored] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+        await issueThreadInteractionService(db).acceptInteraction(
+          stored!,
+          interaction!.id,
+          { landingDebtCloseNote: "Landed out of band." },
+          { userId: "local-board" },
+          { landingProofUnavailable: true },
+        );
+        expect((await db.select().from(issues).where(eq(issues.id, fixture.issueId)))[0]?.status).toBe("done");
+        expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+          eq(activityLog.entityId, fixture.issueId), eq(activityLog.action, "issue.board_close_shadow"),
+        ))).toHaveLength(1);
+      });
 
       it("writes a shadow row when a board actor accepts a native completion review that closes the issue", async () => {
         const { issueId, accept } = await seedNativeReview("NATSHADOW", "legacy");

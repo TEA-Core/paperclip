@@ -307,14 +307,10 @@ export type InteractionResolutionMutationOptions = {
    * close runs it on the closed row in the acceptance transaction, as every
    * other done door does; a close-on-accept without it refuses. */
   closeOnAcceptFinalizeLandingDebt?: CloseOnAcceptFinalizeLandingDebt;
-  /** Guard rows the preflight deferred onto the acceptance transaction,
-   * including the board-close shadow measurement. */
+  /** Guard rows the preflight deferred onto the acceptance transaction. */
   closeOnAcceptCloseRowAudits?: Array<Parameters<typeof logActivity>[1]>;
   /** Native completion review only: server-verified landing proof, finalized under the issue lock after the done write. */
   finalizeLandingProof?: (tx: Db, locked: LandingDebtCloseRow) => Promise<void>;
-  nativeCompletionShadowObservation?: (
-    deliveryRequirement: IssueDeliveryRequirement,
-  ) => Promise<Parameters<typeof logActivity>[1] | null>;
   /** Set by accept doors (external chat) that can neither measure landing proof nor carry a close note. */
   landingProofUnavailable?: boolean;
 };
@@ -1643,6 +1639,8 @@ async function closeIssueForAcceptedConfirmation(args: {
             : {}),
         actorAgentId: null,
         actorUserId: args.userId,
+        boardCloseDecisionCarried: true,
+        boardCloseCommentBody: CLOSE_ON_ACCEPT_DECISION_BODY,
       },
       args.tx,
       args.deferredPostCommit.activityPublications,
@@ -1673,6 +1671,8 @@ async function closeIssueForAcceptedConfirmation(args: {
       status: "done",
       actorAgentId: null,
       actorUserId: args.userId,
+      boardCloseDecisionCarried: true,
+      boardCloseCommentBody: CLOSE_ON_ACCEPT_DECISION_BODY,
     },
     args.tx,
     args.deferredPostCommit.activityPublications,
@@ -3974,18 +3974,6 @@ export function issueThreadInteractionService(
                 'documentedClose', jsonb_build_object('note', ${closeNote}::text,
                   'actorUserId', ${args.actor.userId}::text, 'interactionId', ${lockedCurrent.id}::text))`,
             }).where(inArray(activityLog.id, owedDebt.map((row) => row.id)));
-          }
-        }
-        if (completedIssue?.status === "done" && args.mutationOptions?.nativeCompletionShadowObservation) {
-          const nativeCompletionShadowAudit = await args.mutationOptions.nativeCompletionShadowObservation(
-            issueContext.deliveryRequirement,
-          );
-          if (nativeCompletionShadowAudit) {
-            await logActivityInTransactionBestEffort(
-              tx as unknown as Db,
-              nativeCompletionShadowAudit,
-              postCommitActivityPublications,
-            );
           }
         }
         if (completedIssue) {

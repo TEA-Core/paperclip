@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, gte, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { recordBoardCloseShadow } from "./board-close-shadow.js";
 import {
   activityLog,
   boardEvents,
@@ -1366,6 +1367,10 @@ export async function completeTaskClaim(
       })
       .where(eq(issues.id, issue.id))
       .returning();
+    if (updated && actor.userId && !actor.agentId && issue.status !== "done") {
+      const shadowTx = tx as unknown as Db;
+      await recordBoardCloseShadow(shadowTx, updated, { commentBody: commentText || null });
+    }
 
     const actorInfo = activityActorFields(actor);
     await tx.insert(activityLog).values({
