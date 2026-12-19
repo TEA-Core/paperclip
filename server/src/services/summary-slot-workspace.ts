@@ -140,7 +140,7 @@ export async function bindDedicatedNonGitSummaryWorkspace(
   db: Db,
   updateIssue: SummaryIssueWorkspaceUpdate,
   input: { companyId: string; projectId: string; issueId: string; assigneeAgentId: string },
-): Promise<{ executionWorkspaceId: string | null }> {
+): Promise<void> {
   const cwd = await provisionNonGitSummaryDirectory(input.companyId, input.issueId);
   let workspaceId: string | null = null;
   const cleanup = async () => {
@@ -220,7 +220,6 @@ export async function bindDedicatedNonGitSummaryWorkspace(
       issueId: input.issueId,
     });
   }
-  return assigned;
 }
 
 function readConfiguredCwd(adapterConfig: unknown): string | null {

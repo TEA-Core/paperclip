@@ -876,19 +876,27 @@ export function summarySlotService(db: Db) {
       },
       executionPolicySeatRules: "warn",
     });
-    let generationIssue = created;
+    let generationIssue: NonNullable<Awaited<ReturnType<typeof issuesSvc.getById>>> = created;
     if (
       projectSummaryChoice?.kind === "dedicated_non_git" &&
       created.id === generationIssueId &&
       projectId
     ) {
       try {
-        generationIssue = await bindDedicatedNonGitSummaryWorkspace(db, issuesSvc.update, {
+        await bindDedicatedNonGitSummaryWorkspace(db, issuesSvc.update, {
           companyId: sel.companyId,
           projectId,
           issueId: created.id,
           assigneeAgentId: summarizerAgentId,
         });
+        const persisted = await issuesSvc.getById(created.id);
+        if (!persisted) {
+          throw unprocessable("Provisioned summary generation card was not found", {
+            code: "summary_generation_issue_missing",
+            generationIssueId: created.id,
+          });
+        }
+        generationIssue = persisted;
       } catch (error) {
         const persisted = await issuesSvc.getById(created.id);
         if (
