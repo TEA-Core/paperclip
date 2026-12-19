@@ -24,7 +24,7 @@ import { applyDevRunnerOptions } from "./dev-runner-options.ts";
 import { collectWatchedSnapshot as collectDevServerWatchedSnapshot, diffSnapshots } from "./dev-runner-snapshot.mjs";
 import { createDevServiceIdentity, repoRoot } from "./dev-service-profile.ts";
 import { bootstrapDevRunnerWorktreeEnv, resolveWorktreeSeedGate } from "../server/src/dev-runner-worktree.ts";
-import { captureOperatorEnv, operatorEnvForChild } from "@paperclipai/shared/boot-env";
+import { captureOperatorEnv, operatorEnvForChild } from "../packages/shared/src/boot-env.ts";
 import {
   readDevServerRestartRequest,
   removeDevServerRestartRequest,
