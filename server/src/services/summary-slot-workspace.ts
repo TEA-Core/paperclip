@@ -101,10 +101,6 @@ export async function chooseProjectSummaryWorkspace(
   return { kind: "dedicated_non_git" };
 }
 
-/**
- * Directory outside any checkout. The instance root can itself be a git repo,
- * so a child of it is not sufficient.
- */
 /** Same predicate the creator uses: a project-scoped summary slot owns this generation card. */
 export async function isProjectSummaryGenerationIssue(
   db: Db,
@@ -123,6 +119,10 @@ export async function isProjectSummaryGenerationIssue(
   return Boolean(slot);
 }
 
+/**
+ * Provisions outside any checkout. The instance root can itself be a Git repo,
+ * so a child of it is not sufficient.
+ */
 export async function provisionNonGitSummaryDirectory(
   companyId: string,
   issueId: string,
