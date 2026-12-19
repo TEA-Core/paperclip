@@ -6,6 +6,7 @@ import { readNativeStartupCleanup } from "../native-runtime/native-startup-clean
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 import { notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { insertLiveRun, lockIssueForLiveRunInsert } from "./live-run-insert.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../../modules/run-dispatch/index.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
@@ -2994,9 +2995,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         .then((rows) => rows[0]);
 
       await notifyRunDispatch(tx, { companyId: run.companyId, issueId });
-      const queuedRun = await tx
-        .insert(heartbeatRuns)
-        .values({
+      const queuedRun = await lockIssueForLiveRunInsert(tx, run.companyId, issueId, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
           companyId: run.companyId,
           agentId: run.agentId,
           scopeKind: "issue",
@@ -3011,9 +3010,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           retryOfRunId: run.id,
           issueCommentStatus: "not_applicable",
           updatedAt: now,
-        })
-        .returning()
-        .then((rows) => rows[0]);
+      }));
 
       await tx
         .update(agentWakeupRequests)

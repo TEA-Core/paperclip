@@ -925,9 +925,7 @@ A hand-run operator `heartbeat_runs` SQL insert is the named residual
 race: it bypasses issue-row admission after restore's final read, and this
 operation installs no trigger, revokes no write privileges, and promises no
 exclusivity against that SQL session, unbound runs, or unsupported binding
-formats. Nothing enforces the issue lock for a future application writer
-that inserts a live run or grants this restore; a typed-lock guard is tracked
-as a follow-up design.
+formats. Application writers insert a live run through `insertLiveRun`, which requires an `IssueLockToken` from `lockIssueForLiveRunInsert` in the same transaction, or an explicit `UnboundLiveRun` or `StatusCasProof` exemption. No database trigger is installed. Raw SQL, the unbound exemption, and unsupported bindings remain outside that guarantee.
 The observed interleavings and admission limits are recorded in
 `doc/restore-participant-assurance.md`.
 
@@ -2024,8 +2022,11 @@ Server behavior:
 `POST /issues/:issueId/release` clears checkout and execution locks. For terminal
 issues (`done` or `cancelled`), it preserves the assignee, status, and disposition
 timestamps, including on repeated release. For unfinished issues it clears the
-agent assignee; only `in_progress` changes to `todo`. Existing company access,
-assignee/run ownership checks, and the `issue.released` activity event still apply.
+agent assignee. A plain `in_progress` card returns to `todo`, the start-over reset
+of a checkout that had not left a waiting path. An `in_progress` card keeps that
+status when it has a scheduled monitor or an active recovery-carrier park. Existing
+company access, assignee/run ownership checks, and the `issue.released` activity
+event still apply.
 
 `POST /issues/:issueId/admin/force-release` is an operator recovery endpoint for stale harness locks. It requires board access to the issue company, clears checkout and execution run lock fields, and may clear the agent assignee when `clearAssignee=true` is passed. The route must write an `issue.admin_force_release` activity log entry containing the previous checkout and execution run IDs.
 

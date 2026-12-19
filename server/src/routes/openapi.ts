@@ -5611,7 +5611,7 @@ registry.registerPath({
     "Raw operator SQL live-run inserts are the named residual race; see doc/restore-participant-assurance.md for the writer census. " +
     "Self-declared runs first change status/assignee under an issue-row update predicate, excluding " +
     "eligible restore in either order, but do not hold a continuous issue-row lock through run insertion. " +
-    "Nothing enforces the issue lock for a future application live-run insert or restore grant (a typed-lock guard is tracked as a follow-up design), and raw SQL, unbound runs, and unsupported bindings remain outside it. Only the assignee and updatedAt change; status, " +
+    "Application live-run inserts go through insertLiveRun, which requires an IssueLockToken from lockIssueForLiveRunInsert in the same transaction or an explicit UnboundLiveRun or StatusCasProof exemption. No database trigger is installed. Raw SQL, the unbound exemption, and unsupported bindings remain outside that guarantee. Only the assignee and updatedAt change; status, " +
     "statusVersion, executionState, decision history and pendingSince remain unchanged. " +
     "Does not wake or re-arm the stage.",
   request: {

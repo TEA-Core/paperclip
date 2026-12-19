@@ -37,6 +37,7 @@ are relative to `server/src/services/heartbeat/`:
 | `run-control.ts`, `retries.ts`, `recovery.ts` | Stop and cancellation; retry scheduling; restart recovery and unfinished cleanup. |
 | `task-context.ts`, `task-markdown.ts` | Assembling task context and rendering assignment text. |
 | `run-output.ts`, `run-log.ts` | Per-run output handling; log formatting, redaction, and payload bounds. |
+| `live-run-insert.ts` | Issue-row lock token and the only live-run insert, with explicit unbound and status-cas exemptions. No database trigger. |
 
 This is a responsibility map, not an exhaustive API inventory. See the
 [developer module map](../doc/heartbeat-internals.md#heartbeat-service-extractions) for

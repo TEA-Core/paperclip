@@ -3,6 +3,7 @@ import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WOR
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
+import { insertLiveRun, lockIssueForLiveRunInsert } from "../heartbeat/live-run-insert.js";
 import { restoreHoldReleasedForCurrentOwnerPredicate, getExecutionBlocker } from "../execution-blocker.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
@@ -5225,9 +5226,7 @@ export function recoveryService(
         })
         .returning()
         .then((rows) => rows[0]!);
-      const scheduledRun = await tx
-        .insert(heartbeatRuns)
-        .values({
+      const scheduledRun = await lockIssueForLiveRunInsert(tx, input.issue.companyId, input.issue.id, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
           companyId: input.issue.companyId,
           agentId: input.agentId,
           scopeKind: "issue",
@@ -5251,9 +5250,7 @@ export function recoveryService(
             "normal_model",
           ),
           updatedAt: now,
-        })
-        .returning()
-        .then((rows) => rows[0]!);
+      }));
       await tx
         .update(agentWakeupRequests)
         .set({ runId: scheduledRun.id, updatedAt: now })
@@ -6020,9 +6017,7 @@ export function recoveryService(
               })
               .returning()
               .then((rows) => rows[0]!);
-            const run = await tx
-              .insert(heartbeatRuns)
-              .values({
+            const run = await lockIssueForLiveRunInsert(tx, input.issue.companyId, input.issue.id, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
                 companyId: input.issue.companyId,
                 agentId,
                 invocationSource: "automation",
@@ -6036,9 +6031,7 @@ export function recoveryService(
                 responsibleUserId: sourceRun?.responsibleUserId ?? null,
                 contextSnapshot: context,
                 updatedAt: now,
-              })
-              .returning()
-              .then((rows) => rows[0]!);
+            }));
             await tx
               .update(agentWakeupRequests)
               .set({ runId: run.id, updatedAt: now })
