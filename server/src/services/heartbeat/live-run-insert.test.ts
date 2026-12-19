@@ -48,8 +48,8 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
   async function fixture() {
     const [company] = await db.insert(companies).values({ name: "Lock co", issuePrefix: "LK" }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Lock agent" }).returning();
-    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Locked task" }).returning();
-    const [other] = await db.insert(issues).values({ companyId: company.id, title: "Other task" }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Locked task", status: "todo" }).returning();
+    const [other] = await db.insert(issues).values({ companyId: company.id, title: "Other task", status: "todo" }).returning();
     return { company, agent, issue, other };
   }
 
