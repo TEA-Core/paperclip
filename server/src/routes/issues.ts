@@ -440,6 +440,7 @@ import {
   prepareLandingDebtClose,
   type LandingDebtCloseRow,
   evaluateDoneTierDeclaration,
+  type DoneTierDeclarationResult,
   hasCanonicalDoneTierClaim,
   resolveCitedCommits,
   DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS,
@@ -6352,6 +6353,7 @@ export function issueRoutes(
       deferAllowedDisposition = false,
     } = input;
     const shadowObservation = input.shadowObservation === true;
+    let observedTier: DoneTierDeclarationResult | null = null;
     async function finishAllowed(
       outcome: Extract<DoneTransitionGuardOutcome, { ok: true }>,
     ): Promise<Extract<DoneTransitionGuardOutcome, { ok: true }>> {
@@ -6359,7 +6361,7 @@ export function issueRoutes(
         return { ...outcome, closeRowAudits: [], recordGuardSkipDisposition: undefined };
       }
       if (!boardActor) return outcome;
-      const shadow = await observeBoardCloseAsAgent(input);
+      const shadow = await observeBoardCloseAsAgent(input, observedTier);
       if (!shadow) return outcome;
       return { ...outcome, closeRowAudits: [...outcome.closeRowAudits, shadow] };
     }
@@ -6381,7 +6383,6 @@ export function issueRoutes(
         // comment still reaches tier-claim evaluation below, including the
         // rejected-claim audit for a disproven landing declaration.
         closeComment: boardActor ? null : commentBody,
-        quiet: shadowObservation,
       },
     );
     // `locked` is the row the terminal write just returned: that UPDATE holds the
@@ -6544,6 +6545,7 @@ export function issueRoutes(
         },
       )
       : null;
+    observedTier = tierResult;
     if (!tierResult || (boardActor && (!tierResult.allowed || (tierResult.tier !== "tier1" && tierResult.tier !== "tier2")))) {
       const recordBoardBypass = () => {
         recordGuardSkipDisposition();
@@ -6794,19 +6796,32 @@ export function issueRoutes(
 
   async function observeBoardCloseAsAgent(
     input: Parameters<typeof evaluateDoneTransitionGuards>[0],
+    existingTier: DoneTierDeclarationResult | null = null,
   ): Promise<Parameters<typeof logActivity>[1] | null> {
+    // The delivery guard already ran for this board close. Running it again
+    // probes GitHub a second time and can change the in-transaction recheck.
+    // The skipped check is the tier evaluator, so the shadow calls that same
+    // function and does not write, comment, or select the close.
     try {
-      const observed = await evaluateDoneTransitionGuards({
-        ...input,
-        boardActor: false,
-        shadowObservation: true,
-        persistRefusalComment: false,
-        deferAllowedDisposition: false,
-        beforeUnownedLandingRefusal: undefined,
-      });
-      const refusalCode = observed.ok
-        ? null
-        : (typeof observed.body.code === "string" ? observed.body.code : null);
+      const tierResult = existingTier ?? await evaluateDoneTierDeclaration(
+        db,
+        input.issue,
+        input.commentBody,
+        input.runId,
+        (issueId) => svc.listComments(issueId, { order: "desc", limit: 100 }),
+        input.noRepositoryLandingCloser ?? null,
+        input.closingAgentId ?? null,
+        {
+          allowTier0DecisionOnly: input.override?.disposition === "decision-only-no-repository-deliverable",
+          zeroDeltaRecheckedAtWrite: input.zeroDeltaRecheckedAtWrite === true,
+          recordOnlyReviewDecision:
+            input.issue.deliveryRequirement === "record_only" &&
+            input.decisionCarried === true,
+        },
+      );
+      const wouldAccept = tierResult.allowed && (
+        tierResult.tier === "tier1" || tierResult.tier === "tier2" || tierResult.skipped
+      );
       return {
         companyId: input.issue.companyId,
         actorType: "system",
@@ -6820,8 +6835,8 @@ export function issueRoutes(
         issueId: input.issue.id,
         details: {
           identifier: input.issue.identifier ?? null,
-          outcome: observed.ok ? "wouldAccept" : "wouldRefuse",
-          refusalCode,
+          outcome: wouldAccept ? "wouldAccept" : "wouldRefuse",
+          refusalCode: wouldAccept ? null : (tierResult.code ?? "done_transition_missing_tier_declaration"),
           deliveryRequirement: input.issue.deliveryRequirement ?? null,
         },
       };

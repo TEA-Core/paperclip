@@ -3004,11 +3004,17 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
         ));
         expect(shadows).toHaveLength(1);
-        expect(shadows[0]?.details).toMatchObject({
-          outcome: "wouldRefuse",
-          refusalCode: "done_transition_missing_tier_declaration",
-          deliveryRequirement: "record_only",
-        });
+        expect(shadows[0]?.details).toMatchObject(door === "recovery"
+          ? {
+              outcome: "wouldRefuse",
+              refusalCode: "done_transition_missing_tier_declaration",
+              deliveryRequirement: "record_only",
+            }
+          : {
+              outcome: "wouldAccept",
+              refusalCode: null,
+              deliveryRequirement: "record_only",
+            });
       },
     );
 
