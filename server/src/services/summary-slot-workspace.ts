@@ -285,11 +285,9 @@ export async function restoreArchivedProjectSummaryWorkspace(
         ));
       if (!workspace || workspace.status !== "archived") return false;
       provisionedCwd = await provisionNonGitSummaryDirectory(input.companyId, input.issueId, { unique: true });
-      const metadata = {
-        ...bumpExecutionWorkspaceLifecycleGeneration(workspace.metadata),
-        [SUMMARY_NONGIT_CREATED_BY_RUNTIME]: true,
-        [SUMMARY_NONGIT_METADATA_KEY]: true,
-      };
+      // Keep stored ownership. An unowned row is restored off the shared
+      // checkout, but it must not become runtime-created.
+      const metadata = bumpExecutionWorkspaceLifecycleGeneration(workspace.metadata);
       const [updated] = await tx
         .update(executionWorkspaces)
         .set({

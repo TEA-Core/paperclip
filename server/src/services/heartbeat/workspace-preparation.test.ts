@@ -493,6 +493,79 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     await rm(disallowed!.cwd!, { recursive: true, force: true });
   });
 
+  async function restoreArchivedSummary(f: Awaited<ReturnType<typeof fixture>>, metadata: Record<string, unknown>) {
+    const companyId = f.input.agent.companyId;
+    const issue = f.issue;
+    await db.insert(summarySlots).values({
+      companyId,
+      scopeKind: "project",
+      scopeId: issue.projectId!,
+      slotKey: "header",
+      generatingIssueId: issue.id,
+    });
+    const cwd = join(tmpdir(), "paperclip-summary-nongit", companyId, issue.id);
+    await mkdir(cwd, { recursive: true });
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId,
+      projectId: issue.projectId,
+      sourceIssueId: issue.id,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      name: "Summary workspace",
+      status: "archived",
+      cwd,
+      branchName: null,
+      repoUrl: null,
+      metadata,
+    }).returning();
+    await db.update(issues).set({
+      executionWorkspaceId: workspace.id,
+      executionWorkspacePreference: "reuse_existing",
+      projectWorkspaceId: null,
+      deliveryRequirement: "record_only",
+    }).where(eq(issues.id, issue.id));
+    const restored = await restoreArchivedProjectSummaryWorkspace(db, {
+      companyId,
+      issueId: issue.id,
+      workspaceId: workspace.id,
+    });
+    expect(restored).toBe(true);
+    const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+    return row!;
+  }
+
+  it("restoring an archived unowned summary row keeps createdByRuntime false", async () => {
+    const f = await fixture();
+    const row = await restoreArchivedSummary(f, { createdByRuntime: false, paperclipSummaryNonGit: true });
+    expect(row.metadata?.createdByRuntime).toBe(false);
+    expect(row.cwd).toBeTruthy();
+    await expect(execFile("git", ["-C", row.cwd!, "rev-parse", "--git-dir"])).rejects.toThrow();
+    const res = await request(archiveApp(f.input.agent.companyId))
+      .patch(`/api/execution-workspaces/${row.id}`)
+      .send({ status: "archived" });
+    expect(res.status).toBe(200);
+    await expect(stat(row.cwd!)).resolves.toBeTruthy();
+    await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces(20);
+    await expect(stat(row.cwd!)).resolves.toBeTruthy();
+    const [retained] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, row.id));
+    expect(retained?.metadata?.createdByRuntime).toBe(false);
+    await rm(row.cwd!, { recursive: true, force: true });
+  });
+
+  it("restoring an owned summary row keeps createdByRuntime true and reclaims through the archive route", async () => {
+    const f = await fixture();
+    const row = await restoreArchivedSummary(f, { createdByRuntime: true, paperclipSummaryNonGit: true });
+    expect(row.metadata?.createdByRuntime).toBe(true);
+    await writeFile(join(row.cwd!, "note.txt"), "summary\n");
+    const res = await request(archiveApp(f.input.agent.companyId))
+      .patch(`/api/execution-workspaces/${row.id}`)
+      .send({ status: "archived" });
+    expect(res.status).toBe(200);
+    await expect(stat(row.cwd!)).rejects.toThrow();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, row.id))).resolves.toEqual([]);
+  });
+
   it("deletes a marked in-namespace summary row when reclaim is allowed", async () => {
     const f = await fixture();
     const workspace = await boundSummaryRow(f);
