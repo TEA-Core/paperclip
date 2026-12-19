@@ -2664,7 +2664,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         const note = "Delivery: https://github.com/TEA-Core/paperclip/pull/404";
         if (cleanup === "workspace detach") {
           await db.update(executionWorkspaces).set({ status: "archived" }).where(eq(executionWorkspaces.id, executionWorkspaceId));
-          await detachIssuesFromClosedExecutionWorkspace(db, { companyId, executionWorkspaceId });
+          await detachIssuesFromClosedExecutionWorkspace(db, { companyId, executionWorkspaceId, detachOpenIssues: true });
           expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.executionWorkspaceId).toBeNull();
         }
         if (cleanup === "project") {

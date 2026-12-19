@@ -6843,7 +6843,16 @@ export async function realizeExecutionWorkspace(input: {
     throw new Error(`Configured worktree path "${worktreePath}" already exists and is not a reusable git worktree${reason}.`);
   }
 
-  const registeredBranchWorktree = await findRegisteredGitWorktreeByBranch(repoRoot, branchName);
+  let registeredBranchWorktree = await findRegisteredGitWorktreeByBranch(repoRoot, branchName);
+  if (registeredBranchWorktree && !(await directoryExists(registeredBranchWorktree))) {
+    // The directory is gone, but Git still has this path registered, so a
+    // same-branch checkout fails. Remove only that registration.
+    await pruneStaleMissingWorktreeRegistration({
+      repoRoot,
+      worktreePath: registeredBranchWorktree,
+    });
+    registeredBranchWorktree = null;
+  }
   if (registeredBranchWorktree) {
     const reusable = await validateReusableWorktree(registeredBranchWorktree);
     if (reusable.validation?.valid) {
@@ -8210,6 +8219,24 @@ async function deleteGitBranchAtVerifiedTip(input: {
   } finally {
     await fs.rm(detachedGitDir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/**
+ * Unregister one missing worktree path before a fresh checkout.
+ *
+ * `git worktree remove --force` on a path that is not on disk drops only that
+ * registration. It does not prune other missing worktrees and it does not
+ * touch a worktree whose directory still exists.
+ */
+export async function pruneStaleMissingWorktreeRegistration(input: {
+  repoRoot: string;
+  worktreePath: string;
+}): Promise<boolean> {
+  if (await directoryExists(input.worktreePath)) return false;
+  const registered = await findRegisteredGitWorktreeByPath(input.repoRoot, input.worktreePath);
+  if (!registered) return false;
+  await runGit(["worktree", "remove", "--force", input.worktreePath], input.repoRoot);
+  return true;
 }
 
 // Removes a git worktree artifact and returns a warning string when the removal

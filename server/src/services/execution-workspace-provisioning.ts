@@ -422,6 +422,8 @@ export async function provisionIssueExecutionWorkspace(
     await detachIssuesFromClosedExecutionWorkspace(db, {
       companyId: agent.companyId,
       executionWorkspaceId: requestedExecutionWorkspaceId,
+      detachOpenIssues: true,
+      recoveringIssueId: issueId,
     });
     logger.warn(
       {

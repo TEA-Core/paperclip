@@ -2132,9 +2132,10 @@ The current app also exposes V1-supporting surfaces for:
   HEAD is an ancestor of the base ref or equals the `headSha` of a recorded merged pull request,
   and no HEAD commit is missing from every remote. A git error in these checks refuses cleanup.
   By default, every other archive changes the database row and no work-tree file:
-  no worktree removal, file removal, branch deletion or runtime-service stop, and
-  the issues are detached from the closed row. Open linked issues prevent an
-  isolated workspace from archiving even when they are outside its source tree.
+  no worktree removal, file removal, branch deletion or runtime-service stop. Issue
+  detachment follows the lifecycle rules owned by `doc/DEVELOPING.md`. Open linked
+  issues prevent an isolated workspace from archiving even when they are outside
+  its source tree.
   A no-PR row whose
   recorded branch is gone is still inspected with the existing default-branch fetch first, which
   updates remote-tracking refs, their reflog and `FETCH_HEAD`. These are a shared-workspace

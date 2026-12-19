@@ -3460,10 +3460,16 @@ Environment overrides:
   also touches git metadata: a no-PR row whose recorded branch is gone is first
   inspected with a default-branch fetch, which updates remote-tracking refs, their
   reflog and `FETCH_HEAD`; that fetch predates the record-only archive. Archiving
-  also detaches the row's issues, and a later run never restores the archived row: the run is
-  provisioned again from the project's policy. When a run names the archived
-  workspace and lands in a different checkout, its run log warns that the
-  archived checkout is still on disk. A person can reopen
+  also detaches finished cards. Deliberate shared-session and reprovision cleanup
+  can detach idle open cards, but a card with a queued or running run remains
+  bound. Archive may remove that working directory while those live bindings
+  stay. The next run recovers by provisioning a fresh workspace. If Git still
+  has only that removed worktree registered, recovery drops that one
+  registration first. It does not prune other worktrees, and it does not
+  restore the removed directory. A directory that is still on disk is not
+  recovered this way. When a run names the archived workspace and lands in
+  a different checkout, its run log warns that the archived checkout is still on
+  disk. A person can reopen
   the work inside this window. The default is `1`. A value of `0` disables the
   cooldown and restores immediate reaping. A negative or non-numeric value falls
   back to the default.
