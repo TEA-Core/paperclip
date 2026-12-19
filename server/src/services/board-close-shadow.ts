@@ -6,9 +6,9 @@ import { logActivityInTransactionBestEffort } from "./activity-log.js";
 import { evaluateDoneTierDeclaration } from "./done-transition-guard.js";
 
 // One observer for every service that commits a board actor's transition to
-// done. It calls the agent tier evaluator and writes the measurement on the
-// caller's transaction. A thrown evaluation is logged and swallowed: the close
-// already decided, and observation must not change that decision.
+// done. It calls the agent tier evaluator and attempts the measurement on the
+// caller's transaction. Evaluation and best-effort write failures are logged
+// and swallowed: the close already decided, and observation must not change it.
 export async function recordBoardCloseShadow(
   tx: Db,
   issue: {
