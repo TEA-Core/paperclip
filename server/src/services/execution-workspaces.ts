@@ -3566,6 +3566,34 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     });
   }
 
+  async function reclaimArchivedSummaryWorkspace(
+    workspace: ExecutionWorkspaceRow,
+  ): Promise<{ cleaned: boolean; warnings: string[]; skippedReopened?: boolean }> {
+    const capturedGeneration = readExecutionWorkspaceLifecycleGeneration(
+      workspace.metadata as Record<string, unknown> | null,
+    );
+    return fenceLifecycleGenerationWrite({
+      workspaceId: workspace.id,
+      expectedGeneration: capturedGeneration,
+      sweepOwned: true,
+      isWriteTarget: (fresh) => fresh.status === "archived",
+      onSkip: () => ({ cleaned: false, warnings: [], skippedReopened: true }),
+      write: async ({ tx }) => {
+        const fresh = await tx
+          .select()
+          .from(executionWorkspaces)
+          .where(and(
+            eq(executionWorkspaces.id, workspace.id),
+            eq(executionWorkspaces.companyId, workspace.companyId),
+            eq(executionWorkspaces.status, "archived"),
+          ))
+          .then((rows) => rows[0] ?? null);
+        if (!fresh) return { cleaned: false, warnings: [], skippedReopened: true };
+        return reclaimRuntimeCreatedSummaryWorkspace(tx as unknown as Db, { workspace: fresh });
+      },
+    });
+  }
+
   async function runTerminalWorkspaceCleanup(
     workspace: ExecutionWorkspaceRow,
     expectedHeadSha: string | null,
@@ -5184,8 +5212,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             continue;
           }
           try {
-            const cleanup = await reclaimRuntimeCreatedSummaryWorkspace(db, { workspace });
-            if (cleanup.cleaned) result.archived += 1;
+            const cleanup = await reclaimArchivedSummaryWorkspace(workspace);
+            if (cleanup.skippedReopened) result.skippedReopened += 1;
+            else if (cleanup.cleaned) result.archived += 1;
             else result.cleanupFailed += 1;
           } catch {
             result.cleanupFailed += 1;
@@ -6068,7 +6097,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         if (recordOnlyReason && !cleanupRecordOnly) {
           if (await summaryNonGitReclaimAllowed(archived)) {
             try {
-              const cleanup = await reclaimRuntimeCreatedSummaryWorkspace(db, { workspace: archived });
+              const cleanup = await reclaimArchivedSummaryWorkspace(archived);
+              if (cleanup.skippedReopened) {
+                result.skippedReopened += 1;
+                continue;
+              }
               if (!cleanup.cleaned) {
                 result.cleanupFailed += 1;
                 continue;

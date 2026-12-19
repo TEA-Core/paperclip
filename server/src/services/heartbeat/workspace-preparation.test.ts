@@ -28,7 +28,7 @@ import { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { environmentService } from "../environments.js";
 import { buildEnvironmentLeaseContext } from "../environment-runtime.js";
 import { callWorkspaceProvider, finalizePluginWorkspace, resolvePluginWorkspaceFinalization } from "../plugin-workspaces.js";
-import { executionWorkspaceService, toExecutionWorkspace } from "../execution-workspaces.js";
+import { bumpExecutionWorkspaceLifecycleGeneration, executionWorkspaceService, toExecutionWorkspace } from "../execution-workspaces.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { workspaceOperationService } from "../workspace-operations.js";
 import { nativeWorkspaceSyncInternals, prepareNativeWorkspaceSync } from "../native-runtime/native-workspace-sync.js";
@@ -364,6 +364,46 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(swept.archived).toBeGreaterThan(0);
     await expect(stat(prepared.workspace.cwd!)).rejects.toThrow();
     await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspace.id))).resolves.toEqual([]);
+  });
+
+  it("does not reclaim an archived summary workspace restored before sweep cleanup", async () => {
+    const f = await fixture();
+    const prepared = await preparedSummaryWorkspace(f);
+    await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() }).where(eq(executionWorkspaces.id, prepared.workspace.id));
+    const restoredCwd = await mkdtemp(join(tmpdir(), "paperclip-summary-restored-"));
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const restore = withExecutionWorkspaceLifecycleLock(db, prepared.workspace.id, async (tx) => {
+      entered();
+      await pending;
+      await tx.update(executionWorkspaces).set({
+        status: "active",
+        cwd: restoredCwd,
+        closedAt: null,
+        metadata: bumpExecutionWorkspaceLifecycleGeneration(prepared.workspace.metadata),
+      }).where(eq(executionWorkspaces.id, prepared.workspace.id));
+    });
+    await started;
+    const sweep = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces(20);
+    try {
+      await vi.waitFor(async () => {
+        const rows = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
+        expect(rows[0].n).toBeGreaterThan(0);
+      });
+    } finally {
+      release();
+      await restore;
+    }
+    const swept = await sweep;
+    expect(swept.skippedReopened).toBeGreaterThan(0);
+    const [retained] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspace.id));
+    expect(retained?.status).toBe("active");
+    expect(retained?.cwd).toBe(restoredCwd);
+    await expect(stat(restoredCwd)).resolves.toBeTruthy();
+    await rm(prepared.workspace.cwd!, { recursive: true, force: true });
+    await rm(restoredCwd, { recursive: true, force: true });
   });
 
   it("reclaims an open non-git summary workspace through the record-only sweep path", async () => {
