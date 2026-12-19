@@ -193,6 +193,7 @@ function mintStatusCasProof(
   tx: object,
   updated: { id: string; companyId: string },
 ): StatusCasProof {
+  if (!isTransactionHandle(tx)) throw new LiveRunInsertRefusedError("transaction_required");
   const proof = new StatusCasProofValue();
   statusCasProofs.set(proof, { tx, companyId: updated.companyId, issueId: updated.id });
   return proof;
@@ -208,6 +209,7 @@ export async function updateIssueForSelfDeclaredLiveRun(
     now: Date;
   },
 ): Promise<{ updated: typeof issues.$inferSelect; proof: StatusCasProof } | null> {
+  if (!isTransactionHandle(tx)) throw new LiveRunInsertRefusedError("transaction_required");
   const [updated] = await tx
     .update(issues)
     .set({
@@ -262,6 +264,7 @@ export async function insertLiveRun(
     if (binding.kind !== "issue") throw new LiveRunInsertRefusedError("issue_lock_without_binding");
     assertProof(issueLocks.get(guard.token), tx, values.companyId, binding.issueId, "forged_issue_lock");
   } else if (guard.kind === "status-cas") {
+    if (!isTransactionHandle(tx)) throw new LiveRunInsertRefusedError("transaction_required");
     if (binding.kind !== "issue") throw new LiveRunInsertRefusedError("status_cas_without_binding");
     assertProof(statusCasProofs.get(guard.proof), tx, values.companyId, binding.issueId, "forged_status_cas");
     logger.info(

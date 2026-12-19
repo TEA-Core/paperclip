@@ -210,6 +210,29 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
     })).rejects.toMatchObject({ code: "token_issue_mismatch" });
   });
 
+  it("refuses status-cas minting and acceptance on an autocommit client", async () => {
+    const { company, agent, issue } = await fixture();
+    const params = {
+      companyId: company.id,
+      issueId: issue.id,
+      agentId: agent.id,
+      allowedStatuses: ["todo"] as const,
+      now: new Date(),
+    };
+    await expect(updateIssueForSelfDeclaredLiveRun(db, params))
+      .rejects.toMatchObject({ code: "transaction_required" });
+    const [unchanged] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(unchanged?.status).toBe("todo");
+
+    const cas = await db.transaction((tx) => updateIssueForSelfDeclaredLiveRun(tx, params));
+    await expect(insertLiveRun(db, statusCasGuard(cas!.proof), values(company.id, agent.id, {
+      status: "running",
+      contextSnapshot: { issueId: issue.id },
+    }))).rejects.toMatchObject({ code: "transaction_required" });
+    const stored = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issue.id));
+    expect(stored).toHaveLength(0);
+  });
+
   it("refuses a live status through the historical insert and a terminal status through the live insert", async () => {
     const { company, agent } = await fixture();
     const historical = await insertHistoricalRun(db, {
