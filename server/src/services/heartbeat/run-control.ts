@@ -14,6 +14,7 @@ import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-ret
 import { AGENT_TOOL_CALL_LOOP, toolCallLoopContinuationKey } from "../native-runtime/repeated-tool-failure-guard.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { insertLiveRun, lockIssueForLiveRunInsert } from "./live-run-insert.js";
 import { pendingCaseHandoffForRun, cancelCaseHandoffsForIssue, isCaseHandoffSourceReleased } from "./case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -2623,9 +2624,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           );
         }
         const now = new Date();
-        const newRun = await tx
-          .insert(heartbeatRuns)
-          .values({
+        const newRun = await lockIssueForLiveRunInsert(tx, issue.companyId, issue.id, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
             companyId: deferredAgent.companyId,
             agentId: deferredAgent.id,
             invocationSource: promotedSource,
@@ -2636,9 +2635,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             responsibleUserId: promotedResponsibleUserId,
             sessionIdBefore: sessionBefore,
             continuationAttempt: promotedContinuationAttempt,
-          })
-          .returning()
-          .then((rows) => rows[0]);
+        }));
 
         await tx
           .update(agentWakeupRequests)
@@ -2936,9 +2933,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           .returning()
           .then((rows) => rows[0]);
 
-        const queuedRun = await tx
-          .insert(heartbeatRuns)
-          .values({
+        const queuedRun = await lockIssueForLiveRunInsert(tx, issue.companyId, issue.id, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
             companyId: issue.companyId,
             agentId: recoveryAgent.id,
             invocationSource: "automation",
@@ -2963,9 +2958,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             sessionIdBefore: recoverySessionBefore,
             retryOfRunId: run.id,
             updatedAt: now,
-          })
-          .returning()
-          .then((rows) => rows[0]);
+        }));
 
         await tx
           .update(agentWakeupRequests)
@@ -3215,9 +3208,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         .returning()
         .then((rows) => rows[0]);
 
-      const queuedRun = await tx
-        .insert(heartbeatRuns)
-        .values({
+      const queuedRun = await lockIssueForLiveRunInsert(tx, issue.companyId, issue.id, (issueLock) => insertLiveRun(tx, { kind: "issue-lock", token: issueLock }, {
           companyId: issue.companyId,
           agentId: recoveryAgent.id,
           invocationSource: "automation",
@@ -3229,9 +3220,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           sessionIdBefore: recoverySessionBefore,
           retryOfRunId: run.id,
           updatedAt: now,
-        })
-        .returning()
-        .then((rows) => rows[0]);
+      }));
 
       await tx
         .update(agentWakeupRequests)

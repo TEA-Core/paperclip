@@ -21,6 +21,7 @@ import {
   readWorkspaceValidationPayloadFromRun,
 } from "./workspaces.js";
 import { isUuidLike } from "@paperclipai/shared";
+import { insertLiveRun, withAlreadyHeldIssueGuard } from "./live-run-insert.js";
 import { DISPATCH_UNLAUNCHED_ERROR_CODE } from "../heartbeat-stop-metadata.js";
 import { admitExplicitContinuationRetry } from "../explicit-native-continuation.js";
 import {
@@ -913,6 +914,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
+    // Keep a legacy context-only issue id in the snapshot for promotion, checkout
+    // admission, and reassignment cleanup. Do not promote it into the issue column.
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
       retryContextSnapshot,
@@ -1418,9 +1421,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .returning()
           .then((rows) => rows[0]);
 
-        const scheduledRun = await tx
-          .insert(heartbeatRuns)
-          .values({
+        const scheduledRunValues = {
             id: scheduledRunId,
             companyId: run.companyId,
             agentId: run.agentId,
@@ -1428,7 +1429,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           issueId,
             invocationSource: "automation",
             triggerDetail: "system",
-            status: "scheduled_retry",
+            status: "scheduled_retry" as const,
             wakeupRequestId: wakeupRequest.id,
             contextSnapshot: retryContextSnapshot,
             ...(hasConversationContinuationPolicy(run.resultJson)
@@ -1443,9 +1444,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               retryContextSnapshot.livenessContinuationAttempt,
             ),
             updatedAt: now,
-          })
-          .returning()
-          .then((rows) => rows[0]);
+        };
+        const scheduledRun = await withAlreadyHeldIssueGuard(
+          tx, run.companyId, scheduledRunValues,
+          (guard) => insertLiveRun(tx, guard, scheduledRunValues, "durable-scope"),
+          "durable-scope",
+        );
 
         await tx
           .update(agentWakeupRequests)
