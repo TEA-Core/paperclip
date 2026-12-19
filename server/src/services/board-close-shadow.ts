@@ -51,7 +51,7 @@ export async function recordBoardCloseShadow(
       {
         allowTier0DecisionOnly: input.allowTier0DecisionOnly === true,
         zeroDeltaRecheckedAtWrite: input.zeroDeltaRecheckedAtWrite === true,
-        recordOnlyReviewDecision:
+        shadowNoCommentReviewDecision:
           issue.deliveryRequirement === "record_only" && input.decisionCarried === true,
       },
     );
