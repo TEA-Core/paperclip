@@ -1974,6 +1974,29 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         });
       });
 
+      it("board PATCH with a valid decision-only Tier 0 override records shadow wouldAccept", async () => {
+        const { issueId, identifier } = await seedIssue("SHADOWTIER0");
+        const res = await patch(identifier, {
+          doneTransitionOverride: {
+            disposition: "decision-only-no-repository-deliverable",
+            reason: "The recorded decision has no repository deliverable.",
+          },
+          comment: "Closed at Tier 0 (decision-only): The recorded decision has no repository deliverable.",
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(res.body).toMatchObject({ status: "done" });
+        const rows = await census(issueId);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.action).toBe(bypassAction);
+        const shadows = await shadowRows(issueId);
+        expect(shadows).toHaveLength(1);
+        expect(shadows[0]?.details).toMatchObject({
+          outcome: "wouldAccept",
+          refusalCode: null,
+          deliveryRequirement: "repository_delivery",
+        });
+      });
+
       it("does not write a shadow row when delivery refuses a board close", async () => {
         const { issueId, identifier } = await seedIssue("SHADOWDELIV");
         mockGhFetch.mockImplementation(async (url: string) => new Response(

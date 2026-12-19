@@ -6820,7 +6820,7 @@ export function issueRoutes(
         },
       );
       const wouldAccept = tierResult.allowed && (
-        tierResult.tier === "tier1" || tierResult.tier === "tier2" || tierResult.skipped
+        tierResult.tier === "tier0" || tierResult.tier === "tier1" || tierResult.tier === "tier2" || tierResult.skipped
       );
       return {
         companyId: input.issue.companyId,
