@@ -356,6 +356,82 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspace.id))).resolves.toEqual([]);
   });
 
+  it("keeps an in-namespace directory that has the runtime flag but no summary marker", async () => {
+    const f = await fixture();
+    const companyId = f.input.agent.companyId;
+    const issue = f.issue;
+    const cwd = join(tmpdir(), "paperclip-summary-nongit", companyId, issue.id);
+    await mkdir(cwd, { recursive: true });
+    await writeFile(join(cwd, "keep.txt"), "keep\n");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.input.run.id));
+    await db.update(issues).set({
+      status: "done",
+      completedAt: new Date(),
+      deliveryRequirement: "record_only",
+      checkoutRunId: null,
+      executionRunId: null,
+    }).where(eq(issues.id, issue.id));
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId,
+      projectId: issue.projectId,
+      sourceIssueId: issue.id,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      name: "Unmarked summary temp",
+      status: "active",
+      cwd,
+      branchName: null,
+      metadata: { createdByRuntime: true },
+    }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issue.id));
+    const res = await request(archiveApp(companyId))
+      .patch(`/api/execution-workspaces/${workspace!.id}`)
+      .send({ status: "archived" });
+    expect(res.status).toBe(200);
+    await expect(stat(join(cwd, "keep.txt"))).resolves.toBeTruthy();
+    const [retained] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+    expect(retained).toBeTruthy();
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it("keeps a non-summary runtime-created local directory outside the summary namespace", async () => {
+    const f = await fixture();
+    const companyId = f.input.agent.companyId;
+    const issue = f.issue;
+    const cwd = await mkdtemp(join(tmpdir(), "outside-summary-runtime-"));
+    await writeFile(join(cwd, "keep.txt"), "keep\n");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.input.run.id));
+    await db.update(issues).set({
+      status: "done",
+      completedAt: new Date(),
+      deliveryRequirement: "record_only",
+      checkoutRunId: null,
+      executionRunId: null,
+    }).where(eq(issues.id, issue.id));
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId,
+      projectId: issue.projectId,
+      sourceIssueId: issue.id,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      name: "Outside runtime local",
+      status: "active",
+      cwd,
+      branchName: null,
+      metadata: { createdByRuntime: true },
+    }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issue.id));
+    const res = await request(archiveApp(companyId))
+      .patch(`/api/execution-workspaces/${workspace!.id}`)
+      .send({ status: "archived" });
+    expect(res.status).toBe(200);
+    await expect(stat(join(cwd, "keep.txt"))).resolves.toBeTruthy();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id))).resolves.toHaveLength(1);
+    await rm(cwd, { recursive: true, force: true });
+  });
+
   it("reclaims an already-archived summary workspace through the sweep", async () => {
     const f = await fixture();
     const prepared = await preparedSummaryWorkspace(f);

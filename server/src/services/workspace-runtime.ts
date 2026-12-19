@@ -8557,7 +8557,11 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
         warnings.push(
           `Refusing to remove path "${workspacePath}" because it contains a git repository at "${path.dirname(gitMarker)}".`,
         );
-      } else if (!isInsideLocalWorkspaceManagedRoot(resolvedWorkspacePath)) {
+      } else if (!(
+        isSummaryNonGitWorkspacePath(resolvedWorkspacePath)
+          ? await summaryNonGitReclaimAllowed(input.workspace)
+          : isInsideLocalWorkspaceManagedRoot(resolvedWorkspacePath)
+      )) {
         warnings.push(
           `Refusing to remove path "${workspacePath}" because it is outside the runtime-managed local workspace roots.`,
         );
