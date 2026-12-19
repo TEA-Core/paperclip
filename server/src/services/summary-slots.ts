@@ -39,6 +39,10 @@ import {
   readGenerationToken,
   releaseSummarySlotBinding,
 } from "./summary-slot-finalization.js";
+import {
+  bindDedicatedNonGitSummaryWorkspace,
+  chooseProjectSummaryWorkspace,
+} from "./summary-slot-workspace.js";
 
 /** Built-in agent key for the Summarizer bundle (see PAP-13920). */
 export const SUMMARIZER_BUILT_IN_KEY = "summarizer";
@@ -830,11 +834,25 @@ export function summarySlotService(db: Db) {
     const generationIssueId = randomUUID();
     const description = generationIssueDescription(sel, scopeSnapshot, generationIssueId);
     assertSummaryGenerationTokenMinted(description, generationIssueId);
+    // Project scope only. Passing the null workspace ids is an explicit override
+    // that skips the record-only git_worktree default; it does not by itself
+    // leave the shared checkout. Choose a non-git cwd, and do not omit the keys.
+    const projectSummaryChoice = sel.scopeKind === "project" && projectId
+      ? await chooseProjectSummaryWorkspace(db, {
+          companyId: sel.companyId,
+          projectId,
+          agentId: summarizerAgentId,
+          issueId: generationIssueId,
+        })
+      : null;
     const created = await issuesSvc.create(sel.companyId, {
       id: generationIssueId,
       projectId,
       projectWorkspaceId,
       executionWorkspaceId,
+      ...(projectSummaryChoice?.kind === "agent_default"
+        ? { executionWorkspacePreference: "agent_default" as const }
+        : {}),
       title: generationIssueTitle(sel, createdAt),
       description,
       status: "todo",
@@ -857,6 +875,17 @@ export function summarySlotService(db: Db) {
       executionPolicySeatRules: "warn",
     });
     let generationIssue = created;
+    if (
+      projectSummaryChoice?.kind === "dedicated_non_git" &&
+      created.id === generationIssueId &&
+      projectId
+    ) {
+      await bindDedicatedNonGitSummaryWorkspace(db, issuesSvc.update, {
+        companyId: sel.companyId,
+        projectId,
+        issueId: created.id,
+      });
+    }
     if (created.id !== generationIssueId) {
       // Idempotency dedup returned a pre-existing issue; backfill its own id into
       // that issue's token block before it can be acted on.
