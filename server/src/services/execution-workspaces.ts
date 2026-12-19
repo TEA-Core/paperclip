@@ -3572,26 +3572,39 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     const capturedGeneration = readExecutionWorkspaceLifecycleGeneration(
       workspace.metadata as Record<string, unknown> | null,
     );
-    return fenceLifecycleGenerationWrite({
-      workspaceId: workspace.id,
-      expectedGeneration: capturedGeneration,
-      sweepOwned: true,
-      isWriteTarget: (fresh) => fresh.status === "archived",
-      onSkip: () => ({ cleaned: false, warnings: [], skippedReopened: true }),
-      write: async ({ tx }) => {
-        const fresh = await tx
-          .select()
-          .from(executionWorkspaces)
-          .where(and(
-            eq(executionWorkspaces.id, workspace.id),
-            eq(executionWorkspaces.companyId, workspace.companyId),
-            eq(executionWorkspaces.status, "archived"),
-          ))
-          .then((rows) => rows[0] ?? null);
-        if (!fresh) return { cleaned: false, warnings: [], skippedReopened: true };
-        return reclaimRuntimeCreatedSummaryWorkspace(tx as unknown as Db, { workspace: fresh });
-      },
-    });
+    try {
+      return await fenceLifecycleGenerationWrite({
+        workspaceId: workspace.id,
+        expectedGeneration: capturedGeneration,
+        sweepOwned: true,
+        isWriteTarget: (fresh) => fresh.status === "archived",
+        onSkip: () => ({ cleaned: false, warnings: [], skippedReopened: true }),
+        write: async ({ tx }) => {
+          const fresh = await tx
+            .select()
+            .from(executionWorkspaces)
+            .where(and(
+              eq(executionWorkspaces.id, workspace.id),
+              eq(executionWorkspaces.companyId, workspace.companyId),
+              eq(executionWorkspaces.status, "archived"),
+            ))
+            .then((rows) => rows[0] ?? null);
+          if (!fresh) return { cleaned: false, warnings: [], skippedReopened: true };
+          return reclaimRuntimeCreatedSummaryWorkspace(tx as unknown as Db, { workspace: fresh });
+        },
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "workspace_source_scope_changed") throw error;
+      const fresh = await db.select({ status: executionWorkspaces.status, metadata: executionWorkspaces.metadata })
+        .from(executionWorkspaces)
+        .where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, workspace.companyId)))
+        .then((rows) => rows[0] ?? null);
+      if (!fresh || fresh.status !== "archived"
+        || readExecutionWorkspaceLifecycleGeneration(fresh.metadata) !== capturedGeneration) {
+        return { cleaned: false, warnings: [], skippedReopened: true };
+      }
+      throw error;
+    }
   }
 
   async function runTerminalWorkspaceCleanup(
