@@ -170,7 +170,7 @@ import {
   type RunLivenessClassificationInput,
 } from "../run-liveness.js";
 import {
-  logActivityInTransaction,
+  logActivity,
   publishPluginDomainEvent,
 } from "../activity-log.js";
 import { runnerGoalService } from "../runner-goals.js";
@@ -1126,7 +1126,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     });
     if (!completedRun) return null;
 
-    await logActivityInTransaction(db, {
+    await logActivity(db, {
       companyId: input.run.companyId,
       actorType: "system",
       actorId: "heartbeat_finalize",
@@ -2308,7 +2308,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         detectedProgressSummary ??
         "The run reported progress, but did not choose a next step.",
     });
-    await logActivityInTransaction(db, {
+    await logActivity(db, {
       companyId: issue.companyId,
       actorType: "system",
       actorId: "heartbeat",
@@ -2418,7 +2418,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     });
     if (!recoveryRun) return;
 
-    await logActivityInTransaction(db, {
+    await logActivity(db, {
       companyId: issue.companyId,
       actorType: "system",
       actorId: "heartbeat",

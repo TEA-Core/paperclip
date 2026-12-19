@@ -22,12 +22,6 @@ import { issueThreadInteractionService } from "../../issue-thread-interactions.j
 import { questionResponseDeliveryService } from "../../question-response-delivery.js";
 import type { Author, ReactionEvent } from "chat";
 
-// Fixed, reviewed copy for a done_transition_missing_delivery refusal on a chat
-// accept; never derive chat text from the server error message.
-const PHOTON_ACCEPT_LANDING_PROOF_NOTICE =
-  "This completion review can't be accepted from chat because it needs landing proof. " +
-  "A board user must accept the completion review from the issue's review card in the board UI.";
-
 type PhotonEventsOptions = PhotonInteractionResponsesOptions & {
   runtimeCallbackRecord: (endpointId: string, context: RuntimeContext, statuses: EndpointRow["status"][]) => Promise<EndpointRecord | null>;
   runtimeCallbackEndpoint: (tx: DbTransaction, endpointId: string, context: LifecycleRuntimeFence, statuses: EndpointRow["status"][]) => Promise<EndpointRow | null>;

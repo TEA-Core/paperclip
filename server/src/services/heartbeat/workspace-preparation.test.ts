@@ -1548,6 +1548,38 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
   const readRun = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
   const leases = (id: string) => db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, id));
 
+  it("keeps an already bound local task workspace during reviewer repository admission", async () => {
+    const { input, issue } = await fixture(true);
+    const original = await prepareHeartbeatWorkspace(db, input);
+    const workspace = original.persistedExecutionWorkspace!;
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+
+    input.task.issueRef = await readIssue(issue.id);
+    input.task.context = {
+      issueId: issue.id,
+      wakeReason: "native_completion_review",
+      nativeReviewInteractionId: randomUUID(),
+      nativeReviewDecisionId: randomUUID(),
+    };
+    await reuse(input, workspace);
+    const review = await prepareHeartbeatWorkspace(db, input);
+    expect(review.persistedExecutionWorkspace?.id).toBe(workspace.id);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+  });
+
+  it("does not bind a non-review workspace whose task binding must be preserved", async () => {
+    const { input, issue } = await fixture();
+    input.task.preserveIssueWorkspaceBinding = true;
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      status: 403,
+      message: "Task repository publication binding is unavailable",
+    });
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBeNull();
+    const allocated = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, issue.id));
+    expect(allocated).toMatchObject([{ providerType: "local_fs" }]);
+  });
+
   it("keeps plugin-owned storage untouched when a fresh attempt provider is unavailable", async () => {
     const { input, source, issue } = await fixture(true);
     await db.update(projects).set({ executionWorkspacePolicy: {

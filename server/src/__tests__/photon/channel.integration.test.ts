@@ -843,9 +843,11 @@ describe("iMessage Photon channel control plane", () => {
         await db.execute(sql.raw(`CREATE TRIGGER ${trigger} BEFORE INSERT ON activity_log FOR EACH ROW EXECUTE FUNCTION ${trigger}()`));
         installedTrigger = true;
       }
+      // The fork writes this audit best-effort. Unlike upstream, a rollback
+      // does not fail the redirect after enrollment and the handoff signal.
       await request(listener).get("/api/tools/oauth/cloud-connector/enrollment-callback").set("Connection", "close")
         .query({ enrollment_id: "online-case", approval_code: "controlled-approval", state: pending.pending.returnState })
-        .expect(activityFails ? 500 : 303);
+        .expect(303);
       expect(loadPaperclipCloudConnectorIdentity()).toMatchObject({ status: "active", instanceId: pending.instanceId });
       expect(cloudConnectors.paperclipCloudConnectorConfigFromEnv()).toMatchObject({ instanceId: pending.instanceId, environment: "test" });
       // Only the public callback may wake the already-settled owner. No manual

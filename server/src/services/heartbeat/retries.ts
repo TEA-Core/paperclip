@@ -1314,6 +1314,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         // successor must hold the execution lock the cancelled run held.
         const handsLockToAiConnectionRetry =
           (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON
+            || retryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON
             // An assignee's directory-busy deferral keeps the task claim the
             // same way: the scheduled retry owns execution until promotion.
             || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON) && !!issueId &&

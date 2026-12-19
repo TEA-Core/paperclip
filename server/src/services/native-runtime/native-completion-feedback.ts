@@ -192,7 +192,7 @@ export async function nativeCompletionFeedback(
       }
       if (owner.agentId !== run.agentId) {
         throw new Error(
-          'paperclip_block does not reassign this task or wake another agent. To wait on another agent\'s prerequisite work and resume this task afterward, create or link a dependency task with create_task and set_dependencies, then call paperclip_block. To hand this task over to another agent, use reassign_task (or handoff_case). If a person must decide or intervene, call paperclip_block with blocker.owner.kind "user".',
+          'paperclip_block does not reassign this task or wake another agent. To wait on another agent\'s prerequisite work and resume this task afterward, create or link a dependency task with create_task and set_dependencies, then call paperclip_block. To hand this task over to another agent, use reassign_task. If a person must decide or intervene, call paperclip_block with blocker.owner.kind "user".',
         );
       }
     }

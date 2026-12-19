@@ -267,10 +267,11 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     detachedCrossStorageReview: rawDetachedCrossStorageReview,
   } = input.environment;
   const detachedCrossStorageReview = rawDetachedCrossStorageReview === true;
+  const isNativeCompletionReview = readNativeReviewAssignmentContext(context) !== null;
   const preserveIssueWorkspaceBinding =
     input.task.preserveIssueWorkspaceBinding === true ||
     detachedCrossStorageReview ||
-    readNativeReviewAssignmentContext(context) !== null;
+    isNativeCompletionReview;
   const issueRef =
     rawIssueRef && detachedCrossStorageReview
       ? {
@@ -1359,11 +1360,17 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   ) => {
     if (
       controllerOnly || !issueId || !workspace || nativeRecoveryExecutionWorkspaceId ||
-      preserveIssueWorkspaceBinding ||
       (detachedWorkspaceId && !input.task.wasIssueAssignee)
     ) {
       return;
     }
+    // Repository admission requires the task binding. A local reviewer can
+    // fill its initial empty slot, but must not replace an existing workspace.
+    const firstReviewBinding = isNativeCompletionReview && !input.task.preserveIssueWorkspaceBinding
+      && !detachedCrossStorageReview && !pluginPrepared && !pluginTaskWorkspace && !remoteAuthority
+      && workspace.providerType === "local_fs" && workspace.sourceIssueId === issueId
+      && createdExecutionWorkspaceThisRun && issueExecutionWorkspaceIdForRun === null;
+    if (preserveIssueWorkspaceBinding && !firstReviewBinding) return;
     // Fork (SUP-23493): the exhausted-recovery mint is a control-plane record with
     // no workspace of its own. Binding the realized project checkout back onto the
     // card would re-create the failed-source-workspace expectation the mint
@@ -1408,6 +1415,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       await timeWorkspace("workspace_binding", () => executionWorkspacesSvc.bindTaskWorkspace(
         agent.companyId, issueId, workspace.id, nextIssuePatch,
         issueExecutionWorkspaceIdForRun === detachedWorkspaceId ? detachedWorkspaceId : null,
+        firstReviewBinding,
       ));
       issueExecutionWorkspaceIdForRun = workspace.id;
       issueProjectWorkspaceIdForRun = issuePrefersAgentDefault

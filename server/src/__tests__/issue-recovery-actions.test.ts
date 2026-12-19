@@ -5898,6 +5898,85 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
+  it("audits a blocker-resolution wake deferred behind an active dependent execution", async () => {
+    const { companyId, managerId, coderId, sourceIssueId, prefix } = await seedCompany();
+    const dependentIssueId = randomUUID();
+    const activeRunId = randomUUID();
+    const now = new Date();
+    await db.insert(heartbeatRuns).values({
+      id: activeRunId,
+      companyId,
+      agentId: managerId,
+      invocationSource: "manual",
+      status: "running",
+      startedAt: now,
+      contextSnapshot: { issueId: dependentIssueId },
+    });
+    await db.insert(issues).values({
+      id: dependentIssueId,
+      companyId,
+      title: "Blocked dependent changing hands",
+      status: "blocked",
+      priority: "medium",
+      assigneeAgentId: coderId,
+      executionRunId: activeRunId,
+      executionAgentNameKey: "cto",
+      executionLockedAt: now,
+      issueNumber: 2,
+      identifier: `${prefix}-2`,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: sourceIssueId,
+      relatedIssueId: dependentIssueId,
+      type: "blocks",
+    });
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "missing_disposition",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: "missing-disposition:deferred-dependent-cascade",
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: { type: "wake_owner" },
+    });
+
+    const response = await request(createApp())
+      .post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`)
+      .send({
+        actionId: action.id,
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Board verified the source issue is complete.",
+      })
+      .expect(200);
+    expect(response.body.issue.status).toBe("done");
+
+    const deferred = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.agentId, coderId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${dependentIssueId}`,
+    ));
+    expect(deferred).toMatchObject([{
+      status: "deferred_issue_execution",
+      runId: null,
+      idempotencyKey: expect.stringContaining(`issue_blockers_resolved:state:${dependentIssueId}:`),
+    }]);
+
+    const wakeAudits = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, companyId),
+      eq(activityLog.entityId, dependentIssueId),
+      eq(activityLog.action, "issue.blockers_resolved_wake_emitted"),
+    ));
+    expect(wakeAudits).toMatchObject([{
+      agentId: coderId,
+      actorId: "issue_recovery_action_resolution",
+      details: { wakeupRunId: null, idempotencyKey: deferred[0]!.idempotencyKey },
+    }]);
+  });
+
   it("refuses the dependent cascade to an agent that owns neither the issue nor the recovery action", async () => {
     const { companyId, managerId, coderId, sourceIssueId, prefix } = await seedCompany();
     const dependentIssueId = randomUUID();

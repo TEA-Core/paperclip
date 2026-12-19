@@ -1244,12 +1244,22 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const run = "agentId" in runInput ? runInput : await getRun(runInput.id);
     if (!run || run.companyId !== runInput.companyId) return;
     const promotionOnly = promotionIssueId !== undefined;
-    // Upstream #14629: a durable authentication card owns recovery. This covers
-    // the review path, while continuation classification blocks periodic
-    // generic retries. Read the persisted row: the caller's copy can predate
-    // the liveness classification.
-    if (!promotionOnly && !options.suppressImmediateRecovery && isAiAuthenticationBlocked(await getRun(run.id))) {
-      options = { ...options, suppressImmediateRecovery: true };
+    // A durable authentication card owns recovery. Uncarded provider access
+    // failures also wait for the user. The caller can predate classification.
+    if (!promotionOnly && !options.suppressImmediateRecovery) {
+      const [source] = await db.select({
+        errorCode: heartbeatRuns.errorCode,
+        livenessState: heartbeatRuns.livenessState,
+        resultJson: sql<Record<string, unknown>>`jsonb_build_object(
+          'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
+          'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
+        )`,
+      }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+      ));
+      if (isAiAuthenticationBlocked(source) || isProviderAccessRecoverySuppressed(source)) {
+        options = { ...options, suppressImmediateRecovery: true };
+      }
     }
     // Upstream 8d9d2f9ddf (wake-queue release): a run a person deliberately stopped (board
     // cancel, operator interrupt, agent pause) is not stranded work, so its release never

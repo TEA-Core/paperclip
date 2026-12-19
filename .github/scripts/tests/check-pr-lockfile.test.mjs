@@ -78,11 +78,11 @@ test('fails when lockfile changed on a land/ branch that is not a fold', () => {
   assert.equal(result.passed, false);
 });
 
-test('the dedicated refresh app has the same branch restriction as the legacy writer', () => {
+test('applies the advisory refresh exception by branch, not app identity', () => {
   const files = makeFiles(['pnpm-lock.yaml', 'tests/runner-e2e/report-lock.patch']);
   assert.equal(checkLockfile(files, 'paperclip-lockfile-bot[bot]', 'chore/refresh-lockfile').passed, true);
   assert.equal(checkLockfile(files, 'paperclip-lockfile-bot[bot]', 'fix/other').passed, false);
-  assert.equal(checkLockfile(files, 'another-app[bot]', 'chore/refresh-lockfile').passed, false);
+  assert.equal(checkLockfile(files, 'another-app[bot]', 'chore/refresh-lockfile').passed, true);
 });
 
 test('fails when lockfile changed by regular user', () => {

@@ -1827,31 +1827,13 @@ export function createToolGatewayService(
     await connectionManagementService(database).authorize(actor, "connections:gateway", resource, { mutation: false });
     await connectionManagementService(database).authorize(actor, "connections:test", resource, { mutation: false });
   }
-  const INVALID_CONTEXT_DENIAL_CODES = new Set([
-    "deny_missing_agent",
-    "deny_run_context_mismatch",
-    "deny_company_boundary",
-    "deny_missing_tool",
-  ]);
 
   async function recordToolInvocation(
     input: ToolAccessDecisionInput,
     decision: ToolAccessDecision,
     recordOptions: { allowExecutingMcpTaskReplay?: boolean; claimIdempotencyKey?: boolean } = {},
   ) {
-    if (!decision.allowed && INVALID_CONTEXT_DENIAL_CODES.has(decision.reasonCode)) {
-      await policyService.writeAudit(input, decision);
-      throw new ToolGatewayHttpError(
-        policyErrorStatus(decision),
-        decision.explanation,
-        decision.reasonCode,
-        {
-          tool: input.request.toolName,
-          decision: decision.decision,
-          matchedPolicyIds: decision.matchedPolicyIds,
-        },
-      );
-    }
+    await assertRecordableAccessDecision(input, decision);
     try {
       return await policyService.recordInvocation(input, decision, recordOptions);
     } catch (error) {

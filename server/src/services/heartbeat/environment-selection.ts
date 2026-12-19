@@ -461,24 +461,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     requestedShouldReuseExisting && workspaceReuseRequest.existingExecutionWorkspaceAvailable
       ? existingExecutionWorkspace
       : null;
-  const workspaceAuthorizationActor = { type: "agent" as const, agentId: agent.id, companyId: agent.companyId,
-    source: "agent_jwt" as const, runId: run.id, onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId };
-  let detachedCrossStorageReview = false;
-  if (!controllerOnly && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
-    if (detachedCrossStorageReview && issueId) {
-      await assertTaskWorkspaceExecutionAccess(db, workspaceAuthorizationActor, agent.companyId, {
-        issueId,
-        detachedTaskDirectory: true,
-      });
-    } else {
-      const workspaceRequiringAccess = reusableExistingExecutionWorkspace ?? boundSourceWorkspace;
-      if (workspaceRequiringAccess && issueId) {
-        await assertTaskWorkspaceExecutionAccess(db, workspaceAuthorizationActor, agent.companyId, { issueId, workspaceId: workspaceRequiringAccess.id });
-      } else if (!controllerOnly && executionProjectId && (hasSelectedWorkspaceSource || workspaceProjectContext?.hasWorkspace)) {
-        await assertTaskWorkspaceSourceProjectAccess(db, workspaceAuthorizationActor, agent.companyId, executionProjectId);
-      }
-    }
-  }
   const requestedReusableExecutionWorkspaceConfig =
     reusableExistingExecutionWorkspace?.config ?? null;
   const localEnvironment = await environmentsSvc.ensureLocalEnvironment(
@@ -615,6 +597,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
         : null;
   const isNativeCompletionReview =
     !controllerOnly && readNativeReviewAssignmentContext(context) !== null;
+  let detachedCrossStorageReview = false;
   if (isNativeCompletionReview && issueRef && selectedEnvironmentForConfig) {
     const issueBoundWorkspaceId = readNonEmptyString(issueRef.executionWorkspaceId);
     const issueBoundWorkspace =
@@ -652,6 +635,23 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
         adapterType: agent.adapterType,
       });
       detachedCrossStorageReview = !storageCompatibility.compatible;
+    }
+  }
+  const workspaceAuthorizationActor = { type: "agent" as const, agentId: agent.id, companyId: agent.companyId,
+    source: "agent_jwt" as const, runId: run.id, onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId };
+  if (!controllerOnly && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
+    if (detachedCrossStorageReview && issueId) {
+      await assertTaskWorkspaceExecutionAccess(db, workspaceAuthorizationActor, agent.companyId, {
+        issueId,
+        detachedTaskDirectory: true,
+      });
+    } else {
+      const workspaceRequiringAccess = reusableExistingExecutionWorkspace ?? boundSourceWorkspace;
+      if (workspaceRequiringAccess && issueId) {
+        await assertTaskWorkspaceExecutionAccess(db, workspaceAuthorizationActor, agent.companyId, { issueId, workspaceId: workspaceRequiringAccess.id });
+      } else if (!controllerOnly && executionProjectId && (hasSelectedWorkspaceSource || workspaceProjectContext?.hasWorkspace)) {
+        await assertTaskWorkspaceSourceProjectAccess(db, workspaceAuthorizationActor, agent.companyId, executionProjectId);
+      }
     }
   }
   if (detachedCrossStorageReview) {

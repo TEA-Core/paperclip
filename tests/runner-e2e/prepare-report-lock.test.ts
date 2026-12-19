@@ -228,8 +228,9 @@ snapshots:
   }
 });
 
-it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
-  'installs only the reviewed dependency correction: %s', async variant => {
+it.skipIf(pendingDependabotLock).each(['committed', 'empty'].flatMap(patchState =>
+  ['valid', 'unknown-lock', 'changed-patch', 'wrong-output'].map(variant => [patchState, variant])))(
+  'installs only the reviewed dependency correction with %s patch: %s', async (patchState, variant) => {
     const root = await mkdtemp(path.join(tmpdir(), 'eval-report-lock-test-'));
     const here = import.meta.dirname, relative = path.join(root, 'tests/runner-e2e');
     try {
@@ -267,6 +268,10 @@ it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch',
         expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
         expect(await prepareReportLock(root)).toBe('already-reviewed');
         await checkReviewedUiDependencies(path.resolve(here, '../..'), root, await readFile(lock, 'utf8'));
+      } else if (variant === 'changed-patch' && noCorrection) {
+        // An already-reviewed lock does not need (or read) a correction patch.
+        expect(await prepareReportLock(root)).toBe('already-reviewed');
+        expect(await readFile(lock)).toEqual(input);
       } else {
         await expect(prepareReportLock(root)).rejects.toThrow();
         expect(await readFile(lock)).toEqual(variant === 'unknown-lock' ? Buffer.from('unknown\n') : input);

@@ -922,32 +922,6 @@ export async function cancelPendingIssueInteractionChatPublications(
     ]),
   )!;
   // The rows can span conversations; lock them in the shared id order.
-  await db
-    .update(chatActions)
-    .set({
-      status: "expired",
-      result: { code: "interaction_superseded_before_publication" },
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(chatActions.companyId, input.companyId),
-        inArray(chatActions.kind, [
-          "question_answer",
-          "question_form_open",
-          "question_form_submit",
-          "confirmation_response",
-          "photon_interaction",
-          "telegram_card_control",
-          "telegram_reply_question",
-          "telegram_reply_prompt",
-        ]),
-        eq(chatActions.status, "issued"),
-        inArray(sql<string>`${chatActions.payload}->>'interactionId'`, [
-          ...input.interactionIds,
-        ]),
-      ),
-    );
   return db.transaction(async (tx) => {
     await lockPublicationScopes(
       tx,
@@ -971,6 +945,9 @@ export async function cancelPendingIssueInteractionChatPublications(
             "question_form_submit",
             "confirmation_response",
             "photon_interaction",
+            "telegram_card_control",
+            "telegram_reply_question",
+            "telegram_reply_prompt",
           ]),
           eq(chatActions.status, "issued"),
           inArray(sql<string>`${chatActions.payload}->>'interactionId'`, [

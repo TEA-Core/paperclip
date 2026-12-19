@@ -2402,11 +2402,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   }
 
   async function bindTaskWorkspace(companyId: string, issueId: string, workspaceId: string,
-    patch: TaskWorkspaceBindingPatch = {}, detachedWorkspaceId: string | null = null) {
+    patch: TaskWorkspaceBindingPatch = {}, detachedWorkspaceId: string | null = null, requireUnbound = false) {
     return db.transaction(async tx => {
       const [task] = await measureRunPhase("workspace.row_lock", () => tx.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update"));
       const [workspace] = await measureRunPhase("workspace.row_lock", () => tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspaceId), eq(executionWorkspaces.companyId, companyId))).for("no key update"));
       if (!task || !workspace) throw notFound("Task workspace unavailable");
+      if (requireUnbound && task.executionWorkspaceId !== null) throw conflict("Task workspace binding changed");
       if (detachedWorkspaceId && task.executionWorkspaceId !== workspaceId) {
         if (task.executionWorkspaceId !== detachedWorkspaceId) throw conflict("Task workspace binding changed");
         await notifyTerminalWorkspaceWork(tx, `workspace:${detachedWorkspaceId}`);

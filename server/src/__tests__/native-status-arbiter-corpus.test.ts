@@ -3678,8 +3678,10 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         remainingWork: [{ description: "Review the release notes draft.", blocksCompletion: true }] },
       blocker: { reasonCode: "review_required", owner, unblockAction: "Review the release notes draft.", scope },
     };
-    await expect(nativeCompletionFeedback(db, seeded.runId, named as never))
-      .rejects.toThrow("paperclip_block does not reassign this task or wake another agent");
+    const feedback = nativeCompletionFeedback(db, seeded.runId, named as never);
+    await expect(feedback).rejects.toThrow("paperclip_block does not reassign this task or wake another agent");
+    await expect(feedback).rejects.toThrow("use reassign_task");
+    await expect(feedback).rejects.not.toThrow("handoff_case");
     expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, seeded.runId))).toHaveLength(0);
 
     // Even if a persisted result naming another agent without a dependency

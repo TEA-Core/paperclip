@@ -47,6 +47,12 @@ import type {
 } from "../runtime-types.js";
 import { stagePhotonResponseNotice } from "./response-notices.js";
 
+// Fixed, reviewed copy for a done_transition_missing_delivery refusal on a chat
+// accept; never derive chat text from the server error message.
+const PHOTON_ACCEPT_LANDING_PROOF_NOTICE =
+  "This completion review can't be accepted from chat because it needs landing proof. " +
+  "A board user must accept the completion review from the issue's review card in the board UI.";
+
 export type PhotonInteractionResponsesOptions = {
   ensurePrincipal: (
     endpoint: EndpointRow,
@@ -703,8 +709,16 @@ export function createPhotonInteractionResponses(
     } catch (error) {
       if (error instanceof PhotonError) throw error;
       if (isExternalActionAuthorizationChange(error)) return true;
-      if (error instanceof HttpError && [403, 404, 409].includes(error.status))
+      if (error instanceof HttpError && [403, 404, 409].includes(error.status)) {
+        if (
+          error.status === 409 &&
+          (error.details as { code?: unknown } | undefined)?.code ===
+            "done_transition_missing_delivery"
+        ) {
+          await notice(PHOTON_ACCEPT_LANDING_PROOF_NOTICE);
+        }
         return true;
+      }
       if (
         (error instanceof HttpError && error.status === 422) ||
         error instanceof PhotonAnswerValidationError

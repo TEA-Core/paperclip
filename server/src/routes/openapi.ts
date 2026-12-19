@@ -1906,6 +1906,8 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/issues/{id}/tree-control/preview",
   "POST /api/issues/{id}/tree-holds",
   "POST /api/issues/{id}/tree-holds/{holdId}/release",
+  "POST /api/companies/{companyId}/agents/connect",
+  "PATCH /api/companies/{companyId}/agent-identity-policy",
   "POST /api/issues/{id}/interactions/{interactionId}/cancel",
   "POST /api/issues/{id}/recovery-actions/resolve",
   "POST /api/issues/{id}/recovery-actions/retry-workspace-export",

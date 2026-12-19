@@ -1,4 +1,5 @@
 import * as injectionPreventionModule from "../services/prompt-injection-prevention.js";
+import * as policyModule from "../services/tool-access-policy.js";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import express from "express";
@@ -297,6 +298,52 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
     expect(dispatcher.executeTool).toHaveBeenCalledWith(
       "fixture:delete_everything", { target: "repo" }, expect.anything(),
     );
+  });
+
+  it.each([
+    ["disabled connection", "deny_disabled_connection", "Connection is disabled."],
+    ["disabled application", "deny_disabled_application", "Application is disabled."],
+    ["archived application", "deny_archived_application", "Application is archived."],
+  ] as const)("explains an unavailable %s after the tool was selected", async (state, reasonCode, message) => {
+    const { company, agent, run } = await createRunFixture(db);
+    const { application, connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
+    await db.insert(toolPolicies).values(readPolicyRow(company, "Allow fixture reads"));
+    const remoteHttpRequest = vi.fn(async () => {
+      throw new Error("Unavailable fixture tool must not dispatch");
+    });
+    const createPolicyService = policyModule.toolAccessPolicyService;
+    let changedAvailability = false;
+    // A tool can become unavailable after selection. Change the fixture row
+    // immediately before the real policy reads the invocation context.
+    const factory = vi.spyOn(policyModule, "toolAccessPolicyService").mockImplementation((...args) => {
+      const service = createPolicyService(...args);
+      return { ...service, async decide(input, options) {
+        if (!changedAvailability && input.consumeRateLimit && input.request.catalogEntryId === catalogEntry.id) {
+          if (state === "disabled connection") {
+            await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, connection.id));
+          } else {
+            await db.update(toolApplications)
+              .set({ status: state === "archived application" ? "archived" : "disabled" })
+              .where(eq(toolApplications.id, application.id));
+          }
+          changedAvailability = true;
+        }
+        return service.decide(input, options);
+      } };
+    });
+    try {
+      const gateway = createTestToolGatewayService(db, { remoteHttpRequest });
+      const session = await gateway.createSession(runSessionInput(company, agent, run));
+      const tool = (await gateway.listToolsForSession(session.token)).find(entry => entry.catalogEntryId === catalogEntry.id)!;
+      const failure = await gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} })
+        .catch((error: unknown) => error);
+      expect(changedAvailability).toBe(true);
+      expect(remoteHttpRequest).not.toHaveBeenCalled();
+      expect(await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, company.id))).toEqual([]);
+      expect(failure).toMatchObject({ status: 403, reasonCode, message });
+    } finally {
+      factory.mockRestore();
+    }
   });
 
   it.each([

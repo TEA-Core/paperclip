@@ -6945,7 +6945,6 @@ export function issueRoutes(
         });
         if (!wakeup) continue;
         const wakeRun = await heartbeat.wakeup(dependent.assigneeAgentId, wakeup);
-        if (!wakeRun) continue;
         await logIssueBlockersResolvedWakeEmitted({
           companyId: issue.companyId,
           emittedBy: origin.emittedBy,
@@ -19101,7 +19100,6 @@ export function issueRoutes(
               dependent.assigneeAgentId,
               wakeup,
             );
-            if (!wakeRun) continue;
             // The wake is already enqueued; a failed audit write must not abort the
             // remaining dependents, mirroring the .catch() on the other two paths.
             await logIssueBlockersResolvedWakeEmitted({
@@ -27316,6 +27314,8 @@ export function issueRoutes(
         expectedExecutionPolicy === undefined && executionPolicyWriteRequested && req.actor.type !== "board"
           ? storedExecutionPolicyRaw
           : expectedExecutionPolicy,
+      expectedExecutionStageId,
+      expectedExecutionStageAttemptId,
       expectedStatusVersion,
       ...(transition.workflowControlledAssignment
         ? { workflowControlledAssignment: true }
@@ -27483,6 +27483,7 @@ export function issueRoutes(
       || Boolean(commentBody && isClosed && !effectiveMoveToTodoRequested)
       || Boolean(commentAttachmentIds?.length)
       || Boolean(decision)
+      || Boolean(expectedExecutionStageId)
       || shouldRelayStop
       || persistReviewActivityTransactionally
       || reviewPolicySensitiveMutationRequested

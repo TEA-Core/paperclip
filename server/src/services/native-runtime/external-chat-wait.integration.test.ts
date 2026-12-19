@@ -996,16 +996,44 @@ describe("native external-chat response wait", () => {
     expect(JSON.stringify(responses)).toContain("cobalt");
   });
 
+  async function expectAnsweredPhotonQuestionActions(fixture: Awaited<ReturnType<typeof seedBoardAnsweredTurn>>) {
+    const tokens = await db.select().from(chatActions).where(and(
+      eq(chatActions.companyId, fixture.companyId),
+      eq(chatActions.endpointId, fixture.endpointId),
+    ));
+    expect(tokens.filter(token => token.payload.interactionId === fixture.interactionId)).toEqual([
+      expect.objectContaining({
+        kind: "photon_interaction", status: "expired", result: { code: "interaction_resolved_elsewhere" },
+        payload: expect.objectContaining({ publicationId: fixture.publicationId }),
+      }),
+    ]);
+
+    // Unlike upstream, the fork publishes the prior completion review on
+    // Photon. Answering the question must leave that review's outbox row and
+    // reply action alone.
+    const priorReviewPublications = await db.select().from(chatPublications).where(and(
+      eq(chatPublications.companyId, fixture.companyId),
+      eq(chatPublications.endpointId, fixture.endpointId),
+      eq(chatPublications.idempotencyKey, `interaction:${fixture.gate.id}:${fixture.endpointId}`),
+    ));
+    expect(priorReviewPublications, "prior completion review must keep its own Photon publication").toHaveLength(1);
+    const [priorReview] = priorReviewPublications;
+    expect(priorReview).toMatchObject({ state: "pending", publishedAt: null });
+    expect(tokens.filter(token => token.payload.interactionId === fixture.gate.id)).toEqual([
+      expect.objectContaining({
+        kind: "photon_interaction", status: "issued", result: null,
+        payload: expect.objectContaining({ publicationId: priorReview!.id }),
+      }),
+    ]);
+  }
+
   it("attests an iMessage Photon question answered in Paperclip after its native reply prompt was published", async () => {
     const fixture = await seedBoardAnsweredTurn(true, "imessage-photon");
     const [publication] = await db.select().from(chatPublications).where(eq(chatPublications.id, fixture.publicationId));
     expect(publication!.payload.card?.actions).toEqual([
       { type: "link", label: "Open in Paperclip", url: expect.stringContaining(fixture.issueId) },
     ]);
-    const tokens = await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId));
-    expect(tokens).toEqual([
-      expect.objectContaining({ kind: "photon_interaction", status: "expired", result: { code: "interaction_resolved_elsewhere" } }),
-    ]);
+    await expectAnsweredPhotonQuestionActions(fixture);
     const denials: string[] = [];
     await attestReviewedExternalChatRun({ db, ...fixture, contextSnapshot: { ...fixture.context }, onDenied: reason => denials.push(reason) });
     expect(denials).toEqual([]);
@@ -1026,8 +1054,12 @@ describe("native external-chat response wait", () => {
       const fixture = await seedBoardAnsweredTurn(true, provider, false, variant === "slack_native_form", false);
       const [publication] = await db.select().from(chatPublications).where(eq(chatPublications.id, fixture.publicationId));
       expect(publication).toMatchObject({ state: "cancelled", publishedAt: null, providerMessageId: null });
-      const tokens = await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId));
-      expect(tokens.every(token => token.status === "expired")).toBe(true);
+      if (provider === "imessage-photon") {
+        await expectAnsweredPhotonQuestionActions(fixture);
+      } else {
+        const tokens = await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId));
+        expect(tokens.every(token => token.status === "expired")).toBe(true);
+      }
       const denials: string[] = [];
       await attestReviewedExternalChatRun({ db, ...fixture, contextSnapshot: { ...fixture.context }, onDenied: reason => denials.push(reason) });
       expect(denials).toEqual([]);

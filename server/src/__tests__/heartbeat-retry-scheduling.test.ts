@@ -570,6 +570,88 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     return { companyId, agentId, issueId, runId, now };
   }
 
+  it("transfers the claimed issue to its provider cooldown retry", async () => {
+    const { agentId, issueId, runId: limitRunId } = await seedMaxTurnFixture({
+      adapterType: PROVIDER_QUOTA_TEST_ADAPTER,
+    });
+    const observedAt = new Date(Date.now() - 60_000);
+    await db.update(heartbeatRuns).set({
+      startedAt: observedAt,
+      finishedAt: observedAt,
+      errorCode: "native_provider_usage_limit",
+      resultJson: { providerFailure: {
+        schema: "paperclip.provider-failure.v1",
+        provider: "openai",
+        phase: "startup",
+        category: "rate_limit",
+        message: "Too many requests. Retry later.",
+        retryability: "unknown",
+      } },
+      contextSnapshot: {},
+      scopeKind: "company",
+      issueId: null,
+    }).where(eq(heartbeatRuns.id, limitRunId));
+    await db.update(issues).set({
+      executionRunId: null, executionAgentNameKey: null, executionLockedAt: null,
+    }).where(eq(issues.id, issueId));
+
+    const admitted = await heartbeat.wakeup(agentId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      requestedByActorType: "system", payload: { issueId }, contextSnapshot: { issueId },
+    });
+    expect(admitted).not.toBeNull();
+    expect(await waitForRunToFinish(heartbeat, admitted!.id)).toMatchObject({
+      status: "cancelled",
+      errorCode: "provider_limit_wait",
+      resultJson: { providerLimitWait: { sourceRunId: limitRunId } },
+    });
+
+    await heartbeat.drainActiveRunExecutions();
+    const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, admitted!.id));
+    expect(successors).toHaveLength(1);
+    const successor = successors[0]!;
+    expect(successor).toMatchObject({
+      status: "scheduled_retry", scheduledRetryReason: "provider_limit_wait", issueId,
+    });
+    const [issue] = await db.select({ executionRunId: issues.executionRunId })
+      .from(issues).where(eq(issues.id, issueId));
+    expect(issue?.executionRunId).toBe(successor.id);
+  });
+
+  it("refuses a provider cooldown retry after another run takes the claim", async () => {
+    const { companyId, agentId, issueId, runId, now } = await seedMaxTurnFixture();
+    await db.update(heartbeatRuns).set({
+      status: "cancelled",
+      errorCode: "provider_limit_wait",
+      resultJson: { executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, runId));
+    const interveningRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: interveningRunId, companyId, agentId, issueId, scopeKind: "issue",
+      invocationSource: "assignment", triggerDetail: "system", status: "running",
+    });
+
+    const transaction = db.transaction.bind(db);
+    const claimChanged = vi.spyOn(db, "transaction").mockImplementationOnce(async (callback, config) => {
+      await db.update(issues).set({ executionRunId: interveningRunId }).where(eq(issues.id, issueId));
+      return transaction(callback, config);
+    });
+    try {
+      expect(await heartbeat.scheduleBoundedRetry(runId, {
+        now, retryReason: "provider_limit_wait", wakeReason: "provider_limit_retry",
+        maxAttempts: 1, delayMs: 1_000,
+      })).toMatchObject({ outcome: "not_scheduled", errorCode: "issue_execution_lock_changed" });
+    } finally {
+      claimChanged.mockRestore();
+    }
+
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+    const [issue] = await db.select({ executionRunId: issues.executionRunId })
+      .from(issues).where(eq(issues.id, issueId));
+    expect(issue?.executionRunId).toBe(interveningRunId);
+  });
+
   it("defers a promoted retry when a foreign live checkout holder owns the issue", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
