@@ -1580,6 +1580,56 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(allocated).toMatchObject([{ providerType: "local_fs" }]);
   });
 
+  it("lets a queued run recover its retained archived workspace during environment selection", async () => {
+    const { input, issue } = await fixture(true);
+    const prepared = await prepareHeartbeatWorkspace(db, input);
+    const workspaceId = prepared.persistedExecutionWorkspace!.id;
+    await db.update(executionWorkspaces).set({
+      status: "archived",
+      closedAt: new Date(),
+      cleanupReason: "issue_terminal",
+    }).where(eq(executionWorkspaces.id, workspaceId));
+    await db.update(issues).set({ executionWorkspacePreference: "reuse_existing" })
+      .where(eq(issues.id, issue.id));
+    await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, input.run.id));
+    const queuedRun = await readRun(input.run.id);
+    const boundIssue = await readIssue(issue.id);
+
+    const selection = await selectHeartbeatEnvironment(db, {
+      run: queuedRun,
+      agent: input.agent,
+      task: {
+        issueRef: boundIssue,
+        issueContext: boundIssue,
+        issueId: issue.id,
+        context: input.task.context,
+        executionProjectId: issue.projectId,
+        workspaceProjectContext: { hasWorkspace: true },
+        boundSourceWorkspace: null,
+        hasSelectedWorkspaceSource: true,
+        taskWorkspaceIntent: null,
+        responsibleUserId: null,
+      },
+      policy: input.policy,
+      config: {
+        config: input.agent.adapterConfig,
+        sourceWorkspaceConfig: input.agent.adapterConfig,
+        issueAssigneeOverrides: null,
+      },
+      services: {
+        environmentsSvc: environmentService(db),
+        executionWorkspacesSvc: executionWorkspaceService(db),
+        instanceSettings: instanceSettingsService(db),
+        findSharedWorkspaceHolder: async () => null,
+        findExecutionWorkspaceHolder: async () => null,
+      },
+    });
+
+    expect(selection.reusableExistingExecutionWorkspace?.id).toBe(workspaceId);
+    expect((await db.select({ status: executionWorkspaces.status })
+      .from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId)))[0]?.status).toBe("active");
+  });
+
   it("keeps plugin-owned storage untouched when a fresh attempt provider is unavailable", async () => {
     const { input, source, issue } = await fixture(true);
     await db.update(projects).set({ executionWorkspacePolicy: {

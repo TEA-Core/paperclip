@@ -321,6 +321,8 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     await detachIssuesFromClosedExecutionWorkspace(db, {
       companyId: agent.companyId,
       executionWorkspaceId: requestedExecutionWorkspaceId,
+      detachOpenIssues: true,
+      recoveringIssueId: issueId,
     });
     logger.info(
       {

@@ -1296,7 +1296,6 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         });
         return;
       }
-
       if (
         existing.providerType === "git_worktree" &&
         typeof readiness.git?.aheadCount === "number" &&
@@ -1423,6 +1422,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
           await detachIssuesFromClosedExecutionWorkspace(tx as unknown as Db, {
             companyId: existing.companyId,
             executionWorkspaceId: existing.id,
+            detachOpenIssues: true,
           });
         });
       }

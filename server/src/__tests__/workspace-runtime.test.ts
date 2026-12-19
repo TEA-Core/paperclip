@@ -1971,6 +1971,60 @@ describe("realizeExecutionWorkspace", () => {
     expect(second.branchName).toBe(first.branchName);
   });
 
+  it("provisions a fresh worktree after only the missing worktree registration is pruned", async () => {
+    const repoRoot = await createTempRepo();
+    const keeperPath = path.join(path.dirname(repoRoot), `keeper-${randomUUID()}`);
+    const otherMissingPath = path.join(path.dirname(repoRoot), `other-missing-${randomUUID()}`);
+    await runGit(repoRoot, ["worktree", "add", "-b", "keeper", keeperPath, "HEAD"]);
+    await runGit(repoRoot, ["worktree", "add", "-b", "other-missing", otherMissingPath, "HEAD"]);
+    const realizationInput = {
+      base: {
+        baseCwd: repoRoot,
+        source: "project_primary" as const,
+        projectId: "project-1",
+        workspaceId: "workspace-1",
+        repoUrl: null,
+        repoRef: "HEAD",
+      },
+      config: {
+        workspaceStrategy: {
+          type: "git_worktree",
+          branchTemplate: "{{issue.identifier}}-{{slug}}",
+        },
+      },
+      issue: {
+        id: "issue-1",
+        identifier: "PAP-447",
+        title: "Add Worktree Support",
+      },
+      agent: {
+        id: "agent-1",
+        name: "Codex Coder",
+        companyId: "company-1",
+      },
+    } satisfies Parameters<typeof realizeExecutionWorkspace>[0];
+    const first = await realizeExecutionWorkspace(realizationInput);
+    await fs.rm(first.cwd, { recursive: true, force: true });
+    await fs.rm(otherMissingPath, { recursive: true, force: true });
+
+    const recovered = await realizeExecutionWorkspace({
+      ...realizationInput,
+      recordedBranchOwnership: {
+        branchName: first.branchName!,
+        createdByRuntime: true,
+      },
+    });
+
+    expect(recovered.cwd).toBe(first.cwd);
+    await expect(fs.stat(recovered.cwd)).resolves.toBeTruthy();
+    expect(await readGit(recovered.cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe(first.branchName);
+    const listed = await readGit(repoRoot, ["worktree", "list", "--porcelain"]);
+    expect(listed).toContain(keeperPath);
+    expect(listed).toContain(otherMissingPath);
+    await expect(fs.stat(keeperPath)).resolves.toBeTruthy();
+    await expect(fs.stat(otherMissingPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("retains the project provision command when an issue overrides its base branch", async () => {
     const repoRoot = await createTempRepo();
     await fs.mkdir(path.join(repoRoot, "scripts"));
