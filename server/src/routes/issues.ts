@@ -6347,15 +6347,6 @@ export function issueRoutes(
       storedDeliveryRequirement,
       deferAllowedDisposition = false,
     } = input;
-    async function finishAllowed(
-      outcome: Extract<DoneTransitionGuardOutcome, { ok: true }>,
-    ): Promise<Extract<DoneTransitionGuardOutcome, { ok: true }>> {
-      // The measurement is written by the service that commits the done row.
-      // Appending it here as well would record a second row for every door
-      // that reaches issueService.update.
-      return outcome;
-    }
-
     // Fresh-create IDs cannot carry pre-existing debt.
     const debt = await prepareLandingDebtClose(db, issue, input.createDoor);
     const guardResult = await evaluateDoneTransitionGuard(
@@ -6546,10 +6537,10 @@ export function issueRoutes(
         });
       };
       if (deferAllowedDisposition) {
-        return finishAllowed({ ok: true, overrideAccepted, recordGuardSkipDisposition: () => recordBoardBypass(), closeRowAudits: [], ...landing });
+        return { ok: true, overrideAccepted, recordGuardSkipDisposition: () => recordBoardBypass(), closeRowAudits: [], ...landing };
       }
       await recordBoardBypass();
-      return finishAllowed({ ok: true, overrideAccepted, closeRowAudits: [], ...landing });
+      return { ok: true, overrideAccepted, closeRowAudits: [], ...landing };
     }
     if (tierResult.skipped) {
       void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
@@ -6770,15 +6761,15 @@ export function issueRoutes(
     // A no-repository close is still re-probed inside the write transaction, so
     // its skip row is handed to the caller to write once that close commits.
     if (tierResult.landing === "noRepositoryLanding") {
-      return finishAllowed({ ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition, closeRowAudits, ...landing });
+      return { ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition, closeRowAudits, ...landing };
     }
     // A zero-delta close is likewise re-checked inside the write transaction,
     // so its measurement, close rows and skip row are handed to the caller the same way.
     if (tierResult.zeroDeltaMeasurement) {
-      return finishAllowed({ ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, ...landing });
+      return { ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, ...landing };
     }
     recordGuardSkipDisposition();
-    return finishAllowed({ ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, ...landing });
+    return { ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, ...landing };
   }
 
   // SUP-24788: the done-transition preflight for a close-on-accept confirmation
@@ -21810,25 +21801,19 @@ export function issueRoutes(
           deduplicationReason = reason;
         },
       };
-      const createShadowAudits = pendingCreateCloseRowAudits.filter((audit) => audit.action === "issue.board_close_shadow");
       const createAcceptedIssue = (data: typeof createInput) => {
         const needsFastResponse = actor.actorType === "user" && !isOnboardingFirstTask && Boolean(data.assigneeAgentId)
           && !["backlog", "done", "cancelled"].includes(data.status ?? "");
-        if (!needsFastResponse && createShadowAudits.length === 0) {
+        if (!needsFastResponse) {
           return svc.create(companyId, data);
         }
         return db.transaction(async tx => {
-        const created = await svc.create(companyId, data, tx);
-        if (needsFastResponse && !deduplicationReason && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
-          await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
-            responsibleUserId: actor.actorId, sourceKey: `issue:${created.id}`, acceptedAt: new Date(created.createdAt) });
-        }
-        if (!deduplicationReason && created.status === "done") {
-          for (const audit of createShadowAudits) {
-            await logActivityInTransactionBestEffort(tx as unknown as Db, audit);
+          const created = await svc.create(companyId, data, tx);
+          if (!deduplicationReason && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
+            await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
+              responsibleUserId: actor.actorId, sourceKey: `issue:${created.id}`, acceptedAt: new Date(created.createdAt) });
           }
-        }
-        return created;
+          return created;
         });
       };
       let issue: Awaited<ReturnType<typeof svc.create>>;
@@ -21851,7 +21836,6 @@ export function issueRoutes(
       // can return a pre-existing non-done issue).
       if (pendingCreateCloseRowAudits.length > 0 && issue.status === "done" && !deduplicationReason) {
         for (const audit of pendingCreateCloseRowAudits) {
-          if (audit.action === "issue.board_close_shadow") continue;
           await logActivity(db, audit);
         }
       }

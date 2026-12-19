@@ -2,7 +2,7 @@ import { and, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import { activityLog, companyMemberships, executionWorkspaces, heartbeatRuns, issueDeliveryReceipts, issues, type Db } from "@paperclipai/db";
 import type { RecordOnlyDisposition } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
-import { logActivityInTransaction, logActivityInTransactionBestEffort, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { readPullRequestWorkProductLinks, unpaidLandingDebt } from "./done-transition-guard.js";
 import { acquireExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { findLiveIssueExecutionHolder } from "./issue-execution-lease.js";
@@ -17,7 +17,6 @@ export async function recordOnlyDisposition(
   input: RecordOnlyDisposition,
   actor: { userId: string; boardApiKeyId: string | null; privileged: boolean; authorizationReason: string },
   relayStop: boolean,
-  shadowAudit: Parameters<typeof logActivityInTransaction>[1] | null = null,
 ) {
   const publications: ActivityPublication[] = [];
   const actions: IssuePostCommitAction[] = [];
@@ -149,9 +148,6 @@ export async function recordOnlyDisposition(
         skipReason: "board_actor_bypass", decisionCarried: false,
       },
     }, publications);
-    if (status === "done" && shadowAudit) {
-      await logActivityInTransactionBestEffort(transaction, shadowAudit, publications);
-    }
     const stopRelay = relayStop ? await svc.addStopRelayCommentIfNeeded(updated, tx) : null;
     return { issue: updated, previousStatus: issue.status, comment, stopRelay };
   });
