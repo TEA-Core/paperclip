@@ -129,14 +129,18 @@ interface SummaryIssueWorkspaceUpdate {
     postCommitActions: undefined,
     options: { bindRuntimeSharedWorkspace: true },
   ): Promise<{ executionWorkspaceId: string | null } | null>;
+  (
+    id: string,
+    data: { assigneeAgentId: string },
+  ): Promise<{ executionWorkspaceId: string | null } | null>;
 }
 
 /** Bind a fresh project summary card to a local_fs workspace whose cwd is not a git repo. */
 export async function bindDedicatedNonGitSummaryWorkspace(
   db: Db,
   updateIssue: SummaryIssueWorkspaceUpdate,
-  input: { companyId: string; projectId: string; issueId: string },
-): Promise<void> {
+  input: { companyId: string; projectId: string; issueId: string; assigneeAgentId: string },
+): Promise<{ executionWorkspaceId: string | null }> {
   const cwd = await provisionNonGitSummaryDirectory(input.companyId, input.issueId);
   const workspace = await executionWorkspaceService(db).create({
     companyId: input.companyId,
@@ -184,6 +188,16 @@ export async function bindDedicatedNonGitSummaryWorkspace(
       issueId: input.issueId,
     });
   }
+  const assigned = await updateIssue(input.issueId, {
+    assigneeAgentId: input.assigneeAgentId,
+  });
+  if (!assigned) {
+    throw unprocessable("Summary generation card assignment did not land", {
+      code: "summary_workspace_assignment_failed",
+      issueId: input.issueId,
+    });
+  }
+  return assigned;
 }
 
 function readConfiguredCwd(adapterConfig: unknown): string | null {

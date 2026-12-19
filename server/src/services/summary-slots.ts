@@ -858,7 +858,9 @@ export function summarySlotService(db: Db) {
       status: "todo",
       priority: "medium",
       deliveryRequirement: "record_only",
-      assigneeAgentId: summarizerAgentId,
+      assigneeAgentId: projectSummaryChoice?.kind === "dedicated_non_git"
+        ? null
+        : summarizerAgentId,
       createdByAgentId: actor.agentId ?? null,
       createdByUserId: actor.userId ?? null,
       hiddenAt: createdAt,
@@ -880,10 +882,11 @@ export function summarySlotService(db: Db) {
       created.id === generationIssueId &&
       projectId
     ) {
-      await bindDedicatedNonGitSummaryWorkspace(db, issuesSvc.update, {
+      generationIssue = await bindDedicatedNonGitSummaryWorkspace(db, issuesSvc.update, {
         companyId: sel.companyId,
         projectId,
         issueId: created.id,
+        assigneeAgentId: summarizerAgentId,
       });
     }
     if (created.id !== generationIssueId) {

@@ -2215,6 +2215,39 @@ describeEmbeddedPostgres("summary slot service", () => {
       }
     });
 
+    it("keeps the generation card unassigned when dedicated workspace provisioning fails", async () => {
+      const checkout = await gitCheckout();
+      const previousHome = process.env.PAPERCLIP_HOME;
+      const previousTmpdir = process.env.TMPDIR;
+      process.env.PAPERCLIP_HOME = checkout;
+      process.env.TMPDIR = checkout;
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        await seedSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          await expect(
+            summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" }),
+          ).rejects.toMatchObject({ details: { code: "summary_workspace_git_cwd" } });
+          const [issueRow] = await db.select().from(issues).where(and(
+            eq(issues.companyId, companyId),
+            eq(issues.projectId, projectId),
+          ));
+          expect(issueRow).toMatchObject({ status: "todo", assigneeAgentId: null });
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousHome;
+        if (previousTmpdir === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = previousTmpdir;
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
     it("omitting workspace keys on a record-only create assigns git_worktree", async () => {
       const checkout = await gitCheckout();
       try {
