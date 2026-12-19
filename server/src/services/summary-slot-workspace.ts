@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -19,7 +19,7 @@ import {
   SUMMARY_NONGIT_CREATED_BY_RUNTIME,
   SUMMARY_NONGIT_METADATA_KEY,
   isSummaryNonGitWorkspacePath,
-  summaryNonGitDirectory,
+  summaryNonGitRoot,
 } from "./summary-non-git-path.js";
 
 const execFileAsync = promisify(execFile);
@@ -133,19 +133,57 @@ export async function provisionNonGitSummaryDirectory(
       code: "summary_workspace_git_cwd",
     });
   }
-  const baseCwd = summaryNonGitDirectory(companyId, issueId);
-  await mkdir(path.dirname(baseCwd), { recursive: true });
-  const cwd = options?.unique
-    ? await mkdtemp(`${baseCwd}-`)
-    : baseCwd;
-  if (!options?.unique) await mkdir(cwd, { recursive: true, mode: 0o700 });
-  if (await cwdIsGitRepo(cwd)) {
-    throw unprocessable("Provisioned summary workspace is inside a git checkout", {
-      code: "summary_workspace_git_cwd",
-      cwd,
+  const canonicalTmp = await realpath(os.tmpdir());
+  const root = await ensureCanonicalDirectory(path.join(canonicalTmp, path.basename(summaryNonGitRoot())));
+  const companyCwd = await ensureContainedDirectory(root, companyId);
+  const baseCwd = path.join(companyCwd, issueId);
+  if (path.dirname(baseCwd) !== companyCwd) {
+    throw unprocessable("Cannot provision a non-git summary workspace outside its company namespace", {
+      code: "summary_workspace_invalid_cwd",
     });
   }
-  return cwd;
+  const cwd = options?.unique
+    ? await mkdtemp(`${baseCwd}-`)
+    : await ensureCanonicalDirectory(baseCwd);
+  const canonicalCwd = await realpath(cwd);
+  if (path.dirname(canonicalCwd) !== companyCwd || await cwdIsGitRepo(canonicalCwd)) {
+    throw unprocessable("Provisioned summary workspace is inside a git checkout", {
+      code: "summary_workspace_git_cwd",
+      cwd: canonicalCwd,
+    });
+  }
+  return canonicalCwd;
+}
+
+async function ensureContainedDirectory(parent: string, child: string): Promise<string> {
+  const candidate = path.join(parent, child);
+  if (path.dirname(candidate) !== parent) {
+    throw unprocessable("Cannot provision a non-git summary workspace outside its namespace", {
+      code: "summary_workspace_invalid_cwd",
+    });
+  }
+  return ensureCanonicalDirectory(candidate);
+}
+
+async function ensureCanonicalDirectory(candidate: string): Promise<string> {
+  await mkdir(candidate, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error;
+  });
+  const entry = await lstat(candidate);
+  if (entry.isSymbolicLink() || !entry.isDirectory()) {
+    throw unprocessable("Cannot provision a non-git summary workspace through a symlink", {
+      code: "summary_workspace_invalid_cwd",
+      cwd: candidate,
+    });
+  }
+  const canonical = await realpath(candidate);
+  if (canonical !== candidate) {
+    throw unprocessable("Cannot provision a non-git summary workspace through a symlink", {
+      code: "summary_workspace_invalid_cwd",
+      cwd: candidate,
+    });
+  }
+  return canonical;
 }
 
 interface SummaryIssueWorkspaceUpdate {
