@@ -3093,6 +3093,48 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         return { ...fixture, accept, state };
       }
 
+      it("writes a shadow row when a board actor accepts a native completion review that closes the issue", async () => {
+        const { issueId, accept } = await seedNativeReview("NATSHADOW", "legacy");
+        const accepted = await accept({ landingDebtCloseNote: "Landed out of band." });
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        const shadows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+          eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
+        ));
+        expect(shadows).toHaveLength(1);
+        expect(shadows[0]?.details).toMatchObject({
+          outcome: "wouldRefuse",
+          refusalCode: "done_transition_missing_tier_declaration",
+          deliveryRequirement: "record_only",
+        });
+      });
+
+      it("leaves no shadow row when the native completion close rolls back", async () => {
+        const { issueId, accept } = await seedNativeReview("NATSHADROLL", "legacy");
+        const removeFailure = await rejectTerminalUpdate(issueId, "commit");
+        try {
+          const failed = await accept({ landingDebtCloseNote: "Landed out of band." });
+          expect(failed.status, JSON.stringify(failed.body)).toBe(500);
+          expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+            eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
+          ))).toEqual([]);
+        } finally {
+          await removeFailure();
+        }
+        const [stored] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(stored?.status).not.toBe("done");
+      });
+
+      it("writes no shadow row when an agent accepts a native completion review", async () => {
+        const fixture = await seedNativeReview("NATSHADAGENT", "legacy");
+        const runId = await seedRun(fixture.companyId, fixture.agentId, fixture.issueId);
+        currentActor = agentActor(fixture.companyId, fixture.agentId, runId);
+        const res = await fixture.accept({ landingDebtCloseNote: "Landed out of band." });
+        expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+          eq(activityLog.entityId, fixture.issueId), eq(activityLog.action, "issue.board_close_shadow"),
+        ))).toEqual([]);
+        expect(res.status === 200 && (await db.select().from(issues).where(eq(issues.id, fixture.issueId)))[0]?.status === "done").toBe(false);
+      });
+
       it("refuses a legacy-debt accept with neither landing proof nor a documented-close note", async () => {
         const { accept, state } = await seedNativeReview("NATREFUSE", "legacy");
         const refused = await accept();

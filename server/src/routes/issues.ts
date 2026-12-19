@@ -30944,6 +30944,17 @@ export function issueRoutes(
           }
         }
       }
+      const nativeCompletionShadowAudit = req.actor.type === "board" && isNativeCompletionReview(current)
+        ? await observeBoardCloseAsAgent({
+            issue,
+            override: null,
+            commentBody: null,
+            runId: actor.runId ?? null,
+            decisionCarried: true,
+            boardActor: true,
+            storedDeliveryRequirement: issue.deliveryRequirement,
+          })
+        : null;
       const { interaction, createdIssues, continuationIssue, closeOnAccept } = reviewEscalationAccept
         ? await interactionSvc.acceptInteraction(...acceptArgs, {
             // The decision commits in the interaction's transaction, under the issue
@@ -31013,7 +31024,15 @@ export function issueRoutes(
               closeOnAcceptFinalizeLandingDebt,
               closeOnAcceptCloseRowAudits,
             })
-          : await interactionSvc.acceptInteraction(...acceptArgs, ...(finalizeLandingProof ? [{ finalizeLandingProof }] as const : []));
+          : await interactionSvc.acceptInteraction(
+              ...acceptArgs,
+              ...(finalizeLandingProof || nativeCompletionShadowAudit
+                ? [{
+                    ...(finalizeLandingProof ? { finalizeLandingProof } : {}),
+                    ...(nativeCompletionShadowAudit ? { nativeCompletionShadowAudit } : {}),
+                  }] as const
+                : []),
+            );
       for (const publication of deferredPostCommit.activityPublications) publishActivity(publication);
       await flushIssuePostCommitActions(deferredPostCommit.postCommitActions);
       if (closeOnAccept) recordCloseOnAcceptGuardDisposition?.();

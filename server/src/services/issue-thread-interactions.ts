@@ -312,6 +312,8 @@ export type InteractionResolutionMutationOptions = {
   closeOnAcceptCloseRowAudits?: Array<Parameters<typeof logActivity>[1]>;
   /** Native completion review only: server-verified landing proof, finalized under the issue lock after the done write. */
   finalizeLandingProof?: (tx: Db, locked: LandingDebtCloseRow) => Promise<void>;
+  /** Board native-completion close only: the precomputed shadow row, written in this acceptance transaction after status becomes done. */
+  nativeCompletionShadowAudit?: Parameters<typeof logActivity>[1] | null;
   /** Set by accept doors (external chat) that can neither measure landing proof nor carry a close note. */
   landingProofUnavailable?: boolean;
 };
@@ -3970,6 +3972,13 @@ export function issueThreadInteractionService(
                   'actorUserId', ${args.actor.userId}::text, 'interactionId', ${lockedCurrent.id}::text))`,
             }).where(inArray(activityLog.id, owedDebt.map((row) => row.id)));
           }
+        }
+        if (completedIssue?.status === "done" && args.mutationOptions?.nativeCompletionShadowAudit) {
+          await logActivityInTransactionBestEffort(
+            tx as unknown as Db,
+            args.mutationOptions.nativeCompletionShadowAudit,
+            postCommitActivityPublications,
+          );
         }
         if (completedIssue) {
           continuationIssue = {
