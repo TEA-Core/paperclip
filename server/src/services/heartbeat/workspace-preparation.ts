@@ -24,6 +24,7 @@ import { preparePluginWorkspace, type WorkspaceWorkers } from "../plugin-workspa
 import { readWorkspaceProviderBinding, type ExecutionWorkspace } from "@paperclipai/shared";
 import { nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { readGitCacheRestoration } from "../git-workspace-restoration.js";
+import { isRealSummaryNonGitWorkspacePath, SUMMARY_NONGIT_METADATA_KEY } from "../summary-non-git-path.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import {
   resolveWorkspaceAfterLowTrustPreflight,
@@ -1374,6 +1375,16 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       }
     }
   };
+  const existingSummaryMetadata = resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace
+    ? (reusableExistingExecutionWorkspace?.metadata ?? null)
+    : null;
+  const existingSummaryCwd = resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace
+    ? reusableExistingExecutionWorkspace?.cwd ?? executionWorkspace.cwd
+    : executionWorkspace.cwd;
+  const preserveSummaryRuntimeCreated = existingSummaryMetadata?.createdByRuntime === true
+    && existingSummaryMetadata?.[SUMMARY_NONGIT_METADATA_KEY] === true
+    && typeof existingSummaryCwd === "string"
+    && await isRealSummaryNonGitWorkspacePath(existingSummaryCwd);
   const baseExecutionWorkspaceMetadata =
     mergeExecutionWorkspaceMetadataForPersistence({
       existingMetadata:
@@ -1383,8 +1394,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       source: executionWorkspace.source,
       // Attaching a new worktree to a pre-existing branch reports a fresh
       // workspace, but must not make cleanup own the operator's branch.
-      createdByRuntime:
-        resolveExecutionWorkspaceBranchOwnership(executionWorkspace),
+      // Summary ownership is restored only by the post-merge assignment below.
+      createdByRuntime: resolveExecutionWorkspaceBranchOwnership(executionWorkspace),
       strategyType: executionWorkspace.strategy,
       configSnapshot,
       // SUP-17622: after an unavailable-reuse fallback the persisted workspace is a
@@ -1402,6 +1413,10 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       baseRef: executionWorkspace.repoRef,
       baseRefSha: executionWorkspace.baseRefSha ?? null,
     });
+  if (preserveSummaryRuntimeCreated && baseExecutionWorkspaceMetadata) {
+    baseExecutionWorkspaceMetadata.createdByRuntime = true;
+    baseExecutionWorkspaceMetadata[SUMMARY_NONGIT_METADATA_KEY] = true;
+  }
   let persistedWorktreeInstanceRoot =
     resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace &&
     !reprovisionedAfterUnavailableReuse &&

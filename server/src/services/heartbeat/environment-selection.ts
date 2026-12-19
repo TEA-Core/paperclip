@@ -24,6 +24,7 @@ import {
 } from "../execution-workspace-policy.js";
 import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "../task-workspace-access.js";
 import { isBoundIsolatedTaskDirectory, shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
+import { restoreArchivedProjectSummaryWorkspace } from "../summary-slot-workspace.js";
 import { readTaskDirectoryRetention } from "../isolated-task-directory-retention.js";
 import { isBoundPluginTaskDirectory } from "../provider-fresh-workspace.js";
 import {
@@ -270,6 +271,27 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     recordedDeliveryBranchCandidate.startsWith(`${recordedDeliveryIdentifier}-`)
       ? recordedDeliveryBranchCandidate
       : null;
+  // A project summary card must not fall through to the shared checkout when
+  // its dedicated directory is gone. Re-open the same row onto a fresh non-git
+  // directory before the unrestorable probe clears the binding.
+  if (
+    existingExecutionWorkspace
+    && issueId
+    && existingExecutionWorkspace.status === "archived"
+    && existingExecutionWorkspace.id === readNonEmptyString(issueRef?.executionWorkspaceId)
+  ) {
+    const restored = await restoreArchivedProjectSummaryWorkspace(db, {
+      companyId: agent.companyId,
+      issueId,
+      workspaceId: existingExecutionWorkspace.id,
+    });
+    if (restored) {
+      existingExecutionWorkspace = await executionWorkspacesSvc.getStoredById(
+        agent.companyId,
+        existingExecutionWorkspace.id,
+      );
+    }
+  }
   // Fork: an archived binding whose directory platform cleanup removed cannot
   // be restored; null when the row is not archived or the probe is inconclusive.
   const existingExecutionWorkspaceDirectoryExists = await (async () => {

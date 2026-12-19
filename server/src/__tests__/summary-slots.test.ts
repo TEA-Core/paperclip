@@ -1,3 +1,8 @@
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
@@ -35,6 +40,13 @@ import {
 } from "../services/issue-execution-policy.ts";
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.ts";
 import { issueService } from "../services/issues.ts";
+import { instanceSettingsService } from "../services/instance-settings.ts";
+import { cwdIsGitRepo, realizedAgentDefaultCwd, restoreArchivedProjectSummaryWorkspace } from "../services/summary-slot-workspace.ts";
+import { executionWorkspaceService } from "../services/execution-workspaces.ts";
+import { cleanupExecutionWorkspaceArtifacts } from "../services/workspace-runtime.ts";
+import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY } from "../services/summary-non-git-path.ts";
+
+const execFileAsync = promisify(execFile);
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -2083,11 +2095,488 @@ describeEmbeddedPostgres("summary slot service", () => {
 
         expect(issueRow.deliveryRequirement, selector.scopeKind).toBe("record_only");
         expect(issueRow.projectId, selector.scopeKind).toBe(selector.projectId);
-        expect(issueRow.projectWorkspaceId, selector.scopeKind).toBe(selector.projectWorkspaceId);
+        if (selector.scopeKind === "project") {
+          expect(issueRow.projectWorkspaceId, selector.scopeKind).toBeNull();
+        } else {
+          expect(issueRow.projectWorkspaceId, selector.scopeKind).toBe(selector.projectWorkspaceId);
+        }
       }
 
       const issueRows = await db.select().from(issues).where(eq(issues.companyId, companyId));
       expect(issueRows).toHaveLength(4);
+    });
+  });
+
+  describe("project summary execution workspace", () => {
+    async function gitCheckout() {
+      const cwd = await mkdtemp(path.join(tmpdir(), "summary-git-"));
+      await execFileAsync("git", ["init", cwd]);
+      return cwd;
+    }
+
+    async function seedGitProject(companyId: string, checkout: string) {
+      const projectId = await seedProject(companyId);
+      await db.update(projects).set({
+        executionWorkspacePolicy: {
+          enabled: true,
+          defaultMode: "shared_workspace",
+          allowIssueOverride: true,
+        },
+      }).where(eq(projects.id, projectId));
+      const projectWorkspaceId = randomUUID();
+      await db.insert(projectWorkspaces).values({
+        id: projectWorkspaceId,
+        companyId,
+        projectId,
+        name: "Shared checkout",
+        sourceType: "git_repo",
+        cwd: checkout,
+        repoUrl: "https://example.invalid/summary-fixture.git",
+      });
+      return { projectId, projectWorkspaceId };
+    }
+
+    async function realizedSummaryCwd(issueId: string) {
+      const issueRow = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+      expect(issueRow.deliveryRequirement).toBe("record_only");
+      if (issueRow.executionWorkspaceId) {
+        const workspace = await db.select().from(executionWorkspaces)
+          .where(eq(executionWorkspaces.id, issueRow.executionWorkspaceId))
+          .then((rows) => rows[0]!);
+        expect(workspace.branchName).toBeNull();
+        expect(workspace.strategyType).not.toBe("git_worktree");
+        expect(workspace.providerType).not.toBe("git_worktree");
+        expect(workspace.cwd).toBeTruthy();
+        return { issueRow, cwd: workspace.cwd! };
+      }
+      expect(issueRow.executionWorkspacePreference).toBe("agent_default");
+      expect(issueRow.projectWorkspaceId).toBeNull();
+      const agent = await db.select().from(agents).where(eq(agents.id, issueRow.assigneeAgentId!)).then((rows) => rows[0]!);
+      const cwd = await realizedAgentDefaultCwd({
+        agentId: agent.id,
+        companyId: issueRow.companyId,
+        issueId: issueRow.id,
+        adapterConfig: agent.adapterConfig,
+      });
+      return { issueRow, cwd };
+    }
+
+    it("realizes a non-git workspace for a project-scoped summary card", async () => {
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const { projectId, projectWorkspaceId } = await seedGitProject(companyId, checkout);
+        await seedSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const { issueRow, cwd } = await realizedSummaryCwd(result.generatingIssue.id);
+          expect(issueRow.projectWorkspaceId).not.toBe(projectWorkspaceId);
+          expect(await cwdIsGitRepo(cwd)).toBe(false);
+          expect(await cwdIsGitRepo(checkout)).toBe(true);
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("provisions a dedicated non-git directory when the agent home is a git repo", async () => {
+      const checkout = await gitCheckout();
+      const previousHome = process.env.PAPERCLIP_HOME;
+      process.env.PAPERCLIP_HOME = checkout;
+      try {
+        const companyId = await seedCompany();
+        const { projectId, projectWorkspaceId } = await seedGitProject(companyId, checkout);
+        await seedSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const { issueRow, cwd } = await realizedSummaryCwd(result.generatingIssue.id);
+          const workspace = await db.select().from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, issueRow.executionWorkspaceId!))
+            .then((rows) => rows[0]!);
+          expect(issueRow.executionWorkspacePreference).toBe("reuse_existing");
+          expect(issueRow.projectWorkspaceId).not.toBe(projectWorkspaceId);
+          expect(workspace.sourceIssueId).toBe(issueRow.id);
+          expect(workspace.mode).toBe("shared_workspace");
+          expect(workspace.strategyType).toBe("project_primary");
+          expect(workspace.providerType).toBe("local_fs");
+          expect(workspace.branchName).toBeNull();
+          expect(cwd === checkout || cwd.startsWith(`${checkout}${path.sep}`)).toBe(false);
+          expect(await cwdIsGitRepo(cwd)).toBe(false);
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousHome;
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("cleans a failed generation card so dedicated workspace provisioning can retry", async () => {
+      const checkout = await gitCheckout();
+      const previousHome = process.env.PAPERCLIP_HOME;
+      const previousTmpdir = process.env.TMPDIR;
+      process.env.PAPERCLIP_HOME = checkout;
+      process.env.TMPDIR = checkout;
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        await seedSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          await expect(
+            summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" }),
+          ).rejects.toMatchObject({ details: { code: "summary_workspace_git_cwd" } });
+          const [issueRow] = await db.select().from(issues).where(and(
+            eq(issues.companyId, companyId),
+            eq(issues.projectId, projectId),
+          ));
+          expect(issueRow).toBeUndefined();
+          if (previousTmpdir === undefined) delete process.env.TMPDIR;
+          else process.env.TMPDIR = previousTmpdir;
+          const retried = await summarySlotService(db).generate(
+            projectSelector(companyId, projectId),
+            { userId: "board-user" },
+          );
+          expect(retried.generatingIssue.assigneeAgentId).toBeTruthy();
+          expect(await realizedSummaryCwd(retried.generatingIssue.id)).toMatchObject({
+            issueRow: { executionWorkspacePreference: "reuse_existing" },
+          });
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousHome;
+        if (previousTmpdir === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = previousTmpdir;
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("uses agent_default when the realized home is not a git repo", async () => {
+      const home = await mkdtemp(path.join(tmpdir(), "summary-safe-home-"));
+      const previousHome = process.env.PAPERCLIP_HOME;
+      process.env.PAPERCLIP_HOME = home;
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        await seedSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const issueRow = await db.select().from(issues).where(eq(issues.id, result.generatingIssue.id)).then((rows) => rows[0]!);
+          expect(issueRow.executionWorkspacePreference).toBe("agent_default");
+          expect(issueRow.executionWorkspaceId).toBeNull();
+          expect(issueRow.projectWorkspaceId).toBeNull();
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousHome;
+        await rm(checkout, { recursive: true, force: true });
+        await rm(home, { recursive: true, force: true });
+      }
+    });
+
+    it("cleanup of an archived runtime-created summary workspace removes the directory and the row", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Archived summary",
+        status: "done",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+      });
+      const cwd = path.join(tmpdir(), "paperclip-summary-nongit", companyId, issueId);
+      await mkdir(cwd, { recursive: true });
+      await writeFile(path.join(cwd, "note.txt"), "summary\n");
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Summary workspace",
+        status: "archived",
+        cwd,
+        branchName: null,
+        repoUrl: null,
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({ db, workspace });
+      expect(cleanup.cleaned).toBe(true);
+      await expect(stat(cwd)).rejects.toThrow();
+      await deleteReclaimedSummaryWorkspaceRow(db, workspace);
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toEqual([]);
+    });
+
+    it("keeps an archived runtime-created summary workspace while its run is active", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const agentId = await seedPlainAgent(companyId);
+      const issueId = randomUUID();
+      const runId = await seedRun(companyId, agentId, issueId);
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Cancelled summary with active run",
+        status: "cancelled",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+        checkoutRunId: runId,
+      });
+      const cwd = path.join(tmpdir(), "paperclip-summary-nongit", companyId, issueId);
+      await mkdir(cwd, { recursive: true });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Active summary workspace",
+        status: "archived",
+        cwd,
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+
+      const sweep = await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces();
+
+      expect(sweep).toMatchObject({ archived: 0, skippedActiveRun: 1 });
+      await expect(stat(cwd)).resolves.toBeDefined();
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+    });
+
+    it("restores an unowned archived summary without making archive cleanup own it", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Unowned archived summary",
+        status: "done",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+      });
+      await db.insert(summarySlots).values({
+        companyId,
+        scopeKind: "project",
+        scopeId: projectId,
+        slotKey: "header",
+        status: "generating",
+        generatingIssueId: issueId,
+      });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Unowned summary workspace",
+        status: "archived",
+        cwd: path.join(tmpdir(), "discarded-summary-workspace", issueId),
+        metadata: { createdByRuntime: false, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+
+      await expect(restoreArchivedProjectSummaryWorkspace(db, {
+        companyId,
+        issueId,
+        workspaceId: workspace.id,
+      })).resolves.toBe(true);
+      const restored = await db.select().from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace.id)).then((rows) => rows[0]!);
+      expect(restored.metadata).toMatchObject({ createdByRuntime: false, [SUMMARY_NONGIT_METADATA_KEY]: true });
+      expect(restored.cwd).not.toBeNull();
+
+      const svc = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 });
+      await svc.sweepTerminalWorkspaces();
+      await svc.sweepTerminalWorkspaces();
+
+      await expect(stat(restored.cwd!)).resolves.toBeDefined();
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+      await rm(restored.cwd!, { recursive: true, force: true });
+    });
+
+    it("restores an owned archived summary and archive cleanup reclaims it", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Owned archived summary",
+        status: "done",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+      });
+      await db.insert(summarySlots).values({
+        companyId,
+        scopeKind: "project",
+        scopeId: projectId,
+        slotKey: "header",
+        status: "generating",
+        generatingIssueId: issueId,
+      });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Owned summary workspace",
+        status: "archived",
+        cwd: path.join(tmpdir(), "discarded-summary-workspace", issueId),
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+
+      await expect(restoreArchivedProjectSummaryWorkspace(db, {
+        companyId,
+        issueId,
+        workspaceId: workspace.id,
+      })).resolves.toBe(true);
+      const restored = await db.select().from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace.id)).then((rows) => rows[0]!);
+      expect(restored.metadata).toMatchObject({ createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true });
+      expect(restored.cwd).not.toBeNull();
+
+      await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces();
+
+      await expect(stat(restored.cwd!)).rejects.toThrow();
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toEqual([]);
+    });
+
+    it("row deletion rejects path-only and marker-missing ownership", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const issueId = randomUUID();
+      const cwd = path.join(tmpdir(), "paperclip-summary-nongit", companyId, issueId);
+      await mkdir(cwd, { recursive: true });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Unowned summary path",
+        status: "archived",
+        cwd,
+        metadata: { createdByRuntime: false, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+
+      await deleteReclaimedSummaryWorkspaceRow(db, workspace);
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+
+      const [markerMissing] = await db.update(executionWorkspaces).set({
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: false },
+      }).where(eq(executionWorkspaces.id, workspace.id)).returning();
+      await deleteReclaimedSummaryWorkspaceRow(db, markerMissing!);
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+      await rm(cwd, { recursive: true, force: true });
+    });
+
+    it("omitting workspace keys on a record-only create assigns git_worktree", async () => {
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const created = await issueService(db).create(companyId, {
+            projectId,
+            title: "Omitted workspace keys",
+            status: "todo",
+            priority: "medium",
+            deliveryRequirement: "record_only",
+          });
+          expect(created.executionWorkspaceSettings).toMatchObject({
+            mode: "isolated_workspace",
+            workspaceStrategy: { type: "git_worktree" },
+          });
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("leaves repository_delivery creation on the project default", async () => {
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const { projectId, projectWorkspaceId } = await seedGitProject(companyId, checkout);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const created = await issueService(db).create(companyId, {
+            projectId,
+            title: "Repository delivery",
+            status: "todo",
+            priority: "medium",
+            deliveryRequirement: "repository_delivery",
+          });
+          expect(created.deliveryRequirement).toBe("repository_delivery");
+          expect(created.projectWorkspaceId).toBe(projectWorkspaceId);
+          expect(created.executionWorkspaceSettings).not.toMatchObject({
+            workspaceStrategy: { type: "git_worktree" },
+          });
+          expect(created.executionWorkspaceId).toBeNull();
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps an execution-workspace summary bound to the requested workspace", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const projectWorkspaceId = await seedProjectWorkspace(companyId, projectId);
+      const executionWorkspaceId = await seedExecutionWorkspace(companyId, projectId, projectWorkspaceId);
+      await seedSummarizer(companyId);
+      const previous = await instanceSettingsService(db).getExperimental();
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+      try {
+        const result = await summarySlotService(db).generate(
+          executionWorkspaceSelector(companyId, executionWorkspaceId),
+          { userId: "board-user" },
+        );
+        const issueRow = await db.select().from(issues).where(eq(issues.id, result.generatingIssue.id)).then((rows) => rows[0]!);
+        expect(issueRow.executionWorkspaceId).toBe(executionWorkspaceId);
+        expect(issueRow.projectWorkspaceId).toBe(projectWorkspaceId);
+        expect(issueRow.deliveryRequirement).toBe("record_only");
+        if (issueRow.executionWorkspaceSettings && typeof issueRow.executionWorkspaceSettings === "object") {
+          expect(issueRow.executionWorkspaceSettings).not.toMatchObject({
+            workspaceStrategy: { type: "git_worktree" },
+          });
+        }
+      } finally {
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+      }
     });
   });
 });
