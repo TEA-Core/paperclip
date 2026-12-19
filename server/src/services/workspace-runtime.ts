@@ -8606,7 +8606,7 @@ export async function reclaimRuntimeCreatedSummaryWorkspace(
   db: Db,
   input: Parameters<typeof cleanupExecutionWorkspaceArtifacts>[0],
 ) {
-  if (!summaryNonGitReclaimAllowed(input.workspace)) {
+  if (!(await summaryNonGitReclaimAllowed(input.workspace))) {
     return { cleaned: false, warnings: ["summary workspace reclaim refused"] };
   }
   const cleanup = await cleanupExecutionWorkspaceArtifacts(input);

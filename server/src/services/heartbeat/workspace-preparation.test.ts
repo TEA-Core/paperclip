@@ -276,6 +276,52 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     return { companyId, issue: freshIssue!, workspace: workspace!, cwd: prepared.executionWorkspace.cwd };
   }
 
+  it("does not promote or reclaim an unowned marked summary path", async () => {
+    const f = await fixture();
+    const companyId = f.input.agent.companyId;
+    const issue = f.issue;
+    await db.insert(summarySlots).values({
+      companyId,
+      scopeKind: "project",
+      scopeId: issue.projectId!,
+      slotKey: "header",
+      generatingIssueId: issue.id,
+    });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.input.run.id));
+    await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, issue.id));
+    await bindDedicatedNonGitSummaryWorkspace(db, issueService(db).update, {
+      companyId,
+      projectId: issue.projectId!,
+      issueId: issue.id,
+      assigneeAgentId: f.input.agent.id,
+    });
+    const [freshIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    await db.update(executionWorkspaces).set({
+      metadata: { createdByRuntime: false, paperclipSummaryNonGit: true },
+    }).where(eq(executionWorkspaces.id, freshIssue!.executionWorkspaceId!));
+    const [unowned] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, freshIssue!.executionWorkspaceId!));
+    f.input.task.issueRef = freshIssue!;
+    const boundWorkspace = toExecutionWorkspace(unowned!);
+    f.input.reuse = {
+      ...f.input.reuse,
+      requestedShouldReuseExisting: true,
+      existingExecutionWorkspace: boundWorkspace,
+      reusableExistingExecutionWorkspace: boundWorkspace,
+    };
+
+    await prepareHeartbeatWorkspace(db, f.input);
+
+    const [prepared] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, unowned!.id));
+    expect(prepared?.metadata?.createdByRuntime).toBe(false);
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issue.id));
+    await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() }).where(eq(executionWorkspaces.id, unowned!.id));
+    await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces(20);
+    await expect(stat(unowned!.cwd!)).resolves.toBeTruthy();
+    const [retained] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, unowned!.id));
+    expect(retained?.metadata?.createdByRuntime).toBe(false);
+    await rm(unowned!.cwd!, { recursive: true, force: true });
+  });
+
   function archiveApp(companyId: string) {
     const app = express();
     app.use(express.json());

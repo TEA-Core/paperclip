@@ -2325,6 +2325,35 @@ describeEmbeddedPostgres("summary slot service", () => {
       await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toEqual([]);
     });
 
+    it("row deletion rejects path-only and marker-missing ownership", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const issueId = randomUUID();
+      const cwd = path.join(tmpdir(), "paperclip-summary-nongit", companyId, issueId);
+      await mkdir(cwd, { recursive: true });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Unowned summary path",
+        status: "archived",
+        cwd,
+        metadata: { createdByRuntime: false, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+
+      await deleteReclaimedSummaryWorkspaceRow(db, workspace);
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+
+      const [markerMissing] = await db.update(executionWorkspaces).set({
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: false },
+      }).where(eq(executionWorkspaces.id, workspace.id)).returning();
+      await deleteReclaimedSummaryWorkspaceRow(db, markerMissing!);
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+      await rm(cwd, { recursive: true, force: true });
+    });
+
     it("omitting workspace keys on a record-only create assigns git_worktree", async () => {
       const checkout = await gitCheckout();
       try {

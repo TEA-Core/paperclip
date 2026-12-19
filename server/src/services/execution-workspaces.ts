@@ -12,7 +12,7 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAcces
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
-import { deleteReclaimedSummaryWorkspaceRow, isSummaryNonGitWorkspaceRecord } from "./summary-non-git-path.js";
+import { deleteReclaimedSummaryWorkspaceRow } from "./summary-non-git-path.js";
 import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
   mayBeIsolatedTaskDirectoryWorkspace, readTaskDirectoryRetention, restoreIsolatedTaskDirectory, supersedeTaskDirectoryRestorePoint,
@@ -3671,7 +3671,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             eq(issues.executionWorkspaceId, workspace.id),
           ));
       }
-      if (cleanup.cleaned && isSummaryNonGitWorkspaceRecord(workspace)) {
+      if (cleanup.cleaned) {
         await deleteReclaimedSummaryWorkspaceRow(tx as unknown as Db, workspace);
       }
       const cleanupReason = [ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON, ...cleanup.warnings].join(" | ");
@@ -5178,7 +5178,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           ...await releaseEndedTerminalHold(candidate.workspace),
           sourceIssueStatus: candidate.sourceIssueStatus,
         };
-        if (summaryNonGitReclaimAllowed(workspace) && isClosedExecutionWorkspaceStatus(workspace.status)) {
+        if (await summaryNonGitReclaimAllowed(workspace) && isClosedExecutionWorkspaceStatus(workspace.status)) {
           if (dryRun) {
             logDryRun(workspace, "archive_record_only", "runtime-created summary directory");
             continue;
@@ -6066,7 +6066,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           },
         });
         if (recordOnlyReason && !cleanupRecordOnly) {
-          if (summaryNonGitReclaimAllowed(archived)) {
+          if (await summaryNonGitReclaimAllowed(archived)) {
             try {
               const cleanup = await reclaimRuntimeCreatedSummaryWorkspace(db, { workspace: archived });
               if (!cleanup.cleaned) {

@@ -24,8 +24,7 @@ import { preparePluginWorkspace, type WorkspaceWorkers } from "../plugin-workspa
 import { readWorkspaceProviderBinding, type ExecutionWorkspace } from "@paperclipai/shared";
 import { nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { readGitCacheRestoration } from "../git-workspace-restoration.js";
-import { isProjectSummaryGenerationIssue } from "../summary-slot-workspace.js";
-import { isSummaryNonGitWorkspacePath, SUMMARY_NONGIT_METADATA_KEY } from "../summary-non-git-path.js";
+import { isRealSummaryNonGitWorkspacePath, SUMMARY_NONGIT_METADATA_KEY } from "../summary-non-git-path.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import {
   resolveWorkspaceAfterLowTrustPreflight,
@@ -1382,17 +1381,10 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   const existingSummaryCwd = resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace
     ? reusableExistingExecutionWorkspace?.cwd ?? executionWorkspace.cwd
     : executionWorkspace.cwd;
-  const summaryPathOwned = typeof existingSummaryCwd === "string"
-    && isSummaryNonGitWorkspacePath(existingSummaryCwd);
-  const summaryIssueOwned = typeof issueId === "string"
-    ? await isProjectSummaryGenerationIssue(db, agent.companyId, issueId)
-    : false;
-  const preserveSummaryRuntimeCreated = summaryPathOwned
-    && (
-      existingSummaryMetadata?.createdByRuntime === true
-      || existingSummaryMetadata?.[SUMMARY_NONGIT_METADATA_KEY] === true
-      || summaryIssueOwned
-    );
+  const preserveSummaryRuntimeCreated = existingSummaryMetadata?.createdByRuntime === true
+    && existingSummaryMetadata?.[SUMMARY_NONGIT_METADATA_KEY] === true
+    && typeof existingSummaryCwd === "string"
+    && await isRealSummaryNonGitWorkspacePath(existingSummaryCwd);
   const baseExecutionWorkspaceMetadata =
     mergeExecutionWorkspaceMetadataForPersistence({
       existingMetadata:

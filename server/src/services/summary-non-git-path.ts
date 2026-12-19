@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { realpath } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
 import { executionWorkspaces, type Db } from "@paperclipai/db";
 
@@ -28,32 +29,43 @@ export function isSummaryNonGitWorkspacePath(candidate: string): boolean {
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-export function isSummaryNonGitWorkspaceRecord(workspace: {
-  metadata?: Record<string, unknown> | null;
-  cwd?: string | null;
-}): boolean {
-  return workspace.metadata?.[SUMMARY_NONGIT_METADATA_KEY] === true
-    || (typeof workspace.cwd === "string" && isSummaryNonGitWorkspacePath(workspace.cwd));
+export async function isRealSummaryNonGitWorkspacePath(candidate: string): Promise<boolean> {
+  const canonicalize = async (input: string): Promise<string | null> => {
+    const missing: string[] = [];
+    let cursor = path.resolve(input);
+    while (true) {
+      const resolved = await realpath(cursor).catch(() => null);
+      if (resolved) return path.join(resolved, ...missing.reverse());
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return null;
+      missing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  };
+  const [root, resolved] = await Promise.all([canonicalize(summaryNonGitRoot()), canonicalize(candidate)]);
+  if (!root || !resolved) return false;
+  const rel = path.relative(root, resolved);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 /** Both the runtime-created marker and a path inside the summary temp namespace. */
-export function summaryNonGitReclaimAllowed(workspace: {
+export async function summaryNonGitReclaimAllowed(workspace: {
   providerType?: string | null;
   metadata?: Record<string, unknown> | null;
   cwd?: string | null;
-}): boolean {
+}): Promise<boolean> {
   if (workspace.providerType != null && workspace.providerType !== "local_fs") return false;
   if (workspace.metadata?.[SUMMARY_NONGIT_CREATED_BY_RUNTIME] !== true) return false;
   if (workspace.metadata?.[SUMMARY_NONGIT_METADATA_KEY] !== true) return false;
-  return typeof workspace.cwd === "string" && isSummaryNonGitWorkspacePath(workspace.cwd);
+  return typeof workspace.cwd === "string" && await isRealSummaryNonGitWorkspacePath(workspace.cwd);
 }
 
 /** Deletes the workspace row after runtime cleanup removed its directory. */
 export async function deleteReclaimedSummaryWorkspaceRow(
   db: Db,
-  workspace: { id: string; companyId: string; metadata?: Record<string, unknown> | null; cwd?: string | null },
+  workspace: { id: string; companyId: string; providerType?: string | null; metadata?: Record<string, unknown> | null; cwd?: string | null },
 ): Promise<void> {
-  if (!isSummaryNonGitWorkspaceRecord(workspace)) return;
+  if (!(await summaryNonGitReclaimAllowed(workspace))) return;
   await db.delete(executionWorkspaces).where(and(
     eq(executionWorkspaces.id, workspace.id),
     eq(executionWorkspaces.companyId, workspace.companyId),

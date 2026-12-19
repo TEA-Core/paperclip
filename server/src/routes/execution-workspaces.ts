@@ -1491,7 +1491,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                 executionWorkspaceId: existing.id,
               }),
             };
-            if (summaryNonGitReclaimAllowed(existing)) {
+            if (await summaryNonGitReclaimAllowed(existing)) {
               return reclaimRuntimeCreatedSummaryWorkspace(db, cleanupInput);
             }
             return cleanupExecutionWorkspaceArtifacts(cleanupInput);
