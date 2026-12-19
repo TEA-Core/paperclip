@@ -6841,7 +6841,7 @@ export function issueRoutes(
         },
       };
     } catch (err) {
-      logger.warn(
+      logger.error(
         { err, issueId: input.issue.id, companyId: input.issue.companyId },
         "board close shadow observation failed; close proceeds unchanged",
       );

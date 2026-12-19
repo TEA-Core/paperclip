@@ -53,6 +53,7 @@ import { buildDiscoveryQuery, selectLandingCandidates } from "../services/done-c
 import { reapStrandedSummaryGenerationIssues, SUMMARIZER_AGENT_ID } from "../services/execution-control-reconciliation.js";
 import { createMergedOperatorMergeCardSweepService } from "../services/merged-operator-merge-cards.js";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
+import { logger } from "../middleware/logger.js";
 
 const mockResolveSecretValue = vi.hoisted(() => vi.fn());
 const mockGetByName = vi.hoisted(() => vi.fn());
@@ -1989,17 +1990,26 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
 
       it("keeps the board close when shadow evaluation throws and leaks nothing into the response", async () => {
         const { issueId, identifier } = await seedIssue("SHADOWTHROW");
+        const logged = vi.spyOn(logger, "error").mockImplementation(() => undefined);
         beforeTierEvaluation.mockImplementation(() => {
           throw new Error("injected shadow observation failure");
         });
-        const res = await patch(identifier, {});
-        expect(res.status, JSON.stringify(res.body)).toBe(200);
-        expect(JSON.stringify(res.body)).not.toContain("injected shadow observation failure");
-        expect(res.body).toMatchObject({ status: "done" });
-        const bypass = await census(issueId);
-        expect(bypass).toHaveLength(1);
-        expect(bypass[0]?.details?.skipReason).toBe("board_actor_bypass");
-        expect(await shadowRows(issueId)).toEqual([]);
+        try {
+          const res = await patch(identifier, {});
+          expect(res.status, JSON.stringify(res.body)).toBe(200);
+          expect(JSON.stringify(res.body)).not.toContain("injected shadow observation failure");
+          expect(res.body).toMatchObject({ status: "done" });
+          const bypass = await census(issueId);
+          expect(bypass).toHaveLength(1);
+          expect(bypass[0]?.details?.skipReason).toBe("board_actor_bypass");
+          expect(await shadowRows(issueId)).toEqual([]);
+          expect(logged).toHaveBeenCalledWith(
+            expect.objectContaining({ issueId, err: expect.any(Error) }),
+            "board close shadow observation failed; close proceeds unchanged",
+          );
+        } finally {
+          logged.mockRestore();
+        }
       });
 
       it("leaves no shadow row when the board close transaction rolls back", async () => {
