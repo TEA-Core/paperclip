@@ -51,6 +51,7 @@ import {
 } from "../services/done-transition-guard.js";
 import { prDeliveryServerProvenance } from "../services/pr-delivery-provenance.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { issueService } from "../services/issues.js";
 import { buildDiscoveryQuery, selectLandingCandidates } from "../services/done-close-landing-backstop.js";
 import { reapStrandedSummaryGenerationIssues, SUMMARIZER_AGENT_ID } from "../services/execution-control-reconciliation.js";
 import { createMergedOperatorMergeCardSweepService } from "../services/merged-operator-merge-cards.js";
@@ -2131,6 +2132,20 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       ));
       expect(actions.filter((row) => row.action === "issue.done_transition_tier1_close")).toHaveLength(1);
       expect(actions.filter((row) => row.action === "issue.board_close_shadow")).toEqual([]);
+    });
+
+    it("writes no shadow row when a system backstop closes an issue", async () => {
+      const { issueId } = await seedIssue("SHADOWSYSTEM");
+      const updated = await issueService(db).update(issueId, {
+        status: "done",
+        actorUserId: null,
+        actorAgentId: null,
+      });
+      expect(updated).toMatchObject({ id: issueId, status: "done" });
+      expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.board_close_shadow"),
+      ))).toEqual([]);
     });
 
     it("writes a shadow row when a board actor completes through the headless claim route", async () => {
