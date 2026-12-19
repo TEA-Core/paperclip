@@ -41,7 +41,8 @@ import {
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.ts";
 import { issueService } from "../services/issues.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
-import { cwdIsGitRepo, realizedAgentDefaultCwd } from "../services/summary-slot-workspace.ts";
+import { cwdIsGitRepo, realizedAgentDefaultCwd, restoreArchivedProjectSummaryWorkspace } from "../services/summary-slot-workspace.ts";
+import { executionWorkspaceService } from "../services/execution-workspaces.ts";
 import { cleanupExecutionWorkspaceArtifacts } from "../services/workspace-runtime.ts";
 import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY } from "../services/summary-non-git-path.ts";
 
@@ -2322,6 +2323,109 @@ describeEmbeddedPostgres("summary slot service", () => {
       expect(cleanup.cleaned).toBe(true);
       await expect(stat(cwd)).rejects.toThrow();
       await deleteReclaimedSummaryWorkspaceRow(db, workspace);
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toEqual([]);
+    });
+
+    it("restores an unowned archived summary without making archive cleanup own it", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Unowned archived summary",
+        status: "done",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+      });
+      await db.insert(summarySlots).values({
+        companyId,
+        scopeKind: "project",
+        scopeId: projectId,
+        slotKey: "header",
+        status: "generating",
+        generatingIssueId: issueId,
+      });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Unowned summary workspace",
+        status: "archived",
+        cwd: path.join(tmpdir(), "discarded-summary-workspace", issueId),
+        metadata: { createdByRuntime: false, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+
+      await expect(restoreArchivedProjectSummaryWorkspace(db, {
+        companyId,
+        issueId,
+        workspaceId: workspace.id,
+      })).resolves.toBe(true);
+      const restored = await db.select().from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace.id)).then((rows) => rows[0]!);
+      expect(restored.metadata).toMatchObject({ createdByRuntime: false, [SUMMARY_NONGIT_METADATA_KEY]: true });
+      expect(restored.cwd).not.toBeNull();
+
+      const svc = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 });
+      await svc.sweepTerminalWorkspaces();
+      await svc.sweepTerminalWorkspaces();
+
+      await expect(stat(restored.cwd!)).resolves.toBeDefined();
+      await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+      await rm(restored.cwd!, { recursive: true, force: true });
+    });
+
+    it("restores an owned archived summary and archive cleanup reclaims it", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Owned archived summary",
+        status: "done",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+      });
+      await db.insert(summarySlots).values({
+        companyId,
+        scopeKind: "project",
+        scopeId: projectId,
+        slotKey: "header",
+        status: "generating",
+        generatingIssueId: issueId,
+      });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Owned summary workspace",
+        status: "archived",
+        cwd: path.join(tmpdir(), "discarded-summary-workspace", issueId),
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+
+      await expect(restoreArchivedProjectSummaryWorkspace(db, {
+        companyId,
+        issueId,
+        workspaceId: workspace.id,
+      })).resolves.toBe(true);
+      const restored = await db.select().from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace.id)).then((rows) => rows[0]!);
+      expect(restored.metadata).toMatchObject({ createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true });
+      expect(restored.cwd).not.toBeNull();
+
+      await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 }).sweepTerminalWorkspaces();
+
+      await expect(stat(restored.cwd!)).rejects.toThrow();
       await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toEqual([]);
     });
 
