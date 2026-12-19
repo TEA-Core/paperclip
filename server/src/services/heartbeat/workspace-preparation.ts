@@ -1394,9 +1394,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       source: executionWorkspace.source,
       // Attaching a new worktree to a pre-existing branch reports a fresh
       // workspace, but must not make cleanup own the operator's branch.
-      createdByRuntime:
-        preserveSummaryRuntimeCreated ||
-        resolveExecutionWorkspaceBranchOwnership(executionWorkspace),
+      // Summary ownership is restored only by the post-merge assignment below.
+      createdByRuntime: resolveExecutionWorkspaceBranchOwnership(executionWorkspace),
       strategyType: executionWorkspace.strategy,
       configSnapshot,
       // SUP-17622: after an unavailable-reuse fallback the persisted workspace is a

@@ -23,6 +23,7 @@ import { errorHandler } from "../../middleware/index.js";
 import { bindDedicatedNonGitSummaryWorkspace } from "../summary-slot-workspace.js";
 import { issueService } from "../issues.js";
 import { reclaimRuntimeCreatedSummaryWorkspace } from "../workspace-runtime.js";
+import { deleteReclaimedSummaryWorkspaceRow } from "../summary-non-git-path.js";
 import { registerServerAdapter, getServerAdapter, type AdapterExecutionContext } from "../../adapters/index.js";
 import { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { environmentService } from "../environments.js";
@@ -463,6 +464,42 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(cleanup.cleaned).toBe(false);
     await expect(stat(join(cwd, "keep.txt"))).resolves.toBeTruthy();
     await rm(cwd, { recursive: true, force: true });
+  });
+
+  async function boundSummaryRow(f: Awaited<ReturnType<typeof fixture>>) {
+    const companyId = f.input.agent.companyId;
+    const issue = f.issue;
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.input.run.id));
+    await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, issue.id));
+    await bindDedicatedNonGitSummaryWorkspace(db, issueService(db).update, {
+      companyId,
+      projectId: issue.projectId!,
+      issueId: issue.id,
+      assigneeAgentId: f.input.agent.id,
+    });
+    const [freshIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, freshIssue!.executionWorkspaceId!));
+    return workspace!;
+  }
+
+  it("does not delete a marked in-namespace summary row when reclaim is not allowed", async () => {
+    const f = await fixture();
+    const workspace = await boundSummaryRow(f);
+    await db.update(executionWorkspaces).set({ providerType: "git_worktree" }).where(eq(executionWorkspaces.id, workspace.id));
+    const [disallowed] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+    await deleteReclaimedSummaryWorkspaceRow(db, disallowed!);
+    await expect(stat(disallowed!.cwd!)).resolves.toBeTruthy();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toHaveLength(1);
+    await rm(disallowed!.cwd!, { recursive: true, force: true });
+  });
+
+  it("deletes a marked in-namespace summary row when reclaim is allowed", async () => {
+    const f = await fixture();
+    const workspace = await boundSummaryRow(f);
+    await deleteReclaimedSummaryWorkspaceRow(db, workspace);
+    await expect(stat(workspace.cwd!)).resolves.toBeTruthy();
+    await expect(db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).resolves.toEqual([]);
+    await rm(workspace.cwd!, { recursive: true, force: true });
   });
 
   it("does not restore a project summary workspace deleted by lifecycle cleanup", async () => {
