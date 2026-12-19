@@ -2420,6 +2420,28 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(statusRows[0]?.status).toBe("in_review");
     });
 
+    it("decision-carrying record-only agent close without tier evidence remains refused", async () => {
+      const { companyId, reviewerAgentId, issueId, identifier } = await seedDecisionClose("RODEC");
+      await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, issueId));
+      currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+
+      const res = await request(app)
+        .patch(`/api/issues/${identifier}`)
+        .send({
+          status: "done",
+          comment: "kind: review\ndecision: approved\nLooks good.",
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.code).toBe("done_transition_missing_tier_declaration");
+      expect((await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)))[0]?.status)
+        .toBe("in_review");
+      expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.board_close_shadow"),
+      ))).toEqual([]);
+    });
+
     it("create-with-done threads record_only into the shared guard; repository_delivery stays refused (SUP-21258)", async () => {
       for (const [prefix, deliveryRequirement, expected] of [
         ["C21258A", "record_only", 201],
