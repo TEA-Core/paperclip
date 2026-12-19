@@ -9524,7 +9524,27 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
     });
     if (link === "execution") {
       await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    } else {
+      // The insert trigger copies native or JSON task identity into issue_id.
+      // Clear that direct link so only the arm under test remains.
+      await db.update(heartbeatRuns).set({ issueId: null }).where(eq(heartbeatRuns.id, runId));
     }
+    const [run] = await db.select({
+      issueId: heartbeatRuns.issueId,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [boundIssue] = await db.select({
+      checkoutRunId: issues.checkoutRunId,
+      executionRunId: issues.executionRunId,
+    }).from(issues).where(eq(issues.id, issueId));
+    const snapshot = (run?.contextSnapshot ?? {}) as { issueId?: string; taskId?: string };
+    expect(run?.issueId ?? null).toBeNull();
+    expect(boundIssue?.checkoutRunId ?? null).toBeNull();
+    expect(boundIssue?.executionRunId ?? null).toBe(link === "execution" ? runId : null);
+    expect(run?.nativeIssueId ?? null).toBe(link === "native" ? issueId : null);
+    expect(snapshot.issueId ?? null).toBe(link === "issueJson" ? issueId : null);
+    expect(snapshot.taskId ?? null).toBe(link === "taskJson" ? issueId : null);
 
     await detachIssuesFromClosedExecutionWorkspace(db, {
       companyId: seeded.companyId,
