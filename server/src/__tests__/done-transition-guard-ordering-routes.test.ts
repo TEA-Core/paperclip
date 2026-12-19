@@ -2745,7 +2745,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         const [closed] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
         expect(closed?.status).toBe("done");
         if (door === "approval-comment") expect(citedCompares.length).toBeGreaterThan(0);
-        else expect(citedCompares).toHaveLength(1);
+        else expect(citedCompares).toHaveLength(door === "patch" ? 2 : 1);
         const audits = await vi.waitFor(async () => {
           const found = await db.select({ action: activityLog.action, details: activityLog.details })
             .from(activityLog)

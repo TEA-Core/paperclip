@@ -2,7 +2,7 @@ import { desc, eq } from "drizzle-orm";
 import { issueComments, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueDeliveryRequirement } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { logActivityInTransactionBestEffort } from "./activity-log.js";
+import { logActivityInTransactionBestEffort, type ActivityPublication } from "./activity-log.js";
 import { evaluateDoneTierDeclaration } from "./done-transition-guard.js";
 
 // One observer for every service that commits a board actor's transition to
@@ -26,7 +26,8 @@ export async function recordBoardCloseShadow(
     decisionCarried?: boolean;
     allowTier0DecisionOnly?: boolean;
     zeroDeltaRecheckedAtWrite?: boolean;
-  } = {},
+  },
+  postCommitPublications: ActivityPublication[],
 ): Promise<void> {
   try {
     const tierResult = await evaluateDoneTierDeclaration(
@@ -74,7 +75,7 @@ export async function recordBoardCloseShadow(
         refusalCode: wouldAccept ? null : (tierResult.code ?? "done_transition_missing_tier_declaration"),
         deliveryRequirement: issue.deliveryRequirement ?? null,
       },
-    });
+    }, postCommitPublications);
   } catch (err) {
     logger.error(
       { err, issueId: issue.id, companyId: issue.companyId },

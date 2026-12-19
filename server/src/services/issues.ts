@@ -12578,7 +12578,7 @@ export function issueService(
         const [issue] = await tx.insert(issues).values(values).returning();
         if (issue.status === "done" && issue.createdByUserId && !issue.createdByAgentId) {
           const shadowTx = tx as unknown as Db;
-          await recordBoardCloseShadow(shadowTx, issue);
+          await recordBoardCloseShadow(shadowTx, issue, {}, createActivityPublications);
         }
         emitTaskCreatedAfterCommit(issue);
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
@@ -14396,7 +14396,7 @@ export function issueService(
             decisionCarried: boardCloseDecisionCarried,
             allowTier0DecisionOnly: boardCloseAllowTier0,
             zeroDeltaRecheckedAtWrite: boardCloseZeroDeltaRechecked,
-          });
+          }, activityPublications);
         }
         if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
           await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({

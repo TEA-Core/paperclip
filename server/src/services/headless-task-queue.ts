@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, gte, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { recordBoardCloseShadow } from "./board-close-shadow.js";
+import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import {
   activityLog,
   boardEvents,
@@ -1157,6 +1158,7 @@ export async function completeTaskClaim(
   enforceHeadlessScopes(actor, { action: "tasks.complete" });
   const input = TaskCompleteSchema.parse(rawInput ?? {});
   const token = extractClaimToken(input.claimToken, headerToken);
+  const activityPublications: ActivityPublication[] = [];
 
   const committed = await db.transaction(async (tx) => {
     await tx.execute(
@@ -1369,7 +1371,12 @@ export async function completeTaskClaim(
       .returning();
     if (updated && actor.userId && !actor.agentId && issue.status !== "done") {
       const shadowTx = tx as unknown as Db;
-      await recordBoardCloseShadow(shadowTx, updated, { commentBody: commentText || null });
+      await recordBoardCloseShadow(
+        shadowTx,
+        updated,
+        { commentBody: commentText || null },
+        activityPublications,
+      );
     }
 
     const actorInfo = activityActorFields(actor);
@@ -1509,6 +1516,7 @@ export async function completeTaskClaim(
   for (const ev of committed.events) {
     publishCommittedBoardEvent(ev);
   }
+  for (const publication of activityPublications) publishActivity(publication);
   return committed.issueView;
 }
 
