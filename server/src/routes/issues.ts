@@ -6312,11 +6312,6 @@ export function issueRoutes(
     // record-only Tier 2 close whose closing run cannot be resolved, so an
     // agent cannot skip the lifetime gate by dropping the run id header.
     closingAgentId?: string | null;
-    // Observation only. Runs the agent close path and returns its decision
-    // without writing audits, posting comments, or returning rows a door would
-    // persist. A board close uses this to measure what the agent guard would
-    // have returned. It never selects the close outcome.
-    shadowObservation?: boolean;
     // SUP-24402: only a door that re-runs verifyZeroDeltaCloseAtTransition
     // inside its status write sets this; every other door leaves it unset, and
     // the zero-delta repository_delivery Tier 2 form then refuses.
@@ -6352,14 +6347,10 @@ export function issueRoutes(
       storedDeliveryRequirement,
       deferAllowedDisposition = false,
     } = input;
-    const shadowObservation = input.shadowObservation === true;
     let observedTier: DoneTierDeclarationResult | null = null;
     async function finishAllowed(
       outcome: Extract<DoneTransitionGuardOutcome, { ok: true }>,
     ): Promise<Extract<DoneTransitionGuardOutcome, { ok: true }>> {
-      if (shadowObservation) {
-        return { ...outcome, closeRowAudits: [], recordGuardSkipDisposition: undefined };
-      }
       if (!boardActor) return outcome;
       const shadow = await observeBoardCloseAsAgent(input, observedTier);
       if (!shadow) return outcome;
@@ -6405,7 +6396,7 @@ export function issueRoutes(
     // The guard's own refusal (409) is not an allowed disposition either, but a
     // skipped result is allowed by construction, so that branch needs no extra row.
     const recordGuardSkipDisposition = () => {
-      if (shadowObservation || !guardResult.skipped) return;
+      if (!guardResult.skipped) return;
       void writeGuardSkippedAuditLog(db, issue, {
         reason: guardResult.reason,
         skipReason: guardResult.skipReason,
@@ -6418,7 +6409,7 @@ export function issueRoutes(
       });
     };
     if (guardResult.skipped || guardResult.skipReason) {
-      if (!guardResult.skipped && !shadowObservation) {
+      if (!guardResult.skipped) {
         void writeAuditLog(db, issue, "issue.done_transition_guard_note", {
           reason: guardResult.reason,
           skipReason: guardResult.skipReason,
@@ -6559,10 +6550,10 @@ export function issueRoutes(
       if (deferAllowedDisposition) {
         return finishAllowed({ ok: true, overrideAccepted, recordGuardSkipDisposition: recordBoardBypass, closeRowAudits: [], ...landing });
       }
-      if (!shadowObservation) recordBoardBypass();
+      recordBoardBypass();
       return finishAllowed({ ok: true, overrideAccepted, closeRowAudits: [], ...landing });
     }
-    if (tierResult.skipped && !shadowObservation) {
+    if (tierResult.skipped) {
       void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
         reason: tierResult.reason,
         skipReason: tierResult.skipReason,
@@ -6570,7 +6561,7 @@ export function issueRoutes(
       });
     }
     if (!tierResult.allowed) {
-      if (!shadowObservation && tierResult.refusalKind === "unowned_landing") await input.beforeUnownedLandingRefusal?.();
+      if (tierResult.refusalKind === "unowned_landing") await input.beforeUnownedLandingRefusal?.();
       // Enforced on every door, including decision-carrying ones (SUP-14367): the
       // SUP-13290 carve-out scoped to the delivery guard only (ADR-074 D6 — a card
       // cannot observe its own merge). The tier declaration is a sentence the
@@ -6613,15 +6604,13 @@ export function issueRoutes(
       // SUP-24298: one refusal row per refused write, written before the deduped
       // thread comment (a coalesced remedy comment must not erase the write's own
       // trace) and whether or not this door persists the comment.
-      if (!shadowObservation) {
-        await writeDoneTransitionRefusedAuditLog(db, issue, {
-          code: tierResult.code ?? "done_transition_missing_tier_declaration",
-          httpStatus: 422,
-          reason: tierResult.reason,
-          decisionCarried,
-          runId,
-        });
-      }
+      await writeDoneTransitionRefusedAuditLog(db, issue, {
+        code: tierResult.code ?? "done_transition_missing_tier_declaration",
+        httpStatus: 422,
+        reason: tierResult.reason,
+        decisionCarried,
+        runId,
+      });
       // SUP-17125: leave a thread-readable refusal record before responding. Fail-closed:
       // a record-write failure propagates to the route's error handler (5xx) rather than
       // returning a 422 with no thread-readable code/remedy (SUP-15878 precedent).
@@ -6721,7 +6710,7 @@ export function issueRoutes(
     if (!boardActor) {
       try {
         const citedShaResolution = await resolveCitedCommits(db, issue, commentBody);
-        if (!shadowObservation && citedShaResolution.results.length > 0) {
+        if (citedShaResolution.results.length > 0) {
           void writeAuditLog(db, issue, "issue.done_transition_cited_sha_resolved", {
             results: citedShaResolution.results,
             decisionCarried,
@@ -6790,7 +6779,7 @@ export function issueRoutes(
     if (tierResult.zeroDeltaMeasurement) {
       return finishAllowed({ ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, ...landing });
     }
-    if (!shadowObservation) recordGuardSkipDisposition();
+    recordGuardSkipDisposition();
     return finishAllowed({ ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, ...landing });
   }
 
