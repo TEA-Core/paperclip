@@ -635,7 +635,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
       };
       const newRun = await withAlreadyHeldIssueGuard(
-        tx, input.companyId, [input.issue.id], promotedValues,
+        tx, input.companyId, promotedValues,
         (guard) => insertLiveRun(tx, guard, promotedValues),
       );
 
@@ -808,7 +808,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           updatedAt: now,
       };
       const queuedRun = await withAlreadyHeldIssueGuard(
-        tx, companyId, [issue.id], reviewValues,
+        tx, companyId, reviewValues,
         (guard) => insertLiveRun(tx, guard, reviewValues),
       );
 
@@ -874,7 +874,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           updatedAt: now,
       };
       const queuedRun = await withAlreadyHeldIssueGuard(
-        tx, companyId, [issue.id], immediateValues,
+        tx, companyId, immediateValues,
         (guard) => insertLiveRun(tx, guard, immediateValues),
       );
 
@@ -1429,7 +1429,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           },
           reader: createWakeAdmissionReader(tx, companyId),
           writer: createWakeAdmissionWriter(tx, companyId),
-          fresh: createFreshIssueRunStore(tx, companyId, issueId),
+          fresh: createFreshIssueRunStore(tx, companyId),
         });
       }));
     } catch (error) {
@@ -1705,7 +1705,6 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
 export function createFreshIssueRunStore(
   rawTx: IssueAdmissionDbTransaction,
   companyId: string,
-  heldIssueId?: string,
 ): FreshIssueRunStore<HeartbeatRunRow> {
   const tx = rawTx as unknown as Db;
   return {
@@ -1765,7 +1764,7 @@ export function createFreshIssueRunStore(
     async insertQueuedRun(seed) {
       const liveValues = { ...seed, companyId, status: "queued" as const };
       return withAlreadyHeldIssueGuard(
-        tx, companyId, [heldIssueId, seed.issueId], liveValues,
+        tx, companyId, liveValues,
         (guard) => insertLiveRun(tx, guard, liveValues),
       );
     },

@@ -1,6 +1,6 @@
-import { and, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import { HEARTBEAT_RUN_STATUSES, isUuidLike } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { isTransactionHandle } from "../db-handle.js";
 
@@ -37,6 +37,11 @@ const statusCasProofs = new WeakMap<StatusCasProof, { tx: object; companyId: str
 
 export const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 export type LiveRunStatus = (typeof LIVE_RUN_STATUSES)[number];
+export const TERMINAL_RUN_STATUSES = HEARTBEAT_RUN_STATUSES.filter(
+  (status): status is Exclude<(typeof HEARTBEAT_RUN_STATUSES)[number], LiveRunStatus> =>
+    !LIVE_RUN_STATUSES.includes(status as LiveRunStatus),
+);
+export type TerminalRunStatus = (typeof TERMINAL_RUN_STATUSES)[number];
 
 export const UNBOUND_LIVE_RUN_REASONS = [
   "no_issue_binding",
@@ -44,7 +49,7 @@ export const UNBOUND_LIVE_RUN_REASONS = [
 ] as const;
 export type UnboundLiveRunReason = (typeof UNBOUND_LIVE_RUN_REASONS)[number];
 
-export type LiveRunDb = Pick<Db, "insert" | "select">;
+export type LiveRunDb = Pick<Db, "insert" | "select" | "execute">;
 
 export class LiveRunInsertRefusedError extends Error {
   readonly code: string;
@@ -83,7 +88,7 @@ export type LiveRunInsertValues = Omit<HeartbeatRunInsert, "status"> & {
   status: LiveRunStatus;
 };
 export type HistoricalRunInsertValues = Omit<HeartbeatRunInsert, "status"> & {
-  status: Exclude<NonNullable<HeartbeatRunInsert["status"]>, LiveRunStatus>;
+  status: TerminalRunStatus;
 };
 
 export type LiveRunIssueBinding =
@@ -163,15 +168,37 @@ async function withRegisteredIssueLockToken<T>(
   }
 }
 
+async function transactionAlreadyHoldsIssueRow(
+  tx: LiveRunDb,
+  companyId: string,
+  issueId: string,
+): Promise<boolean> {
+  const [row] = await tx.execute(sql`
+    select exists (
+      select 1
+      from issues i
+      join pg_locks l
+        on l.locktype = 'tuple'
+       and l.pid = pg_backend_pid()
+       and l.granted
+       and l.relation = i.tableoid
+       and l.page = split_part(trim(both '()' from i.ctid::text), ',', 1)::int
+       and l.tuple = split_part(trim(both '()' from i.ctid::text), ',', 2)::int
+      where i.id = ${issueId} and i.company_id = ${companyId}
+    ) as held
+  `);
+  return Boolean((row as { held?: boolean } | undefined)?.held);
+}
+
 /**
- * Mint an issue-lock guard when the resolved binding is already one of the
- * held issue ids. Does not lock a different issue. No binding returns the
- * matching unbound exemption.
+ * Resolve the binding, then take the issue row lock in this transaction
+ * before registering a token. A caller that already holds the row pays a
+ * no-op re-lock. A caller that only claimed the hold gets a real lock and a
+ * log line. No binding returns the matching unbound exemption.
  */
 export async function withAlreadyHeldIssueGuard<T>(
   tx: LiveRunDb,
   companyId: string,
-  heldIssueIds: readonly (string | null | undefined)[],
   values: {
     nativeIssueId?: string | null;
     issueId?: string | null;
@@ -181,13 +208,24 @@ export async function withAlreadyHeldIssueGuard<T>(
 ): Promise<T> {
   const binding = resolveLiveRunIssueBinding(values);
   if (binding.kind === "conflict") throw new LiveRunInsertRefusedError("binding_conflict");
-  if (binding.kind === "issue") {
-    if (!heldIssueIds.some((issueId) => typeof issueId === "string" && canonicalIssueIdentity(issueId) === binding.issueId)) {
-      throw new LiveRunInsertRefusedError("held_issue_binding_mismatch");
-    }
-    return withRegisteredIssueLockToken(tx, companyId, binding.issueId, (token) => callback({ kind: "issue-lock", token }));
+  if (binding.kind !== "issue") {
+    return callback(unboundLiveRun(binding.kind === "unsupported" ? "unsupported_nested_binding" : "no_issue_binding"));
   }
-  return callback(unboundLiveRun(binding.kind === "unsupported" ? "unsupported_nested_binding" : "no_issue_binding"));
+  if (!isTransactionHandle(tx)) throw new LiveRunInsertRefusedError("transaction_required");
+  const alreadyHeld = await transactionAlreadyHoldsIssueRow(tx, companyId, binding.issueId);
+  const [row] = await tx
+    .select({ id: issues.id })
+    .from(issues)
+    .where(and(eq(issues.id, binding.issueId), eq(issues.companyId, companyId)))
+    .for("update");
+  if (!row) throw new LiveRunInsertRefusedError("issue_not_found");
+  if (!alreadyHeld) {
+    logger.warn(
+      { companyId, issueId: binding.issueId },
+      "live run insert took an issue lock the caller claimed to hold",
+    );
+  }
+  return withRegisteredIssueLockToken(tx, companyId, binding.issueId, (token) => callback({ kind: "issue-lock", token }));
 }
 
 export async function lockIssueForLiveRunInsert<T>(
@@ -316,7 +354,7 @@ export async function insertHistoricalRun(
   tx: LiveRunDb,
   values: HistoricalRunInsertValues,
 ): Promise<typeof heartbeatRuns.$inferSelect> {
-  if (LIVE_RUN_STATUSES.includes(values.status as LiveRunStatus)) {
+  if (!(TERMINAL_RUN_STATUSES as readonly string[]).includes(values.status)) {
     throw new LiveRunInsertRefusedError("historical_status_required");
   }
   const [run] = await tx.insert(heartbeatRuns).values(values).returning();

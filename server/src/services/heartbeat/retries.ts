@@ -914,6 +914,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
+    // The durable scope is the issue column or a nested paperclipIssue id.
+    // A legacy context-only issue id is not promoted into a lock binding.
+    if (!issueId && !nestedIssueLockId) delete retryContextSnapshot.issueId;
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
       retryContextSnapshot,
@@ -1444,7 +1447,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             updatedAt: now,
         };
         const scheduledRun = await withAlreadyHeldIssueGuard(
-          tx, run.companyId, [issueId, nestedIssueLockId], scheduledRunValues,
+          tx, run.companyId, scheduledRunValues,
           (guard) => insertLiveRun(tx, guard, scheduledRunValues),
         );
 

@@ -8901,7 +8901,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continuationAttempt,
       };
       const newRun = await withAlreadyHeldIssueGuard(
-        tx, agent.companyId, [nestedIssueId && isUuidLike(nestedIssueId) ? nestedIssueId : null], queuedRunValues,
+        tx, agent.companyId, queuedRunValues,
         (guard) => insertLiveRun(tx, guard, queuedRunValues),
       );
 

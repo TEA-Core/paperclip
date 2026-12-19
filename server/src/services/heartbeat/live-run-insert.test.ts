@@ -9,6 +9,7 @@ import {
   insertLiveRun,
   lockIssueForLiveRunInsert,
   resolveLiveRunIssueBinding,
+  withAlreadyHeldIssueGuard,
   statusCasGuard,
   updateIssueForSelfDeclaredLiveRun,
   unboundLiveRun,
@@ -263,10 +264,40 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
       ...values(company.id, agent.id),
       status: "queued" as unknown as "succeeded",
     })).rejects.toMatchObject({ code: "historical_status_required" });
+    await expect(insertHistoricalRun(db, {
+      ...values(company.id, agent.id),
+      status: "not-a-terminal-status" as unknown as "succeeded",
+    })).rejects.toMatchObject({ code: "historical_status_required" });
     await expect(insertLiveRun(db, unboundLiveRun("no_issue_binding"), {
       ...values(company.id, agent.id),
       status: "failed" as unknown as "queued",
     })).rejects.toMatchObject({ code: "live_status_required" });
+  });
+
+  it("holds the issue row for a claimed-held guard until the transaction ends", async () => {
+    const { company, agent, issue } = await fixture();
+    const locked = defer();
+    const release = defer();
+    const holder = db.transaction(async (tx) => {
+      await withAlreadyHeldIssueGuard(tx, company.id, {
+        issueId: issue.id,
+        contextSnapshot: { issueId: issue.id },
+      }, async (guard) => {
+        await insertLiveRun(tx, guard, values(company.id, agent.id, {
+          issueId: issue.id,
+          contextSnapshot: { issueId: issue.id },
+        }));
+        locked.resolve();
+        await release.promise;
+      });
+    });
+    await locked.promise;
+    await expect(db.transaction(async (tx) => {
+      await tx.execute(sql`set local lock_timeout = '200ms'`);
+      await tx.update(issues).set({ status: "blocked" }).where(eq(issues.id, issue.id));
+    })).rejects.toMatchObject({ cause: { code: "55P03" } });
+    release.resolve();
+    await holder;
   });
 
   it("refuses a second live insert while another transaction holds the issue lock", async () => {
