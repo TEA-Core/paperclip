@@ -143,6 +143,7 @@ function registerModuleMocks() {
     }),
     issueService: () => mockIssueService,
     logActivity: vi.fn(async () => undefined),
+    logActivityInTransactionBestEffort: vi.fn(async () => undefined),
     projectService: () => ({}),
     routineService: () => ({
       syncRunStatusForIssue: vi.fn(async () => undefined),

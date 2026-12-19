@@ -625,6 +625,9 @@ bindings require a board delivery receipt. An existing receipt for the PR must
 still authorize the published head. A later head on the certified PR may be
 re-stamped only after Guard A verifies unchanged content.
 
+The board-close declaration, bypass, and shadow-activity contract is documented
+in [`docs/api/issues.md`](../docs/api/issues.md).
+
 ### Board record-only disposition
 
 A write-capable board operator can call
@@ -654,7 +657,8 @@ reclaim is enabled; otherwise the archive keeps both. Reusable sandbox leases an
 wakes, recovery actions, routine runs and agent goals also behave as after an
 ordinary terminal close. The audit records
 the actor, reason, workspace and before/after status versions; done dispositions
-also enter the existing board-bypass tier census. The board's disposition does
+also enter the existing board-bypass tier census and follow the board-close
+shadow contract linked above. The board's disposition does
 not create a review decision, repository delivery or tier evidence. It does not
 call the delivery guard or alter the review ladder. Existing required human
 quality-review checks still apply. The board UI action is a separate follow-up;
@@ -753,11 +757,25 @@ workspace is provisioned into its own isolated `git_worktree` at create time
 applies only when the project policy is enabled, allows issue override, does
 not already default to isolation, names no strategy other than `git_worktree`,
 and the project workspace is Git-backed; otherwise the project default stands.
-Provision summary-routine cards with their own fresh isolated-worktree workspace
-after deployment. Provisioning records the canonical Git admin-directory pathname
-and device/inode in workspace metadata; reuse retains that baseline, never learns
-a replacement from mutable Git files. Ordinary agent keys cannot set it. Legacy
-workspaces without it refuse entry with `review_entry_workspace_unverified` and
+Project-scoped summary-generation cards do not run in the project's shared checkout.
+They use `agent_default` only when that realized cwd is outside a Git repository
+and the preference can be stored. Otherwise the creator binds a dedicated non-Git
+directory before assigning the card. If that directory is later removed, the next
+wake restores a fresh non-Git directory on the same workspace row. It does not
+bind the shared checkout. This does not change the project's workspace policy
+or migrate cards that already finished. Ordinary preparation preserves cleanup
+ownership only when the stored row is runtime-created, carries the summary marker,
+and its canonical path remains inside the summary temporary namespace; it never
+promotes an unowned row. Archiving and the archived-workspace sweep remove both
+the directory and row only under those same conditions after the source issue is
+`done` or `cancelled` and no run is active. Archiving still succeeds while the
+source is nonterminal or its run remains active, but retains the directory and
+row. Restoration and reclamation are serialized by the workspace lifecycle lock.
+Provisioning an isolated Git worktree records the canonical Git admin-directory
+pathname and device/inode in workspace metadata; reuse retains that baseline,
+never learns a replacement from mutable Git files. Ordinary agent keys cannot
+set it. Legacy workspaces without it refuse entry with
+`review_entry_workspace_unverified` and
 must be reprovisioned. This change does not edit or migrate live routines.
 
 The owner yields its isolated directory while its conditional PATCH runs.

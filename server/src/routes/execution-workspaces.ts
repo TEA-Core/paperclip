@@ -43,11 +43,13 @@ import {
 } from "../services/index.js";
 import { mergeExecutionWorkspaceConfig, readExecutionWorkspaceConfig } from "../services/execution-workspaces.js";
 import { isProtectedDeliveryBranch, parseProjectExecutionWorkspacePolicy } from "../services/execution-workspace-policy.js";
+import { summaryNonGitReclaimAllowed } from "../services/summary-non-git-path.js";
 import { createGitRemoteAuthProvider } from "../services/git-credentials.js";
 import { readProjectWorkspaceRuntimeConfig } from "../services/project-workspace-runtime-config.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
   cleanupExecutionWorkspaceArtifacts,
+  reclaimRuntimeCreatedSummaryWorkspace,
   ensurePersistedExecutionWorkspaceAvailable,
   listConfiguredRuntimeServiceEntries,
   preserveUnpushedWorktreeCommits,
@@ -1479,7 +1481,8 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               await removePluginWorkspace(db, opts.pluginWorkerManager, workspace, readiness.git?.headSha ?? null);
               return { cleaned: true, warnings: [] };
             }
-            return cleanupExecutionWorkspaceArtifacts({
+            const cleanupInput = {
+              db,
               workspace: existing,
               projectWorkspace,
               teardownCommand: configForCleanup?.teardownCommand ?? projectPolicy?.workspaceStrategy?.teardownCommand ?? null,
@@ -1488,7 +1491,11 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                 companyId: existing.companyId,
                 executionWorkspaceId: existing.id,
               }),
-            });
+            };
+            if (await summaryNonGitReclaimAllowed(existing, db)) {
+              return reclaimRuntimeCreatedSummaryWorkspace(db, cleanupInput);
+            }
+            return cleanupExecutionWorkspaceArtifacts(cleanupInput);
           },
         });
         if (fenced.skippedReopened) {

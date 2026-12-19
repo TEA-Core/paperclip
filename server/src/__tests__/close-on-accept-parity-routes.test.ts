@@ -408,6 +408,22 @@ describeEmbeddedPostgres("close-on-accept parity on a canonical todo card with a
     expect(await readDecisions(seeded)).toEqual([
       expect.objectContaining({ stageId: seeded.stageId, actorUserId: seeded.reviewerUserId, outcome: "approved" }),
     ]);
+    const shadows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+      eq(activityLog.entityId, seeded.issueId), eq(activityLog.action, "issue.board_close_shadow"),
+    ));
+    expect(shadows).toHaveLength(1);
+    expect(shadows[0]?.details).toMatchObject({
+      outcome: "wouldRefuse",
+      refusalCode: "done_transition_missing_tier_declaration",
+      deliveryRequirement: "record_only",
+    });
+    await vi.waitFor(async () => {
+      expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.entityId, seeded.issueId),
+        eq(activityLog.action, "issue.done_tier_declaration_skipped"),
+        sql`${activityLog.details}->>'skipReason' = 'board_actor_bypass'`,
+      ))).toHaveLength(1);
+    });
   });
 
   it.each([

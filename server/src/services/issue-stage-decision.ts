@@ -169,6 +169,11 @@ export async function applyReviewEscalationDecision(args: {
   updateFields.actorAgentId = actor.agentId ?? null;
   updateFields.actorRunId = actor.agentId ? actor.runId ?? null : null;
   updateFields.actorUserId = actor.userId ?? null;
+  if (updateFields.status === "done" && actor.userId && !actor.agentId) {
+    updateFields.boardCloseDecisionCarried = true;
+    updateFields.boardCloseCommentBody = decision.body ?? null;
+    updateFields.boardCloseRunId = actor.runId ?? null;
+  }
   updateFields.actorAgentApiKeyId = actor.agentId ? actor.agentApiKeyId ?? null : null;
   updateFields.boardApiKeyId = actor.userId ? actor.boardApiKeyId ?? null : null;
   if (transition.workflowControlledAssignment) {

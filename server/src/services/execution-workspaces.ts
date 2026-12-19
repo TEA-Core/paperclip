@@ -12,6 +12,7 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAcces
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
+import { deleteReclaimedSummaryWorkspaceRow } from "./summary-non-git-path.js";
 import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
   mayBeIsolatedTaskDirectoryWorkspace, readTaskDirectoryRetention, restoreIsolatedTaskDirectory, supersedeTaskDirectoryRestorePoint,
@@ -127,7 +128,8 @@ import {
   listCurrentRuntimeServicesForProjectWorkspaces,
   selectConfiguredRuntimeServiceRows,
 } from "./workspace-runtime-read-model.js";
-import { detectDefaultBranch, normalizeDefaultBranchForComparison } from "./workspace-runtime.js";
+import { detectDefaultBranch, normalizeDefaultBranchForComparison, reclaimRuntimeCreatedSummaryWorkspace } from "./workspace-runtime.js";
+import { summaryNonGitReclaimAllowed } from "./summary-non-git-path.js";
 
 export type TaskWorkspaceBindingPatch = Partial<Pick<typeof issues.$inferInsert,
   "executionWorkspaceId" | "projectWorkspaceId" | "executionWorkspacePreference" | "executionWorkspaceSettings"
@@ -3641,6 +3643,47 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     });
   }
 
+  async function reclaimArchivedSummaryWorkspace(
+    workspace: ExecutionWorkspaceRow,
+  ): Promise<{ cleaned: boolean; warnings: string[]; skippedReopened?: boolean }> {
+    const capturedGeneration = readExecutionWorkspaceLifecycleGeneration(
+      workspace.metadata as Record<string, unknown> | null,
+    );
+    try {
+      return await fenceLifecycleGenerationWrite({
+        workspaceId: workspace.id,
+        expectedGeneration: capturedGeneration,
+        sweepOwned: true,
+        isWriteTarget: (fresh) => fresh.status === "archived",
+        onSkip: () => ({ cleaned: false, warnings: [], skippedReopened: true }),
+        write: async ({ tx }) => {
+          const fresh = await tx
+            .select()
+            .from(executionWorkspaces)
+            .where(and(
+              eq(executionWorkspaces.id, workspace.id),
+              eq(executionWorkspaces.companyId, workspace.companyId),
+              eq(executionWorkspaces.status, "archived"),
+            ))
+            .then((rows) => rows[0] ?? null);
+          if (!fresh) return { cleaned: false, warnings: [], skippedReopened: true };
+          return reclaimRuntimeCreatedSummaryWorkspace(tx as unknown as Db, { workspace: fresh });
+        },
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "workspace_source_scope_changed") throw error;
+      const fresh = await db.select({ status: executionWorkspaces.status, metadata: executionWorkspaces.metadata })
+        .from(executionWorkspaces)
+        .where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, workspace.companyId)))
+        .then((rows) => rows[0] ?? null);
+      if (!fresh || fresh.status !== "archived"
+        || readExecutionWorkspaceLifecycleGeneration(fresh.metadata) !== capturedGeneration) {
+        return { cleaned: false, warnings: [], skippedReopened: true };
+      }
+      throw error;
+    }
+  }
+
   async function runTerminalWorkspaceCleanup(
     workspace: ExecutionWorkspaceRow,
     expectedHeadSha: string | null,
@@ -3712,6 +3755,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         workspaceCwd: workspace.cwd,
       });
       const cleanup = await cleanupExecutionWorkspaceArtifacts({
+        db: cleanupDb,
         workspace,
         projectWorkspace,
         cleanupCommand: config?.cleanupCommand ?? null,
@@ -3743,6 +3787,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           executionWorkspaceId: workspace.id,
           detachOpenIssues: true,
         });
+      }
+      if (cleanup.cleaned) {
+        await deleteReclaimedSummaryWorkspaceRow(tx as unknown as Db, workspace);
       }
       const cleanupReason = [ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON, ...cleanup.warnings].join(" | ");
       if (!cleanup.cleaned || cleanup.warnings.length > 0) {
@@ -4982,6 +5029,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           sql`(${executionWorkspaces.metadata}->'isolatedRepositoryRehome') IS NOT NULL`,
           sql`(${executionWorkspaces.metadata}->'isolatedRepositoryRehome'->>'cleanedAt') IS NULL`) : undefined,
         opts.taskDirectoryRetention ? taskDirectoryCandidateFilter() : undefined,
+        and(
+          eq(executionWorkspaces.status, "archived"),
+          eq(executionWorkspaces.providerType, "local_fs"),
+          sql`${executionWorkspaces.metadata}->>'createdByRuntime' = 'true'`,
+          sql`${executionWorkspaces.metadata}->>'paperclipSummaryNonGit' = 'true'`,
+        ),
       );
       const openCandidateFilter = and(
         sql<boolean>`${executionWorkspaces.sourceIssueId} IS NOT NULL`,
@@ -5242,6 +5295,26 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           ...await releaseEndedTerminalHold(candidate.workspace),
           sourceIssueStatus: candidate.sourceIssueStatus,
         };
+        if (await summaryNonGitReclaimAllowed(workspace, db) && isClosedExecutionWorkspaceStatus(workspace.status)) {
+          if (pageActiveRunWorkspaces.has(workspace.id)) {
+            keep(workspace, "active run", "skippedActiveRun");
+            terminalWorkspaceDeadlines.delete(workspace.id);
+            continue;
+          }
+          if (dryRun) {
+            logDryRun(workspace, "archive_record_only", "runtime-created summary directory");
+            continue;
+          }
+          try {
+            const cleanup = await reclaimArchivedSummaryWorkspace(workspace);
+            if (cleanup.skippedReopened) result.skippedReopened += 1;
+            else if (cleanup.cleaned) result.archived += 1;
+            else result.cleanupFailed += 1;
+          } catch {
+            result.cleanupFailed += 1;
+          }
+          continue;
+        }
         // Trash deletion is part of compaction, so a sweep that skips compaction
         // also leaves leftover trash for a later sweep.
         if (options.compact !== false && !dryRun) await purgeCompactionTrashIfDue(workspace);
@@ -6113,6 +6186,22 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           },
         });
         if (recordOnlyReason && !cleanupRecordOnly) {
+          if (await summaryNonGitReclaimAllowed(archived, db)) {
+            try {
+              const cleanup = await reclaimArchivedSummaryWorkspace(archived);
+              if (cleanup.skippedReopened) {
+                result.skippedReopened += 1;
+                continue;
+              }
+              if (!cleanup.cleaned) {
+                result.cleanupFailed += 1;
+                continue;
+              }
+            } catch {
+              result.cleanupFailed += 1;
+              continue;
+            }
+          }
           result.archived += 1;
           continue;
         }

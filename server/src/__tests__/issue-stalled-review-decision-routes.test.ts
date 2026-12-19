@@ -1159,8 +1159,46 @@ async function seedTier2RepoContext(companyId: string, issueId: string) {
       }
       const [persisted] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
       expect(persisted!.status).toBe(expectedIssueStatus);
+      if (expectedStatus === 200) {
+        const shadows = (await db.select({
+          action: activityLog.action,
+          entityId: activityLog.entityId,
+          details: activityLog.details,
+        }).from(activityLog)).filter((row) => row.entityId === issueId && row.action === "issue.board_close_shadow");
+        expect(shadows).toHaveLength(1);
+        expect(shadows[0]?.details).toMatchObject({ outcome: "wouldAccept", refusalCode: null });
+      }
     },
   );
+
+  it("board fallback approve with no tier line still closes and the shadow says wouldRefuse", async () => {
+    const seeded = await seedCompany("SHR");
+    const issueId = await seedTwoStageDeliveryCard({
+      companyId: seeded.companyId,
+      identifier: "SHR-1",
+      firstParticipantUserId: seeded.peerUserId,
+      secondParticipantUserId: seeded.peerUserId,
+      returnAssigneeAgentId: seeded.peerAgentId,
+      firstStageHead: DELIVERED_HEAD,
+    });
+    servedBranchHead.value = DELIVERED_HEAD;
+    const res = await request(app(boardActor(seeded.companyId, seeded.memberUserId)))
+      .post(`/api/issues/${issueId}/stalled-review-decision`)
+      .send({ action: "approve", note: "Approving the stalled review without a tier line." });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const [persisted] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(persisted!.status).toBe("done");
+    const shadows = (await db.select({
+      action: activityLog.action,
+      entityId: activityLog.entityId,
+      details: activityLog.details,
+    }).from(activityLog)).filter((row) => row.entityId === issueId && row.action === "issue.board_close_shadow");
+    expect(shadows).toHaveLength(1);
+    expect(shadows[0]?.details).toMatchObject({
+      outcome: "wouldRefuse",
+      refusalCode: "done_transition_missing_tier_declaration",
+    });
+  });
 
   it("rejects stale or covered reviews and serializes concurrent decisions", async () => {
     const seeded = await seedCompany("RCE");

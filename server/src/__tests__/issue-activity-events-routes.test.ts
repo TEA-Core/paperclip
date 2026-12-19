@@ -72,6 +72,7 @@ function registerModuleMocks() {
 
   vi.doMock("../services/activity-log.js", () => ({
     logActivity: mockLogActivity,
+    logActivityInTransactionBestEffort: vi.fn(async () => undefined),
   }));
 
   vi.doMock("../services/feedback.js", () => ({
@@ -144,6 +145,7 @@ function registerModuleMocks() {
     }),
     issueService: () => mockIssueService,
     logActivity: mockLogActivity,
+    logActivityInTransactionBestEffort: vi.fn(async () => undefined),
     projectService: () => ({}),
     routineService: () => mockRoutineService,
     workProductService: () => ({}),

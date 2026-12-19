@@ -10,6 +10,7 @@ import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
 import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
+import { deleteReclaimedSummaryWorkspaceRow, isSummaryNonGitWorkspacePath, summaryNonGitReclaimAllowed } from "./summary-non-git-path.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
@@ -8343,10 +8344,13 @@ async function findGitMarkerEntry(root: string): Promise<string | null> {
 
 function isInsideLocalWorkspaceManagedRoot(candidate: string): boolean {
   const instanceRoot = resolvePaperclipInstanceRoot();
-  return ["workspaces", "projects"].some((segment) => {
+  if (["workspaces", "projects"].some((segment) => {
     const rel = path.relative(path.resolve(instanceRoot, segment), candidate);
     return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-  });
+  })) return true;
+  // Summary cards keep their directory in the OS temp namespace. That namespace
+  // is the only temp path this check admits.
+  return isSummaryNonGitWorkspacePath(candidate);
 }
 
 export async function cleanupExecutionWorkspaceArtifacts(input: {
@@ -8372,6 +8376,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   teardownCommand?: string | null;
   recorder?: WorkspaceOperationRecorder | null;
   assertSafeToCleanup?: (() => Promise<void>) | null;
+  db?: Db;
   beforeBranchDelete?: (() => Promise<void>) | null;
   expectedBranchHeadSha?: string | null;
   runCleanupCommands?: boolean;
@@ -8380,6 +8385,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   if (input.workspace.providerType === "plugin") throw new Error("Managed workspace cleanup requires its storage plugin");
   if (readRemoteWorkspaceAuthority(input.workspace.metadata)) throw new Error("Remote workspace cleanup requires its sandbox lifecycle");
   const warnings: string[] = [];
+  let summaryKept = false;
   const workspacePath = input.workspace.providerRef ?? input.workspace.cwd;
   const isolatedSource = await verifiedRecordedIsolatedRemoteSource(input.workspace);
   const repoRoot = input.workspace.providerType === "git_worktree" && workspacePath
@@ -8580,8 +8586,13 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
         warnings.push(
           `Refusing to remove path "${workspacePath}" because it contains a git repository at "${path.dirname(gitMarker)}".`,
         );
-      } else if (!isInsideLocalWorkspaceManagedRoot(resolvedWorkspacePath)) {
-        warnings.push(
+      } else if (
+        isSummaryNonGitWorkspacePath(resolvedWorkspacePath)
+          ? !(input.db != null && await summaryNonGitReclaimAllowed(input.workspace, input.db))
+          : !isInsideLocalWorkspaceManagedRoot(resolvedWorkspacePath)
+      ) {
+        if (isSummaryNonGitWorkspacePath(resolvedWorkspacePath)) summaryKept = true;
+        else warnings.push(
           `Refusing to remove path "${workspacePath}" because it is outside the runtime-managed local workspace roots.`,
         );
       } else {
@@ -8610,7 +8621,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   // A local directory the runtime did not create is never removed here (operator-owned or
   // retained, such as an isolated task directory). Closing such a record has nothing left to
   // clean, so its surviving directory is the intended outcome, not a failed cleanup.
-  const retainedByDesign = input.workspace.providerType === "local_fs" && !createdByRuntime;
+  const retainedByDesign = summaryKept || (input.workspace.providerType === "local_fs" && !createdByRuntime);
   const cleaned =
     !workspacePath ||
     retainedByDesign ||
@@ -8622,6 +8633,19 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
     cleaned,
     warnings,
   };
+}
+
+/** Directory plus row reclaim for a runtime-created summary workspace. Refuses anything else. */
+export async function reclaimRuntimeCreatedSummaryWorkspace(
+  db: Db,
+  input: Parameters<typeof cleanupExecutionWorkspaceArtifacts>[0],
+) {
+  if (!(await summaryNonGitReclaimAllowed(input.workspace, db))) {
+    return { cleaned: false, warnings: ["summary workspace reclaim refused"] };
+  }
+  const cleanup = await cleanupExecutionWorkspaceArtifacts({ ...input, db });
+  if (cleanup.cleaned) await deleteReclaimedSummaryWorkspaceRow(db, input.workspace);
+  return cleanup;
 }
 
 /**
