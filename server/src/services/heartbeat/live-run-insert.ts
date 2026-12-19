@@ -196,6 +196,32 @@ async function transactionAlreadyHoldsIssueRow(
  * no-op re-lock. A caller that only claimed the hold gets a real lock and a
  * log line. No binding returns the matching unbound exemption.
  */
+export type LiveRunBindingPolicy = "stored" | "durable-scope";
+
+/**
+ * Durable scope is the issue column, nativeIssueId, or a nested paperclipIssue id.
+ * A legacy context-only issue id stays in the stored snapshot and is not a lock binding.
+ */
+export function resolveDurableScopeBinding(values: {
+  nativeIssueId?: string | null;
+  issueId?: string | null;
+  contextSnapshot?: Record<string, unknown> | null;
+}): LiveRunIssueBinding {
+  const snapshot = values.contextSnapshot && typeof values.contextSnapshot === "object"
+    ? { ...values.contextSnapshot }
+    : null;
+  const nested = paperclipIssueId(snapshot);
+  const nestedUuid = typeof nested === "string" && isUuidLike(nested);
+  if (snapshot && !values.issueId && !values.nativeIssueId && !nestedUuid) {
+    delete snapshot.issueId;
+  }
+  return resolveLiveRunIssueBinding({
+    nativeIssueId: values.nativeIssueId,
+    issueId: values.issueId,
+    contextSnapshot: snapshot,
+  });
+}
+
 export async function withAlreadyHeldIssueGuard<T>(
   tx: LiveRunDb,
   companyId: string,
@@ -205,8 +231,9 @@ export async function withAlreadyHeldIssueGuard<T>(
     contextSnapshot?: Record<string, unknown> | null;
   },
   callback: (guard: LiveRunInsertGuard) => Promise<T>,
+  policy: LiveRunBindingPolicy = "stored",
 ): Promise<T> {
-  const binding = resolveLiveRunIssueBinding(values);
+  const binding = policy === "durable-scope" ? resolveDurableScopeBinding(values) : resolveLiveRunIssueBinding(values);
   if (binding.kind === "conflict") throw new LiveRunInsertRefusedError("binding_conflict");
   if (binding.kind !== "issue") {
     return callback(unboundLiveRun(binding.kind === "unsupported" ? "unsupported_nested_binding" : "no_issue_binding"));
@@ -311,10 +338,11 @@ export async function insertLiveRun(
   tx: LiveRunDb,
   guard: LiveRunInsertGuard,
   values: LiveRunInsertValues,
+  policy: LiveRunBindingPolicy = "stored",
 ): Promise<typeof heartbeatRuns.$inferSelect> {
   assertLiveStatus(values.status);
   if (!values.companyId) throw new LiveRunInsertRefusedError("company_required");
-  const binding = resolveLiveRunIssueBinding(values);
+  const binding = policy === "durable-scope" ? resolveDurableScopeBinding(values) : resolveLiveRunIssueBinding(values);
   if (binding.kind === "conflict") throw new LiveRunInsertRefusedError("binding_conflict");
 
   if (guard.kind === "issue-lock") {

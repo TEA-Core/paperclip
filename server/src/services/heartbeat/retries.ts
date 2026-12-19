@@ -914,9 +914,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
-    // The durable scope is the issue column or a nested paperclipIssue id.
-    // A legacy context-only issue id is not promoted into a lock binding.
-    if (!issueId && !nestedIssueLockId) delete retryContextSnapshot.issueId;
+    // Keep a legacy context-only issue id in the snapshot for promotion, checkout
+    // admission, and reassignment cleanup. Do not promote it into the issue column.
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
       retryContextSnapshot,
@@ -1448,7 +1447,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         };
         const scheduledRun = await withAlreadyHeldIssueGuard(
           tx, run.companyId, scheduledRunValues,
-          (guard) => insertLiveRun(tx, guard, scheduledRunValues),
+          (guard) => insertLiveRun(tx, guard, scheduledRunValues, "durable-scope"),
+          "durable-scope",
         );
 
         await tx

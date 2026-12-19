@@ -8,6 +8,7 @@ import {
   insertHistoricalRun,
   insertLiveRun,
   lockIssueForLiveRunInsert,
+  resolveDurableScopeBinding,
   resolveLiveRunIssueBinding,
   withAlreadyHeldIssueGuard,
   statusCasGuard,
@@ -272,6 +273,23 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
       ...values(company.id, agent.id),
       status: "failed" as unknown as "queued",
     })).rejects.toMatchObject({ code: "live_status_required" });
+  });
+
+  it("keeps a legacy context issue id without promoting it into a lock binding", async () => {
+    const { company, agent } = await fixture();
+    const legacyIssueId = "33333333-3333-4333-8333-333333333333";
+    const stored = {
+      issueId: null,
+      contextSnapshot: { issueId: legacyIssueId, wakeReason: "native_runner_process_exited" },
+    };
+    expect(resolveLiveRunIssueBinding(stored)).toEqual({ kind: "issue", issueId: legacyIssueId });
+    expect(resolveDurableScopeBinding(stored)).toEqual({ kind: "none" });
+    const run = await insertLiveRun(db, unboundLiveRun("no_issue_binding"), values(company.id, agent.id, {
+      scopeKind: "company",
+      ...stored,
+    }), "durable-scope");
+    expect(run.issueId).toBeNull();
+    expect(run.contextSnapshot).toMatchObject({ issueId: legacyIssueId });
   });
 
   it("holds the issue row for a claimed-held guard until the transaction ends", async () => {
