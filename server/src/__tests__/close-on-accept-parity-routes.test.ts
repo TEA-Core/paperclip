@@ -412,8 +412,8 @@ describeEmbeddedPostgres("close-on-accept parity on a canonical todo card with a
     ));
     expect(shadows).toHaveLength(1);
     expect(shadows[0]?.details).toMatchObject({
-      outcome: "wouldAccept",
-      refusalCode: null,
+      outcome: "wouldRefuse",
+      refusalCode: "done_transition_missing_tier_declaration",
       deliveryRequirement: "record_only",
     });
     expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
