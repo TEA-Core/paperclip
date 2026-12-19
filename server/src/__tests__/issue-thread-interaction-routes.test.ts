@@ -4514,7 +4514,7 @@ describe("issue thread interaction routes", () => {
         .send({});
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
-      expect(mockEvaluateDoneTransitionGuard).toHaveBeenCalledTimes(1);
+      expect(mockEvaluateDoneTransitionGuard).toHaveBeenCalledTimes(2);
       // RA F1: the guard's allowed rows are written once the close committed.
       expect(mockGuardWriteAuditLog).toHaveBeenCalledWith(
         expect.anything(),
@@ -4527,6 +4527,7 @@ describe("issue thread interaction routes", () => {
         closeIssueOnAccept: true,
         closeOnAcceptGuardSnapshot: "guard-snapshot",
         closeOnAcceptFinalizeLandingDebt: expect.any(Function),
+        closeOnAcceptCloseRowAudits: expect.any(Array),
       });
       expect(mockDestroyReusableSandboxLeases).toHaveBeenCalledWith({
         companyId: "company-1",
@@ -4680,7 +4681,7 @@ describe("issue thread interaction routes", () => {
         .send({});
 
       expect(res.status).toBe(409);
-      expect(mockEvaluateDoneTransitionGuard).toHaveBeenCalledTimes(1);
+      expect(mockEvaluateDoneTransitionGuard).toHaveBeenCalledTimes(2);
       expect(mockGuardWriteSkippedAuditLog).not.toHaveBeenCalled();
       expect(mockGuardWriteAuditLog).not.toHaveBeenCalledWith(
         expect.anything(),
@@ -4777,13 +4778,14 @@ describe("issue thread interaction routes", () => {
           interactionId: ALLOWLISTED_INTERACTION_ID,
           status: "done",
         });
-        expect(mockEvaluateDoneTransitionGuard).toHaveBeenCalledTimes(1);
+        expect(mockEvaluateDoneTransitionGuard).toHaveBeenCalledTimes(2);
         expect(mockInteractionService.reconcileAcceptedConfirmationClose).toHaveBeenCalledWith(
           expect.objectContaining({ id: ALLOWLISTED_ISSUE_ID }),
           ALLOWLISTED_INTERACTION_ID,
           { userId: "local-board", boardApiKeyId: null },
           "guard-snapshot",
           expect.any(Function),
+          expect.any(Array),
         );
         expect(mockInteractionService.acceptInteraction).not.toHaveBeenCalled();
         expect(mockIssueService.update).not.toHaveBeenCalled();

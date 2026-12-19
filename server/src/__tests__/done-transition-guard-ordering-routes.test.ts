@@ -1904,6 +1904,137 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         }
       });
 
+      const shadowAction = "issue.board_close_shadow";
+
+      async function shadowRows(issueId: string) {
+        return db.select({ action: activityLog.action, details: activityLog.details }).from(activityLog).where(and(
+          eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId), eq(activityLog.action, shadowAction),
+        ));
+      }
+
+      it("board PATCH with no comment still closes and the shadow row wouldRefuse missing tier evidence", async () => {
+        const { issueId, identifier } = await seedIssue("SHADOWNONE");
+        const before = await terminalState(issueId);
+        const res = await patch(identifier, {});
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(res.body).toMatchObject({ status: "done" });
+        expect(res.body).not.toHaveProperty("wouldRefuse");
+        expect(res.body).not.toHaveProperty("refusalCode");
+        expect(await terminalState(issueId)).toEqual({
+          status: "done", statusVersion: before.statusVersion + 1, completedAt: expect.any(Date),
+        });
+        const bypass = await census(issueId);
+        expect(bypass).toHaveLength(1);
+        expect(bypass[0]?.details).toMatchObject({ skipReason: "board_actor_bypass" });
+        expect(bypass[0]?.details?.tierClaimRejected).toBeUndefined();
+        const shadows = await shadowRows(issueId);
+        expect(shadows).toHaveLength(1);
+        expect(shadows[0]?.details).toEqual({
+          identifier,
+          outcome: "wouldRefuse",
+          refusalCode: "done_transition_missing_tier_declaration",
+          deliveryRequirement: "repository_delivery",
+        });
+      });
+
+      it("board PATCH with a suffix-less Tier 1 line still closes, shadow wouldRefuse, and tierClaimRejected is unchanged", async () => {
+        const { issueId, identifier } = await seedIssue("SHADOWSUFFIX");
+        const res = await patch(identifier, {
+          comment: "Closed at Tier 1 (landed, not liveness-probed): missing the required suffix.",
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(res.body).toMatchObject({ status: "done" });
+        const bypass = await census(issueId);
+        expect(bypass).toHaveLength(1);
+        expect(bypass[0]?.details).toMatchObject({ skipReason: "board_actor_bypass", tierClaimRejected: true });
+        const shadows = await shadowRows(issueId);
+        expect(shadows).toHaveLength(1);
+        expect(shadows[0]?.details).toMatchObject({
+          outcome: "wouldRefuse",
+          refusalCode: "done_transition_missing_tier_declaration",
+          deliveryRequirement: "repository_delivery",
+        });
+      });
+
+      it("board PATCH with a verified Tier 1 line still closes, shadow wouldAccept, and writes exactly one tier-close row", async () => {
+        const { issueId, identifier } = await seedIssue("SHADOWTIER1");
+        const res = await patch(identifier, { doneTier: tier1 });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(res.body).toMatchObject({ status: "done" });
+        const rows = await census(issueId);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.action).toBe(tier1Action);
+        const shadows = await shadowRows(issueId);
+        expect(shadows).toHaveLength(1);
+        expect(shadows[0]?.details).toMatchObject({
+          outcome: "wouldAccept",
+          refusalCode: null,
+          deliveryRequirement: "repository_delivery",
+        });
+      });
+
+      it("does not write a shadow row when delivery refuses a board close", async () => {
+        const { issueId, identifier } = await seedIssue("SHADOWDELIV");
+        mockGhFetch.mockImplementation(async (url: string) => new Response(
+          JSON.stringify(url.includes("/compare/") ? { ahead_by: 3 } : []), { status: 200 },
+        ));
+        const before = await terminalState(issueId);
+        const res = await patch(identifier, {});
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body).toMatchObject({ code: "done_transition_missing_delivery" });
+        expect(await terminalState(issueId)).toEqual(before);
+        expect(await shadowRows(issueId)).toEqual([]);
+        expect(await census(issueId)).toEqual([]);
+      });
+
+      it("keeps the board close when shadow evaluation throws and leaks nothing into the response", async () => {
+        const { issueId, identifier } = await seedIssue("SHADOWTHROW");
+        beforeTierEvaluation.mockImplementation(() => {
+          throw new Error("injected shadow observation failure");
+        });
+        const res = await patch(identifier, {});
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(JSON.stringify(res.body)).not.toContain("injected shadow observation failure");
+        expect(res.body).toMatchObject({ status: "done" });
+        const bypass = await census(issueId);
+        expect(bypass).toHaveLength(1);
+        expect(bypass[0]?.details?.skipReason).toBe("board_actor_bypass");
+        expect(await shadowRows(issueId)).toEqual([]);
+      });
+
+      it("leaves no shadow row when the board close transaction rolls back", async () => {
+        const { issueId, identifier } = await seedIssue("SHADOWROLLBACK");
+        await db.execute(sql`create sequence test_board_shadow_close_attempt`);
+        await db.execute(sql`create function test_fail_board_shadow_close() returns trigger language plpgsql as $$
+          begin
+            if exists (select 1 from activity_log where entity_id = NEW.id::text
+              and action = 'issue.board_close_shadow') then
+              perform nextval('test_board_shadow_close_attempt');
+            end if;
+            raise exception 'injected late board close failure';
+          end $$`);
+        await db.execute(sql`${sql.raw(`create constraint trigger test_fail_board_shadow_close
+          after update on issues deferrable initially deferred
+          for each row when (NEW.id = '${issueId}'::uuid and NEW.status = 'done')
+          execute function test_fail_board_shadow_close()`)}`);
+        try {
+          const before = await terminalState(issueId);
+          const res = await patch(identifier, {});
+          expect(res.status, JSON.stringify(res.body)).toBe(500);
+          expect(await terminalState(issueId)).toEqual(before);
+          expect(await shadowRows(issueId)).toEqual([]);
+          const bypass = await census(issueId);
+          expect(bypass).toHaveLength(1);
+          expect(bypass[0]?.details?.skipReason).toBe("board_actor_bypass");
+          expect(await db.execute(sql`select is_called from test_board_shadow_close_attempt`))
+            .toMatchObject([{ is_called: true }]);
+        } finally {
+          await db.execute(sql`drop trigger test_fail_board_shadow_close on issues`);
+          await db.execute(sql`drop function test_fail_board_shadow_close()`);
+          await db.execute(sql`drop sequence test_board_shadow_close_attempt`);
+        }
+      });
+
       it("records one tier row when two board close requests contend", async () => {
         const { issueId, identifier } = await seedIssue("BOARDRACE");
         const before = await terminalState(issueId);
@@ -1932,6 +2063,80 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       });
     });
 
+    it("writes no shadow row for an agent close, whether refused or accepted", async () => {
+      const refused = await seedIssue("SHADOWAGENTREFUSE");
+      currentActor = agentActor(refused.companyId, refused.agentId, await seedRun(refused.companyId, refused.agentId, refused.issueId));
+      const refusedRes = await request(app).patch(`/api/issues/${refused.identifier}`).send({ status: "done" });
+      expect(refusedRes.status, JSON.stringify(refusedRes.body)).toBe(422);
+      expect(refusedRes.body.code).toBe("done_transition_missing_tier_declaration");
+      expect(await db.select({ action: activityLog.action }).from(activityLog).where(and(
+        eq(activityLog.entityType, "issue"), eq(activityLog.entityId, refused.issueId),
+        eq(activityLog.action, "issue.board_close_shadow"),
+      ))).toEqual([]);
+
+      const accepted = await seedIssue("SHADOWAGENTACCEPT");
+      currentActor = agentActor(accepted.companyId, accepted.agentId, await seedRun(accepted.companyId, accepted.agentId, accepted.issueId));
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) => new Response(
+        JSON.stringify(url.includes("/compare/") ? { ahead_by: 0 } : []), { status: 200 },
+      ));
+      const acceptedRes = await request(app).patch(`/api/issues/${accepted.identifier}`).send({
+        status: "done",
+        doneTier: {
+          tier: "tier1",
+          reason: "No live consumer to probe",
+          landing: { mode: "landedAtTip", mergeCommit: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+        },
+      });
+      expect(acceptedRes.status, JSON.stringify(acceptedRes.body)).toBe(200);
+      const actions = await db.select({ action: activityLog.action }).from(activityLog).where(and(
+        eq(activityLog.entityType, "issue"), eq(activityLog.entityId, accepted.issueId),
+      ));
+      expect(actions.filter((row) => row.action === "issue.done_transition_tier1_close")).toHaveLength(1);
+      expect(actions.filter((row) => row.action === "issue.board_close_shadow")).toEqual([]);
+    });
+
+    it("writes a shadow row in the create transaction when a board actor creates an issue already done", async () => {
+      const { companyId } = await seedIssue("SHADOWCREATE");
+      currentActor = boardActor();
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) => new Response(
+        JSON.stringify(url.includes("/compare/") ? { ahead_by: 0 } : []), { status: 200 },
+      ));
+      const res = await request(app).post(`/api/companies/${companyId}/issues`).send({
+        title: "Created already done",
+        status: "done",
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(res.body).toMatchObject({ status: "done" });
+      const shadows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+        eq(activityLog.entityId, res.body.id), eq(activityLog.action, "issue.board_close_shadow"),
+      ));
+      expect(shadows).toHaveLength(1);
+      expect(shadows[0]?.details).toMatchObject({
+        outcome: "wouldRefuse",
+        refusalCode: "done_transition_missing_tier_declaration",
+        deliveryRequirement: "repository_delivery",
+      });
+      expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.entityId, res.body.id),
+        eq(activityLog.action, "issue.done_tier_declaration_skipped"),
+        sql`${activityLog.details}->>'skipReason' = 'board_actor_bypass'`,
+      ))).toHaveLength(1);
+    });
+    it("writes no shadow row when a board actor cancels instead of closing", async () => {
+      const { issueId, identifier } = await seedIssue("SHADOWCANCEL");
+      currentActor = boardActor();
+      const res = await request(app).patch(`/api/issues/${identifier}`).send({ status: "cancelled" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body).toMatchObject({ status: "cancelled" });
+      expect(await db.select({ action: activityLog.action }).from(activityLog).where(and(
+        eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.board_close_shadow"),
+      ))).toEqual([]);
+    });
     it("AC5: statuses other than done are not subject to the tier gate", async () => {
       // `in_review` carries its own pre-existing review-path disposition rule
       // (SUP-10525), so it is exercised by the broader issue-route suites; here
@@ -2781,6 +2986,9 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           const failed = await close();
           expect(failed.status, JSON.stringify(failed.body)).toBe(500);
           await expectAttemptedDischargeRolledBack(issueId);
+          expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+            eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
+          ))).toEqual([]);
         } finally {
           await removeFailure();
         }
@@ -2792,6 +3000,15 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         expect(accepted.status, JSON.stringify(accepted.body)).toBe(door === "approval-comment" ? 201 : 200);
         expect((await debtRows(issueId))[0]?.details?.landingDebtDisposition).toBe("discharged");
         expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("done");
+        const shadows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+          eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
+        ));
+        expect(shadows).toHaveLength(1);
+        expect(shadows[0]?.details).toMatchObject({
+          outcome: "wouldRefuse",
+          refusalCode: "done_transition_missing_tier_declaration",
+          deliveryRequirement: "record_only",
+        });
       },
     );
 

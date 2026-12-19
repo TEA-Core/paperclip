@@ -654,9 +654,20 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         sql`${activityLog.details}->>'skipReason' = 'board_actor_bypass'`,
       ));
       expect(census[0]!.count).toBe(status === "done" ? 1 : 0);
+      const shadows = saved.activity.filter(row => row.action === "issue.board_close_shadow");
+      if (status === "done") {
+        expect(mockDeliveryGuard).toHaveBeenCalled();
+        expect(shadows).toHaveLength(1);
+        expect(shadows[0]?.details).toMatchObject({
+          outcome: "wouldRefuse",
+          deliveryRequirement: "record_only",
+        });
+      } else {
+        expect(mockDeliveryGuard).not.toHaveBeenCalled();
+        expect(shadows).toEqual([]);
+      }
       expect(await db.select().from(issueDeliveryReceipts).where(eq(issueDeliveryReceipts.sourceIssueId, fixture.issueId))).toEqual([]);
       expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, fixture.issueId))).toEqual([]);
-      expect(mockDeliveryGuard).not.toHaveBeenCalled();
       expect(mockGhFetch).not.toHaveBeenCalled();
       expect(git(fixture.worktree, "rev-parse", "--is-inside-work-tree")).toBe("true");
     });

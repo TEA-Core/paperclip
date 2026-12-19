@@ -4646,6 +4646,9 @@ const NO_WORKSPACE_ALLOWED_ACTIVITY_ACTIONS: ReadonlySet<string> = new Set([
   "issue.done_transition_guard_skipped",
   "issue.done_tier_declaration_skipped",
   "issue.done_transition_tier1_close",
+  // Slice-1 observation only. A later no-repository scan must not treat the
+  // measurement row as repository evidence or as a new refusal.
+  "issue.board_close_shadow",
   "issue.document_locked",
   "issue.document_unlocked",
   "issue.checked_out",
@@ -6300,6 +6303,7 @@ export async function checkBranchAbsentLandedAtTipAncestry(
   repository: { hostname: string; owner: string; repo: string },
   defaultRef: string,
   branch: string,
+  quiet = false,
 ): Promise<{ nonAncestorShas: string[] }> {
   const citations = extractBranchAbsentLandedAtTipCitations(text, repository);
   if (citations.length === 0) return { nonAncestorShas: [] };
@@ -6367,7 +6371,7 @@ export async function checkBranchAbsentLandedAtTipAncestry(
     }
   }
   clearTimeout(deadline);
-  if (unmeasured.length > 0) {
+  if (unmeasured.length > 0 && !quiet) {
     await writeAuditLog(db, issue, "issue.done_transition_guard_ancestry_unmeasured", {
       reason: BRANCH_ABSENT_SKIP_CLASS,
       branch,
@@ -8394,6 +8398,7 @@ async function evaluateDoneTransitionGuardCore(
       parsed,
       ctx.defaultRef!,
       branch,
+      observer?.quiet === true,
     );
     if (ancestry.nonAncestorShas.length > 0) {
       await writeSkippedAudit(db, issue, {
@@ -9209,9 +9214,11 @@ export async function evaluateDoneTransitionGuard(
   // waiting only on that review (pendingFinalAgentReview). Every other door
   // (other agent closes, the landing backstop) leaves it off, so no other agent
   // close path accepts more evidence than it did before.
-  options: { acceptBoardLandingProof?: boolean; closeComment?: string | null } = {},
+  options: { acceptBoardLandingProof?: boolean; closeComment?: string | null; quiet?: boolean } = {},
 ): Promise<DoneTransitionGuardResult> {
-  const observer: { census?: DoneTransitionCensus; landingContext?: IssueRepoContext } = {};
+  const observer: { census?: DoneTransitionCensus; landingContext?: IssueRepoContext; quiet?: boolean } = {
+    quiet: options.quiet === true,
+  };
   const result = await evaluateDoneTransitionGuardCore(
     db,
     issue,
@@ -9262,7 +9269,8 @@ export async function evaluateDoneTransitionGuard(
   }
   const census = observer.census;
   if (
-    result.allowed
+    !observer.quiet
+    && result.allowed
     && census
     && census.count < 2
     && census.count + census.excludedChildIdentifiers.length >= 2

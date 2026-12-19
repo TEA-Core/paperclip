@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -407,6 +407,20 @@ describeEmbeddedPostgres("close-on-accept parity on a canonical todo card with a
     expect(await readDecisions(seeded)).toEqual([
       expect.objectContaining({ stageId: seeded.stageId, actorUserId: seeded.reviewerUserId, outcome: "approved" }),
     ]);
+    const shadows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+      eq(activityLog.entityId, seeded.issueId), eq(activityLog.action, "issue.board_close_shadow"),
+    ));
+    expect(shadows).toHaveLength(1);
+    expect(shadows[0]?.details).toMatchObject({
+      outcome: "wouldAccept",
+      refusalCode: null,
+      deliveryRequirement: "record_only",
+    });
+    expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+      eq(activityLog.entityId, seeded.issueId),
+      eq(activityLog.action, "issue.done_tier_declaration_skipped"),
+      sql`${activityLog.details}->>'skipReason' = 'board_actor_bypass'`,
+    ))).toHaveLength(1);
   });
 
   it("close-on-accept keeps waking later dependents and the parent when one wake is refused", async () => {

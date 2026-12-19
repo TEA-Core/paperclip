@@ -6311,6 +6311,11 @@ export function issueRoutes(
     // record-only Tier 2 close whose closing run cannot be resolved, so an
     // agent cannot skip the lifetime gate by dropping the run id header.
     closingAgentId?: string | null;
+    // Observation only. Runs the agent close path and returns its decision
+    // without writing audits, posting comments, or returning rows a door would
+    // persist. A board close uses this to measure what the agent guard would
+    // have returned. It never selects the close outcome.
+    shadowObservation?: boolean;
     // SUP-24402: only a door that re-runs verifyZeroDeltaCloseAtTransition
     // inside its status write sets this; every other door leaves it unset, and
     // the zero-delta repository_delivery Tier 2 form then refuses.
@@ -6346,6 +6351,18 @@ export function issueRoutes(
       storedDeliveryRequirement,
       deferAllowedDisposition = false,
     } = input;
+    const shadowObservation = input.shadowObservation === true;
+    async function finishAllowed(
+      outcome: Extract<DoneTransitionGuardOutcome, { ok: true }>,
+    ): Promise<Extract<DoneTransitionGuardOutcome, { ok: true }>> {
+      if (shadowObservation) {
+        return { ...outcome, closeRowAudits: [], recordGuardSkipDisposition: undefined };
+      }
+      if (!boardActor) return outcome;
+      const shadow = await observeBoardCloseAsAgent(input);
+      if (!shadow) return outcome;
+      return { ...outcome, closeRowAudits: [...outcome.closeRowAudits, shadow] };
+    }
 
     // Fresh-create IDs cannot carry pre-existing debt.
     const debt = await prepareLandingDebtClose(db, issue, input.createDoor);
@@ -6364,6 +6381,7 @@ export function issueRoutes(
         // comment still reaches tier-claim evaluation below, including the
         // rejected-claim audit for a disproven landing declaration.
         closeComment: boardActor ? null : commentBody,
+        quiet: shadowObservation,
       },
     );
     // `locked` is the row the terminal write just returned: that UPDATE holds the
@@ -6386,7 +6404,7 @@ export function issueRoutes(
     // The guard's own refusal (409) is not an allowed disposition either, but a
     // skipped result is allowed by construction, so that branch needs no extra row.
     const recordGuardSkipDisposition = () => {
-      if (!guardResult.skipped) return;
+      if (shadowObservation || !guardResult.skipped) return;
       void writeGuardSkippedAuditLog(db, issue, {
         reason: guardResult.reason,
         skipReason: guardResult.skipReason,
@@ -6399,7 +6417,7 @@ export function issueRoutes(
       });
     };
     if (guardResult.skipped || guardResult.skipReason) {
-      if (!guardResult.skipped) {
+      if (!guardResult.skipped && !shadowObservation) {
         void writeAuditLog(db, issue, "issue.done_transition_guard_note", {
           reason: guardResult.reason,
           skipReason: guardResult.skipReason,
@@ -6537,12 +6555,12 @@ export function issueRoutes(
         });
       };
       if (deferAllowedDisposition) {
-        return { ok: true, overrideAccepted, recordGuardSkipDisposition: recordBoardBypass, closeRowAudits: [], ...landing };
+        return finishAllowed({ ok: true, overrideAccepted, recordGuardSkipDisposition: recordBoardBypass, closeRowAudits: [], ...landing });
       }
-      recordBoardBypass();
-      return { ok: true, overrideAccepted, closeRowAudits: [], ...landing };
+      if (!shadowObservation) recordBoardBypass();
+      return finishAllowed({ ok: true, overrideAccepted, closeRowAudits: [], ...landing });
     }
-    if (tierResult.skipped) {
+    if (tierResult.skipped && !shadowObservation) {
       void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
         reason: tierResult.reason,
         skipReason: tierResult.skipReason,
@@ -6550,7 +6568,7 @@ export function issueRoutes(
       });
     }
     if (!tierResult.allowed) {
-      if (tierResult.refusalKind === "unowned_landing") await input.beforeUnownedLandingRefusal?.();
+      if (!shadowObservation && tierResult.refusalKind === "unowned_landing") await input.beforeUnownedLandingRefusal?.();
       // Enforced on every door, including decision-carrying ones (SUP-14367): the
       // SUP-13290 carve-out scoped to the delivery guard only (ADR-074 D6 — a card
       // cannot observe its own merge). The tier declaration is a sentence the
@@ -6593,13 +6611,15 @@ export function issueRoutes(
       // SUP-24298: one refusal row per refused write, written before the deduped
       // thread comment (a coalesced remedy comment must not erase the write's own
       // trace) and whether or not this door persists the comment.
-      await writeDoneTransitionRefusedAuditLog(db, issue, {
-        code: tierResult.code ?? "done_transition_missing_tier_declaration",
-        httpStatus: 422,
-        reason: tierResult.reason,
-        decisionCarried,
-        runId,
-      });
+      if (!shadowObservation) {
+        await writeDoneTransitionRefusedAuditLog(db, issue, {
+          code: tierResult.code ?? "done_transition_missing_tier_declaration",
+          httpStatus: 422,
+          reason: tierResult.reason,
+          decisionCarried,
+          runId,
+        });
+      }
       // SUP-17125: leave a thread-readable refusal record before responding. Fail-closed:
       // a record-write failure propagates to the route's error handler (5xx) rather than
       // returning a 422 with no thread-readable code/remedy (SUP-15878 precedent).
@@ -6699,7 +6719,7 @@ export function issueRoutes(
     if (!boardActor) {
       try {
         const citedShaResolution = await resolveCitedCommits(db, issue, commentBody);
-        if (citedShaResolution.results.length > 0) {
+        if (!shadowObservation && citedShaResolution.results.length > 0) {
           void writeAuditLog(db, issue, "issue.done_transition_cited_sha_resolved", {
             results: citedShaResolution.results,
             decisionCarried,
@@ -6761,15 +6781,57 @@ export function issueRoutes(
     // A no-repository close is still re-probed inside the write transaction, so
     // its skip row is handed to the caller to write once that close commits.
     if (tierResult.landing === "noRepositoryLanding") {
-      return { ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition, closeRowAudits, ...landing };
+      return finishAllowed({ ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition, closeRowAudits, ...landing });
     }
     // A zero-delta close is likewise re-checked inside the write transaction,
     // so its measurement, close rows and skip row are handed to the caller the same way.
     if (tierResult.zeroDeltaMeasurement) {
-      return { ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, ...landing };
+      return finishAllowed({ ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, ...landing });
     }
-    recordGuardSkipDisposition();
-    return { ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, ...landing };
+    if (!shadowObservation) recordGuardSkipDisposition();
+    return finishAllowed({ ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, ...landing });
+  }
+
+  async function observeBoardCloseAsAgent(
+    input: Parameters<typeof evaluateDoneTransitionGuards>[0],
+  ): Promise<Parameters<typeof logActivity>[1] | null> {
+    try {
+      const observed = await evaluateDoneTransitionGuards({
+        ...input,
+        boardActor: false,
+        shadowObservation: true,
+        persistRefusalComment: false,
+        deferAllowedDisposition: false,
+        beforeUnownedLandingRefusal: undefined,
+      });
+      const refusalCode = observed.ok
+        ? null
+        : (typeof observed.body.code === "string" ? observed.body.code : null);
+      return {
+        companyId: input.issue.companyId,
+        actorType: "system",
+        actorId: "done-transition-guard",
+        agentId: null,
+        runId: null,
+        agentApiKeyId: null,
+        action: "issue.board_close_shadow",
+        entityType: "issue",
+        entityId: input.issue.id,
+        issueId: input.issue.id,
+        details: {
+          identifier: input.issue.identifier ?? null,
+          outcome: observed.ok ? "wouldAccept" : "wouldRefuse",
+          refusalCode,
+          deliveryRequirement: input.issue.deliveryRequirement ?? null,
+        },
+      };
+    } catch (err) {
+      logger.warn(
+        { err, issueId: input.issue.id, companyId: input.issue.companyId },
+        "board close shadow observation failed; close proceeds unchanged",
+      );
+      return null;
+    }
   }
 
   // SUP-24788: the done-transition preflight for a close-on-accept confirmation
@@ -21133,11 +21195,22 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const relayStop = req.body.disposition === "cancel_record_only" && issue.parentId !== null
         && await directParentReportDisabledForIssue(issue);
+      const shadowAudit = req.body.disposition === "close_record_only"
+        ? await observeBoardCloseAsAgent({
+          issue,
+          override: null,
+          commentBody: null,
+          runId: null,
+          decisionCarried: false,
+          boardActor: true,
+          storedDeliveryRequirement: issue.deliveryRequirement,
+        })
+        : null;
       const { issue: updated, previousStatus, comment, stopRelay } = await recordOnlyDisposition(db, issue, req.body, {
         userId: actor.actorId, boardApiKeyId: actor.boardApiKeyId,
         privileged: req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true,
         authorizationReason: issueWriteAuthorizationReason(req, true),
-      }, relayStop);
+      }, relayStop, shadowAudit);
       if (issue.assigneeAgentId) {
         await stopRunnerGoalForOwnershipChange({
           companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId,
@@ -21801,15 +21874,23 @@ export function issueRoutes(
           deduplicationReason = reason;
         },
       };
+      const createShadowAudits = pendingCreateCloseRowAudits.filter((audit) => audit.action === "issue.board_close_shadow");
       const createAcceptedIssue = (data: typeof createInput) => {
-        if (actor.actorType !== "user" || isOnboardingFirstTask || !data.assigneeAgentId || ["backlog", "done", "cancelled"].includes(data.status ?? "")) {
+        const needsFastResponse = actor.actorType === "user" && !isOnboardingFirstTask && Boolean(data.assigneeAgentId)
+          && !["backlog", "done", "cancelled"].includes(data.status ?? "");
+        if (!needsFastResponse && createShadowAudits.length === 0) {
           return svc.create(companyId, data);
         }
         return db.transaction(async tx => {
         const created = await svc.create(companyId, data, tx);
-        if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
+        if (needsFastResponse && !deduplicationReason && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
           await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
             responsibleUserId: actor.actorId, sourceKey: `issue:${created.id}`, acceptedAt: new Date(created.createdAt) });
+        }
+        if (!deduplicationReason && created.status === "done") {
+          for (const audit of createShadowAudits) {
+            await logActivityInTransactionBestEffort(tx as unknown as Db, audit);
+          }
         }
         return created;
         });
@@ -21834,6 +21915,7 @@ export function issueRoutes(
       // can return a pre-existing non-done issue).
       if (pendingCreateCloseRowAudits.length > 0 && issue.status === "done" && !deduplicationReason) {
         for (const audit of pendingCreateCloseRowAudits) {
+          if (audit.action === "issue.board_close_shadow") continue;
           await logActivity(db, audit);
         }
       }
@@ -30788,6 +30870,7 @@ export function issueRoutes(
       let closeOnAcceptGuardSnapshot: string | undefined;
       let recordCloseOnAcceptGuardDisposition: (() => void) | undefined;
       let closeOnAcceptFinalizeLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
+      let closeOnAcceptCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
       if (closeIssueOnAccept) {
         // Snapshot first, then let the guard read a fresh row: any change after
         // the snapshot refuses under the lock instead of being baked into it.
@@ -30808,6 +30891,7 @@ export function issueRoutes(
           }
           recordCloseOnAcceptGuardDisposition = closeOutcome.recordGuardSkipDisposition;
           closeOnAcceptFinalizeLandingDebt = closeOutcome.finalizeLandingDebt;
+          closeOnAcceptCloseRowAudits = closeOutcome.closeRowAudits;
         }
       }
       const acceptActor = {
@@ -30923,6 +31007,7 @@ export function issueRoutes(
               closeOnAcceptGuardSnapshot,
               // The close runs the same landing-debt finalize as every other done door.
               closeOnAcceptFinalizeLandingDebt,
+              closeOnAcceptCloseRowAudits,
             })
           : await interactionSvc.acceptInteraction(...acceptArgs, ...(finalizeLandingProof ? [{ finalizeLandingProof }] as const : []));
       for (const publication of deferredPostCommit.activityPublications) publishActivity(publication);
@@ -31289,6 +31374,7 @@ export function issueRoutes(
         { userId, boardApiKeyId: getActorInfo(req).boardApiKeyId },
         guardSnapshot,
         closeOutcome.finalizeLandingDebt,
+        closeOutcome.closeRowAudits,
       );
       if (reconciled.outcome === "applied") {
         closeOutcome.recordGuardSkipDisposition?.();
