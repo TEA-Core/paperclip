@@ -1671,7 +1671,7 @@ async function closeIssueForAcceptedConfirmation(args: {
       status: "done",
       actorAgentId: null,
       actorUserId: args.userId,
-      boardCloseDecisionCarried: true,
+      boardCloseDecisionCarried: false,
       boardCloseCommentBody: CLOSE_ON_ACCEPT_DECISION_BODY,
     },
     args.tx,

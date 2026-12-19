@@ -181,9 +181,15 @@ export function stalledReviewDecisionService(db: Db) {
           actorUserId: string;
           assigneeAgentId?: string;
           assigneeUserId?: string | null;
+          boardCloseCommentBody?: string | null;
+          boardCloseRunId?: string | null;
         } = {
           status,
           actorUserId: input.actor.userId,
+          ...(status === "done" ? {
+            boardCloseCommentBody: input.note ?? null,
+            boardCloseRunId: input.actor.runId ?? null,
+          } : {}),
         };
         // A send-back on an escalated hold has no agent assignee left (the card is
         // parked on a human). Reassign it to the agent the escalation preserved as

@@ -17889,6 +17889,7 @@ export function issueRoutes(
       // read pre-tx; it stays board-gated by assertBoard.
       let doneTierResolutionNote = resolutionNote ?? null;
       let structuredDoneTierRendered = false;
+      let recoveryCloseDecisionCarried = false;
       let recoveryOverrideAccepted = false;
       let pendingRecoveryCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
       let finalizeRecoveryLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
@@ -17952,6 +17953,7 @@ export function issueRoutes(
           decidedStageIds: recoveryDurableApprovals?.stageIds,
           decisionApprovedStageIds: recoveryDurableApprovals?.decisionApprovedStageIds,
         });
+        recoveryCloseDecisionCarried = !!doneCarryTransition.decision;
         // This door has no board override: an unproven close is refused. A
         // close that records a decision rests on the other stages' approvals.
         if (
@@ -18606,6 +18608,15 @@ export function issueRoutes(
             actorAgentId: actor.agentId ?? null,
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
             boardApiKeyId: actor.actorType === "user" ? actor.boardApiKeyId : null,
+            ...(sourceIssueStatus === "done" ? {
+              boardCloseCommentBody: doneTierResolutionNote,
+              boardCloseRunId: resolvedRecoveryRunId,
+              boardCloseDecisionCarried: recoveryCloseDecisionCarried,
+              boardCloseAllowTier0:
+                !!doneTransitionOverride &&
+                typeof doneTransitionOverride === "object" &&
+                doneTransitionOverride.disposition === "decision-only-no-repository-deliverable",
+            } : {}),
           };
           const updatedIssue =
             sourceIssueStatus === "done" || sourceIssueStatus === "cancelled"

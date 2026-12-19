@@ -2146,6 +2146,72 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       ))).toHaveLength(1);
     });
 
+    async function seedBoardRecovery(prefix: string) {
+      const fixture = await seedIssue(prefix);
+      await db.insert(issueRecoveryActions).values({
+        companyId: fixture.companyId,
+        sourceIssueId: fixture.issueId,
+        kind: "missing_disposition",
+        status: "active",
+        ownerType: "agent",
+        ownerAgentId: fixture.agentId,
+        cause: "successful_run_missing_issue_disposition",
+        fingerprint: `board-recovery:${fixture.issueId}`,
+        evidence: {},
+        nextAction: "Close after board review.",
+      });
+      currentActor = boardActor();
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) => new Response(
+        JSON.stringify(url.includes("/compare/") ? { ahead_by: 0 } : []),
+        { status: 200 },
+      ));
+      return fixture;
+    }
+
+    it("board recovery with a verified Tier 1 declaration still closes and the shadow says wouldAccept", async () => {
+      const { issueId } = await seedBoardRecovery("SHADOWRECOVERYACCEPT");
+      const res = await request(app).post(`/api/issues/${issueId}/recovery-actions/resolve`).send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Independent landed recovery.",
+        doneTier: {
+          tier: "tier1",
+          reason: "No live consumer to probe",
+          landing: { mode: "landedAtTip", mergeCommit: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+        },
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("done");
+      const actions = await db.select({ action: activityLog.action, details: activityLog.details }).from(activityLog).where(and(
+        eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+      ));
+      expect(actions.filter((row) => row.action === "issue.done_transition_tier1_close")).toHaveLength(1);
+      const shadows = actions.filter((row) => row.action === "issue.board_close_shadow");
+      expect(shadows).toHaveLength(1);
+      expect(shadows[0]?.details).toMatchObject({ outcome: "wouldAccept", refusalCode: null });
+    });
+
+    it("board recovery with no tier declaration still closes and the shadow says wouldRefuse", async () => {
+      const { issueId } = await seedBoardRecovery("SHADOWRECOVERYREFUSE");
+      const res = await request(app).post(`/api/issues/${issueId}/recovery-actions/resolve`).send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Closed without a tier line.",
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("done");
+      const shadows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+        eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
+      ));
+      expect(shadows).toHaveLength(1);
+      expect(shadows[0]?.details).toMatchObject({
+        outcome: "wouldRefuse",
+        refusalCode: "done_transition_missing_tier_declaration",
+      });
+    });
+
     it("writes a shadow row in the create transaction when a board actor creates an issue already done", async () => {
       const { companyId } = await seedIssue("SHADOWCREATE");
       currentActor = boardActor();
