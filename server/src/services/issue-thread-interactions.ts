@@ -8335,6 +8335,7 @@ export function issueThreadInteractionService(
           id: issues.id,
           companyId: issues.companyId,
           status: issues.status,
+          deliveryRequirement: issues.deliveryRequirement,
           executionRunId: issues.executionRunId,
           workMode: issues.workMode,
           assigneeAgentId: issues.assigneeAgentId,

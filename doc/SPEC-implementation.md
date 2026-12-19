@@ -625,6 +625,15 @@ bindings require a board delivery receipt. An existing receipt for the PR must
 still authorize the published head. A later head on the certified PR may be
 re-stamped only after Guard A verifies unchanged content.
 
+A successful board transition to `done` also writes an
+`issue.board_close_shadow` activity in the close transaction. The activity
+reports whether the agent done-tier evaluator would have accepted or refused
+the same evidence, its refusal code when refused, and the locked issue's
+`deliveryRequirement`. This observation does not change the board's status
+decision, comments, tier-bypass census, or existing close audits. Agent closes
+and system backstops do not write this activity, and a rolled-back board close
+leaves no shadow activity.
+
 ### Board record-only disposition
 
 A write-capable board operator can call
@@ -654,7 +663,8 @@ reclaim is enabled; otherwise the archive keeps both. Reusable sandbox leases an
 wakes, recovery actions, routine runs and agent goals also behave as after an
 ordinary terminal close. The audit records
 the actor, reason, workspace and before/after status versions; done dispositions
-also enter the existing board-bypass tier census. The board's disposition does
+also enter the existing board-bypass tier census and the board-close shadow
+measurement described above. The board's disposition does
 not create a review decision, repository delivery or tier evidence. It does not
 call the delivery guard or alter the review ladder. Existing required human
 quality-review checks still apply. The board UI action is a separate follow-up;
