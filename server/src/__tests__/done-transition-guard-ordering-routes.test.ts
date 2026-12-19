@@ -2813,6 +2813,9 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         expect(await sweep()).toBe(1);
         expect((await debtRows(issueId))[0]?.details?.landingDebtDisposition).toBe("discharged");
         expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("done");
+        expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+          eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
+        ))).toEqual([]);
       },
     );
 
