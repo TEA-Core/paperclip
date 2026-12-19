@@ -117,6 +117,7 @@ vi.mock("../services/index.js", () => ({
   }),
   issueService: () => mockIssueService,
   logActivity: mockLogActivity,
+  logActivityInTransactionBestEffort: vi.fn(async () => undefined),
   projectService: () => ({
     getById: vi.fn(),
     listByIds: vi.fn(async () => []),

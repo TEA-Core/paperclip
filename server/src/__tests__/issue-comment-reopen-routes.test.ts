@@ -238,6 +238,7 @@ vi.mock("../services/antigravity-swarm.js", async () => ({
 
 vi.mock("../services/activity-log.js", () => ({
   logActivity: mockLogActivity,
+  logActivityInTransactionBestEffort: vi.fn(async () => undefined),
   logActivityInTransaction: mockLogActivity,
 }));
 
@@ -310,6 +311,7 @@ vi.mock("../services/index.js", () => ({
   issueThreadInteractionService: () => mockIssueThreadInteractionService,
   issueTreeControlService: () => mockIssueTreeControlService,
   logActivity: mockLogActivity,
+  logActivityInTransactionBestEffort: vi.fn(async () => undefined),
   logActivityInTransaction: mockLogActivity,
   projectService: () => ({}),
   routineService: () => mockRoutineService,
