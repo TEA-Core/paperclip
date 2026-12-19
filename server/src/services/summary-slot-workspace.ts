@@ -133,10 +133,11 @@ export async function provisionNonGitSummaryDirectory(
       code: "summary_workspace_git_cwd",
     });
   }
+  const baseCwd = summaryNonGitDirectory(companyId, issueId);
+  await mkdir(path.dirname(baseCwd), { recursive: true });
   const cwd = options?.unique
-    ? await mkdtemp(`${summaryNonGitDirectory(companyId, issueId)}-`)
-    : summaryNonGitDirectory(companyId, issueId);
-  await mkdir(path.dirname(cwd), { recursive: true });
+    ? await mkdtemp(`${baseCwd}-`)
+    : baseCwd;
   if (!options?.unique) await mkdir(cwd, { recursive: true, mode: 0o700 });
   if (await cwdIsGitRepo(cwd)) {
     throw unprocessable("Provisioned summary workspace is inside a git checkout", {
