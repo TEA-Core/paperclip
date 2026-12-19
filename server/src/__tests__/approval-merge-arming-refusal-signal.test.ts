@@ -50,6 +50,24 @@ import {
 const mockArmMergeOnApproval = vi.hoisted(() => vi.fn());
 const mockResolveApprovalDecisionHead = vi.hoisted(() => vi.fn());
 const mockPublishApprovalStatus = vi.hoisted(() => vi.fn());
+const terminalInteractionExpirations = vi.hoisted(() => new Map<string, Promise<unknown>>());
+
+vi.mock("../services/issue-thread-interactions.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../services/issue-thread-interactions.js")>();
+  return {
+    ...original,
+    issueThreadInteractionService: (...args: Parameters<typeof original.issueThreadInteractionService>) => {
+      const service = original.issueThreadInteractionService(...args);
+      const expire = service.expirePendingInteractionsForTerminalIssue;
+      service.expirePendingInteractionsForTerminalIssue = (issue, actor) => {
+        const expiration = expire(issue, actor);
+        terminalInteractionExpirations.set(issue.id, expiration);
+        return expiration;
+      };
+      return service;
+    },
+  };
+});
 
 const mockGetByName = vi.hoisted(() => vi.fn());
 const mockResolveSecretValue = vi.hoisted(() => vi.fn());
@@ -118,6 +136,7 @@ describeEmbeddedPostgres("approval-arming refusal on a closing transition (SUP-1
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let app!: express.Express;
   let currentActor!: Express.Request["actor"];
+  const closeRequestIssueIds: string[] = [];
 
   beforeAll(async () => {
     process.env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS = "true";
@@ -127,9 +146,19 @@ describeEmbeddedPostgres("approval-arming refusal on a closing transition (SUP-1
   }, 60_000);
 
   afterAll(async () => {
-    await db?.$client.end({ timeout: 5 });
-    await tempDb?.cleanup();
-    delete process.env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS;
+    try {
+      // PATCH can respond before its detached close lane has finished using this client.
+      await vi.waitFor(() => {
+        for (const issueId of closeRequestIssueIds) {
+          expect(terminalInteractionExpirations.has(issueId), issueId).toBe(true);
+        }
+      }, { timeout: 5_000 });
+      await Promise.all(closeRequestIssueIds.map((issueId) => terminalInteractionExpirations.get(issueId)));
+    } finally {
+      await db?.$client.end({ timeout: 5 });
+      await tempDb?.cleanup();
+      delete process.env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS;
+    }
   });
 
   beforeEach(() => {
@@ -348,17 +377,19 @@ describeEmbeddedPostgres("approval-arming refusal on a closing transition (SUP-1
   }
 
   /** Approves the single (final) stage through the PATCH decision door. */
-  async function approveClosingStage(identifier: string) {
+  async function approveClosingStage(identifier: string, issueId: string) {
     mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
     mockResolveSecretValue.mockResolvedValue("test-token");
 
-    return request(app)
+    const res = await request(app)
       .patch(`/api/issues/${identifier}`)
       .send({
         status: "done",
         comment:
           "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: decision approved the only review stage and the patched path is live.\n\nkind: review\ndecision: approved",
       });
+    if (res.status === 200) closeRequestIssueIds.push(issueId);
+    return res;
   }
 
   it("a publish refusal on a CLOSING transition: card still closes done AND a first-class refusal signal is recorded (AC#1)", async () => {
@@ -380,7 +411,7 @@ describeEmbeddedPostgres("approval-arming refusal on a closing transition (SUP-1
     });
     mockArmMergeOnApproval.mockResolvedValue({ kind: "skipped", message: "skipped: must-not-run" });
 
-    const res = await approveClosingStage(identifier);
+    const res = await approveClosingStage(identifier, issueId);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     // ADR-073 D3: a refusal never refuses to close. The card lands `done`.
     expect(await statusOf(issueId)).toBe("done");
@@ -418,7 +449,7 @@ describeEmbeddedPostgres("approval-arming refusal on a closing transition (SUP-1
     });
     mockArmMergeOnApproval.mockResolvedValue({ kind: "armed", message: "armed" });
 
-    const res = await approveClosingStage(identifier);
+    const res = await approveClosingStage(identifier, issueId);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(await statusOf(issueId)).toBe("done");
 
@@ -472,7 +503,7 @@ describeEmbeddedPostgres("approval-arming refusal on a closing transition (SUP-1
       message: "skipped:no-pr: No linked pull request found",
     });
 
-    const res = await approveClosingStage(identifier);
+    const res = await approveClosingStage(identifier, issueId);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(await statusOf(issueId)).toBe("done");
 
@@ -559,7 +590,7 @@ describeEmbeddedPostgres("approval-arming refusal on a closing transition (SUP-1
       message: "failed:enable_auto_merge: 403 resource not accessible by integration",
     });
 
-    const res = await approveClosingStage(identifier);
+    const res = await approveClosingStage(identifier, issueId);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(await statusOf(issueId)).toBe("done");
 
@@ -586,7 +617,7 @@ describeEmbeddedPostgres("approval-arming refusal on a closing transition (SUP-1
     });
     mockPublishApprovalStatus.mockRejectedValue(new Error("github 500 during status publish"));
 
-    const res = await approveClosingStage(identifier);
+    const res = await approveClosingStage(identifier, issueId);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(await statusOf(issueId)).toBe("done");
     expect(await refusalSignals(issueId)).toHaveLength(0);
