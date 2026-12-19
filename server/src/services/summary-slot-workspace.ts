@@ -379,10 +379,14 @@ export async function restoreArchivedProjectSummaryWorkspace(
           eq(executionWorkspaces.id, input.workspaceId),
           eq(executionWorkspaces.companyId, input.companyId),
         ));
+      const winnerCwdIsDirectory = winner?.cwd
+        ? await lstat(winner.cwd).then((entry) => entry.isDirectory()).catch(() => false)
+        : false;
       return Boolean(
         winner?.status === "active"
         && winner.sourceIssueId === input.issueId
         && winner.cwd
+        && winnerCwdIsDirectory
         && await isRealSummaryNonGitWorkspacePath(winner.cwd)
         && await isProjectSummaryGenerationIssue(db, input.companyId, input.issueId)
       );
