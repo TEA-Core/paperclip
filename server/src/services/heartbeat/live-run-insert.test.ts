@@ -82,6 +82,20 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
     expect(stored?.issueId).toBe(issue.id);
   });
 
+  it("accepts mixed-case UUID identities across the issue lock and binding", async () => {
+    const { company, agent, issue } = await fixture();
+    const run = await db.transaction((tx) => lockIssueForLiveRunInsert(
+      tx,
+      company.id,
+      issue.id.toUpperCase(),
+      (token) => insertLiveRun(tx, { kind: "issue-lock", token }, values(company.id, agent.id, {
+        issueId: issue.id,
+        contextSnapshot: { issueId: issue.id.toUpperCase() },
+      })),
+    ));
+    expect(run.issueId).toBe(issue.id);
+  });
+
   it("refuses a forged token, a token from another transaction, and a token for another issue", async () => {
     const { company, agent, issue, other } = await fixture();
     const forged = {} as unknown as IssueLockToken;

@@ -94,11 +94,15 @@ export type LiveRunIssueBinding =
 
 type BindingSlot = { present: false } | { present: true; value: string; uuid: string | null };
 
+function canonicalIssueIdentity(value: string): string {
+  return isUuidLike(value) ? value.toLowerCase() : value;
+}
+
 function bindingSlot(value: unknown): BindingSlot {
   if (value == null) return { present: false };
   if (typeof value !== "string" || value.trim().length === 0) return { present: false };
   const trimmed = value.trim();
-  const uuid = isUuidLike(trimmed) ? trimmed.toLowerCase() : null;
+  const uuid = isUuidLike(trimmed) ? canonicalIssueIdentity(trimmed) : null;
   return { present: true, value: uuid ?? trimmed, uuid };
 }
 
@@ -162,7 +166,9 @@ export async function withAlreadyHeldIssueGuard<T>(
   const binding = resolveLiveRunIssueBinding(values);
   if (binding.kind === "conflict") throw new LiveRunInsertRefusedError("binding_conflict");
   if (binding.kind === "issue") {
-    if (!heldIssueIds.includes(binding.issueId)) throw new LiveRunInsertRefusedError("held_issue_binding_mismatch");
+    if (!heldIssueIds.some((issueId) => typeof issueId === "string" && canonicalIssueIdentity(issueId) === binding.issueId)) {
+      throw new LiveRunInsertRefusedError("held_issue_binding_mismatch");
+    }
     return lockIssueForLiveRunInsert(tx, companyId, binding.issueId, (token) => callback({ kind: "issue-lock", token }));
   }
   return callback(unboundLiveRun(binding.kind === "unsupported" ? "unsupported_nested_binding" : "no_issue_binding"));
@@ -182,7 +188,7 @@ export async function lockIssueForLiveRunInsert<T>(
     .for("update");
   if (!row) throw new LiveRunInsertRefusedError("issue_not_found");
   const token = new IssueLockTokenValue();
-  issueLocks.set(token, { tx, companyId, issueId });
+  issueLocks.set(token, { tx, companyId, issueId: canonicalIssueIdentity(issueId) });
   try {
     return await callback(token);
   } finally {
@@ -196,7 +202,7 @@ function mintStatusCasProof(
 ): StatusCasProof {
   if (!isTransactionHandle(tx)) throw new LiveRunInsertRefusedError("transaction_required");
   const proof = new StatusCasProofValue();
-  statusCasProofs.set(proof, { tx, companyId: updated.companyId, issueId: updated.id });
+  statusCasProofs.set(proof, { tx, companyId: updated.companyId, issueId: canonicalIssueIdentity(updated.id) });
   return proof;
 }
 
@@ -242,7 +248,9 @@ function assertProof(
   if (!proof) throw new LiveRunInsertRefusedError(forgedCode);
   if (proof.tx !== tx) throw new LiveRunInsertRefusedError("token_transaction_mismatch");
   if (proof.companyId !== companyId) throw new LiveRunInsertRefusedError("token_company_mismatch");
-  if (proof.issueId !== issueId) throw new LiveRunInsertRefusedError("token_issue_mismatch");
+  if (canonicalIssueIdentity(proof.issueId) !== canonicalIssueIdentity(issueId)) {
+    throw new LiveRunInsertRefusedError("token_issue_mismatch");
+  }
 }
 
 function assertLiveStatus(status: string): asserts status is LiveRunStatus {
