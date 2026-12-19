@@ -2435,7 +2435,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(statusRows[0]?.status).toBe("in_review");
     });
 
-    it("decision-carrying record-only agent close with a review comment records the merge-base skip", async () => {
+    it("decision-carrying record-only agent close with no tier declaration keeps the live refusal", async () => {
       const { companyId, reviewerAgentId, issueId, identifier } = await seedDecisionClose("RODEC");
       await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, issueId));
       currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
@@ -2447,18 +2447,15 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           comment: "kind: review\ndecision: approved\nLooks good.",
         });
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.code).toBe("done_transition_missing_tier_declaration");
       expect((await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)))[0]?.status)
-        .toBe("done");
+        .toBe("in_review");
       const skips = await db.select({ details: activityLog.details }).from(activityLog).where(and(
         eq(activityLog.entityId, issueId),
         eq(activityLog.action, "issue.done_tier_declaration_skipped"),
       ));
-      expect(skips).toHaveLength(1);
-      expect(skips[0]?.details).toMatchObject({
-        skipReason: "record_only_review_decision",
-        decisionCarried: true,
-      });
+      expect(skips).toEqual([]);
       expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
         eq(activityLog.entityId, issueId),
         eq(activityLog.action, "issue.board_close_shadow"),
@@ -3203,17 +3200,11 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_close_shadow"),
         ));
         expect(shadows).toHaveLength(1);
-        expect(shadows[0]?.details).toMatchObject(door === "recovery"
-          ? {
-              outcome: "wouldRefuse",
-              refusalCode: "done_transition_missing_tier_declaration",
-              deliveryRequirement: "record_only",
-            }
-          : {
-              outcome: "wouldAccept",
-              refusalCode: null,
-              deliveryRequirement: "record_only",
-            });
+        expect(shadows[0]?.details).toMatchObject({
+          outcome: "wouldRefuse",
+          refusalCode: "done_transition_missing_tier_declaration",
+          deliveryRequirement: "record_only",
+        });
       },
     );
 
