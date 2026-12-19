@@ -157,8 +157,9 @@ describePg("decisionService", () => {
   });
 
   it("uses the persisted decision comment when observing a board close", async () => {
-    const comment = "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head {{input.sha}} post-merge: decision close verified.";
-    const sha = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+    await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, targetIssueId));
+    const comment = "Closed at Tier 2 (live): record-only probe `curl -fsS https://ops.example.com/healthz` target https://ops.example.com observed {{input.observedAt}} result: pass exit 0 decision close probe returned healthy.";
+    const observedAt = new Date().toISOString();
     const created = await service().create({
       companyId,
       actor: agentActor(),
@@ -166,7 +167,7 @@ describePg("decisionService", () => {
       runId,
       title: "Close?",
       body: "Body",
-      inputSchema: { type: "object", properties: { sha: { type: "string" } }, required: ["sha"] },
+      inputs: [{ id: "observedAt", label: "Observed at", required: true }],
       options: [{ id: "yes", label: "Yes", effects: [{
         type: "update_issue_status",
         targetIssueId,
@@ -176,11 +177,11 @@ describePg("decisionService", () => {
       }] }],
     });
 
-    await service().decide({ id: created.id, optionId: "yes", inputValues: { sha }, decidedByUserId, userActor: boardActor() });
+    await service().decide({ id: created.id, optionId: "yes", inputValues: { observedAt }, decidedByUserId, userActor: boardActor() });
 
     const [savedComment] = await db.select().from(issueComments).where(eq(issueComments.issueId, targetIssueId));
     expect(savedComment).toMatchObject({
-      body: comment.replace("{{input.sha}}", sha),
+      body: comment.replace("{{input.observedAt}}", observedAt),
       createdByRunId: runId,
     });
     const [shadow] = await db.select().from(activityLog).where(eq(activityLog.action, "issue.board_close_shadow"));

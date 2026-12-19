@@ -5974,6 +5974,14 @@ export async function evaluateDoneTierDeclaration(
     );
   }
 
+  if (options.recordOnlyReviewDecision) {
+    return fallback(
+      "Record-only participant review decision carried the close without consumer probe evidence",
+      true,
+      "record_only_review_decision",
+    );
+  }
+
   if (!runId) {
     // SUP-14368: no comment and no run id means there is no evidence to verify — a
     // missing declaration, not a verified pass. The bare no-evidence allow rendered
