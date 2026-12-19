@@ -612,6 +612,7 @@ import {
 } from "../services/company-search-rate-limit.js";
 import {
   applyIssueExecutionPolicyTransition,
+  retainCompletedProjectionAgainstStaleClear,
   executionStateWithSameRequestSkips,
   skippedStageIdsFromExecutionState,
   isPendingExecutionLadderUnresolvable,
@@ -26938,12 +26939,64 @@ export function issueRoutes(
       ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
       ...(req.actor.type === "agent" && (updateFields.resultSchemaRef !== undefined || effectiveStatus === "done")
         || validatedDescriptionOnlyFenceBlocks.length > 0
+        || transition.patch.executionState === null
         ? {
             beforeLockedUpdate: async (
               tx: Parameters<typeof assertAgentResultSchemaSatisfiedOnDone>[0],
               lockedIssue: typeof issueRows.$inferSelect,
               lockedPatch: Partial<typeof issueRows.$inferInsert>,
             ) => {
+              if (lockedPatch.executionState === null) {
+                try {
+                  const fresh = applyIssueExecutionPolicyTransition({
+                    issue: lockedIssue,
+                    policy: nextExecutionPolicy,
+                    previousPolicy: previousExecutionPolicy,
+                    requestedStatus: requestedTransitionStatus,
+                    requestedAssigneePatch: {
+                      assigneeAgentId: normalizedAssigneeAgentId,
+                      assigneeUserId:
+                        req.body.assigneeUserId === undefined ? undefined : (req.body.assigneeUserId as string | null),
+                    },
+                    actor: {
+                      agentId: actor.agentId ?? null,
+                      userId: actor.actorType === "user" ? actor.actorId : null,
+                    },
+                    allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
+                    actorViaAncestorHatch: writeViaAncestorHatch,
+                    commentBody: transitionCommentBody,
+                    reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
+                    monitorExplicitlyUpdated: executionPolicyWriteRequested &&
+                      (monitorChanged || (monitorKeyExplicit && nextExecutionPolicy?.monitor != null)),
+                    forcedReturnAssignee: summaryForcedReturnAssignee,
+                    rearmPointer: rearmExecutionPolicyRequested,
+                    stallArbiterAvailable: await resolveStallArbiterAvailable({
+                      companyId: lockedIssue.companyId,
+                      policy: nextExecutionPolicy,
+                      executionState: lockedIssue.executionState,
+                      requestedStatus: requestedTransitionStatus,
+                    }),
+                    decidedStageIds: durableApprovals?.stageIds,
+                    decisionApprovedStageIds: durableApprovals?.decisionApprovedStageIds,
+                    decidedStagesHeadSha: durableApprovalBinding && "proof" in durableApprovalBinding
+                      ? durableApprovalBinding.proof.headSha
+                      : undefined,
+                  });
+                  retainCompletedProjectionAgainstStaleClear({ patch: lockedPatch, fresh });
+                } catch (error) {
+                  if (error instanceof HttpError && error.status === 409) throw error;
+                  const lockedState = parseIssueExecutionState(lockedIssue.executionState);
+                  const observedState = parseIssueExecutionState(existing.executionState);
+                  const changed = lockedState?.status !== observedState?.status
+                    || lockedState?.currentStageId !== observedState?.currentStageId
+                    || lockedState?.lastDecisionId !== observedState?.lastDecisionId;
+                  if (!changed) throw error;
+                  throw conflict(
+                    "The execution state changed while this update was checked. Read the task again and retry.",
+                    { code: "issue_execution_state_changed" },
+                  );
+                }
+              }
               if (validatedDescriptionOnlyFenceBlocks.length > 0) {
                 lockedPatch.schemaBlocks = dedupeSchemaBlocks([
                   ...(lockedIssue.schemaBlocks ?? []), ...validatedDescriptionOnlyFenceBlocks,

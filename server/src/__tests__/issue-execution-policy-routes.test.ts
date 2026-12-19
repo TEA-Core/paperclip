@@ -28,6 +28,7 @@ const mockIssueService = vi.hoisted(() => ({
   listReviewAttention: vi.fn(),
   getCurrentScheduledRetry: vi.fn(),
   getActiveInboxArchiveFields: vi.fn(),
+  getDependencyReadiness: vi.fn(async () => ({ unresolvedBlockerCount: 0, blockerIssueIds: [] })),
 }));
 
 const mockHeartbeatService = vi.hoisted(() => ({
@@ -2149,6 +2150,109 @@ describe("issue execution policy routes", () => {
 
     expect(res.status).toBe(422);
     expect(res.body.code).toBe("execution_policy_rearm_requires_policy_write");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  it("keeps a completed projection on board block and re-arms only a replacement stage", async () => {
+    const issueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const oldStageId = "aaaaaaaa-0000-4000-8000-000000000001";
+    const newStageId = "bbbbbbbb-0000-4000-8000-000000000009";
+    const coderId = "33333333-3333-4333-8333-333333333333";
+    const reviewerId = "44444444-4444-4444-8444-444444444444";
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [{ id: oldStageId, type: "review", participants: [{ type: "agent", agentId: reviewerId }] }],
+    })!;
+    const completed = {
+      id: issueId,
+      companyId: "company-1",
+      status: "in_progress",
+      assigneeAgentId: coderId,
+      assigneeUserId: null,
+      createdByUserId: "local-board",
+      identifier: "PAP-25524",
+      title: "Completed review parked by the board",
+      executionPolicy: policy,
+      executionState: {
+        status: "completed",
+        currentStageId: null,
+        currentStageIndex: null,
+        currentStageType: null,
+        currentParticipant: null,
+        returnAssignee: { type: "agent", agentId: coderId, userId: null },
+        completedStageIds: [oldStageId],
+        skippedStageIds: [],
+        lastDecisionId: "9c085e9b-9c08-49c0-89c0-9c085e9b9c08",
+        lastDecisionOutcome: "approved",
+      },
+    };
+    mockIssueService.getById.mockResolvedValue(completed);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...completed,
+      ...patch,
+      updatedAt: new Date(),
+    }));
+
+    const blocked = await request(await createApp())
+      .patch(`/api/issues/${issueId}`)
+      .send({
+        status: "blocked",
+        comment: "Parking the approved card",
+        unblockDescriptor: { owner: "board", action: "Board asks for another review" },
+      });
+    expect(blocked.status, JSON.stringify(blocked.body)).toBe(200);
+    expect(blocked.body.status).toBe("blocked");
+    expect(blocked.body.executionState).toMatchObject({
+      status: "completed",
+      completedStageIds: [oldStageId],
+      lastDecisionId: "9c085e9b-9c08-49c0-89c0-9c085e9b9c08",
+    });
+
+    const refusedReview = await request(await createApp())
+      .patch(`/api/issues/${issueId}`)
+      .send({ status: "in_review", comment: "Re-open the same review" });
+    expect(refusedReview.status, JSON.stringify(refusedReview.body)).toBe(422);
+    expect(JSON.stringify(refusedReview.body)).toContain("cannot move this issue to in_review");
+
+    const sameStages = await request(await createApp())
+      .patch(`/api/issues/${issueId}`)
+      .send({
+        rearmExecutionPolicy: true,
+        executionPolicy: {
+          stages: [{ id: oldStageId, type: "review", participants: [{ type: "agent", agentId: reviewerId }] }],
+        },
+      });
+    expect(sameStages.status, JSON.stringify(sameStages.body)).toBe(200);
+    expect(sameStages.body.executionState).toMatchObject({ status: "completed", currentStageId: null });
+
+    const replacement = {
+      stages: [{ id: newStageId, type: "review", participants: [{ type: "agent", agentId: reviewerId }] }],
+    };
+    const rearmed = await request(await createApp())
+      .patch(`/api/issues/${issueId}`)
+      .send({ rearmExecutionPolicy: true, executionPolicy: replacement });
+    expect(rearmed.status, JSON.stringify(rearmed.body)).toBe(200);
+    expect(rearmed.body.status).toBe("in_review");
+    expect(rearmed.body.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: newStageId,
+    });
+    expect(rearmed.body.executionState.completedStageIds).not.toContain(newStageId);
+
+    mockIssueService.getById.mockResolvedValue({
+      ...completed,
+      status: rearmed.body.status,
+      assigneeAgentId: rearmed.body.assigneeAgentId,
+      executionPolicy: rearmed.body.executionPolicy,
+      executionState: rearmed.body.executionState,
+    });
+    mockIssueService.update.mockClear();
+    const closed = await request(await createApp())
+      .patch(`/api/issues/${issueId}`)
+      .send({ status: "done", comment: "Closing without another review" });
+    expect(closed.status, JSON.stringify(closed.body)).toBe(409);
+    expect(closed.body.code).toBe("done_transition_missing_delivery");
+    expect(closed.body.error).toContain(newStageId);
+    expect(closed.body.error).toContain("has no recorded decision");
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
