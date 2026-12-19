@@ -516,14 +516,20 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
           const comment = await svc.addComment(target.id, interpolate(effect.bodyMarkdown, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
           result = { commentId: comment.id };
         } else if (effect.type === "update_issue_status") {
+          const comment = effect.comment ? interpolate(effect.comment, values) : undefined;
           const updated = await svc.update(
             target.id,
-            { status: effect.status, actorUserId: decidedByUserId },
+            {
+              status: effect.status,
+              actorUserId: decidedByUserId,
+              boardCloseCommentBody: comment,
+              boardCloseRunId: decision.originRunId,
+            },
             tx,
             postCommitActivityPublications,
             postCommitIssueActions,
           );
-          if (effect.comment) await svc.addComment(target.id, interpolate(effect.comment, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
+          if (comment) await svc.addComment(target.id, comment, { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
           result = { issueId: updated?.id, status: updated?.status };
         } else if (effect.type === "assign_issue") {
           // Board ruling 2026-11-27: the same seat rule as a PATCH reassign.

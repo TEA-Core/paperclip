@@ -156,6 +156,37 @@ describePg("decisionService", () => {
     expect(wakes).toHaveLength(1);
   });
 
+  it("uses the persisted decision comment when observing a board close", async () => {
+    const comment = "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head {{input.sha}} post-merge: decision close verified.";
+    const sha = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+    const created = await service().create({
+      companyId,
+      actor: agentActor(),
+      agentId,
+      runId,
+      title: "Close?",
+      body: "Body",
+      inputSchema: { type: "object", properties: { sha: { type: "string" } }, required: ["sha"] },
+      options: [{ id: "yes", label: "Yes", effects: [{
+        type: "update_issue_status",
+        targetIssueId,
+        staleness: "lenient",
+        status: "done",
+        comment,
+      }] }],
+    });
+
+    await service().decide({ id: created.id, optionId: "yes", inputValues: { sha }, decidedByUserId, userActor: boardActor() });
+
+    const [savedComment] = await db.select().from(issueComments).where(eq(issueComments.issueId, targetIssueId));
+    expect(savedComment).toMatchObject({
+      body: comment.replace("{{input.sha}}", sha),
+      createdByRunId: runId,
+    });
+    const [shadow] = await db.select().from(activityLog).where(eq(activityLog.action, "issue.board_close_shadow"));
+    expect(shadow?.details).toMatchObject({ outcome: "wouldAccept", refusalCode: null });
+  });
+
   it("allows one double-decide winner and rejects the loser", async () => {
     // Repeating the same option is a valid replay if the first request already
     // won. Distinct choices exercise contention regardless of query scheduling.
