@@ -3173,8 +3173,8 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         ));
         expect(shadows).toHaveLength(1);
         expect(shadows[0]?.details).toMatchObject({
-          outcome: "wouldRefuse",
-          refusalCode: "done_transition_missing_tier_declaration",
+          outcome: "wouldAccept",
+          refusalCode: null,
           deliveryRequirement: "record_only",
         });
       });

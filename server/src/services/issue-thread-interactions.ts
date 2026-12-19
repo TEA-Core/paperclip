@@ -3955,6 +3955,7 @@ export function issueThreadInteractionService(
             status: configuredReviewPending ? "todo" : "done",
             actorAgentId: args.actor.agentId ?? null,
             actorUserId: args.actor.userId ?? null,
+            boardCloseDecisionCarried: true,
           },
           tx,
           postCommitActivityPublications,
