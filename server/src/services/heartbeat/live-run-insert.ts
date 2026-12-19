@@ -98,7 +98,8 @@ function bindingSlot(value: unknown): BindingSlot {
   if (value == null) return { present: false };
   if (typeof value !== "string" || value.trim().length === 0) return { present: false };
   const trimmed = value.trim();
-  return { present: true, value: trimmed, uuid: isUuidLike(trimmed) ? trimmed : null };
+  const uuid = isUuidLike(trimmed) ? trimmed.toLowerCase() : null;
+  return { present: true, value: uuid ?? trimmed, uuid };
 }
 
 function paperclipIssueId(snapshot: unknown): unknown {

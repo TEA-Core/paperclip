@@ -151,6 +151,11 @@ describe.skipIf(!support.supported)("live run insert guard", () => {
       issueId,
       contextSnapshot: { paperclipIssue: { id: "not-a-uuid" } },
     })).toEqual({ kind: "conflict" });
+    const mixedCaseId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    expect(resolveLiveRunIssueBinding({
+      issueId: mixedCaseId,
+      contextSnapshot: { issueId: mixedCaseId.toUpperCase() },
+    })).toEqual({ kind: "issue", issueId: mixedCaseId });
     expect(resolveLiveRunIssueBinding({})).toEqual({ kind: "none" });
   });
 
