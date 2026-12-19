@@ -100,7 +100,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   afterAll(async () => { restoreDenylist(); await db?.$client.end(); await temp?.cleanup(); });
 
   async function createCompany() {
-    const [company] = await db.insert(companies).values({ name: "Deployment fixture", issuePrefix: `D${randomUUID().slice(0, 6)}` }).returning();
+    const [company] = await db.insert(companies).values({
+      name: "Deployment fixture",
+      issuePrefix: `D${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+    }).returning();
     await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: actor.actorId, membershipRole: "admin", status: "active" });
     await seedReachableUser(db, company.id, actor.actorId);
     return company;
