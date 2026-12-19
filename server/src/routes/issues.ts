@@ -6381,7 +6381,8 @@ export function issueRoutes(
     createDoor?: boolean;
     // Board actors close on the board's own judgment (SUP-13939): the tier-evidence
     // requirement is bypassed, but an audit row is written so board closes stay
-    // countable in the ghost-PASS census. The delivery guard still applies in full.
+    // countable in the ghost-PASS census. Repository-delivery checks still apply;
+    // board cited-SHA ancestry refusal remains exempt alongside resolveCitedCommits.
     boardActor: boolean;
     // Board ruling 2026-10-02 (F1): the writer, so a mechanism D refusal can name
     // the caller's seat and give it a seat-specific next action. Optional: a
@@ -6444,7 +6445,13 @@ export function issueRoutes(
       debt.owed,
       // SUP-25193: a board-attached landing proof counts only on a board close,
       // or on the independent reviewer's final approval of a card waiting on it.
-      { acceptBoardLandingProof: boardActor || input.pendingFinalAgentReviewApproval === true },
+      {
+        acceptBoardLandingProof: boardActor || input.pendingFinalAgentReviewApproval === true,
+        // Board actors remain exempt from cited-SHA refusals. Their original
+        // comment still reaches tier-claim evaluation below, including the
+        // rejected-claim audit for a disproven landing declaration.
+        closeComment: boardActor ? null : commentBody,
+      },
     );
     // `locked` is the row the terminal write just returned: that UPDATE holds the
     // issue row lock until commit, so the debt rows read here are serialized.
@@ -6566,6 +6573,7 @@ export function issueRoutes(
             owner: guardResult.owner,
             repo: guardResult.repo,
             decisionCarried,
+            ...(guardResult.citedShas ? { citedShas: guardResult.citedShas } : {}),
             // ADR-103 M3.5: the mechanism travels in details beside the counted
             // identifiers and the carve-out-excluded set, so a refusal is
             // diagnosable without re-deriving the gate. The wire `code` stays

@@ -6530,6 +6530,39 @@ describe("evaluateDoneTransitionGuard", () => {
       expect(result.skipReason).toContain("compare_api_failed");
     });
 
+    it("keeps the branch-absent outcome when the unmeasured-ancestry audit write fails", async () => {
+      const sha = "abcdef1234567890abcdef1234567890abcdef12";
+      setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow()] });
+      mockGitProbe("5", "0");
+      ghFetchMock.mockImplementation(async (url: string) => {
+        if (url.includes("/compare/") && url.endsWith(`...${sha}`)) {
+          return new Response("bad gateway", { status: 502 });
+        }
+        if (url.includes("/compare/") || url.includes("/git/ref/heads/")) {
+          return new Response("not found", { status: 404 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      });
+      vi.mocked(logActivity).mockRejectedValueOnce(new Error("activity store unavailable"));
+
+      const result = await evaluateDoneTransitionGuard(
+        mockDb,
+        issue,
+        null,
+        false,
+        undefined,
+        false,
+        { closeComment: `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip ${sha} — delivered. Liveness unverified.` },
+      );
+
+      expect(result.allowed).toBe(true);
+      expect(result.skipReason).toBe("branch_absent_on_remote:SUP-12686-test-branch");
+      expect(vi.mocked(logActivity)).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: "issue.done_transition_guard_ancestry_unmeasured" }),
+      );
+    });
+
     it("allows transition when merged-PR lookup throws", async () => {
       setupDbMock({
         executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: "SUP-12345-test-branch" })],
