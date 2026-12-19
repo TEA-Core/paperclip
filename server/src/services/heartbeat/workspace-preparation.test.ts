@@ -224,6 +224,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     };
     const prepared = await prepareHeartbeatWorkspace(db, f.input);
     expect(prepared.executionWorkspace.cwd).not.toBe(f.source);
+    expect(prepared.executionWorkspace.cwd).not.toBe(cwd);
     expect(prepared.executionWorkspace.cwd.startsWith(`${f.source}/`)).toBe(false);
     await expect(execFile("git", ["-C", prepared.executionWorkspace.cwd, "rev-parse", "--git-dir"])).rejects.toThrow();
     const [after] = await db.select().from(issues).where(eq(issues.id, issue.id));

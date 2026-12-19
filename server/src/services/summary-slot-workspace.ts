@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -123,7 +123,11 @@ export async function isProjectSummaryGenerationIssue(
   return Boolean(slot);
 }
 
-export async function provisionNonGitSummaryDirectory(companyId: string, issueId: string): Promise<string> {
+export async function provisionNonGitSummaryDirectory(
+  companyId: string,
+  issueId: string,
+  options?: { unique?: boolean },
+): Promise<string> {
   const root = path.dirname(summaryNonGitDirectory(companyId, issueId));
   if (await cwdIsGitRepo(os.tmpdir())) {
     throw unprocessable("Cannot provision a non-git summary workspace: temp directory is inside a git checkout", {
@@ -131,8 +135,10 @@ export async function provisionNonGitSummaryDirectory(companyId: string, issueId
     });
   }
   await mkdir(root, { recursive: true });
-  const cwd = path.join(root, companyId, issueId);
-  await mkdir(cwd, { recursive: true, mode: 0o700 });
+  const cwd = options?.unique
+    ? await mkdtemp(`${summaryNonGitDirectory(companyId, issueId)}-`)
+    : path.join(root, companyId, issueId);
+  if (!options?.unique) await mkdir(cwd, { recursive: true, mode: 0o700 });
   if (await cwdIsGitRepo(cwd)) {
     throw unprocessable("Provisioned summary workspace is inside a git checkout", {
       code: "summary_workspace_git_cwd",
@@ -279,7 +285,7 @@ export async function restoreArchivedProjectSummaryWorkspace(
           eq(executionWorkspaces.sourceIssueId, input.issueId),
         ));
       if (!workspace || workspace.status !== "archived") return false;
-      provisionedCwd = await provisionNonGitSummaryDirectory(input.companyId, input.issueId);
+      provisionedCwd = await provisionNonGitSummaryDirectory(input.companyId, input.issueId, { unique: true });
       const metadata = {
         ...bumpExecutionWorkspaceLifecycleGeneration(workspace.metadata),
         [SUMMARY_NONGIT_CREATED_BY_RUNTIME]: true,
@@ -314,6 +320,26 @@ export async function restoreArchivedProjectSummaryWorkspace(
     return restored;
   } catch (error) {
     if (provisionedCwd) await rm(provisionedCwd, { recursive: true, force: true });
+    if (!provisionedCwd && error instanceof Error && error.message === "workspace_source_scope_changed") {
+      const [winner] = await db
+        .select({
+          status: executionWorkspaces.status,
+          sourceIssueId: executionWorkspaces.sourceIssueId,
+          cwd: executionWorkspaces.cwd,
+        })
+        .from(executionWorkspaces)
+        .where(and(
+          eq(executionWorkspaces.id, input.workspaceId),
+          eq(executionWorkspaces.companyId, input.companyId),
+        ));
+      return Boolean(
+        winner?.status === "active"
+        && winner.sourceIssueId === input.issueId
+        && winner.cwd
+        && isSummaryNonGitWorkspacePath(winner.cwd)
+        && await isProjectSummaryGenerationIssue(db, input.companyId, input.issueId)
+      );
+    }
     throw error;
   }
 }
