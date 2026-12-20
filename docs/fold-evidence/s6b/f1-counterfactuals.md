@@ -48,6 +48,12 @@ The related upstream report remains unposted:
 | Original base | 317 | 6 | 323 |
 | Original head | 333 | 7 | 340 |
 | Head with the observation update | 334 | 6 | 340 |
+| Reduced code head `0da8bee3deb18333b2e9fd240dffbc1bb5f23a16` | 334 | 6 | 340 |
+
+The reduced-head run has zero pending cases. Its retained serialization case
+passes, and its six failed titles exactly match the approved shared residual
+set above. The summary workspace test is absent at the faithful carry and does
+not run in this reduced tree.
 
 The update fixes exactly the retained serialization case and introduces zero
 new failed titles. The six remaining failures are also red at exact base with

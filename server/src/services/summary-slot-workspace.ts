@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -18,8 +18,8 @@ import { instanceSettingsService } from "./instance-settings.js";
 import {
   SUMMARY_NONGIT_CREATED_BY_RUNTIME,
   SUMMARY_NONGIT_METADATA_KEY,
-  isRealSummaryNonGitWorkspacePath,
-  summaryNonGitRoot,
+  isSummaryNonGitWorkspacePath,
+  summaryNonGitDirectory,
 } from "./summary-non-git-path.js";
 
 const execFileAsync = promisify(execFile);
@@ -133,68 +133,19 @@ export async function provisionNonGitSummaryDirectory(
       code: "summary_workspace_git_cwd",
     });
   }
-  const canonicalTmp = await realpath(os.tmpdir());
-  const root = await ensureCanonicalDirectory(path.join(canonicalTmp, path.basename(summaryNonGitRoot())));
-  const companyCwd = await ensureContainedDirectory(root, companyId);
-  const baseCwd = path.join(companyCwd, issueId);
-  if (path.dirname(baseCwd) !== companyCwd) {
-    throw unprocessable("Cannot provision a non-git summary workspace outside its company namespace", {
-      code: "summary_workspace_invalid_cwd",
-    });
-  }
+  const baseCwd = summaryNonGitDirectory(companyId, issueId);
+  await mkdir(path.dirname(baseCwd), { recursive: true });
   const cwd = options?.unique
     ? await mkdtemp(`${baseCwd}-`)
-    : await ensureCanonicalDirectory(baseCwd);
-  const canonicalCwd = options?.unique ? await verifyCanonicalDirectory(cwd) : cwd;
-  if (path.dirname(canonicalCwd) !== companyCwd || await cwdIsGitRepo(canonicalCwd)) {
+    : baseCwd;
+  if (!options?.unique) await mkdir(cwd, { recursive: true, mode: 0o700 });
+  if (await cwdIsGitRepo(cwd)) {
     throw unprocessable("Provisioned summary workspace is inside a git checkout", {
       code: "summary_workspace_git_cwd",
-      cwd: canonicalCwd,
+      cwd,
     });
   }
-  return canonicalCwd;
-}
-
-async function ensureContainedDirectory(parent: string, child: string): Promise<string> {
-  const candidate = path.join(parent, child);
-  if (path.dirname(candidate) !== parent) {
-    throw unprocessable("Cannot provision a non-git summary workspace outside its namespace", {
-      code: "summary_workspace_invalid_cwd",
-    });
-  }
-  return ensureCanonicalDirectory(candidate);
-}
-
-async function ensureCanonicalDirectory(candidate: string): Promise<string> {
-  await mkdir(candidate, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "EEXIST") throw error;
-  });
-  return verifyCanonicalDirectory(candidate);
-}
-
-async function verifyCanonicalDirectory(candidate: string): Promise<string> {
-  const entry = await lstat(candidate);
-  if (entry.isSymbolicLink() || !entry.isDirectory()) {
-    throw unprocessable("Cannot provision a non-git summary workspace through a symlink", {
-      code: "summary_workspace_invalid_cwd",
-      cwd: candidate,
-    });
-  }
-  if (typeof process.getuid === "function"
-    && (entry.uid !== process.getuid() || (entry.mode & 0o077) !== 0)) {
-    throw unprocessable("Cannot provision a non-git summary workspace through an untrusted directory", {
-      code: "summary_workspace_invalid_cwd",
-      cwd: candidate,
-    });
-  }
-  const canonical = await realpath(candidate);
-  if (canonical !== candidate) {
-    throw unprocessable("Cannot provision a non-git summary workspace through a symlink", {
-      code: "summary_workspace_invalid_cwd",
-      cwd: candidate,
-    });
-  }
-  return canonical;
+  return cwd;
 }
 
 interface SummaryIssueWorkspaceUpdate {
@@ -359,7 +310,7 @@ export async function restoreArchivedProjectSummaryWorkspace(
           eq(executionWorkspaces.status, "archived"),
         ))
         .returning({ id: executionWorkspaces.id });
-      return Boolean(updated) && await isRealSummaryNonGitWorkspacePath(provisionedCwd);
+      return Boolean(updated) && isSummaryNonGitWorkspacePath(provisionedCwd);
     });
     if (!restored && provisionedCwd) {
       await rm(provisionedCwd, { recursive: true, force: true });
@@ -379,15 +330,11 @@ export async function restoreArchivedProjectSummaryWorkspace(
           eq(executionWorkspaces.id, input.workspaceId),
           eq(executionWorkspaces.companyId, input.companyId),
         ));
-      const winnerCwdIsDirectory = winner?.cwd
-        ? await lstat(winner.cwd).then((entry) => entry.isDirectory()).catch(() => false)
-        : false;
       return Boolean(
         winner?.status === "active"
         && winner.sourceIssueId === input.issueId
         && winner.cwd
-        && winnerCwdIsDirectory
-        && await isRealSummaryNonGitWorkspacePath(winner.cwd)
+        && isSummaryNonGitWorkspacePath(winner.cwd)
         && await isProjectSummaryGenerationIssue(db, input.companyId, input.issueId)
       );
     }

@@ -4,7 +4,7 @@ Each file ran in its own Vitest invocation with `--maxWorkers 1` under Node
 24.22.3, four CPUs and capped memory. Exact trees:
 
 - Base: `a65f0dc43c85e8f89b2dc7ba58b4affb0e28c0d4`.
-- New code head: `110b256f0dd3810e6a20e0fc09b602fdf827bdcb`.
+- New code head: `0da8bee3deb18333b2e9fd240dffbc1bb5f23a16`.
 
 | Test file | Base pass | Head pass | Failed | Skipped |
 | --- | ---: | ---: | ---: | ---: |
@@ -22,8 +22,10 @@ Each file ran in its own Vitest invocation with `--maxWorkers 1` under Node
 | `server/src/services/adr072-close-ladder-escalation-sweep.test.ts` | 23 | 23 | 0 | 0 |
 | **Total, 12 files** | **1,140** | **1,140** | **0** | **0** |
 
-The evidence-only amendment adds this table and the folder index. It does not
-change any roster test or production blob from the tested new code head.
+The fork-added summary workspace test is absent at the faithful carry and has
+no roster row. The evidence-only amendment adds this table and the folder
+index. It does not change any roster test or production blob from the tested
+new code head.
 
 Regenerate one row with the same selection at either tree:
 
