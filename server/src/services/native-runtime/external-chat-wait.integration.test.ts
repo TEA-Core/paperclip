@@ -5821,7 +5821,7 @@ describe("native external-chat response wait", () => {
     const applicationName = `review-wait-race-${fixture.runId}`;
     const writerDb = createDb(externalTestDatabaseUrl ?? temporary!.connectionString, { applicationName });
     let writer: Promise<unknown> | undefined;
-    let writerFinished = false, serialized = false;
+    let writerFinished = false, serialized = false, writerCompletedBeforeWait = false;
     const readProof = publishedReviewAuthority.readInheritedGitHubReviewWait;
     const readForCommit = chatWaitAuthority.readPublishedGitHubReviewCompletionContinuationInTransaction;
     const commitGuard = vi.spyOn(chatWaitAuthority, "readPublishedGitHubReviewCompletionContinuationInTransaction")
@@ -5840,6 +5840,8 @@ describe("native external-chat response wait", () => {
               expect(writerFinished || waiting.length > 0).toBe(true);
               if (waiting.length) expect(String(waiting[0]!.query)).toContain('update "tool_connections"');
               serialized = !writerFinished && waiting.length > 0;
+              // Upstream 0535/fork 0570 KEY SHARE lets the normal writer finish before the committer's lock-wait read; both interleavings keep the same final state.
+              writerCompletedBeforeWait ||= writerFinished && waiting.length === 0;
               if (serialized) {
                 const blockers = await db.execute(sql`select pg_blocking_pids(pid) as blockers from pg_stat_activity where application_name = ${applicationName} and wait_event_type = 'Lock'`);
                 expect(blockers[0]!.blockers).toContain(Number(committer!.pid));
@@ -5853,7 +5855,7 @@ describe("native external-chat response wait", () => {
     try {
       await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
       await writer;
-      expect(serialized).toBe(true);
+      expect(serialized || writerCompletedBeforeWait).toBe(true);
       expect((await db.select().from(issues).where(eq(issues.id, fixture.issueId)))[0]).toMatchObject({ status: "in_review" });
       expect((await db.select().from(toolConnections).where(eq(toolConnections.id, connection!.id)))[0]).toMatchObject({ enabled: false });
       expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, fixture.companyId))).toHaveLength(0);

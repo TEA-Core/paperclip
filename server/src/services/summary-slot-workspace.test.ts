@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
+import { promises as fs } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +20,7 @@ describe("non-git summary workspace provisioning", () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    syncBuiltinESMExports();
     vi.unstubAllEnvs();
     lifecycleLockMock.mockReset();
     await Promise.all(cleanup.splice(0).map((entry) => rm(entry, { recursive: true, force: true })));
@@ -45,81 +48,11 @@ describe("non-git summary workspace provisioning", () => {
     await expect(readdir(outside)).resolves.toEqual([]);
   });
 
-  it.each([false, true])("rejects a writable company namespace (unique=%s)", async (unique) => {
-    const companyId = randomUUID();
-    const companyCwd = path.join(summaryNonGitRoot(), companyId);
-    cleanup.push(companyCwd);
-    await mkdir(companyCwd, { recursive: true });
-    await chmod(summaryNonGitRoot(), 0o700);
-    await chmod(companyCwd, 0o777);
-
-    await expect(provisionNonGitSummaryDirectory(companyId, randomUUID(), { unique })).rejects.toMatchObject({
-      status: 422,
-      details: { code: "summary_workspace_invalid_cwd" },
-    });
-  });
-
-  it.each([false, true])("returns a trusted canonical workspace (unique=%s)", async (unique) => {
-    const companyId = randomUUID();
-    const companyCwd = path.join(summaryNonGitRoot(), companyId);
-    cleanup.push(companyCwd);
-    await mkdir(summaryNonGitRoot(), { recursive: true, mode: 0o700 });
-    await chmod(summaryNonGitRoot(), 0o700);
-
-    const cwd = await provisionNonGitSummaryDirectory(companyId, randomUUID(), { unique });
-
-    await expect(isRealSummaryNonGitWorkspacePath(cwd)).resolves.toBe(true);
-  });
-
-  it("rejects a company path whose immediate parent escapes the summary root", async () => {
-    await useIsolatedSummaryTemp();
-    const companyId = path.join("..", `escape-${randomUUID()}`);
-    const escapedCompanyCwd = path.join(summaryNonGitRoot(), companyId);
-
-    await expect(provisionNonGitSummaryDirectory(companyId, randomUUID())).rejects.toMatchObject({
-      status: 422,
-      details: { code: "summary_workspace_invalid_cwd" },
-    });
-    await expect(stat(escapedCompanyCwd)).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
-  itUnix("rejects a namespace whose owner differs from the server uid", async () => {
-    await useIsolatedSummaryTemp();
-    const companyId = randomUUID();
-    const companyCwd = path.join(summaryNonGitRoot(), companyId);
-    await mkdir(companyCwd, { recursive: true, mode: 0o700 });
-    const currentUid = process.getuid!();
-    vi.spyOn(process, "getuid").mockReturnValue(currentUid + 1);
-
-    await expect(provisionNonGitSummaryDirectory(companyId, randomUUID())).rejects.toMatchObject({
-      status: 422,
-      details: { code: "summary_workspace_invalid_cwd" },
-    });
-  });
-
-  it("creates a missing summary root with private permissions", async () => {
-    await useIsolatedSummaryTemp();
-    const previousUmask = process.umask(0o022);
-    try {
-      await provisionNonGitSummaryDirectory(randomUUID(), randomUUID());
-      expect((await stat(summaryNonGitRoot())).mode & 0o777).toBe(0o700);
-    } finally {
-      process.umask(previousUmask);
-    }
-  });
-
-  it("does not accept an active winner whose restored directory is missing", async () => {
-    await useIsolatedSummaryTemp();
-    const companyId = randomUUID();
-    const issueId = randomUUID();
-    const workspaceId = randomUUID();
-    const missingCwd = path.join(summaryNonGitRoot(), companyId, issueId);
-    await mkdir(path.dirname(missingCwd), { recursive: true, mode: 0o700 });
-    lifecycleLockMock.mockRejectedValueOnce(new Error("workspace_source_scope_changed"));
-    const db = {
+  function winnerDb(issueId: string, cwd: string) {
+    return {
       select(selection?: unknown) {
         const generationQuery = Boolean(selection && typeof selection === "object" && "id" in selection);
-        const winner = { status: "active", sourceIssueId: issueId, cwd: missingCwd };
+        const winner = { status: "active", sourceIssueId: issueId, cwd };
         const query = {
           from: () => query,
           where: () => query,
@@ -130,7 +63,160 @@ describe("non-git summary workspace provisioning", () => {
         return query;
       },
     } as unknown as Parameters<typeof restoreArchivedProjectSummaryWorkspace>[0];
+  }
 
-    await expect(restoreArchivedProjectSummaryWorkspace(db, { companyId, issueId, workspaceId })).resolves.toBe(false);
+  async function expectInvalidCompany(companyId: string, issueId: string = randomUUID(), unique = false) {
+    await expect(provisionNonGitSummaryDirectory(companyId, issueId, { unique })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "summary_workspace_invalid_cwd" },
+    });
+  }
+
+  const isolationMatrix: ReadonlyArray<{ id: string; run: () => Promise<void> }> = [
+    {
+      id: "P07 trusted canonical non-unique",
+      run: async () => {
+        const cwd = await provisionNonGitSummaryDirectory(randomUUID(), randomUUID());
+        await expect(isRealSummaryNonGitWorkspacePath(cwd)).resolves.toBe(true);
+      },
+    },
+    {
+      id: "P15 trusted canonical unique",
+      run: async () => {
+        const cwd = await provisionNonGitSummaryDirectory(randomUUID(), randomUUID(), { unique: true });
+        await expect(isRealSummaryNonGitWorkspacePath(cwd)).resolves.toBe(true);
+      },
+    },
+    ...[false, true].map((unique) => ({
+      id: `P08 writable company unique=${unique}`,
+      run: async () => {
+        const companyId = randomUUID();
+        const companyCwd = path.join(summaryNonGitRoot(), companyId);
+        await mkdir(companyCwd, { recursive: true, mode: 0o700 });
+        await chmod(summaryNonGitRoot(), 0o700);
+        await chmod(companyCwd, 0o777);
+        await expectInvalidCompany(companyId, randomUUID(), unique);
+      },
+    })),
+    {
+      id: "P09 real 0750 company refusal",
+      run: async () => {
+        const companyId = randomUUID();
+        const companyCwd = path.join(summaryNonGitRoot(), companyId);
+        await mkdir(companyCwd, { recursive: true, mode: 0o700 });
+        await chmod(summaryNonGitRoot(), 0o700);
+        await chmod(companyCwd, 0o750);
+        await expectInvalidCompany(companyId);
+      },
+    },
+    {
+      id: "P01 company-parent containment",
+      run: async () => {
+        const companyId = path.join("..", `escape-${randomUUID()}`);
+        const escapedCompanyCwd = path.join(summaryNonGitRoot(), companyId);
+        await expectInvalidCompany(companyId);
+        await expect(stat(escapedCompanyCwd)).rejects.toMatchObject({ code: "ENOENT" });
+      },
+    },
+    {
+      id: "P05 issue-parent side effect",
+      run: async () => {
+        const companyId = randomUUID();
+        const issueId = path.join("..", `escape-${randomUUID()}`);
+        await mkdir(path.join(summaryNonGitRoot(), companyId), { recursive: true, mode: 0o700 });
+        const escapedIssueCwd = path.join(summaryNonGitRoot(), companyId, issueId);
+        await expectInvalidCompany(companyId, issueId);
+        await expect(stat(escapedIssueCwd)).rejects.toMatchObject({ code: "ENOENT" });
+      },
+    },
+    {
+      id: "P06 final canonical containment",
+      run: async () => {
+        const outside = await mkdtemp(path.join(os.tmpdir(), "paperclip-summary-outside-"));
+        cleanup.push(outside);
+        vi.spyOn(fs, "mkdtemp").mockResolvedValueOnce(outside);
+        syncBuiltinESMExports();
+        await expect(provisionNonGitSummaryDirectory(randomUUID(), randomUUID(), { unique: true })).rejects.toMatchObject({
+          status: 422,
+          details: { code: "summary_workspace_git_cwd" },
+        });
+        await expect(readdir(outside)).resolves.toEqual([]);
+      },
+    },
+    {
+      id: "P14 regular-file issue refusal",
+      run: async () => {
+        const companyId = randomUUID();
+        const issueId = randomUUID();
+        const companyCwd = path.join(summaryNonGitRoot(), companyId);
+        const issueCwd = path.join(companyCwd, issueId);
+        await mkdir(companyCwd, { recursive: true, mode: 0o700 });
+        await writeFile(issueCwd, "not a directory", { mode: 0o700 });
+        await chmod(issueCwd, 0o700);
+        await expectInvalidCompany(companyId, issueId);
+      },
+    },
+    {
+      id: "P02 UID owner mismatch",
+      run: async () => {
+        const companyId = randomUUID();
+        const companyCwd = path.join(summaryNonGitRoot(), companyId);
+        await mkdir(companyCwd, { recursive: true, mode: 0o700 });
+        const currentUid = process.getuid!();
+        vi.spyOn(process, "getuid").mockReturnValue(currentUid + 1);
+        await expectInvalidCompany(companyId);
+      },
+    },
+    {
+      id: "P03 missing root 0700",
+      run: async () => {
+        const previousUmask = process.umask(0o022);
+        try {
+          await provisionNonGitSummaryDirectory(randomUUID(), randomUUID());
+          expect((await stat(summaryNonGitRoot())).mode & 0o777).toBe(0o700);
+        } finally {
+          process.umask(previousUmask);
+        }
+      },
+    },
+    ...["missing", "regular-file"].map((kind) => ({
+      id: `P04 ${kind} winner refusal`,
+      run: async () => {
+        const companyId = randomUUID();
+        const issueId = randomUUID();
+        const workspaceId = randomUUID();
+        const winnerCwd = path.join(summaryNonGitRoot(), companyId, issueId);
+        await mkdir(path.dirname(winnerCwd), { recursive: true, mode: 0o700 });
+        if (kind === "regular-file") {
+          await writeFile(winnerCwd, "not a directory", { mode: 0o700 });
+          await chmod(winnerCwd, 0o700);
+        }
+        lifecycleLockMock.mockRejectedValueOnce(new Error("workspace_source_scope_changed"));
+        await expect(restoreArchivedProjectSummaryWorkspace(
+          winnerDb(issueId, winnerCwd),
+          { companyId, issueId, workspaceId },
+        )).resolves.toBe(false);
+      },
+    })),
+    {
+      id: "P16 existing winner accepted",
+      run: async () => {
+        const companyId = randomUUID();
+        const issueId = randomUUID();
+        const workspaceId = randomUUID();
+        const winnerCwd = path.join(summaryNonGitRoot(), companyId, issueId);
+        await mkdir(winnerCwd, { recursive: true, mode: 0o700 });
+        lifecycleLockMock.mockRejectedValueOnce(new Error("workspace_source_scope_changed"));
+        await expect(restoreArchivedProjectSummaryWorkspace(
+          winnerDb(issueId, winnerCwd),
+          { companyId, issueId, workspaceId },
+        )).resolves.toBe(true);
+      },
+    },
+  ];
+
+  itUnix.each(isolationMatrix)("structural isolation: $id", async ({ run }) => {
+    await useIsolatedSummaryTemp();
+    await run();
   });
 });
