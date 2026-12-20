@@ -5843,7 +5843,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
         describe("the enable-call deadline and the admission lock, entered through the real arm", () => {
           const ADMISSION_KEY = "paperclip:auto-merge-disarm-admission";
           const advisory = async (granted: boolean) =>
-            Number(((await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and granted = ${granted}`)) as unknown as Array<{ n: number }>)[0]?.n);
+            Number(((await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and objid = hashtext(${ADMISSION_KEY}) and granted = ${granted}`)) as unknown as Array<{ n: number }>)[0]?.n);
           afterEach(() => { enableTiming.attemptTimeoutMs = 10_000; });
 
           it("gives up on an enable request that never answers at the default deadline, aborts it, keeps the record and holds no lock", async () => {
