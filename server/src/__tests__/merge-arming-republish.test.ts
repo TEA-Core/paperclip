@@ -4884,8 +4884,10 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
               }
             }
           }
+          const advisory = Number(((await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory'`)) as unknown as Array<{ n: number }>)[0]?.n);
           expect(cells).toBe(336);
           expect(mismatches).toEqual([]);
+          expect(advisory).toBe(0);
           expect(statusWrites()).toEqual([]);
         }, 600_000);
       });
