@@ -219,4 +219,28 @@ describe("non-git summary workspace provisioning", () => {
     await useIsolatedSummaryTemp();
     await run();
   });
+
+  itUnix("refuses an existing 0750 summary root", async () => {
+    await useIsolatedSummaryTemp();
+    await mkdir(summaryNonGitRoot(), { recursive: true, mode: 0o700 });
+    await chmod(summaryNonGitRoot(), 0o750);
+    await expectInvalidCompany(randomUUID());
+  });
+
+  itUnix("refuses an injected 0750 unique directory", async () => {
+    await useIsolatedSummaryTemp();
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const companyCwd = path.join(summaryNonGitRoot(), companyId);
+    await mkdir(companyCwd, { recursive: true, mode: 0o700 });
+    await chmod(summaryNonGitRoot(), 0o700);
+    const injected = await mkdtemp(path.join(companyCwd, `${issueId}-`));
+    await chmod(injected, 0o750);
+    vi.spyOn(fs, "mkdtemp").mockResolvedValueOnce(injected);
+    syncBuiltinESMExports();
+    await expect(provisionNonGitSummaryDirectory(companyId, issueId, { unique: true })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "summary_workspace_invalid_cwd" },
+    });
+  });
 });

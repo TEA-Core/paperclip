@@ -2,7 +2,8 @@
 
 The structural table is in `server/src/services/summary-slot-workspace.test.ts`.
 It has 14 rows over 12 non-redundant production predicates and boundaries. With
-the two retained symlink cases, the file has 16 tests.
+the two retained symlink cases, the original matrix file has 16 tests. The two
+final survivor cases below bring the file to 18 tests.
 
 Every production variant below changed exactly one line in a disposable archive.
 Each ran against the complete committed test file as UID 1000 and UID 0 under
@@ -30,6 +31,31 @@ P10/P11 have no row: they are redundant canonical/symlink guards with the lstat
 directory predicate retained. P12/P13 have no row: they are inherited cleanup
 lines outside this fold's changed predicate scope. These exclusions do not hide
 a survivor: all 12 in-scope production variants above are red at both UIDs.
+
+## Final survivor closure
+
+Two deterministic cases close N12 and N13 without changing production. Each
+mutant passes the original 16/16 tests and fails exactly its named new case at
+both UIDs. Unmodified production passes 18/18 before and after every mutant at
+both UIDs; its SHA-256 remains
+`c8a52f70185c1d4719c34d71054ef5627ce231c85e2fa2746a3df8e3ee84ca05`.
+
+| Mutant | Exact one-line change | Original file at each UID | New file at each UID |
+| --- | --- | ---: | ---: |
+| N12 | `const canonicalCwd = options?.unique ? await verifyCanonicalDirectory(cwd) : cwd;` → `const canonicalCwd = cwd;` | 16 pass / 0 red | 17 pass / 1 red: `refuses an injected 0750 unique directory` |
+| N13 | `const root = await ensureCanonicalDirectory(path.join(canonicalTmp, path.basename(summaryNonGitRoot())));` → `const root = await ensureCanonicalDirectory(path.join(canonicalTmp, path.basename(summaryNonGitRoot()))).catch(() => path.join(canonicalTmp, path.basename(summaryNonGitRoot())));` | 16 pass / 0 red | 17 pass / 1 red: `refuses an existing 0750 summary root` |
+
+The exact unified diffs are:
+
+```diff
+-  const canonicalCwd = options?.unique ? await verifyCanonicalDirectory(cwd) : cwd;
++  const canonicalCwd = cwd;
+```
+
+```diff
+-  const root = await ensureCanonicalDirectory(path.join(canonicalTmp, path.basename(summaryNonGitRoot())));
++  const root = await ensureCanonicalDirectory(path.join(canonicalTmp, path.basename(summaryNonGitRoot()))).catch(() => path.join(canonicalTmp, path.basename(summaryNonGitRoot())));
+```
 
 Run the real test file:
 
