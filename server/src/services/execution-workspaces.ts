@@ -6442,10 +6442,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // meaningful action the operator asked for.
     assessReprovisionClose: async (
       workspaceId: string,
-      scope: {
-        companyId: string;
-        actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "boardApiKeyId">;
-      },
+      scope: { companyId: string },
     ): Promise<{
       proceed: boolean;
       reason: "ok" | "already_closed" | "missing" | "reopening" | "not_live";
