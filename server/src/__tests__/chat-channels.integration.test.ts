@@ -67371,7 +67371,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           const identityProof = vi.spyOn(runIdentityModule, "initializeRunIdentity").mockImplementation(async (database, input) => {
             const identity = await realInitialize(database, input);
             if (input.companyId === companyId && mode === "legacy_execution" && verified.length > 1) {
-              identitySources.push({ runId: input.runId, messageId: identity.messageId });
+              // The bounded retry of this synthetic failure must not append a
+              // third identity source; only the intended new chat run belongs here.
+              if (verified.length === 2) identitySources.push({ runId: input.runId, messageId: identity.messageId });
               // Exercise the actual initializer after the real Retry execution
               // authority, without allocating a native provider for this probe.
               throw new Error("certified_retry_identity_probe_complete");
@@ -67483,7 +67485,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
               contextSnapshot: { source: "chat:github", wakeCommentId: saved.payload.commentId,
                 wakeCommentIds: [saved.payload.commentId] } });
             expect(verified).toEqual([firstAttempt.id, nextRun.id]);
-            expect(identitySources).toEqual([{ runId: nextRun.id, messageId: saved.payload.commentId }]);
+            expect(identitySources.filter((source) => source.runId === nextRun.id))
+              .toEqual([{ runId: nextRun.id, messageId: saved.payload.commentId }]);
             await expect(chatRunSourceMessageId(db, nextRun, { provider: "github" })).resolves.toBe(saved.payload.commentId);
             expect((await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.contextSnapshot?.wakeCommentId === saved.payload.commentId))
               .toHaveLength(2);
