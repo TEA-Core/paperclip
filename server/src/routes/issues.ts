@@ -6367,7 +6367,7 @@ export function issueRoutes(
   // rejects with 422 (the delivery guard stays 409). Board actors remain exempt from
   // the tier-evidence requirement; verified board declarations still count as evidence.
   async function evaluateDoneTransitionGuards(input: {
-    issue: Parameters<typeof evaluateDoneTransitionGuard>[1] & { id: string; identifier: string | null };
+    issue: Parameters<typeof evaluateDoneTransitionGuard>[1] & { id: string; identifier: string | null; status?: string };
     override: DoneTransitionOverride | null;
     commentBody: string | null;
     runId: string | null;
@@ -6731,6 +6731,43 @@ export function issueRoutes(
     // terminal write; the one-per-transition verification row written inside
     // the close transaction is unaffected.
     const closeRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+    // SUP-27723: a record_only close carried by an approved review decision
+    // leaves no close-timed declaration by design, so the census counts it as
+    // unevidenced unless a same-issue record_only_disposition row carries
+    // afterStatus done. Emit that evidence row here so every door persists it
+    // on the same transaction as status→done (SUP-23925), mirroring the shape
+    // the record-only disposition route writes. Board closes keep their own
+    // bypass row and never reach this skip, so they are unaffected.
+    if (
+      tierResult.skipped &&
+      tierResult.skipReason === "record_only_review_decision" &&
+      typeof issue.status === "string"
+    ) {
+      closeRowAudits.push({
+        companyId: issue.companyId,
+        actorType: "system",
+        actorId: "done-transition-guard",
+        agentId: null,
+        runId: null,
+        agentApiKeyId: null,
+        action: "issue.record_only_disposition",
+        entityType: "issue",
+        entityId: issue.id,
+        issueId: issue.id,
+        details: {
+          disposition: "close_record_only",
+          reason: tierResult.reason,
+          actorUserId: null,
+          executionWorkspaceId: issue.executionWorkspaceId ?? null,
+          beforeStatus: issue.status,
+          afterStatus: "done",
+          ...(issue.statusVersion !== undefined
+            ? { beforeStatusVersion: issue.statusVersion, afterStatusVersion: issue.statusVersion + 1 }
+            : {}),
+          commentId: null,
+        },
+      });
+    }
     if (tierResult.tier === "tier1") {
       closeRowAudits.push({
         companyId: issue.companyId,

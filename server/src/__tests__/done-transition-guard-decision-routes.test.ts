@@ -1071,6 +1071,48 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect((rows[0]?.details as Record<string, unknown>).decisionCarried).toBe(true);
   });
 
+  it("PATCH: record_only review-decision close emits a record_only_disposition row with afterStatus done (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723A", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    const rows = await auditRows(companyId, issueId, "issue.record_only_disposition");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.details).toMatchObject({
+      disposition: "close_record_only",
+      beforeStatus: "in_review",
+      afterStatus: "done",
+    });
+  });
+
+  it("PATCH: repository_delivery decision close writes no record_only_disposition row (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723B");
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment:
+          "Looks good.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: reviewer probe re-hit the changed endpoint and it no longer regresses.",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
   it("PATCH: record_only participant close without any comment still refuses (SUP-23347)", async () => {
     const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D23347D", { deliveryRequirement: "record_only" });
     currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
