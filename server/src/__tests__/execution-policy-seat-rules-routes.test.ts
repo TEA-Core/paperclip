@@ -857,6 +857,42 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
     },
   );
 
+  it.each([
+    ["a decision", { monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, status: "done", comment: "Approved" }],
+    ["another policy field", { executionPolicy: { monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, mode: "normal" } }],
+    ["an agent assignee edit", { monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, assigneeAgentId: randomUUID() }],
+    ["a user assignee edit", { monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, assigneeUserId: randomUUID() }],
+  ] as const)("PATCH: a self-gated review refuses monitor combined with %s", async (_label, body) => {
+    const { companyId, reviewerId } = await seed();
+    const stageId = randomUUID();
+    const issue = await insertIssue({
+      companyId,
+      assigneeAgentId: reviewerId,
+      createdByUserId: BOARD_USER,
+      status: "in_review",
+      executionPolicy: policy({ id: stageId, ...agentStage("review", reviewerId) }),
+    });
+    await db.update(issues).set({
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerId },
+        returnAssignee: { type: "agent", agentId: reviewerId },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    }).where(eq(issues.id, issue.id));
+    currentActor = agentKeyActor(companyId, reviewerId, await seedRun(companyId, reviewerId, issue.id));
+
+    const res = await request(app()).patch(`/api/issues/${issue.id}`).send(body);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toContain("gated solely by its own return assignee");
+  });
+
   // --------------------------------------------------------------- checkout
 
   it("checkout: refuses a seated agent taking an unassigned card", async () => {

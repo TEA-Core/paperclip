@@ -25019,6 +25019,7 @@ export function issueRoutes(
     const previousExecutionPolicy = normalizeIssueExecutionPolicy(storedExecutionPolicyRaw, {
       preserveEmptyPolicy: storedExecutionPolicyStagesExplicitEmpty,
     });
+    const requestedPatchKeys = Object.keys(req.body);
     const monitorAliasTranslation = monitorAliasRaw !== undefined && req.body.executionPolicy === undefined;
     // Use the canonical nested monitor payload and preserve the existing ladder.
     // This does not grant release-assurance authority: those stored policies
@@ -25044,15 +25045,28 @@ export function issueRoutes(
     // INV-LADDER-1 is re-asserted against the locked pointer (see the
     // re-check before `updateIssue`).
     const executionPolicyWriteRequested = req.body.executionPolicy !== undefined;
-    const monitorOnlyExecutionPolicyWrite =
-      (monitorAliasTranslation || (
+    const monitorPolicyFragmentOnly =
+      monitorAliasTranslation || (
         typeof req.body.executionPolicy === "object"
         && req.body.executionPolicy !== null
         && Object.keys(req.body.executionPolicy).length === 1
         && Object.prototype.hasOwnProperty.call(req.body.executionPolicy, "monitor")
-      ))
-      && normalizedAssigneeAgentId === undefined
-      && req.body.assigneeUserId === undefined;
+      );
+    const monitorPatchKey = monitorAliasTranslation ? "monitor" : "executionPolicy";
+    const monitorOnlyExecutionPolicyWrite =
+      monitorPolicyFragmentOnly
+      && requestedPatchKeys.length === 1
+      && requestedPatchKeys[0] === monitorPatchKey;
+    const blockedParkExecutionPolicyWrite =
+      monitorPolicyFragmentOnly
+      && req.body.status === "blocked"
+      && typeof req.body.comment === "string"
+      && req.body.unblockDescriptor !== undefined
+      && requestedPatchKeys.length === 4
+      && requestedPatchKeys.every((key) =>
+        key === monitorPatchKey || key === "status" || key === "comment" || key === "unblockDescriptor"
+      );
+    const selfGateMaintenanceWrite = monitorOnlyExecutionPolicyWrite || blockedParkExecutionPolicyWrite;
     let executionPolicyNeedsLockedRevalidation = false;
     if (executionPolicyWriteRequested) {
       // SUP-13634: a PATCH must not strip the close ladder. An explicitly
@@ -25106,7 +25120,7 @@ export function issueRoutes(
       }
       // requestedAssigneeAgentId is the assignee AFTER this PATCH, so a PATCH that
       // moves the assignee off the collision in the same body is accepted.
-      if (!monitorOnlyExecutionPolicyWrite) {
+      if (!selfGateMaintenanceWrite) {
         assertIssueExecutionPolicySatisfiable({
           companyId: existing.companyId,
           executionPolicy: normalizedExecutionPolicy,
