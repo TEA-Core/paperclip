@@ -418,7 +418,12 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       .post(`/api/issues/${issueId}/release`)
       .send();
 
-    await expectReleased(issueId, res, { status: "in_progress", assigneeAgentId: null });
+    await expectReleased(issueId, res, { status: "in_progress", assigneeAgentId: agentId });
+
+    const comment = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/comments`)
+      .send({ body: "The parked owner can still report after release." });
+    expect(comment.status, JSON.stringify(comment.body)).toBe(201);
   });
 
   it("still demotes an in_progress card whose monitor was cleared", async () => {
@@ -565,7 +570,7 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       .post(`/api/issues/${issueId}/release`)
       .send();
 
-    await expectReleased(issueId, res, { status: "in_progress", assigneeAgentId: null });
+    await expectReleased(issueId, res, { status: "in_progress", assigneeAgentId: agentId });
   });
 
   it("returns todo when an unrelated company park is the only hold", async () => {

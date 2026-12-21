@@ -16585,7 +16585,8 @@ export function issueService(
         }
 
         // Terminal assignment records who owned the work, not a live execution
-        // claim. Cleanup must preserve it; unfinished release still relinquishes it.
+        // claim. Cleanup preserves terminal and already-waiting ownership; other
+        // unfinished release relinquishes it.
         // Plain in_progress is the start-over reset of a checkout that never left
         // a waiting path. A scheduled monitor or active recovery-carrier park
         // means the card was already waiting, so release clears the lock without
@@ -16607,7 +16608,7 @@ export function issueService(
           .update(issues)
           .set({
             status: releaseStatus,
-            assigneeAgentId: isTerminal ? existing.assigneeAgentId : null,
+            assigneeAgentId: isTerminal || preserveInProgress ? existing.assigneeAgentId : null,
             checkoutRunId: null,
             executionRunId: null,
             executionAgentNameKey: null,
