@@ -1094,6 +1094,30 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     });
   });
 
+  it("PATCH: repeating the close on an already done record_only card writes no extra disposition row (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723C", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+
+    const first = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(1);
+
+    const second = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "done", comment: "Close the already-done card again." });
+
+    expect(second.status, JSON.stringify(second.body)).toBe(409);
+    expect(second.body.code).toBe("done_transition_already_done");
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(1);
+  });
+
   it("PATCH: repository_delivery decision close writes no record_only_disposition row (SUP-27723)", async () => {
     const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723B");
     currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
