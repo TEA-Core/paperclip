@@ -6484,11 +6484,12 @@ export function issueRoutes(
     const overrideAccepted =
       !!override && guardResult.allowed && guardResult.reason === `Override accepted: ${override.disposition}`;
     // SUP-24298: `issue.done_transition_guard_skipped` is the guard's "transition
-    // allowed" disposition, so it is written only once this function has decided
-    // to allow the close (see recordGuardSkipDisposition below). A later tier or
-    // cited-SHA refusal must not leave an allowed disposition on the thread.
-    // The guard's own refusal (409) is not an allowed disposition either, but a
-    // skipped result is allowed by construction, so that branch needs no extra row.
+    // allowed" disposition. The non-deferred path defers it into closeRowAudits
+    // below so a later tier or cited-SHA refusal, a lost race, or a rolled-back
+    // close leaves no allowed disposition on the thread. recordGuardSkipDisposition
+    // itself stays for the deferred/post-commit callers (board bypass,
+    // no-repository and zero-delta doors, close-on-accept preflight), which
+    // invoke it only after the close commits.
     const recordGuardSkipDisposition = () => {
       if (!guardResult.skipped) return;
       void writeGuardSkippedAuditLog(db, issue, {
@@ -6649,13 +6650,6 @@ export function issueRoutes(
       recordBoardBypass();
       return { ok: true, overrideAccepted, closeRowAudits: [], ...landing };
     }
-    if (tierResult.skipped) {
-      void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
-        reason: tierResult.reason,
-        skipReason: tierResult.skipReason,
-        decisionCarried,
-      });
-    }
     if (!tierResult.allowed) {
       if (tierResult.refusalKind === "unowned_landing") await input.beforeUnownedLandingRefusal?.();
       // Enforced on every door, including decision-carrying ones (SUP-14367): the
@@ -6743,6 +6737,53 @@ export function issueRoutes(
     // terminal write; the one-per-transition verification row written inside
     // the close transaction is unaffected.
     const closeRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+    // SUP-27723 class A: every allowed-close audit row the evaluator used to
+    // write immediately now rides the close transaction with the tier close
+    // rows (SUP-23925), so a close that is refused or rolled back afterwards
+    // leaves no orphan allowed-close evidence on a still-open card. Doors
+    // persist these only after the terminal write lands; the create door
+    // keeps its post-commit timing, and deferred/post-commit callers keep the
+    // repeat-capped writer. A committed close writes exactly one row here per
+    // evaluation, so the tick-sweep cap does not apply on this path.
+    const closeRowAttribution = {
+      companyId: issue.companyId,
+      actorType: "system" as const,
+      actorId: issue.doneTransitionAuditProvenance?.actorId ?? "done-transition-guard",
+      agentId: null,
+      runId: null,
+      agentApiKeyId: null,
+      entityType: "issue" as const,
+      entityId: issue.id,
+    };
+    if (tierResult.skipped) {
+      closeRowAudits.push({
+        ...closeRowAttribution,
+        action: "issue.done_tier_declaration_skipped",
+        details: {
+          identifier: issue.identifier ?? null,
+          reason: tierResult.reason,
+          skipReason: tierResult.skipReason,
+          decisionCarried,
+        },
+      });
+    }
+    if (guardResult.skipped) {
+      closeRowAudits.push({
+        ...closeRowAttribution,
+        action: "issue.done_transition_guard_skipped",
+        details: {
+          identifier: issue.identifier ?? null,
+          reason: guardResult.reason,
+          skipReason: guardResult.skipReason,
+          branch: guardResult.branch,
+          defaultRef: guardResult.defaultRef,
+          owner: guardResult.owner,
+          repo: guardResult.repo,
+          decisionCarried,
+          source: "done_transition_guard",
+        },
+      });
+    }
     // SUP-27723: a record_only close carried by an approved review decision
     // leaves no close-timed declaration by design, so the census counts it as
     // unevidenced unless a same-issue record_only_disposition row carries
@@ -6912,7 +6953,6 @@ export function issueRoutes(
     if (tierResult.zeroDeltaMeasurement) {
       return { ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, ...landing };
     }
-    recordGuardSkipDisposition();
     return { ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, ...landing };
   }
 
@@ -27844,9 +27884,9 @@ export function issueRoutes(
           ) return null;
           // Re-check the snapshot on this write transaction after any runner
           // stop authorized by the earlier compare. A refused decision writes
-          // no decision row, comment, state change or wake; the done-guard
-          // preflight audit rows (issue.done_transition_guard_skipped and
-          // issue.done_tier_declaration_skipped) may remain. It does not
+          // no decision row, comment, state change, wake, or close audit row:
+          // the done-guard preflight rows ride the close transaction, so they
+          // commit only with a close that lands. It does not
           // cancel a run when the snapshot was already stale at the pre-stop
           // compare. The lock read uses `tx`; do not call a service on the
           // outer pool from inside this transaction.
