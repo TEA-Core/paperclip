@@ -53,6 +53,23 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
   beforeAll(() => { db = h.db; });
   const { seedCompany, insertIssue, pendingUserExecutionState, pendingAgentExecutionState } = h;
 
+  function boardAttentionApp(companyId: string) {
+    const testApp = express();
+    testApp.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "local_implicit",
+        userId: "board-user",
+        companyIds: [companyId],
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    testApp.use("/api", attentionRoutes(db));
+    testApp.use(errorHandler);
+    return testApp;
+  }
+
   it("delivers a structured human unblock descriptor once per blocked transition", async () => {
     const { companyId } = await seedCompany("ATU");
     const transitionAt = new Date("2026-07-23T18:30:00.000Z");
@@ -98,29 +115,61 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       type: "blocks",
     });
 
-    const testApp = express();
-    testApp.use((req, _res, next) => {
-      req.actor = {
-        type: "board",
-        source: "local_implicit",
-        userId: "board-user",
-        companyIds: [companyId],
-        isInstanceAdmin: false,
-      };
-      next();
+    const response = await request(boardAttentionApp(companyId))
+      .get(`/api/companies/${companyId}/attention`)
+      .expect(200);
+
+    const cardItems = response.body.items.filter(
+      (item: { subject?: { id?: string } }) => item.subject?.id === blockedId,
+    );
+    expect(cardItems).toHaveLength(1);
+    expect(cardItems[0]).toMatchObject({
+      dedupKey: `blocked-owner:${blockedId}:${transitionAt.toISOString()}`,
+      entryRule: "blocked issue has a self-owned unblockDescriptor and a live blocker tree",
+      whyNow: "Approve the two-step close",
     });
-    testApp.use("/api", attentionRoutes(db));
-    testApp.use(errorHandler);
+  });
 
-    const response = await request(testApp).get(`/api/companies/${companyId}/attention`).expect(200);
+  it.each([
+    { name: "a different agent owns the descriptor", prefix: "ASD", assignee: "worker", owner: "reviewer", blockerStatus: "in_progress" },
+    { name: "the descriptor names a stale assignee", prefix: "ASS", assignee: "reviewer", owner: "worker", blockerStatus: "in_progress" },
+    { name: "the blocked issue has no assignee", prefix: "ASU", assignee: null, owner: "worker", blockerStatus: "in_progress" },
+    { name: "the blocker tree is dead", prefix: "ASE", assignee: "worker", owner: "worker", blockerStatus: "done" },
+    { name: "the blocker tree is stopped", prefix: "AST", assignee: "worker", owner: "worker", blockerStatus: "todo" },
+  ] as const)("omits the self-owned descriptor when $name", async ({ prefix, assignee, owner, blockerStatus }) => {
+    const { companyId, workerId, reviewerId } = await seedCompany(prefix);
+    const agentIds = { worker: workerId, reviewer: reviewerId };
+    const transitionAt = new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() + 1);
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: `${prefix}-1`,
+      title: "Blocked descriptor negative case",
+      status: "blocked",
+      assigneeAgentId: assignee === null ? null : agentIds[assignee],
+      unblockDescriptor: { owner: { agentId: agentIds[owner] }, action: "Review the finding" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: `${prefix}-2`,
+      title: "Blocker",
+      status: blockerStatus,
+      assigneeAgentId: workerId,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: blockedId,
+      type: "blocks",
+    });
 
-    expect(response.body.items).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        dedupKey: `blocked-owner:${blockedId}:${transitionAt.toISOString()}`,
-        subject: expect.objectContaining({ id: blockedId }),
-        whyNow: "Approve the two-step close",
-      }),
-    ]));
+    const response = await request(boardAttentionApp(companyId))
+      .get(`/api/companies/${companyId}/attention`)
+      .expect(200);
+
+    expect(response.body.items.some(
+      (item: { dedupKey?: string }) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`,
+    )).toBe(false);
   });
 
   it("keeps legacy blocker attention visible for pre-rollout blocked issues", async () => {
