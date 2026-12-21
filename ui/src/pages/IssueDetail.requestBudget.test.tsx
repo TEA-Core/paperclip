@@ -123,6 +123,7 @@ const liveState = vi.hoisted(() => ({
   pluginEmbeds: [] as Array<Record<string, unknown>>,
   slowCoordinatorOverlays: false,
   slowPluginEmbedIssueId: null as string | null,
+  slowPluginEmbedRelease: null as (() => void) | null,
   slowMentionPoolResolve: null as (() => void) | null,
 }));
 
@@ -258,6 +259,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     liveState.pluginEmbeds = [];
     liveState.slowCoordinatorOverlays = false;
     liveState.slowPluginEmbedIssueId = null;
+    liveState.slowPluginEmbedRelease = null;
     liveState.slowMentionPoolResolve = null;
     liveState.recentRuns = [
       {
@@ -382,8 +384,11 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         return json({ items: [], nextCursor: null });
       }
       if (/^\/api\/issues\/[^/]+\/plugin-chat-embeds$/.test(pathname)) {
-        const delay = liveState.slowPluginEmbedIssueId && pathname.includes(liveState.slowPluginEmbedIssueId) ? 250 : 25;
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (liveState.slowPluginEmbedIssueId && pathname.includes(liveState.slowPluginEmbedIssueId)) {
+          await new Promise<void>((resolve) => { liveState.slowPluginEmbedRelease = resolve; });
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
         return json(liveState.pluginEmbeds);
       }
       if (pathname === `/api/companies/${COMPANY_ID}/environments`) {
@@ -802,7 +807,9 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     requests.length = 0;
 
     await act(async () => { navigateTo(`/ACME/issues/${ISSUE_KEY}`); });
-    await settleUi(3);
+    await settleUi(1);
+    liveState.slowPluginEmbedRelease?.();
+    await settleUi(2);
     liveState.connected = true;
     await act(async () => { root.render(renderIssueRoutes()); });
     await settleUi(6);
