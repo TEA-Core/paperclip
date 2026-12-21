@@ -14,6 +14,7 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 import { logger } from "../middleware/logger.js";
+import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import {
   assertGitWorktreeBaseWorkspaceReady,
   isFailedSourceWorkspaceRecoveryCardIssue,
@@ -419,6 +420,7 @@ export async function provisionIssueExecutionWorkspace(
   });
 
   if (workspaceReuseRequest.bindingUnrestorable && requestedExecutionWorkspaceId) {
+    const postCommitPublications: ActivityPublication[] = [];
     // The pointer clear and the audit row commit together: a strict audit
     // failure rolls the detach back instead of stranding a cleared card
     // with no trail.
@@ -431,8 +433,10 @@ export async function provisionIssueExecutionWorkspace(
         cleanupReason: existingExecutionWorkspace?.cleanupReason ?? null,
         cause: "recovery_detach",
         archivedAt: existingExecutionWorkspace?.closedAt ?? undefined,
+        postCommitPublications,
       });
     });
+    for (const publication of postCommitPublications) publishActivity(publication);
     logger.warn(
       {
         runId: run.id,

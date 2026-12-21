@@ -29,6 +29,7 @@ import { selectHeartbeatEnvironment } from "../services/heartbeat/environment-se
 import type { HeartbeatEnvironmentSelectionInput } from "../services/heartbeat/environment-selection.js";
 import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -36,12 +37,13 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 const AUDIT_REJECT_TRIGGER = "ra_reject_detach_audit";
 const AUDIT_REJECT_FUNCTION = "ra_reject_detach_audit_fn";
 
-async function installAuditRejectTrigger(db: ReturnType<typeof createDb>) {
+async function installAuditRejectTrigger(db: ReturnType<typeof createDb>, entityId?: string) {
+  const entityPredicate = entityId ? ` AND NEW.entity_id = '${entityId}'` : "";
   await db.execute(sql.raw(`
     CREATE OR REPLACE FUNCTION ${AUDIT_REJECT_FUNCTION}() RETURNS trigger
     LANGUAGE plpgsql AS $$
     BEGIN
-      IF NEW.action = 'issue.execution_workspace_detached' THEN
+      IF NEW.action = 'issue.execution_workspace_detached'${entityPredicate} THEN
         RAISE EXCEPTION 'RA audit rejected';
       END IF;
       RETURN NEW;
@@ -213,6 +215,38 @@ describeEmbeddedPostgres("direct archive detaches atomically (SUP-26233 class ro
         cleanupReason: "board_close",
         cause: "direct_archive",
       });
+    }
+  });
+
+  it("does not publish an earlier detach when a later audit insert rolls back", async () => {
+    const seeded = await seedShared();
+    const published: string[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged" && event.payload.action === "issue.execution_workspace_detached") {
+        published.push(event.payload.entityId);
+      }
+    });
+    try {
+      await installAuditRejectTrigger(db, seeded.cardIds[1]);
+      const failure = await executionWorkspaceService(db).archiveWorkspaceUnderLifecycleLock({
+        id: seeded.workspaceId,
+        patch: {},
+        closedAt: seeded.closedAt,
+        detach: {
+          companyId: seeded.companyId,
+          detachOpenIssues: true,
+          cleanupReason: "board_close",
+          cause: "direct_archive",
+          archivedAt: seeded.closedAt,
+        },
+      }).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      expect(String((failure as { cause?: unknown } | null)?.cause ?? failure)).toMatch(/RA audit rejected/);
+      expect(published).toEqual([]);
+    } finally {
+      unsubscribe();
     }
   });
 });

@@ -77,7 +77,7 @@ import {
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
-import { logActivity, logActivityInTransaction } from "../activity-log.js";
+import { logActivity, logActivityInTransaction, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
@@ -952,6 +952,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           details: Record<string, unknown>;
         };
 
+    const postCommitPublications: ActivityPublication[] = [];
     const scheduleResult = await db.transaction(
       async (tx): Promise<ScheduledRetryTransactionResult> => {
         if (nestedIssueLockId) {
@@ -1552,7 +1553,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                 entityType: "execution_workspace",
                 entityId: failedWorkspace.id,
                 details: quarantine,
-              });
+              }, postCommitPublications);
               detachWorkspaceFromIssue =
                 issueWorkspace.executionWorkspaceId ===
                 failedExecutionWorkspaceId;
@@ -1612,7 +1613,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                 cause: "workspace_validation_quarantine",
                 reason: "closed_execution_workspace",
               },
-            });
+            }, postCommitPublications);
           }
         }
 
@@ -1623,6 +1624,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         };
       },
     );
+    for (const publication of postCommitPublications) publishActivity(publication);
 
     if (scheduleResult.outcome === "task_cap_spent") return reportRetryExhausted();
     if (scheduleResult.outcome === "not_scheduled") {

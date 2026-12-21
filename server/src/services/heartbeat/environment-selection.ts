@@ -11,6 +11,7 @@ import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 import { isExecutionForcedToKubernetes } from "../execution-allowlist.js";
 import { isValidGitBranchName } from "../execution-workspace-branch-ownership.js";
 import { detachIssuesFromClosedExecutionWorkspace } from "../execution-workspaces.js";
+import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { isStrictAncestorIssueIdOf } from "../issues.js";
 import { parseExecutionPolicyBootstrapEnv } from "../execution-policy-bootstrap.js";
 import {
@@ -341,6 +342,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     });
   const unrestorableWorkspaceId = requestedExecutionWorkspaceId;
   if (workspaceReuseRequest.bindingUnrestorable && unrestorableWorkspaceId) {
+    const postCommitPublications: ActivityPublication[] = [];
     // The pointer clear and the audit row commit together: a strict audit
     // failure rolls the detach back instead of stranding a cleared card
     // with no trail.
@@ -353,8 +355,10 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
         cleanupReason: existingExecutionWorkspace?.cleanupReason ?? null,
         cause: "recovery_detach",
         archivedAt: existingExecutionWorkspace?.closedAt ?? undefined,
+        postCommitPublications,
       });
     });
+    for (const publication of postCommitPublications) publishActivity(publication);
     logger.info(
       {
         runId: run.id,
