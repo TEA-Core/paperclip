@@ -50,7 +50,7 @@ import {
   parseSqlTimestamp,
   readUserCommentStatsForIssues,
 } from "./issue-comment-stats.js";
-import { resolveConfiguredProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { resolveConfiguredProjectDefaultWorkspaceId, resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import {
   assertTaskReassignmentStorageCompatible,
@@ -13136,6 +13136,22 @@ export function issueService(
         if (executionWorkspaceId) {
           const workspace = await assertValidExecutionWorkspace(companyId, null, executionWorkspaceId, tx);
           projectWorkspaceId = workspace.projectWorkspaceId;
+        }
+        // An explicit mode without a typed source selection still needs the
+        // project's source binding. Typed task/existing-source selections own
+        // their null binding and must not be replaced by a project default.
+        if (!executionWorkspaceId && !projectWorkspaceId && issueData.projectId
+          && !workspaceIntent
+          && (issueData.executionWorkspaceSettings !== undefined || issueData.deliveryRequirement === "record_only")) {
+          const [projectRow] = await tx
+            .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
+            .from(projects)
+            .where(and(eq(projects.id, issueData.projectId), eq(projects.companyId, companyId)));
+          projectWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
+            companyId,
+            projectId: issueData.projectId,
+            policy: parseProjectExecutionWorkspacePolicy(projectRow?.executionWorkspacePolicy),
+          });
         }
         const projectGoalId = await getProjectDefaultGoalId(
           tx,

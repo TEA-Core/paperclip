@@ -161,6 +161,10 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   }
 
   async function dispatch(job: Job, trigger: Trigger, signal?: AbortSignal): Promise<TriggerJobResult | null> {
+    // Legacy rows without a company cannot produce a scoped invocation. Skip
+    // scheduled dispatch without reserving a run; manual trigger reports the
+    // actionable re-sync error at its own boundary.
+    if (!job.companyId) return null;
     // Reserve synchronously at the one dispatch boundary. A refresh may have
     // yielded since filtering its snapshot; it cannot borrow a manual run's slot.
     if (activeJobs.has(job.id) || pendingSettlements.has(job.id)) {
