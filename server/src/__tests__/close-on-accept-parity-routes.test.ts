@@ -6,11 +6,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
+  agentWakeupRequests,
   authUsers,
   companies,
   companyMemberships,
   createDb,
   documents,
+  executionWorkspaces,
   heartbeatRuns,
   issueComments,
   issueDocuments,
@@ -138,12 +140,11 @@ describeEmbeddedPostgres("close-on-accept parity on a canonical todo card with a
     return { type: "agent", agentId, companyId, source: "agent_key", runId };
   }
 
-  async function seedCanonicalTodoCard() {
+  async function seedCanonicalTodoCard(issueId = randomUUID()) {
     seedSequence += 1;
     const companyId = randomUUID();
     const maintainerAgentId = randomUUID();
     const reviewerUserId = `parity-reviewer-${seedSequence}`;
-    const issueId = randomUUID();
     const stageId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
@@ -423,6 +424,101 @@ describeEmbeddedPostgres("close-on-accept parity on a canonical todo card with a
         sql`${activityLog.details}->>'skipReason' = 'board_actor_bypass'`,
       ))).toHaveLength(1);
     });
+  });
+
+  it.each([
+    ["accept", "issue_close_on_accept"],
+    ["reconcile", "issue_close_on_accept"],
+    ["record-only-disposition", "issue_record_only_disposition"],
+  ] as const)("audits a real suppressed terminal dependent wake from %s", async (door, actorId) => {
+    const seeded = await seedCanonicalTodoCard(
+      door === "reconcile" ? "4cddd194-cc27-4869-9402-7c44cc200518" : undefined,
+    );
+    const [dependent] = await db.insert(issues).values({
+      companyId: seeded.companyId,
+      identifier: `PAR${seedSequence}-2`,
+      title: "Blocked dependent",
+      status: "blocked",
+      priority: "medium",
+      assigneeAgentId: seeded.maintainerAgentId,
+    }).returning({ id: issues.id });
+    await db.insert(issueRelations).values({
+      companyId: seeded.companyId,
+      issueId: seeded.issueId,
+      relatedIssueId: dependent!.id,
+      type: "blocks",
+    });
+    const api = request(app(boardActor(seeded.companyId, seeded.reviewerUserId)));
+    let response;
+    if (door === "accept") {
+      const confirmation = await seedConfirmation(seeded, PUBLICATION_TARGET, true);
+      response = await acceptAsReviewer(seeded, confirmation.id);
+    } else if (door === "reconcile") {
+      const interactionId = "7be1fdaf-beb6-4d8f-8acf-fd03dbc781a0";
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, seeded.issueId));
+      await db.insert(issueThreadInteractions).values({
+        id: interactionId,
+        companyId: seeded.companyId,
+        issueId: seeded.issueId,
+        kind: "request_confirmation",
+        status: "accepted",
+        createdByAgentId: seeded.maintainerAgentId,
+        addresseeUserId: seeded.reviewerUserId,
+        continuationPolicy: "wake_assignee_on_accept",
+        requestedResolverPolicy: "human_only",
+        effectiveResolverPolicy: "human_only",
+        payload: { version: 1, prompt: "Publish the weekly report?", target: PUBLICATION_TARGET },
+        result: { version: 1, outcome: "accepted" },
+        resolvedByUserId: seeded.reviewerUserId,
+        resolvedAt: new Date(),
+      });
+      response = await api.post(`/api/issues/${seeded.issueId}/interactions/${interactionId}/reconcile-close-on-accept`).send({});
+      expect(response.body).toMatchObject({ outcome: "applied", status: "done" });
+    } else {
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId: seeded.companyId,
+        sourceIssueId: seeded.issueId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "Local record fixture",
+      }).returning({ id: executionWorkspaces.id });
+      const [issue] = await db.update(issues).set({
+        title: "Record local report",
+        executionWorkspaceId: workspace!.id,
+        executionPolicy: null,
+        executionState: null,
+      }).where(eq(issues.id, seeded.issueId)).returning({ statusVersion: issues.statusVersion });
+      response = await api.post(`/api/issues/${seeded.issueId}/record-only-disposition`).send({
+        disposition: "close_record_only",
+        expectedStatusVersion: issue!.statusVersion,
+        reason: "The report was recorded and needs no repository delivery.",
+      });
+    }
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect((await readIssue(seeded)).status).toBe("done");
+    // The suite's existing restore suppression persists the real wake attempt but
+    // never starts a run. Match the audit to the same persisted wake identity.
+    const receipts = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, seeded.companyId),
+      eq(agentWakeupRequests.agentId, seeded.maintainerAgentId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${dependent!.id}`,
+    ));
+    expect(receipts).toMatchObject([{
+      status: "skipped",
+      reason: "heartbeat.scheduling_suppressed",
+      idempotencyKey: expect.any(String),
+      runId: null,
+    }]);
+    const audits = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, seeded.companyId),
+      eq(activityLog.entityId, dependent!.id),
+      eq(activityLog.action, "issue.blockers_resolved_wake_emitted"),
+    ));
+    expect(audits).toMatchObject([{
+      actorId,
+      agentId: seeded.maintainerAgentId,
+      details: { idempotencyKey: receipts[0]!.idempotencyKey, wakeupRunId: null },
+    }]);
   });
 
   it("close-on-accept keeps waking later dependents and the parent when one wake is refused", async () => {

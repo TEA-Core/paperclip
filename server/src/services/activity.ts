@@ -1,3 +1,4 @@
+import { runWorkPreview } from "./heartbeat/run-work-preview.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillAccessService } from "./skill-access.js";
@@ -5,6 +6,7 @@ import { credentialAccessConnectionNameSql } from "./credential-access-visibilit
 import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -26,7 +28,7 @@ import {
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { inUuidArray } from "../database-id-filter.js";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
@@ -42,7 +44,6 @@ export interface ActivityFilters {
   from?: Date;
   to?: Date;
   readCondition?: SQL<boolean>;
-  caseReadCondition?: SQL<boolean>;
   dashboardUserId?: string | null;
 }
 
@@ -122,7 +123,7 @@ export function activityService(db: Db) {
       livenessCleanUntil.delete(oldest);
     }
   }
-  const issueIdAsText = sql<string>`${issues.id}::text`;
+  const issueEntityUuid = sql<string | null>`case when ${activityLog.entityType} = 'issue' then ${textAsUuid(activityLog.entityId)} else null end`;
   const summarizedUsageJson = sql<Record<string, unknown> | null>`
     case
       when ${heartbeatRuns.usageJson} is null then null
@@ -496,9 +497,13 @@ export function activityService(db: Db) {
 
   return {
     list: async (filters: ActivityFilters) => {
-      const conditions = [eq(activityLog.companyId, filters.companyId), await skillAccessService(db).activityCondition(filters.companyId),
-        dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
-        filters.caseReadCondition ?? sql<boolean>`${activityLog.entityType} <> 'case'`];
+      const conditions = [
+        eq(activityLog.companyId, filters.companyId),
+        await skillAccessService(db).activityCondition(filters.companyId, filters.entityType),
+        dashboardActivityCondition(filters.dashboardUserId),
+        dashboardAuditConversationCondition(filters.dashboardUserId),
+        sql<boolean>`${activityLog.entityType} <> 'case'`,
+      ];
       const limit = normalizeActivityLimit(filters.limit);
 
       if (filters.agentId) {
@@ -523,6 +528,15 @@ export function activityService(db: Db) {
         conditions.push(lte(activityLog.createdAt, filters.to));
       }
 
+      if (filters.entityType && filters.entityType !== "issue") {
+        return db
+          .select()
+          .from(activityLog)
+          .where(and(...conditions))
+          .orderBy(desc(activityLog.createdAt))
+          .limit(limit);
+      }
+
       return db
         .select({ activityLog })
         .from(activityLog)
@@ -530,7 +544,7 @@ export function activityService(db: Db) {
           issues,
           and(
             eq(activityLog.entityType, sql`'issue'`),
-            eq(activityLog.entityId, issueIdAsText),
+            sql`${issues.id} = ${issueEntityUuid}`,
           ),
         )
         .where(
@@ -583,32 +597,50 @@ export function activityService(db: Db) {
       const companyPredicate = companyId
         ? eq(activityLog.companyId, companyId)
         : sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`;
-      const query = db
+      const orderCols = [desc(activityLog.createdAt), desc(activityLog.id)] as const;
+      const issueBranchBase = db
         .select()
         .from(activityLog)
         .where(
-          or(
-            and(
-              ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
-              eq(activityLog.entityType, "issue"),
-              eq(activityLog.entityId, issueId),
-            ),
-            and(
-              companyPredicate,
-              eq(activityLog.entityType, "project"),
-              eq(activityLog.action, "project.created"),
-              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
-            ),
-            and(
-              companyPredicate,
-              eq(activityLog.entityType, "company_skill"),
-              eq(activityLog.action, "company.skill_created"),
-              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
-            ),
+          and(
+            ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
+            eq(activityLog.entityType, "issue"),
+            eq(activityLog.entityId, issueId),
           ),
-        )
-        .orderBy(desc(activityLog.createdAt), desc(activityLog.id));
-      return limit === undefined ? query : query.limit(limit);
+        );
+      const projectBranchBase = db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            companyPredicate,
+            eq(activityLog.entityType, "project"),
+            eq(activityLog.action, "project.created"),
+            sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+          ),
+        );
+      const skillBranchBase = db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            companyPredicate,
+            eq(activityLog.entityType, "company_skill"),
+            eq(activityLog.action, "company.skill_created"),
+            sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+          ),
+        );
+      const combined = limit === undefined
+        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase)
+          .orderBy(...orderCols)
+        : unionAll(
+            issueBranchBase.orderBy(...orderCols).limit(limit),
+            projectBranchBase.orderBy(...orderCols).limit(limit),
+            skillBranchBase.orderBy(...orderCols).limit(limit),
+          )
+          .orderBy(...orderCols)
+          .limit(limit);
+      return combined;
     },
 
     runsForIssue: async (
@@ -620,7 +652,10 @@ export function activityService(db: Db) {
       // Read-only callers (the chat bootstrap) skip the background liveness
       // backfill: it writes to runs and outlives the request's own limits.
       // The task page's own `/runs` read still schedules it.
-      options: { skipLivenessBackfill?: boolean } = {},
+      options: {
+        skipLivenessBackfill?: boolean;
+        precomputedExecutionProjections?: Promise<ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>>;
+      } = {},
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
@@ -635,6 +670,7 @@ export function activityService(db: Db) {
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
+          workPreview: runWorkPreview,
           runtimeMode: heartbeatRuns.runtimeMode,
           wakeupRequestId: heartbeatRuns.wakeupRequestId,
           status: heartbeatRuns.status,
@@ -688,24 +724,34 @@ export function activityService(db: Db) {
             eq(agents.companyId, heartbeatRuns.companyId),
           ),
         )
-        .where(and(
-          eq(heartbeatRuns.companyId, companyId),
-          ...(selectedIds ? [inUuidArray(heartbeatRuns.id, selectedIds)] : []),
-          sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
-            and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
-            or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-              ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
-          ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
-          // The selected form has no candidate list, so the requested ids
-          // still have to belong to this issue (column, context or activity).
-          ...(selectedRunIds ? [sql`(coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-              ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId}
-            or exists (select 1 from ${activityLog}
-              where ${activityLog.companyId} = ${companyId}
-                and ${activityLog.entityType} = 'issue'
-                and ${activityLog.entityId} = ${issueId}
-                and ${activityLog.runId} = ${heartbeatRuns.id}))`] : []),
-        ))
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            ...(selectedIds ? [inUuidArray(heartbeatRuns.id, selectedIds)] : []),
+            sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
+              and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
+              or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+                ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
+            ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
+            // The task's runs: linked directly, or through the task's activity.
+            // Collect the candidate ids first, each half by its own index. An
+            // OR with a per-run EXISTS walks every run of the company instead.
+            sql`${heartbeatRuns.id} in (
+              select hr.id from ${heartbeatRuns} hr
+              where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
+              union
+              select hc.id from ${heartbeatRuns} hc
+              where hc.company_id = ${companyId}
+                and hc.context_snapshot ->> 'issueId' = ${issueId}
+              union
+              select al.run_id from ${activityLog} al
+              where al.company_id = ${companyId}
+                and al.entity_type = 'issue'
+                and al.entity_id = ${issueId}
+                and al.run_id is not null
+            )`,
+          ),
+        )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
       const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));
 
@@ -769,10 +815,20 @@ export function activityService(db: Db) {
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, companyId), inUuidArray(agentWakeupRequests.id, retryWakeIds)))
         : Promise.resolve([]);
+      const executionProjectionsPromise = options.precomputedExecutionProjections
+        ? options.precomputedExecutionProjections.then(async (precomputed) => {
+            const missingRunIds = runIds.filter((id) => !precomputed.has(id));
+            if (missingRunIds.length === 0) return precomputed;
+            const fetched = await executionProjectionsForRuns(db, companyId, missingRunIds, new Date(), { retryDatabaseReads: true });
+            const merged = new Map(precomputed);
+            for (const [id, value] of fetched) merged.set(id, value);
+            return merged;
+          })
+        : executionProjectionsForRuns(db, companyId, runIds, new Date(), { retryDatabaseReads: true });
       const [exhaustionRows, leaseRows, executionByRunId, [savedPlan], retryWakes] = await Promise.all([
         exhaustionRowsQuery,
         leaseRowsQuery,
-        executionProjectionsForRuns(db, companyId, runIds, new Date(), { retryDatabaseReads: true }),
+        executionProjectionsPromise,
         savedPlanQuery,
         retryWakesQuery,
       ]);
@@ -865,7 +921,7 @@ export function activityService(db: Db) {
       if (!run) return [];
 
       const fromActivity = await db
-        .selectDistinctOn([issueIdAsText], {
+        .selectDistinctOn([issues.id], {
           issueId: issues.id,
           identifier: issues.identifier,
           title: issues.title,
@@ -873,7 +929,7 @@ export function activityService(db: Db) {
           priority: issues.priority,
         })
         .from(activityLog)
-        .innerJoin(issues, eq(activityLog.entityId, issueIdAsText))
+        .innerJoin(issues, sql`${issues.id} = ${issueEntityUuid}`)
         .where(
           and(
             eq(activityLog.companyId, run.companyId),
@@ -884,7 +940,7 @@ export function activityService(db: Db) {
             readCondition,
           ),
         )
-        .orderBy(issueIdAsText);
+        .orderBy(issues.id);
 
       const contextIssueId = run.issueId;
       if (!contextIssueId) return fromActivity;

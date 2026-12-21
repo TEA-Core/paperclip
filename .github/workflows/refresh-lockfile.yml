@@ -17,12 +17,10 @@ jobs:
   refresh:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Holds the lockfile bot key. Restrict this environment to master so no
-    # other branch or workflow can mint a token that bypasses master rules.
     environment: lockfile-refresh
     permissions:
-      actions: read
-      contents: write
+      actions: write
+      contents: read
       pull-requests: write
     env:
       # Every lockfile this workflow owns: the root one, then the sandbox
@@ -131,34 +129,13 @@ jobs:
             exit 1
           fi
 
-      - name: Generate commitperclip token
-        id: bot-token
-        env:
-          TEA_CORE_APP_PRIVATE_KEY: ${{ secrets.TEA_CORE_APP_PRIVATE_KEY }}
-        run: |
-          TOKEN=""
-          if [ -n "$TEA_CORE_APP_PRIVATE_KEY" ]; then
-            if ! TOKEN="$(node .github/scripts/get-bot-token.mjs)"; then
-              echo "::warning::Failed to generate the commitperclip bot token; PR creation will be skipped."
-              TOKEN=""
-            fi
-          fi
-          if [ -n "$TOKEN" ]; then
-            echo "::add-mask::$TOKEN"
-          fi
-          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
-
-      - name: Create or update pull request
-        id: upsert-pr
-        env:
-          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
-          REPO_OWNER: ${{ github.repository_owner }}
+      - name: Prepare lockfile commit
+        id: prepare
         run: |
           # A verified Dependabot lockfile that already resolves changes only
           # the reporting-lock proof. Commit that proof too.
           if git diff --quiet -- $LOCKFILES tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch; then
             echo "Lockfiles and reporting-lock proof unchanged, nothing to do."
-            echo "pr_url=" >> "$GITHUB_OUTPUT"
             echo "head_sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -170,7 +147,15 @@ jobs:
           git config user.name "lockfile-bot"
           git config user.email "lockfile-bot@users.noreply.github.com"
 
-          PR_BODY=$(cat <<EOF
+          git checkout -B "$BRANCH"
+          git add $LOCKFILES tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch
+          git commit -m "chore(lockfile): refresh pnpm lockfiles"
+          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --write
+          git add tests/runner-e2e/source-sdk-public-inputs.json
+          git commit --amend --no-edit
+          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check
+          pr_body_file="$RUNNER_TEMP/lockfile-pr-body.md"
+          cat > "$pr_body_file" <<'PR_BODY'
           ## Thinking Path
 
           > - Paperclip uses a dependency lock for reproducible builds.
@@ -208,7 +193,7 @@ jobs:
 
           ## Risks
 
-          The lockfile bot merges this PR without CI or review when every added package version is at least 3 days old on npm. Otherwise the PR waits for a maintainer, and the daily refresh tries again. Integrity changes at existing versions always require maintainer review. The bot merges only the exact commit this workflow generated from manifests already reviewed on master. Unknown report lock baselines remain blocked. This update changes no permissions or paid enable gates.
+          The lockfile bot requests auto-merge after it verifies every added version on npm and all versions outside the harness allowlist are at least 3 days old. Required CI must pass before GitHub merges this PR. Otherwise the PR waits for a maintainer, and the daily refresh tries again. Unknown report lock baselines remain blocked. This update changes no permissions or paid enable gates.
 
           ## Model Used
 
@@ -219,60 +204,32 @@ jobs:
           - [x] Thinking path and problem description included
           - [x] Generated lock and matching report proof included
           - [x] Release-age gate decides between bot merge and maintainer review
-
-          Paperclip-Approved-Waiver: automated lockfile refresh, no Paperclip card (SUP-13629)
-          EOF
-          )
-
-          # The exact command a human runs to open the PR by hand. Emitted in the
-          # ::error:: remediation below so the pushed branch is never left unpointed.
-          PR_CMD="gh pr create --head \"${BRANCH}\" --base \"${BASE_REF}\" --title \"chore(lockfile): refresh pnpm-lock.yaml for ${BASE_REF}\" --body \"${PR_BODY}\""
-
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error title=Lockfile push not performed::No bot token (TEA_CORE_APP_PRIVATE_KEY) is available, so the branch update was NOT pushed: a push we could not bind to the app installation token would create runs held at action_required. Generate the token, push, and open the PR manually: ${PR_CMD}" >&2
-            echo "pr_url=" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-          PUSH_CREDENTIAL_HELPER="$(mktemp)"
-          trap 'rm -f "$PUSH_CREDENTIAL_HELPER"' EXIT
-          printf '#!/bin/sh\nprintf "username=x-access-token\\npassword=%%s\\n" "$GH_TOKEN"\n' > "$PUSH_CREDENTIAL_HELPER"
-          chmod 700 "$PUSH_CREDENTIAL_HELPER"
-          git checkout -B "$BRANCH"
-          git add $LOCKFILES tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch
-          git commit -m "chore(lockfile): refresh pnpm lockfiles"
-          # The SDK public source proof pins the committed lock blob and the
-          # report-lock output hash. This PR merges without CI, so resync those
-          # pins from the commit above and check them before pushing (#20615).
-          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --write
-          git add tests/runner-e2e/source-sdk-public-inputs.json
-          git commit --amend --no-edit
-          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check
-          git -c credential.helper="!$PUSH_CREDENTIAL_HELPER" push --force origin "$BRANCH"
-
-          # Only reuse an open PR from this repository owner, not a fork with the same branch name.
-          pr_url="$(
-            gh pr list --state open --head "$BRANCH" --json url,headRepositoryOwner \
-              --jq ".[] | select(.headRepositoryOwner.login == \"$REPO_OWNER\") | .url" |
-            head -n 1
-          )"
-          if [ -z "$pr_url" ]; then
-            if ! gh pr create \
-              --head "$BRANCH" \
-              --base "$BASE_REF" \
-              --title "chore(lockfile): refresh pnpm-lock.yaml for ${BASE_REF}" \
-              --body "$PR_BODY" > "$RUNNER_TEMP/pr-create.out"; then
-              echo "::error title=Lockfile PR not created::Failed to open a PR for pushed branch '${BRANCH}'. Open it manually with: ${PR_CMD}"
-              echo "pr_url=" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            pr_url="$(cat "$RUNNER_TEMP/pr-create.out")"
-            echo "Created new PR: $pr_url"
-          else
-            echo "PR already exists: $pr_url"
-          fi
-          echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
+          PR_BODY
           echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Generate commitperclip token
+        id: bot-token
+        env:
+          TEA_CORE_APP_PRIVATE_KEY: ${{ secrets.TEA_CORE_APP_PRIVATE_KEY }}
+        run: |
+          TOKEN=""
+          if [ -n "$TEA_CORE_APP_PRIVATE_KEY" ]; then
+            if ! TOKEN="$(node .github/scripts/get-bot-token.mjs)"; then
+              echo "::warning::Failed to generate the commitperclip bot token; PR creation will be skipped."
+              TOKEN=""
+            fi
+          fi
+          if [ -n "$TOKEN" ]; then
+            echo "::add-mask::$TOKEN"
+          fi
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update pull request
+        id: upsert-pr
+        env:
+          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
+          PREPARED_HEAD_SHA: ${{ steps.prepare.outputs.head_sha }}
+        run: node .github/scripts/lockfile-refresh-pr.mjs
 
       # Resolution picks the newest matching version for any added or widened
       # dependency. The gate verifies every added version on npm and enforces
@@ -339,53 +296,26 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # Mint the bypass token only after resolution has finished, so no earlier
-      # step can read it. The lockfile bot is a master ruleset bypass actor in
-      # pull_request mode: it can merge PRs past checks and review, but cannot
-      # push to master directly. See doc/RELEASE-AUTOMATION-SETUP.md.
-      #
-      # master only: the fork's fold branches have no LOCKFILE_BOT_* credentials
-      # and merge through the auto-merge step below instead.
-      - name: Create lockfile bot token
-        id: lockfile-bot-token
-        if: steps.release-age.outputs.eligible == 'true' && github.ref_name == 'master'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.LOCKFILE_BOT_CLIENT_ID }}
-          private-key: ${{ secrets.LOCKFILE_BOT_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Merge lockfile PR
-        if: steps.release-age.outputs.eligible == 'true' && github.ref_name == 'master'
-        env:
-          GH_TOKEN: ${{ steps.lockfile-bot-token.outputs.token }}
-          PR_URL: ${{ steps.upsert-pr.outputs.pr_url }}
-          HEAD_SHA: ${{ steps.upsert-pr.outputs.head_sha }}
-        run: |
-          # Merge only the commit this job pushed. Anything else pushed to the
-          # branch since then makes GitHub refuse the merge.
-          gh pr merge "$PR_URL" --squash --admin --delete-branch --match-head-commit "$HEAD_SHA"
-
-      - name: Enable auto-merge for lockfile PR
-        # The fold branch is the deployed line, so its regenerated lockfile must
-        # land without a manual merge too; otherwise the PR sits open and the
-        # branch becomes unbuildable (`Dockerfile` installs --frozen-lockfile).
-        if: >-
-          steps.upsert-pr.outputs.pr_url != '' &&
-          startsWith(github.ref_name, 'fold/')
+      - name: Retry eligible refresh policy
+        if: steps.release-age.outputs.eligible == 'true' && steps.upsert-pr.outputs.reused == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.upsert-pr.outputs.head_sha }}
+          PR_URL: ${{ steps.upsert-pr.outputs.pr_url }}
+          AGE_ELIGIBLE: ${{ steps.release-age.outputs.eligible }}
+          REUSED_HEAD: ${{ steps.upsert-pr.outputs.reused }}
+        run: node .github/scripts/lockfile-refresh-ci.mjs
+
+      - name: Enable auto-merge for lockfile PR
+        if: steps.upsert-pr.outputs.pr_url != '' && startsWith(github.ref_name, 'fold/')
+        env:
+          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
+          PR_URL: ${{ steps.upsert-pr.outputs.pr_url }}
+          HEAD_SHA: ${{ steps.upsert-pr.outputs.head_sha }}
           RELEASE_AGE_ELIGIBLE: ${{ steps.release-age.outputs.eligible }}
         run: |
-          # Same release-age gate as the master path above: a PR held for review
-          # (added versions too new on npm) is not queued for auto-merge.
           if [ "$RELEASE_AGE_ELIGIBLE" != "true" ]; then
             echo "Lockfile PR held for review by the release-age gate; auto-merge not enabled."
             exit 0
           fi
-          # No --delete-branch: rejected when the target branch has a merge queue
-          # enabled ("Cannot use -d or --delete-branch when merge queue enabled").
-          # gh requires an explicit method in non-interactive runners. The fold
-          # queue uses squash, so keep the requested method aligned with it.
-          gh pr merge --auto --squash "${{ steps.upsert-pr.outputs.pr_url }}"
+          gh pr merge --auto --squash "$PR_URL" --match-head-commit "$HEAD_SHA"

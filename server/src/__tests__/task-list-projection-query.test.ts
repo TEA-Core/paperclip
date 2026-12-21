@@ -42,7 +42,7 @@ describe("main task-list canonical activity index", () => {
       expect(await issueService(db).list(f.companyId, filters)).toHaveLength(100);
     }
 
-    // Two-phase bounded lists (full and index updated-desc) bound
+    // Two-phase bounded updated-desc lists (full and index) bound
     // activity_log lateral probes to the page window (<= 1 row per probe,
     // 100 seed rows total) and skip activity_log completely in phase 2.
     const twoPhaseCases: ListFilters[] = [

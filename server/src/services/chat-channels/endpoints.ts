@@ -1,3 +1,4 @@
+import { lockPhotonCompanyMutation } from "./imessage-photon/company-retirement.js";
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
@@ -132,6 +133,10 @@ function providerSetupState(
     case "telegram":
       return {
         step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        testSkipped: endpoint.setup.testSkipped,
+        webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
+        telegramTransport: endpoint.setup.telegramTransport ?? null,
         providerUrl: endpoint.botUsername
           ? `https://t.me/${encodeURIComponent(endpoint.botUsername)}`
           : "https://t.me/BotFather",
@@ -288,6 +293,7 @@ function providerSetupState(
     ).slice(0, 145);
     await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
+      await lockPhotonCompanyMutation(tx, companyId, input.provider);
       if (input.applicationId) {
         const application = await tx
           .select({
@@ -413,8 +419,8 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (existing.endpoint.provider !== "slack") {
-            throw unprocessable("Communication instructions are currently supported for Slack connections");
+          if (!["slack", "telegram"].includes(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are currently supported for Slack and Telegram connections");
           }
           values.communicationInstructions = input.communicationInstructions;
         }

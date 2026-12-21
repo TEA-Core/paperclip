@@ -17,6 +17,7 @@ const mockIssueService = vi.hoisted(() => ({
   create: vi.fn(),
   createChild: vi.fn(),
   addComment: vi.fn(),
+  listComments: vi.fn(async () => []),
   findMentionedAgents: vi.fn(),
   getRelationSummaries: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
@@ -57,6 +58,7 @@ const mockAccessService = vi.hoisted(() => ({
   hasPermission: vi.fn(async () => false),
 }));
 const mockDbSelectWhere = vi.hoisted(() => vi.fn((): Record<string, unknown> => ({
+  leftJoinLateral: () => dbChainNode([]),
   for: () => ({
     then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
       Promise.resolve([{
@@ -82,6 +84,7 @@ const mockDbSelectWhere = vi.hoisted(() => vi.fn((): Record<string, unknown> => 
 // authorization status under test.
 // The landing-debt probe reads activity_log; these fixtures have no debt rows.
 const mockDbSelectFrom = vi.hoisted(() => vi.fn((table?: unknown): Record<string, unknown> => ({
+  leftJoinLateral: () => dbChainNode([]),
   where: (...args: unknown[]) =>
     (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")] === "activity_log"
       ? Promise.resolve([])
@@ -377,10 +380,14 @@ function dbChainNode(rows: unknown[]): Record<string, unknown> {
     for: () => dbChainNode(rows),
     orderBy: () => dbChainNode([]),
     limit: () => dbChainNode([]),
+    as: () => dbChainNode([]),
     offset: () => dbChainNode([]),
     innerJoin: () => dbChainNode([]),
     leftJoin: () => dbChainNode([]),
+    leftJoinLateral: () => dbChainNode([]),
     returning: () => dbChainNode([]),
+    getSelectedFields: () => ({}),
+    addSetOperators: () => dbChainNode([]),
     then: (onFulfilled: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
       Promise.resolve(rows).then(onFulfilled, onRejected),
     catch: (onRejected: (reason: unknown) => unknown) => Promise.resolve(rows).catch(onRejected),
@@ -461,9 +468,9 @@ describe("issue execution policy routes", () => {
       // The landing-debt probe (activity_log) and recorded-decision reads
       // keep their empty fixtures; routing them to the generic where made
       // every close look landing-indebted.
-      if (["activity_log", "issue_execution_decisions"].includes(name)) return { where: () => dbChainNode([]), innerJoin: () => dbChainNode([]) };
-      if (name !== "issues" && name !== "agents") return { where: mockDbSelectWhere, innerJoin: () => dbChainNode([]) };
-      return { where: (condition: SQL) => {
+      if (["activity_log", "issue_execution_decisions"].includes(name)) return { where: () => dbChainNode([]), innerJoin: () => dbChainNode([]), leftJoinLateral: () => dbChainNode([]) };
+      if (name !== "issues" && name !== "agents") return { where: mockDbSelectWhere, innerJoin: () => dbChainNode([]), leftJoinLateral: () => dbChainNode([]) };
+      return { leftJoinLateral: () => dbChainNode([]), where: (condition: SQL) => {
         const ids = [...new Set(new PgDialect().sqlToQuery(condition).params
           .filter((value): value is string => typeof value === "string" && value !== "company-1"))];
         const rows = async () => name === "issues"
@@ -1434,14 +1441,14 @@ describe("issue execution policy routes", () => {
       executionPolicy: {
         stages: [],
         monitor: {
-          nextCheckAt: "2026-11-01T12:00:00.000Z",
+          nextCheckAt: "2027-01-01T12:00:00.000Z",
           maxAttempts: 3,
           scheduledBy: "assignee",
         },
       },
       executionState: null,
       monitorAttemptCount: 0,
-      monitorNextCheckAt: new Date("2026-11-01T12:00:00.000Z"),
+      monitorNextCheckAt: new Date("2027-01-01T12:00:00.000Z"),
       monitorLastTriggeredAt: null,
       monitorNotes: null,
       monitorScheduledBy: "assignee",
@@ -1463,14 +1470,14 @@ describe("issue execution policy routes", () => {
       .send({
         status: "todo",
         monitor: {
-          nextCheckAt: "2026-11-01T12:00:00.000Z",
+          nextCheckAt: "2027-01-01T12:00:00.000Z",
           maxAttempts: 3,
           scheduledBy: "assignee",
         },
       });
 
-    expect(res.status).toBe(422);
-    expect(res.body.error).toContain("Monitor can only be scheduled");
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error, JSON.stringify(res.body)).toContain("Monitor can only be scheduled");
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
@@ -3063,7 +3070,7 @@ describe("issue execution policy routes", () => {
       });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toBe("Only the assignee agent or a board user can manage issue monitors");
+    expect(res.body.error).toBe("Only the assignee agent or a user can manage issue monitors");
     expect(mockIssueService.createChild).not.toHaveBeenCalled();
   });
 
@@ -3243,8 +3250,8 @@ describe("issue execution policy routes", () => {
         },
       ],
     });
-     // Match the middleware's HttpError class after vi.resetModules().
-     const { conflict } = await import("../errors.js");
+    const { conflict } = await import("../errors.js");
+    const { isDeepStrictEqual } = await import("node:util");
     mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
       if (!isDeepStrictEqual(patch.expectedExecutionPolicy, savedPolicy)) {
         throw conflict("The task execution settings changed", { code: "execution_policy_changed" });
@@ -5588,7 +5595,7 @@ describe("issue execution policy routes", () => {
       });
     });
 
-    function mockStageHandoff() {
+    function mockStageHandoff(overrides: Record<string, unknown> = {}) {
       const stage1Id = "11111111-1111-4111-8111-111111111111";
       const stage2Id = "aaaaaaaa-0000-4000-8000-000000000002";
       const policy = normalizeIssueExecutionPolicy({
@@ -5628,6 +5635,12 @@ describe("issue execution policy routes", () => {
           lastDecisionId: null,
           lastDecisionOutcome: null,
         },
+        monitorAttemptCount: 0,
+        monitorNextCheckAt: null,
+        monitorLastTriggeredAt: null,
+        monitorNotes: null,
+        monitorScheduledBy: null,
+        ...overrides,
       };
       mockIssueService.getById.mockResolvedValue(issue);
       mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
@@ -6733,6 +6746,243 @@ describe("issue execution policy routes", () => {
         expect.anything(),
         expect.anything(),
       );
+    });
+  });
+
+  describe("expectedExecutionStageId stage fencing on PATCH /issues/:id", () => {
+    const stage1Id = "11111111-1111-4111-8111-111111111111";
+    const stage2Id = "22222222-2222-4222-8222-222222222222";
+    const attempt1Id = "44444444-4444-4444-8444-444444444444";
+    const attempt2Id = "55555555-5555-4555-8555-555555555555";
+    const returnAgentId = "33333333-3333-4333-8333-333333333333";
+
+    beforeEach(() => {
+      // The reassignment fixtures replace the transaction and its insert spy.
+      mockDb.transaction.mockReset();
+    });
+
+    const pendingHumanApprovalIssue = (overrides: Record<string, unknown> = {}) => {
+      const issue = {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        companyId: "company-1",
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: "local-board",
+        createdByUserId: "local-board",
+        identifier: "TASK-1",
+        title: "Review task updates",
+        executionPolicy: normalizeIssueExecutionPolicy({
+          stages: [
+            {
+              id: stage1Id,
+              type: "approval",
+              participants: [{ type: "user", userId: "local-board" }],
+            },
+            {
+              id: stage2Id,
+              type: "approval",
+              participants: [{ type: "user", userId: "other-approver" }],
+            },
+          ],
+        })!,
+        executionState: {
+          status: "pending",
+          currentStageId: stage1Id,
+          currentStageAttemptId: attempt1Id,
+          currentStageIndex: 0,
+          currentStageType: "approval",
+          currentParticipant: { type: "user", agentId: null, userId: "local-board" },
+          returnAssignee: { type: "agent", agentId: returnAgentId, userId: null },
+          reviewRequest: null,
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+        monitorAttemptCount: 0,
+        monitorNextCheckAt: null,
+        monitorLastTriggeredAt: null,
+        monitorNotes: null,
+        monitorScheduledBy: null,
+        ...overrides,
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }));
+      mockIssueService.addComment.mockResolvedValue({
+        id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        companyId: "company-1",
+        issueId: issue.id,
+        authorAgentId: null,
+        authorUserId: "local-board",
+        body: "Approved after review",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      return issue;
+    };
+
+    it("records a fenced approval decision and passes expectedExecutionStageId to svc.update", async () => {
+      pendingHumanApprovalIssue();
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Approved after review",
+          expectedExecutionStageId: stage1Id,
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+
+      expect(res.status).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        expect.objectContaining({
+          expectedExecutionStageId: stage1Id,
+          expectedExecutionStageAttemptId: attempt1Id,
+          status: "in_review",
+          assigneeUserId: "other-approver",
+        }),
+        expect.anything(),
+      );
+      expect(mockDbInsertValues).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stageId: stage1Id,
+          stageType: "approval",
+          actorUserId: "local-board",
+          outcome: "approved",
+          body: "Approved after review",
+        }),
+      );
+      expect(mockIssueService.addComment).toHaveBeenCalled();
+    });
+
+    it("returns 409 before writing when expectedExecutionStageId no longer matches the pending stage", async () => {
+      pendingHumanApprovalIssue({
+        executionState: {
+          status: "pending",
+          currentStageId: stage2Id,
+          currentStageIndex: 1,
+          currentStageType: "approval",
+          currentParticipant: { type: "user", agentId: null, userId: "other-approver" },
+          returnAssignee: { type: "agent", agentId: returnAgentId, userId: null },
+          reviewRequest: null,
+          completedStageIds: [stage1Id],
+          lastDecisionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          lastDecisionOutcome: "approved",
+        },
+      });
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Duplicate approval click",
+          expectedExecutionStageId: stage1Id,
+        });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("execution_stage_changed");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockDbInsertValues).not.toHaveBeenCalled();
+    });
+
+    it("returns 409 with participant mismatch when another board member submits with the current stage id", async () => {
+      pendingHumanApprovalIssue();
+
+      const res = await request(await createApp({
+        type: "board",
+        userId: "other-board-member",
+        companyIds: ["company-1"],
+        source: "local_implicit",
+        isInstanceAdmin: true,
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Not the active approver",
+          expectedExecutionStageId: stage1Id,
+        });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("execution_stage_participant_mismatch");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockDbInsertValues).not.toHaveBeenCalled();
+    });
+
+    it("propagates 409 and skips comment creation when the stage changes before the row lock", async () => {
+      pendingHumanApprovalIssue();
+      const { conflict } = await vi.importActual<typeof import("../errors.js")>("../errors.js");
+      mockIssueService.update.mockRejectedValue(
+        conflict("This review or approval stage has changed. Refresh the task to see its current state.", {
+          code: "execution_stage_changed",
+        }),
+      );
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Concurrent approval",
+          expectedExecutionStageId: stage1Id,
+        });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("execution_stage_changed");
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    });
+
+    it("returns 409 before writing when a stale tab submits a prior review round's attempt id for the same stage", async () => {
+      pendingHumanApprovalIssue({
+        executionState: {
+          status: "pending",
+          currentStageId: stage1Id,
+          currentStageAttemptId: attempt2Id,
+          currentStageIndex: 0,
+          currentStageType: "approval",
+          currentParticipant: { type: "user", agentId: null, userId: "local-board" },
+          returnAssignee: { type: "agent", agentId: returnAgentId, userId: null },
+          reviewRequest: null,
+          completedStageIds: [],
+          lastDecisionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          lastDecisionOutcome: "changes_requested",
+        },
+      });
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Stale approval from round 1",
+          expectedExecutionStageId: stage1Id,
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("execution_stage_changed");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockDbInsertValues).not.toHaveBeenCalled();
+    });
+
+    it("returns 422 when expectedExecutionStageAttemptId is supplied without expectedExecutionStageId", async () => {
+      pendingHumanApprovalIssue();
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Missing stage id",
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+
+      expect(res.status).toBe(422);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
     });
   });
 });

@@ -1904,7 +1904,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           throw new Error(`Issue not found: ${issueId}`);
         }
         if (!input.actorUserId) {
-          throw new Error("actorUserId is required to respond to an interaction on behalf of a board user");
+          throw new Error("actorUserId is required to respond to an interaction on behalf of a user");
         }
         const actorUserId = input.actorUserId;
         // Mirror the host's active-human-member write re-verification.
@@ -2125,7 +2125,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           throw new Error(`Approval not found: ${approvalId}`);
         }
         if (!input.actorUserId) {
-          throw new Error("actorUserId is required to decide an approval on behalf of a board user");
+          throw new Error("actorUserId is required to decide an approval on behalf of a user");
         }
         const actorUserId = input.actorUserId;
         assertActiveHumanMemberCanWrite(companyId, actorUserId);

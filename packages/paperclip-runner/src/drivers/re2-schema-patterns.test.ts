@@ -456,7 +456,6 @@ it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never 
     "call_api",
     "search_api",
     "create_project",
-    "handoff_case",
     "paperclip_search_assigned_tools",
     "paperclip_call_assigned_tool",
   ]) {

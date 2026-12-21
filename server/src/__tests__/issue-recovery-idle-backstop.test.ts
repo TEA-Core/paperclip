@@ -11,6 +11,23 @@ import { promoteDeferredWorkIntents } from "../services/work-intent-outbox.js";
 import { describeIssueRecovery, issueRecoveryFixture } from "./issue-recovery.test-fixture.js";
 import { seedRecoveryPopulation } from "./helpers/recovery-population.js";
 
+// These workers do not consume skills. Keep real issue recovery and run
+// dispatch without starting a cold skill-cache connection on the fake clock.
+vi.mock("../services/company-skills.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/company-skills.js")>();
+  return { ...actual, companySkillService: (...args: Parameters<typeof actual.companySkillService>) => {
+    const service = actual.companySkillService(...args);
+    return { ...service, withRuntimeSkillEntries: async <T>(
+      _companyId: string,
+      options: Parameters<typeof service.withRuntimeSkillEntries>[1],
+      consume: (entries: Awaited<ReturnType<typeof service.listRuntimeSkillEntries>>) => T | Promise<T>,
+    ) => {
+      await options.selectVersions?.([]);
+      return consume([]);
+    } };
+  } };
+});
+
 vi.hoisted(() => { process.env.PAPERCLIP_DEBUG_WORK_SIGNALS = "stranded-assignments:1"; });
 
 const MINUTE = 60_000;

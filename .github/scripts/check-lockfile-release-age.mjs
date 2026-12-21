@@ -15,7 +15,7 @@
  *      Pass one --base/--head pair per lockfile, in the same order. Writes `eligible=true|false`
  *      to GITHUB_OUTPUT and a Markdown report to --report.
  */
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -168,7 +168,7 @@ async function holdReason({ name, version, resolution, previousResolution }, fet
 export function formatReport(result, minAgeDays) {
   const lines = ['<!-- lockfile-release-age -->'];
   if (result.eligible) {
-    lines.push(`All ${result.checked} added package versions passed the release-age gate. The lockfile bot merges this PR.`);
+    lines.push(`All ${result.checked} added package versions passed the release-age gate. The refresh is eligible for auto-merge. Required CI must still pass.`);
   } else {
     const hasChangedIntegrity = result.held.some(({ reason }) => reason === 'integrity changed at an existing version');
     lines.push(
@@ -181,6 +181,7 @@ export function formatReport(result, minAgeDays) {
       hasChangedIntegrity
         ? 'A maintainer must review and merge this PR. Daily refreshes may recheck version-age holds, but integrity changes at existing versions remain held for human review.'
         : 'A maintainer can review and merge this PR. If no one does, the daily refresh tries again and merges it when every version is old enough.',
+      'Required CI blocks automatic merging while this gate fails. The daily refresh retries as versions age. An administrator must make any deliberate exception through repository policy.',
     );
   }
   return `${lines.join('\n')}\n`;
@@ -193,13 +194,14 @@ async function main() {
       head: { type: 'string', multiple: true },
       'min-age-days': { type: 'string' },
       report: { type: 'string' },
+      'require-eligible': { type: 'boolean', default: false },
     },
   });
   const minAgeDays = Number(values['min-age-days']);
   const bases = values.base ?? [];
   const heads = values.head ?? [];
   if (bases.length === 0 || bases.length !== heads.length || !Number.isFinite(minAgeDays) || minAgeDays < 0) {
-    console.error('Usage: check-lockfile-release-age.mjs --base <file> --head <file> [--base <file> --head <file> ...] --min-age-days <n> [--report <file>]');
+    console.error('Usage: check-lockfile-release-age.mjs --base <file> --head <file> [--base <file> --head <file> ...] --min-age-days <n> [--report <file>] [--require-eligible]');
     process.exit(2);
   }
 
@@ -209,8 +211,9 @@ async function main() {
   console.log(report);
   if (values.report) writeFileSync(values.report, report);
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `eligible=${result.eligible}\n`);
+  if (values['require-eligible'] && !result.eligible) process.exitCode = 1;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(e => { console.error(e.message); process.exit(1); });
 }

@@ -34,7 +34,7 @@ export async function addAgentProjectAccess(db: Db, actor: AuthorizationActor, c
     const access = accessService(transactionDb);
     const decision = await access.decide({ actor, action: "agents:create", resource: { type: "company", companyId } });
     if (!decision.allowed) throw forbidden(decision.explanation);
-    if (agent.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before board approval");
+    if (agent.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
     const permissions = normalizeAgentPermissions(agent.permissions);
     const parsedPolicy = trustAuthorizationPolicySchema.safeParse(permissions.authorizationPolicy ?? {});
     if (!parsedPolicy.success) throw conflict("The agent’s trust settings need review before adding project access.");

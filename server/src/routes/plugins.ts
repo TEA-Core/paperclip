@@ -675,7 +675,7 @@ export function pluginRoutes(
     }
     assertAuthenticated(req);
     if (req.actor.type !== "board" && req.actor.type !== "agent") {
-      throw forbidden("Board or agent access required");
+      throw forbidden("User or agent access required");
     }
   }
 

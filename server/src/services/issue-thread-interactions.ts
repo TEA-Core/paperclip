@@ -1,9 +1,5 @@
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
-import { appendBoardEvent, publishCommittedBoardEvent } from "./headless-common.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
-import { emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit, emitPlanApprovedAfterCommit } from "./product-telemetry.js";
-import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
-import type { BoardEventView } from "@paperclipai/shared";
 import { randomUUID } from "node:crypto";
 import { completionReviewStageEntry } from "./issue-execution-policy.js";
 import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
@@ -25,7 +21,7 @@ import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
 } from "./execution-continuation.js";
-import { parseQuestionInteractionAnswers } from "./question-interaction-answers.js";
+import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -172,7 +168,20 @@ import {
   TARGET_BOUND_INTERACTION_KINDS,
   USER_COMMENT_SUPERSEDABLE_INTERACTION_KINDS,
 } from "./issue-interaction-kinds.js";
-import { logActivity, logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { appendBoardEvent, publishCommittedBoardEvent } from "./headless-common.js";
+import type { BoardEventView } from "@paperclipai/shared";
+import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
+import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit } from "./product-telemetry.js";
+import { projectGitAuthorizationService } from "./project-git-authorization.js";
+import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { isCloudManagedInstance } from "./cloud-instance.js";
+import { resolveDeploymentMode } from "../config-file.js";
+import {
+  logActivity,
+  logActivityInTransaction,
+  publishActivity,
+  type ActivityPublication,
+} from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { LADDERED_CHILD_CARVE_OUT_LABEL_NAMES } from "./laddered-child-eligibility.js";
 import { getNativeReviewAssignment } from "./native-runtime/native-review-participant.js";
@@ -219,6 +228,7 @@ export { extractGitHubPullRequestReferences } from "./github-pull-request-merge.
 export type { GitHubPullRequestReference } from "./github-pull-request-merge.js";
 
 type InteractionActor = {
+  authorizationActor?: AuthorizationActor;
   identityContextId?: string | null;
   boardApiKeyId?: string | null;
   agentId?: string | null;
@@ -402,7 +412,8 @@ export function getMergeConfirmationPullRequestReferences(
   if (
     !payload ||
     payload.toolAction !== undefined ||
-    payload.secretProposal !== undefined
+    payload.secretProposal !== undefined ||
+    payload.projectGitAuthorization !== undefined
   )
     return [];
 
@@ -593,7 +604,8 @@ function assertInteractionResolutionAllowed(
       (("toolAction" in current.payload &&
         current.payload.toolAction !== undefined) ||
         ("secretProposal" in current.payload &&
-          current.payload.secretProposal !== undefined)),
+          current.payload.secretProposal !== undefined) ||
+        ("projectGitAuthorization" in current.payload && current.payload.projectGitAuthorization !== undefined)),
   });
 }
 
@@ -1849,7 +1861,7 @@ function shouldReturnAcceptedConfirmationToCreatorAgent(args: {
 
 function shouldSupersedeInteractionOnUserComment(interaction: UserCommentSupersedableInteraction) {
   if (interaction.kind === "connection_intent") return false;
-  if (interaction.kind === "request_confirmation" && interaction.payload.toolAction) return false;
+  if (interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.projectGitAuthorization)) return false;
   return interaction.payload.supersedeOnUserComment === true;
 }
 
@@ -2906,6 +2918,9 @@ function normalizeQuestionAnswers(args: {
     const otherText = args.textQuestionIds?.has(answer.questionId)
       ? answer.otherText ?? ""
       : normalizeEscapedLineBreaks(answer.otherText ?? "").trim();
+    if (otherText && question.allowOther === false && !question.options.some(option => option.freeText)) {
+      throw unprocessable(`Question ${answer.questionId} only allows listed options`);
+    }
     answerByQuestionId.set(answer.questionId, {
       questionId: answer.questionId,
       optionIds: uniqueOptionIds,
@@ -3330,7 +3345,7 @@ export function issueThreadInteractionService(
         || (interaction.kind === "request_confirmation"
           // Tool reviews resolve through their own route while the originating
           // run may be waiting for the user's decision.
-          && !interaction.payload.toolAction)),
+          && !interaction.payload.toolAction && !interaction.payload.projectGitAuthorization)),
     );
     if (guarded.length === 0) return interactions;
     const workspace = issueWorkspace ?? await db
@@ -3645,6 +3660,13 @@ export function issueThreadInteractionService(
         result: expired.result,
       });
 
+    const cloudAuthority = args.current.kind === "request_confirmation" &&
+      "projectGitAuthorization" in args.current.payload && args.current.payload.projectGitAuthorization &&
+      args.actor.userId && !args.actor.agentId && !args.actor.relayedHumanUserId
+      ? await projectGitAuthorizationService(db).loadConsentAuthority(args.actor.userId, args.actor.authorizationActor)
+      : null;
+    args.signal?.throwIfAborted();
+
     const now = new Date();
     const postCommitActivityPublications: ActivityPublication[] = [];
     const postCommitBoardEvents: BoardEventView[] = [];
@@ -3777,6 +3799,15 @@ export function issueThreadInteractionService(
           args.mutationOptions?.closeOnAcceptGuardSnapshot,
         );
       }
+      if (interaction.kind === "request_confirmation" && interaction.payload.projectGitAuthorization) {
+        if (!args.actor.userId || args.actor.agentId || args.actor.relayedHumanUserId)
+          throw forbidden("A person must choose their own GitHub connection");
+        const selected = args.input.selectedOptionIds;
+        if (selected?.length !== 1) throw unprocessable("Choose one GitHub connection for this project");
+        const publication = await projectGitAuthorizationService(tx as unknown as Db).authorizeInteraction(
+          args.issue.companyId, interaction.payload.projectGitAuthorization.projectId, args.actor.userId, selected[0]!, args.actor.authorizationActor, cloudAuthority);
+        postCommitActivityPublications.push(publication);
+      }
       const selectedOptionIds =
         interaction.kind === "request_checkbox_confirmation"
           ? resolveSelectedCheckboxConfirmationOptions({
@@ -3838,6 +3869,9 @@ export function issueThreadInteractionService(
 
       let continuationIssue: IssueWakeTarget | null = null;
       let closeOnAccept: CloseOnAcceptResult | undefined;
+      const projectGit = interaction.kind === "request_confirmation" ? interaction.payload.projectGitAuthorization : undefined;
+      const restoreProjectPreparation = projectGit && issueContext.status === "blocked"
+        && await projectGitAuthorizationService(tx as unknown as Db).resolvePreparationBlock(args.issue.companyId, args.issue.id, projectGit.projectId);
       const acceptedPlanTarget = readAcceptedPlanConfirmationTarget(
         lockedCurrent.payload,
         issueContext.id,
@@ -3880,6 +3914,14 @@ export function issueThreadInteractionService(
           assigneeUserId: closeOnAccept.issue.assigneeUserId ?? null,
           status: closeOnAccept.issue.status,
         };
+      }
+      if (restoreProjectPreparation) {
+        const readiness = await issueService(tx as unknown as Db).listDependencyReadiness(args.issue.companyId, [args.issue.id]);
+        if (readiness.get(args.issue.id)?.isDependencyReady === true) {
+          const resumed = await issueService(db).update(args.issue.id, { status: "in_progress", actorUserId: args.actor.userId ?? null }, tx, postCommitActivityPublications);
+          if (resumed) continuationIssue = { id: resumed.id, status: resumed.status,
+            assigneeAgentId: resumed.assigneeAgentId, assigneeUserId: resumed.assigneeUserId };
+        }
       } else if (isNativeCompletionReview(lockedCurrent)) {
         const otherPending = await tx.select({ id: issueThreadInteractions.id })
           .from(issueThreadInteractions).where(and(
@@ -6102,6 +6144,15 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      if (data.kind === "request_confirmation" && data.payload.projectGitAuthorization) {
+        if (data.payload.toolAction || data.payload.secretProposal || data.payload.qualityReview || data.payload.target || data.addresseeAgentId)
+          throw unprocessable("Project GitHub authorization requires its own human consent card");
+        await projectGitAuthorizationService(db).assertRequestAllowed(issue.companyId, issue.id,
+          data.payload.projectGitAuthorization.projectId, actor);
+        data.resolverPolicy = "human_only";
+        data.continuationPolicy = "wake_assignee_on_accept";
+        data.payload.supersedeOnUserComment = false;
+      }
       const qualityItems = data.kind === "request_confirmation" && data.payload.qualityReview
         ? [data.payload] : data.kind === "request_item_verdicts"
           ? data.payload.items.filter(item => item.qualityReview) : [];
@@ -6538,6 +6589,7 @@ export function issueThreadInteractionService(
             ((data.kind === "request_confirmation" &&
               data.payload.toolAction === undefined &&
               data.payload.secretProposal === undefined &&
+              data.payload.projectGitAuthorization === undefined &&
               data.payload.qualityReview === undefined) ||
               (data.kind === "ask_user_questions" && (!issueRow.conversationAgentId || !issueRow.conversationUserId)));
           if (!actor.agentId || !canSupersedeSiblingCards) {
@@ -6721,7 +6773,7 @@ export function issueThreadInteractionService(
             mutationOptions,
           );
         case "request_confirmation": {
-          await assertIssueWorkspaceFinalizedForAccept({
+          if (!("projectGitAuthorization" in current.payload && current.payload.projectGitAuthorization)) await assertIssueWorkspaceFinalizedForAccept({
             db,
             issue,
             sourceRunId: current.sourceRunId,
@@ -7022,9 +7074,25 @@ export function issueThreadInteractionService(
             userId: actor.userId, agentId: actor.agentId,
           });
           if (interaction.sourceRunId) {
-            const [sourceRun] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+            const [sourceRun] = await tx.select({
+              context: heartbeatRuns.contextSnapshot,
+              issueId: heartbeatRuns.issueId,
+              nativeIssueId: heartbeatRuns.nativeIssueId,
+            }).from(heartbeatRuns)
               .where(and(eq(heartbeatRuns.id, interaction.sourceRunId), eq(heartbeatRuns.companyId, issue.companyId)));
-            if (sourceRun?.context?.conversationSessionGeneration !== sourceConversation.conversationSessionGeneration) {
+            const sourceRunIssueId = sourceRun?.nativeIssueId ?? sourceRun?.issueId
+              ?? (typeof sourceRun?.context?.issueId === "string" ? sourceRun.context.issueId : null)
+              ?? (typeof sourceRun?.context?.taskId === "string" ? sourceRun.context.taskId : null);
+            const runScopedToOtherTask = Boolean(
+              sourceRun
+              && sourceRunIssueId
+              && sourceRunIssueId !== sourceConversation.id
+              && typeof sourceRun.context?.conversationSessionGeneration !== "number",
+            );
+            if (
+              !runScopedToOtherTask
+              && sourceRun?.context?.conversationSessionGeneration !== sourceConversation.conversationSessionGeneration
+            ) {
               throw conflict("The originating conversation was reset; request a new task suggestion");
             }
           }
@@ -8147,7 +8215,10 @@ export function issueThreadInteractionService(
       ) as AskUserQuestionsInteraction;
       const welcome = interaction.idempotencyKey === `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issue.id}`
         && !current.createdByAgentId && !current.createdByUserId;
-      const payload = welcome ? onboardingWelcomeQuestionPayload() : interaction.payload;
+      const payload = pendingReviewQuestionPayload(
+        welcome ? onboardingWelcomeQuestionPayload() : interaction.payload,
+        interaction.idempotencyKey,
+      );
       const normalizedAnswers = normalizeQuestionAnswers({
         questions: payload.questions,
         textQuestionIds: new Set((payload.questionSet?.questions ?? [])
@@ -8203,7 +8274,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
-            ...(welcome ? { payload } : {}),
+            payload,
             status: "answered",
             result: {
               version: 1,

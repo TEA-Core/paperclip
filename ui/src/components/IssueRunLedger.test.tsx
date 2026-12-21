@@ -399,7 +399,7 @@ describe("IssueRunLedger", () => {
     expect(container.textContent).toContain("cancelled");
     expect(container.textContent).toContain("budget paused");
     expect(container.textContent).toContain("unmanaged background task stopped");
-    expect(container.textContent).toContain("paused by board");
+    expect(container.textContent).toContain("paused by a user");
     expect(container.textContent).toContain("Stop dispatch never launched");
   });
 

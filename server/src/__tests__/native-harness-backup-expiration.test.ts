@@ -370,7 +370,7 @@ describeEmbeddedPostgres("native harness backup expiration", () => {
       await sql.unsafe("set local enable_seqscan = off");
       return JSON.stringify(await sql.unsafe(`explain (format json) ${lookup!.sql}`, lookup!.params as never[]));
     });
-    expect(plan).toContain("heartbeat_runs_company_native_session_idx");
+    expect(plan).toContain("heartbeat_runs_company_agent_native_session_idx");
 
     // A second live run of the same session, company and agent protects it.
     await db.insert(heartbeatRuns).values({ companyId: session.companyId, agentId: session.agentId, status: "running",
@@ -1041,7 +1041,7 @@ describeEmbeddedPostgres("native harness backup expiration", () => {
       return tx.unsafe(`explain (format json) execute backup_lease_lookup(${values})`);
     }));
     for (const scans of [custom, generic]) {
-      expect(scans.some(scan => scan.endsWith("environment_leases_native_backup_scope_idx"))).toBe(true);
+      expect(scans.some(scan => scan.endsWith("environment_leases_company_native_backup_scope_idx"))).toBe(true);
       expect(scans.filter(scan => scan.startsWith("Seq Scan"))).toEqual([]);
     }
   });

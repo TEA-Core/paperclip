@@ -1,4 +1,5 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -66,6 +67,8 @@ import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import {
+  acknowledgedNativeGitHubSupersessionStopSql,
+  hasAcknowledgedNativeGitHubSupersessionStopIntent,
   hasAcknowledgedNativeReassignmentStopIntent,
   hasAcknowledgedNativeLifecycleStopIntent,
   hasAcknowledgedNativeStopIntent,
@@ -134,6 +137,7 @@ import { publishLiveEvent } from "../live-events.js";
 import {
   allocateHeartbeatRunEventSeq,
   appendHeartbeatRunEvent,
+  appendHeartbeatRunEventBatch,
   type AppendHeartbeatRunEventInput,
 } from "../heartbeat-run-events.js";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
@@ -305,10 +309,7 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "legacy.case_handoff_cleanup_verified",
 ];
 
-// Fold s3e: the fork keeps NON_RETRYABLE_PREFLIGHT_FAILURE_CODES in the leaf module
-// ../non-retryable-preflight-failure-codes.ts (recovery/service.ts reads it without an
-// import cycle). Upstream's own set here (which added `project_access_denied`) is folded
-// into that leaf; re-exported so run-completion keeps importing it from this module.
+// Keep the set in the leaf module used by recovery without an import cycle.
 export { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES };
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never
@@ -1556,8 +1557,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
       // Teardown can beat the cancellation finalizer. Preserve the acknowledged
       // user intent instead of reporting an infrastructure interruption.
+      const acknowledgedGitHubSupersession = hasAcknowledgedNativeGitHubSupersessionStopIntent(run);
       if (hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
-        || hasAcknowledgedNativeLifecycleStopIntent(run)) terminalStatus = "cancelled";
+        || hasAcknowledgedNativeLifecycleStopIntent(run) || acknowledgedGitHubSupersession) terminalStatus = "cancelled";
 
       // Match both "running" and "queued". A queued run has released its lease but
       // never reached "running", so a running-only update would miss it and leave
@@ -1573,12 +1575,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               issueAttributionSuffix(issueId, issueIdentifier) : null),
           errorCode:
             run.errorCode ??
-            (terminalStatus === "interrupted"
-              ? "lease_released_before_terminal"
-              : null),
+            (acknowledgedGitHubSupersession
+              ? "github_review_superseded"
+              : terminalStatus === "interrupted"
+                ? "lease_released_before_terminal"
+                : null),
         },
         undefined,
-        terminalStatus === "cancelled" ? undefined : not(recordedUserStopRequestSql()),
+        terminalStatus === "cancelled"
+          ? undefined
+          : and(not(recordedUserStopRequestSql()), not(acknowledgedNativeGitHubSupersessionStopSql())),
       );
       if (write.updated) break;
       if (!write.run || isHeartbeatRunTerminalStatus(write.run.status)) break;
@@ -2432,64 +2438,59 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     });
   }
 
+  type AppendRunEventInput = {
+    eventType: string;
+    stream?: "system" | "stdout" | "stderr";
+    level?: "info" | "warn" | "error";
+    color?: string;
+    message?: string;
+    error?: string;
+    payload?: Record<string, unknown>;
+    retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
+  };
 
-  async function appendRunEvent(
-    run: typeof heartbeatRuns.$inferSelect,
-    event: HeartbeatRunEventInput & {
-      retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
-    },
+  function prepareRunEvent(
+    event: AppendRunEventInput,
+    currentUserRedactionOptions: Awaited<ReturnType<typeof getCurrentUserRedactionOptions>>,
+    eventAt: Date,
   ) {
-    const eventAt = new Date();
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
-    // Sanitize the column values first, with a placeholder sequence: which writer persists
-    // them -- and therefore which sequence they get -- is decided below.
-    const sanitizedValues = buildRunEventInsertValues({
-      run,
-      seq: 0,
-      event,
-      currentUserRedactionOptions,
-    });
-    const sanitizedMessage = sanitizedValues.message;
-    const sanitizedError = sanitizedValues.error;
-    const sanitizedPayload = sanitizedValues.payload;
-    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+    const sanitizedMessage = event.message
+      ? redactSensitiveText(
+          redactCurrentUserText(event.message, currentUserRedactionOptions),
+        )
+      : event.message;
+    const sanitizedError = event.error
+      ? redactSensitiveText(redactCurrentUserText(event.error, currentUserRedactionOptions))
+      : event.error;
+    const boundedPayload = event.payload
+      ? boundHeartbeatRunEventPayloadForStorage(event.payload)
+      : event.payload;
+    const secretSanitizedPayload = boundedPayload
+      ? redactEventPayload(boundedPayload)
+      : boundedPayload;
+    const sanitizedPayload = secretSanitizedPayload
+      ? redactCurrentUserValue(
+          secretSanitizedPayload,
+          currentUserRedactionOptions,
+        )
+      : secretSanitizedPayload;
     const progress = buildRunEventRuntimeProgress({
       eventType: event.eventType,
       message: sanitizedMessage ?? null,
       payload: sanitizedPayload ?? null,
       at: eventAt,
     });
+    return { event, sanitizedMessage, sanitizedError, sanitizedPayload, progress };
+  }
 
-    // Upstream 667c79ded (#13451) made the retry-exhaustion write idempotent. The receipt
-    // lookup runs under the run-row lock inside appendHeartbeatRunEvent and BEFORE any
-    // sequence is allocated, so a sweep that revisits a spent budget appends no second event,
-    // burns no sequence (upstream asserts nextEventSeq === 2 after eight repeats) and
-    // publishes no second live event. That repair supersedes the fork's own
-    // scheduleRecoveryRetry loop-stopper (a31d07b0d / 8f462304a), retired in this fold.
-    // Every other event keeps the fork's direct insert, because buildRunEventInsertValues
-    // also persists the `error` column (#565 / SUP-15431) that appendHeartbeatRunEvent does
-    // not carry; an exhaustion event never sets `error`.
-    let seq: number;
-    if (event.retryExhaustion) {
-      const persistedEvent = await appendHeartbeatRunEvent(db, {
-        companyId: run.companyId,
-        runId: run.id,
-        agentId: run.agentId,
-        eventType: event.eventType,
-        stream: event.stream,
-        level: event.level,
-        color: event.color,
-        message: sanitizedMessage,
-        payload: sanitizedPayload,
-        retryExhaustion: event.retryExhaustion,
-      });
-      if (persistedEvent.disposition === "duplicate") return;
-      seq = persistedEvent.row.seq;
-    } else {
-      seq = await allocateHeartbeatRunEventSeq(db, run.id);
-      await db.insert(heartbeatRunEvents).values({ ...sanitizedValues, seq });
-    }
-
+  function publishPersistedRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    issueId: string | null,
+    eventAt: Date,
+    prepared: ReturnType<typeof prepareRunEvent>,
+    seq: number,
+  ) {
+    const { event, sanitizedMessage, sanitizedError, sanitizedPayload, progress } = prepared;
     publishLiveEvent({
       companyId: run.companyId,
       type: "heartbeat.run.event",
@@ -2527,10 +2528,99 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     }
   }
 
+  async function appendRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    event: AppendRunEventInput,
+  ) {
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = prepareRunEvent(event, currentUserRedactionOptions, eventAt);
+    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+    const persistedEvent = await appendHeartbeatRunEvent(db, {
+      companyId: run.companyId,
+      runId: run.id,
+      agentId: run.agentId,
+      eventType: event.eventType,
+      stream: event.stream,
+      level: event.level,
+      color: event.color,
+      message: prepared.sanitizedMessage,
+      error: prepared.sanitizedError,
+      payload: prepared.sanitizedPayload,
+      retryExhaustion: event.retryExhaustion,
+    });
+    if (persistedEvent.disposition === "duplicate") return;
+    publishPersistedRunEvent(run, issueId, eventAt, prepared, persistedEvent.row.seq);
+  }
+
+  async function appendRunEventBatch(
+    run: typeof heartbeatRuns.$inferSelect,
+    events: readonly AppendRunEventInput[],
+  ) {
+    if (events.length === 0) return;
+    if (events.length === 1) {
+      await appendRunEvent(run, events[0]!);
+      return;
+    }
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = events.map((event) =>
+      prepareRunEvent(event, currentUserRedactionOptions, eventAt),
+    );
+    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+    const batchInputs: AppendHeartbeatRunEventInput[] = prepared.map((item) => ({
+      companyId: run.companyId,
+      runId: run.id,
+      agentId: run.agentId,
+      eventType: item.event.eventType,
+      stream: item.event.stream,
+      level: item.event.level,
+      color: item.event.color,
+      message: item.sanitizedMessage,
+      error: item.sanitizedError,
+      payload: item.sanitizedPayload,
+      retryExhaustion: item.event.retryExhaustion,
+    }));
+    const MAX_RUN_EVENT_BATCH_SIZE = 500;
+    for (let offset = 0; offset < batchInputs.length; offset += MAX_RUN_EVENT_BATCH_SIZE) {
+      const chunkInputs = batchInputs.slice(offset, offset + MAX_RUN_EVENT_BATCH_SIZE);
+      const chunkPrepared = prepared.slice(offset, offset + MAX_RUN_EVENT_BATCH_SIZE);
+      try {
+        const persistedEvents = await appendHeartbeatRunEventBatch(db, chunkInputs);
+        for (let index = 0; index < persistedEvents.length; index += 1) {
+          const persistedEvent = persistedEvents[index]!;
+          if (persistedEvent.disposition === "duplicate") continue;
+          publishPersistedRunEvent(
+            run,
+            issueId,
+            eventAt,
+            chunkPrepared[index]!,
+            persistedEvent.row.seq,
+          );
+        }
+      } catch (error) {
+        if (!(error instanceof Error && error.message === "heartbeat_run_event_batch_unsupported")) {
+          throw error;
+        }
+        for (let index = 0; index < chunkInputs.length; index += 1) {
+          const persistedEvent = await appendHeartbeatRunEvent(db, chunkInputs[index]!);
+          if (persistedEvent.disposition === "duplicate") continue;
+          publishPersistedRunEvent(
+            run,
+            issueId,
+            eventAt,
+            chunkPrepared[index]!,
+            persistedEvent.row.seq,
+          );
+        }
+      }
+    }
+  }
+
   // Guard wrapper shared by every heartbeat_runs.context_snapshot write site. The snapshot is
   // diagnostic persistence: a driver-level failure must be recorded (with its error class chain,
   // since drizzle/postgres.js keep the real Postgres error and SQLSTATE on `.cause`) and the run
-  // must continue (SUP-15284). The guard never throws.
+  // must continue. The guard never throws.
   async function recordHeartbeatRunContextSnapshotFailure(
     failure: Parameters<typeof buildContextSnapshotWriteFailureEvent>[0],
     agentId?: string | null,
@@ -2548,9 +2638,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         },
         `heartbeat_runs.context_snapshot write failed at ${failure.writeSite}; continuing run without persisting this snapshot`,
       );
-      // Retain one agent-readable run-log event on failure only. Callers owning
-      // a transaction record after it settles, never through a second pool
-      // connection while that transaction still holds the first one.
+      // Record after the caller's transaction settles, never through a second
+      // pool connection while that transaction still holds the first one.
       const run = await db
         .select()
         .from(heartbeatRuns)
@@ -3516,6 +3605,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
   return {
     appendRunEvent,
+    appendRunEventBatch,
     escalatePlanApprovalResumeFailureNeedsAttention,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,

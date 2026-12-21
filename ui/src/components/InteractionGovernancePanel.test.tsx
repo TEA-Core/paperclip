@@ -80,7 +80,7 @@ describe("InteractionGovernancePanel", () => {
     const copy = host.textContent ?? "";
 
     expect(copy).toContain("Thread interactions are open by default");
-    expect(copy).toContain("the board or any agent, including the one that asked");
+    expect(copy).toContain("Anyone in the organization can respond, including the agent that asked");
     expect(copy).not.toContain("Board only");
     expect(copy).not.toContain("always require the board");
     // Governed tool approvals keep their human-only guarantee.
@@ -148,9 +148,9 @@ describe("InteractionGovernancePanel", () => {
     const listText = listbox?.textContent ?? "";
     expect(listText).toContain("Anyone (default)");
     expect(listText).toContain(
-      "New cards are open — the board or any agent can respond, including the one that asked.",
+      "New cards are open — users and agents can respond, including the agent that asked.",
     );
-    expect(listText).toContain("New cards wait for a person on the board. Agents are turned away.");
+    expect(listText).toContain("New cards wait for a user in the organization. Agents are turned away.");
     // Each option keeps a label-only typeahead value so keyboard search does not
     // match the effect prose.
     expect(

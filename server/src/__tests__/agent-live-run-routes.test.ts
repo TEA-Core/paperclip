@@ -7,6 +7,7 @@ import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-er
 
 const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
+  getIdentityById: vi.fn((id: string) => mockAgentService.getById(id)),
 }));
 
 const mockHeartbeatService = vi.hoisted(() => ({
@@ -293,6 +294,20 @@ describe("agent live run routes", () => {
     expect(mockHeartbeatService.list).toHaveBeenCalledWith("company-1", query.includes("agentId") ? "agent-1" : undefined,
       limit, { summary: query.includes("summary=true") });
     expect(mockRunSecretRedactionRegistry.redactForRuns).toHaveBeenCalled();
+  });
+
+  it("pushes latestFailuresOnly down to heartbeat.list", async () => {
+    const app = await createApp({});
+    const response = await requestApp(
+      app,
+      (baseUrl) => request(baseUrl).get("/api/companies/company-1/heartbeat-runs?limit=50&latestFailuresOnly=true"),
+    );
+    expect(response.status).toBe(200);
+    expect(mockHeartbeatService.list).toHaveBeenCalledWith("company-1", undefined, 50, {
+      summary: false,
+      offset: undefined,
+      latestFailuresOnly: true,
+    });
   });
   beforeEach(async () => {
     vi.resetModules();

@@ -6,7 +6,7 @@
  * Export: checkLockfile(files, prAuthor, prBranch) → { passed, failures }
  */
 import { fileURLToPath } from 'node:url';
-import { DEPENDABOT_LOGIN, LOCKFILES, REFRESH_BRANCH, REFRESH_PR_AUTHOR, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
+import { DEPENDABOT_LOGIN, isRefreshPrAuthor, LOCKFILES, REFRESH_BRANCH, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
 
 // Mirrors the `Block manual lockfile edits` step in pr.yml, which is the gate
 // that actually enforces this policy and exempts branches by name alone. Keying
@@ -39,7 +39,7 @@ export function checkLockfile(files, prAuthor, prBranch) {
   const proofChanged = changed.filter(f => REPORT_LOCK_FILES.includes(f));
   if (lockfilesChanged.length === 0 && proofChanged.length === 0) return { passed: true, failures: [] };
 
-  if (prAuthor === REFRESH_PR_AUTHOR && prBranch === REFRESH_BRANCH) return { passed: true, failures: [] };
+  if (isRefreshPrAuthor(prAuthor) && prBranch === REFRESH_BRANCH) return { passed: true, failures: [] };
   if (prAuthor === DEPENDABOT_LOGIN && proofChanged.length === 0) return { passed: true, failures: [] };
 
   const exempt =
