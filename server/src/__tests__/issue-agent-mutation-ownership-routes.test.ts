@@ -3068,6 +3068,18 @@ describe("agent issue mutation checkout ownership", () => {
   describe("authorized in-place execution-workspace re-provision (SUP-15543)", () => {
     const parentIssueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const pinnedWorkspaceId = "99999999-9999-4999-8999-999999999999";
+    const reprovisionCloseScope = {
+      companyId,
+      actor: {
+        actorType: "agent",
+        actorId: peerAgentId,
+        agentId: peerAgentId,
+        runId: "66666666-6666-4666-8666-666666666666",
+        actorSource: "agent_key",
+        agentApiKeyId: null,
+        boardApiKeyId: null,
+      },
+    };
 
     function ancestorActor() {
       return {
@@ -3158,7 +3170,7 @@ describe("agent issue mutation checkout ownership", () => {
       );
       expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
         pinnedWorkspaceId,
-        { companyId },
+        reprovisionCloseScope,
         expect.anything(),
       );
     });
@@ -3214,7 +3226,7 @@ describe("agent issue mutation checkout ownership", () => {
       );
       expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
         pinnedWorkspaceId,
-        { companyId },
+        reprovisionCloseScope,
         expect.anything(),
       );
     });
@@ -3290,7 +3302,7 @@ describe("agent issue mutation checkout ownership", () => {
       expect(res.body.details.pinnedExecutionWorkspaceId).toBe(pinnedWorkspaceId);
       expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
         pinnedWorkspaceId,
-        { companyId },
+        reprovisionCloseScope,
         expect.anything(),
       );
       expect(mockIssueService.update).not.toHaveBeenCalled();
