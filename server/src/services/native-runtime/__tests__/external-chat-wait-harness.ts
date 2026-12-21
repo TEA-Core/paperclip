@@ -606,4 +606,3 @@ export async function finishReviewResponse(
     .where(eq(heartbeatRuns.id, fixture.runId));
   return run!.resultJson!;
 }
-
