@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -157,6 +157,12 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     certifiedDelivery.useRealPreflight = false;
     mockGetByName.mockReset();
     mockResolveSecretValue.mockReset();
+  });
+
+  afterEach(async () => {
+    await db.execute(sql.raw(
+      "alter table activity_log drop constraint if exists activity_log_reject_record_only_disposition",
+    ));
   });
 
   function createApp() {
@@ -1092,6 +1098,28 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       beforeStatus: "in_review",
       afterStatus: "done",
     });
+  });
+
+  it("PATCH: record_only disposition failure rolls back the review-decision close (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723D", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    const commentsBefore = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    await db.execute(sql.raw(
+      "alter table activity_log add constraint activity_log_reject_record_only_disposition check (action <> 'issue.record_only_disposition') not valid",
+    ));
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(res.status).toBe(500);
+    expect(await statusOf(issueId)).toBe("in_review");
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toEqual(commentsBefore);
   });
 
   it("PATCH: repeating the close on an already done record_only card writes no extra disposition row (SUP-27723)", async () => {
