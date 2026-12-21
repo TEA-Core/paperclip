@@ -1,8 +1,8 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
 import type { Dirent } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
@@ -59,7 +59,6 @@ import {
   runChildProcess,
   sanitizeInheritedPaperclipEnv,
 } from "@paperclipai/adapter-utils/server-utils";
-import { ensureAgentAccessibleDir } from "@paperclipai/adapter-utils/agent-shared-dir";
 import { DEFAULT_GEMINI_LOCAL_MODEL, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
   describeGeminiFailure,
@@ -74,7 +73,7 @@ import {
   createGeminiAcpExecutor,
   resolveGeminiExecutionEngineForRun,
 } from "./acp.js";
-import { resolveGeminiSkillsHome } from "./skills.js";
+import { buildGeminiSkillsDir, resolveGeminiSkillsHome } from "./skills.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeGeminiAcp = createGeminiAcpExecutor();
@@ -193,26 +192,6 @@ async function ensureGeminiSkillsInjected(
       );
     }
   }
-}
-
-export async function buildGeminiSkillsDir(
-  config: Record<string, unknown>,
-): Promise<string> {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-skills-"));
-  // Same 0700-mkdtemp hazard as opencode-local (SUP-13484): this path is handed to the
-  // agent child, which runs at uid 1001 and cannot traverse a 0700 server dir.
-  await ensureAgentAccessibleDir(tmp);
-  const target = path.join(tmp, "skills");
-  await fs.mkdir(target, { recursive: true });
-  await ensureAgentAccessibleDir(target);
-  const availableEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
-  const desiredNames = new Set(resolveLegacyPaperclipDesiredSkillNames(config, availableEntries));
-  for (const entry of availableEntries) {
-    if (!desiredNames.has(entry.key)) continue;
-    if (isPaperclipSkillSourceMissing(entry)) continue;
-    await fs.symlink(entry.source, path.join(target, entry.runtimeName));
-  }
-  return target;
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
@@ -525,7 +504,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     let instructionsPrefix = "";
     if (instructionsFilePath) {
       try {
-        const instructionsContents = await fs.readFile(instructionsFilePath, "utf8");
+        const instructionsContents = await readInstructionsFile(ctx, instructionsFilePath);
         instructionsPrefix =
           `${instructionsContents}\n\n` +
           `The above agent instructions were loaded from ${instructionsFilePath}. ` +

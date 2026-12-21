@@ -9,10 +9,12 @@ import type {
 import {
   buildPersistentSkillSnapshot,
   ensurePaperclipSkillSymlink,
+  isPaperclipSkillSourceMissing,
   readPaperclipRuntimeSkillEntries,
   readInstalledSkillTargets,
   resolveLegacyPaperclipDesiredSkillNames,
 } from "@paperclipai/adapter-utils/server-utils";
+import { ensureAgentAccessibleDir } from "@paperclipai/adapter-utils/agent-shared-dir";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -28,6 +30,25 @@ export function resolveGeminiSkillsHome(config: Record<string, unknown>) {
   const configuredHome = asString(env.HOME);
   const home = configuredHome ? path.resolve(configuredHome) : os.homedir();
   return path.join(home, ".gemini", "skills");
+}
+
+export async function buildGeminiSkillsDir(
+  config: Record<string, unknown>,
+): Promise<string> {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-skills-"));
+  // The agent child runs at uid 1001 and cannot traverse mkdtemp's 0700 mode.
+  await ensureAgentAccessibleDir(tmp);
+  const target = path.join(tmp, "skills");
+  await fs.mkdir(target, { recursive: true });
+  await ensureAgentAccessibleDir(target);
+  const availableEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
+  const desiredNames = new Set(resolveLegacyPaperclipDesiredSkillNames(config, availableEntries));
+  for (const entry of availableEntries) {
+    if (!desiredNames.has(entry.key)) continue;
+    if (isPaperclipSkillSourceMissing(entry)) continue;
+    await fs.symlink(entry.source, path.join(target, entry.runtimeName));
+  }
+  return target;
 }
 
 async function buildGeminiSkillSnapshot(config: Record<string, unknown>): Promise<AdapterSkillSnapshot> {

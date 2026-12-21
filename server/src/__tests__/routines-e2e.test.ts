@@ -1596,7 +1596,6 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: projectWorkspaceId,
         },
       })
       .where(eq(projects.id, projectId));

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setExpensiveWorkspaceGitExecutor } from "@paperclipai/adapter-utils/git-workspace-sync";
+import { findTemporaryRepositoryError } from "./repository-busy-error.js";
 import { runWorkspaceGitProcess } from "@paperclipai/adapter-utils/workspace-git-stream";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -592,6 +593,7 @@ function createSpawnRunner(input: { gitBinary: string; gitArgsPrefix: readonly s
         onSpawn: runInput.onProcessGroupId,
       });
     } catch (error) {
+      if (findTemporaryRepositoryError(error)) throw error;
       const candidate = error as { code?: WorkspaceGitScanErrorCode; details?: Record<string, unknown> };
       throw new WorkspaceGitScanError(
         candidate.code && Object.values(WORKSPACE_GIT_SCAN_ERROR_CODES).includes(candidate.code)
@@ -1289,7 +1291,7 @@ export class WorkspaceGitOperationScheduler {
     }
     for (const waiter of scan.waiters.values()) {
       this.detachWaiter(waiter);
-      waiter.reject(normalized);
+      waiter.reject(findTemporaryRepositoryError(error) ? error : normalized);
     }
     logger.info({
       event: "workspace_git_scan",

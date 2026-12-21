@@ -64,7 +64,7 @@ import { readRecoverableRunLog } from "./native-runtime/native-run-log-recovery.
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession, resolveHeartbeatPreviousSessionParams } from "./heartbeat/session-preparation.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
-import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
+import { applyConcurrentWorkspaceNoteToContext, executeParallelTaskAndEnvironmentPreparation, selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
 import { nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim } from "./native-runtime/native-execution-lease.js";
@@ -2364,6 +2364,7 @@ export function heartbeatService(
           dispatch: (claim) => {
             const execution = executeRun(claim.runId, {
               nativeLeaseOwner: claim.leaseOwner,
+              nativeResumeClaim: { leaseOwner: claim.leaseOwner, attempt: claim.attempt },
             }).catch((error) => {
               logger.error(
                 { err: error, runId: claim.runId },
@@ -2434,6 +2435,7 @@ export function heartbeatService(
     runId: string,
     runOptions: {
       nativeLeaseOwner?: string;
+      nativeResumeClaim?: { leaseOwner: string; attempt: number };
       nativeRestartRecovery?: NativeRestartRecoveryClaim;
       workspacePreparationOnly?: boolean;
       portablePreparationLeaseId?: string;
@@ -2471,7 +2473,7 @@ export function heartbeatService(
 
   async function executeRunAttempt(
     runId: string,
-    runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; workspacePreparationOnly?: boolean; portablePreparationLeaseId?: string; onNativeExecutionLeaseAcquired?: () => Promise<void> },
+    runOptions: { nativeLeaseOwner?: string; nativeResumeClaim?: { leaseOwner: string; attempt: number }; nativeRestartRecovery?: NativeRestartRecoveryClaim; workspacePreparationOnly?: boolean; portablePreparationLeaseId?: string; onNativeExecutionLeaseAcquired?: () => Promise<void> },
   ): Promise<HeartbeatWorkspacePreparationResult | undefined> {
     const attemptStartedAtMs = Date.now();
     const timePreparation = createHeartbeatPreparationTiming(runId);
@@ -2701,10 +2703,12 @@ export function heartbeatService(
           await preserveNativeFailedWorkspace(db, failureRun, {
             allowPreterminal: true,
             restartRecovery: runOptions.nativeRestartRecovery,
+            resumeClaim: runOptions.nativeResumeClaim,
           });
         } catch (recoveryError) {
-          if (recoveryError instanceof NativeWorkspaceFinalizationBusyError) nativeOwnershipHeld = true;
-          else logger.error({ err: recoveryError, runId: run.id }, "failed to record retained native workspace recovery");
+          const busy = recoveryError instanceof NativeWorkspaceFinalizationBusyError;
+          if (busy || runOptions.nativeResumeClaim) nativeOwnershipHeld = true;
+          if (!busy) logger.error({ err: recoveryError, runId: run.id }, "failed to record retained native workspace recovery");
         }
       }
       return !nativeOwnershipHeld;
@@ -2977,7 +2981,7 @@ export function heartbeatService(
               [...resolvedInteractionCheckoutExpectedStatuses(), ...(startsUnstartedTask ? ["todo"] : []),
                 ...(blockedState ? ["blocked"] : [])],
               run.id,
-              blockedState ? { blockedState } : undefined,
+              blockedState ? { blockedState, companyId: agent.companyId } : { companyId: agent.companyId },
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
@@ -3019,6 +3023,7 @@ export function heartbeatService(
             agent.id,
             typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
             run.id,
+            { companyId: agent.companyId },
           ));
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
         } catch (error) {
@@ -3499,20 +3504,6 @@ export function heartbeatService(
         }).where(eq(heartbeatRuns.id, run.id));
         return scope;
       };
-      const [
-        {
-          continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
-        },
-        runLedgerScope,
-      ] = await Promise.all([
-        timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
-          run, agent,
-          task: { issueRef, issueContext, context, taskSession },
-          policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
-          services: { issuesSvc, getPinnedSkillTestContext },
-        })),
-        persistLedgerScope(),
-      ]);
       const selectWorkspace = async () => {
         const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
           agentConfig: config,
@@ -3539,7 +3530,22 @@ export function heartbeatService(
         }));
         return { ...selection, sourceWorkspaceConfig };
       };
-      let workspaceSelection = await selectWorkspace();
+      const preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
+        context,
+        prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
+          run, agent,
+          task: { issueRef, issueContext, context, taskSession },
+          policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
+          services: { issuesSvc, getPinnedSkillTestContext },
+        })),
+        persistLedgerScope,
+        selectWorkspace,
+      });
+      const {
+        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
+      } = preparedTaskAndEnvironment.taskContext;
+      const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
+      let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
       if (workspaceSelection.deferred) {
         // Fork: the requested execution workspace is occupied by another
         // issue's live run. Cancel this attempt and retry it after a bounded
@@ -3607,7 +3613,7 @@ export function heartbeatService(
         policy: { trustPreset, useIsolatedTaskDirectory: selectedWorkspace.useIsolatedTaskDirectory,
           explicitTaskDirectory: selectedWorkspace.explicitTaskDirectory, requestedExecutionWorkspaceMode },
         environment: selectedWorkspace,
-        services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral },
+        services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager: options.pluginWorkerManager },
         onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values]; },
         onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
         onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
@@ -3717,6 +3723,7 @@ export function heartbeatService(
         if (selected.selectedEnvironmentId !== workspaceSelection.selectedEnvironmentId)
           throw new Error("Retry environment changed during workspace verification");
         workspaceSelection = selected;
+        applyConcurrentWorkspaceNoteToContext(context, selected.concurrentWorkspaceNote);
         if (selected.detachedCrossStorageReview) {
           requestedExecutionWorkspaceMode = "isolated_workspace";
         }
@@ -3884,7 +3891,9 @@ export function heartbeatService(
                 runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
               ),
             ),
-            recovery.legacyRepairDispatchBlock(run.id),
+            parseObject(context.legacyDispositionEpisode).id
+              ? recovery.legacyRepairDispatchBlock(run.id)
+              : Promise.resolve(null),
           ]),
         );
         if (chatGateResult.status === "rejected") throw chatGateResult.reason;
@@ -3941,7 +3950,7 @@ export function heartbeatService(
         // final ownership gate, whose callback must enter the adapter directly.
         const reservation = await measureRunPhase("execution.budget_reservation", () =>
           reserveRunBudget(db, run.companyId, run.id,
-            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner))
+            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId))
           .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; });
         crashPoint("budget.reservation.after_hold_before_dispatch");
         let entered = false, handedOff = false;
@@ -4490,6 +4499,7 @@ export function heartbeatService(
             issueAssigneeOverrides,
             resolvedConfig,
             managedAiRuntime,
+            codeModeEnabled: context.paperclipCodeModeEnabled === true,
           },
           recovery: runOptions,
           trace: { providerTraceRequested, providerTraceCapture },
@@ -4959,6 +4969,10 @@ export function heartbeatService(
               identityRedactor, readFailureReportSecrets,
             });
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
+          } else {
+            logger.warn({ runId: run.id, err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr),
+              stack: outerErr instanceof Error ? outerErr.stack : undefined }), nativeOwnershipHeld },
+            "native run setup failure left to the owner that holds the run");
           }
         }
         // A failed re-preparation must not keep its recovery claim open.

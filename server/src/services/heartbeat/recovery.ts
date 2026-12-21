@@ -1,4 +1,5 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
@@ -210,6 +211,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   timerClaimWasFirstHeartbeat: HeartbeatRetries["timerClaimWasFirstHeartbeat"];
   executeRun: (runId: string, options?: {
     nativeLeaseOwner?: string;
+    nativeResumeClaim?: { leaseOwner: string; attempt: number };
     nativeRestartRecovery?: NativeRestartRecoveryClaim;
     portablePreparationLeaseId?: string;
     onNativeExecutionLeaseAcquired?: () => Promise<void>;
@@ -323,13 +325,7 @@ export const CANCELLABLE_HEARTBEAT_RUN_STATUSES = [
 
 const NATIVE_QUESTION_CANCELLATION_CONTEXT_KEY = "nativeQuestionCancellation";
 
-export const HEARTBEAT_RUN_TERMINAL_STATUSES = [
-  "succeeded",
-  "interrupted",
-  "failed",
-  "cancelled",
-  "timed_out",
-] as const;
+export { HEARTBEAT_RUN_TERMINAL_STATUSES };
 
 // Adapters that keep a resumable session. Deliberately its own list rather than an alias of
 // LOCAL_CHILD_PROCESS_ADAPTER_TYPES in run-stillborn.ts: the two answer different questions, and
@@ -2532,6 +2528,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             dispatch: (claim) => {
               const execution = executeRun(claim.runId, {
                 nativeLeaseOwner: claim.leaseOwner,
+                nativeResumeClaim: { leaseOwner: claim.leaseOwner, attempt: claim.attempt },
               }).catch((error) => {
                 logger.error(
                   { err: error, runId: claim.runId },

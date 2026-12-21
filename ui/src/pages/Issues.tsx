@@ -5,7 +5,7 @@ import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskViews } from "./CoordinatorTaskViews";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
-import { lazy, Suspense, useEffect, useMemo, useCallback, useRef, useState } from "react";
+import { lazy, startTransition, Suspense, useEffect, useMemo, useCallback, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -15,7 +15,7 @@ const DesignSandboxTasks = lazy(() =>
   import("./DesignSandboxTasks").then((module) => ({ default: module.DesignSandboxTasks })),
 );
 import { issuesApi } from "../api/issues";
-import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { heartbeatsApi } from "../api/heartbeats";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -157,7 +157,9 @@ function StreamlinedTasks() {
     saveLastTaskView(next);
     // A view switch starts clean: the previous view's search and filters are
     // its own, not the new view's.
-    navigate(`/issues?${TASK_VIEW_PARAM}=${next}`);
+    startTransition(() => {
+      navigate(`/issues?${TASK_VIEW_PARAM}=${next}`);
+    });
   }, [navigate]);
 
   const prefetchView = useCallback((next: TaskViewKey) => {
@@ -275,8 +277,7 @@ function OrganizationIssues({
   }, []);
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
 
@@ -366,13 +367,19 @@ function OrganizationIssues({
     getNextPageParam: (lastPage, _allPages, lastPageParam) =>
       getNextIssuesPageOffset(lastPage.length, lastPageParam, issuePageSize),
     enabled: !!selectedCompanyId && statusFilter !== null,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     placeholderData: (previousData) => previousData,
   });
 
   const { data: issuePages, isFetchingNextPage, hasNextPage, fetchNextPage } = issuesQuery;
   const issuesView = useQueryView({ ...issuesQuery, ...(issuesQuery.isFetchNextPageError ? { error: null, status: "success" as const } : {}) });
-  // The task list is loaded once its first page of rows has rendered.
-  usePageContentReady(!selectedCompanyId || (issuesView.kind !== "loading" && issuesView.kind !== "reconnecting"));
+  const isFilterUpdating = Boolean(issuesQuery.isPlaceholderData);
+  usePageContentReady(
+    !selectedCompanyId
+      || (archiveView === "archived" && identitySettled && !userId)
+      || (issuesView.kind !== "loading" && issuesView.kind !== "reconnecting"),
+  );
   const issues = useMemo(() => mergeIssuePagesStable(issuePages?.pages ?? []) as Issue[], [issuePages]);
   const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
   const hasMoreServerIssues = hasNextPage === true;
@@ -405,6 +412,18 @@ function OrganizationIssues({
   if (issuesView.kind === "error") return <QueryErrorState size="page" error={issuesView.error} action="load tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
 
   return (
+    <div>
+      {isFilterUpdating ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="issues-filter-updating"
+          className="mb-2 text-xs text-muted-foreground"
+        >
+          Updating tasks…
+        </div>
+      ) : null}
+      <div aria-busy={isFilterUpdating || undefined}>
     <IssuesList
       key={archiveView === "archived" ? "archived" : undefined}
       issues={issues ?? []}
@@ -442,5 +461,7 @@ function OrganizationIssues({
         ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
       } : undefined}
     />
+      </div>
+    </div>
   );
 }

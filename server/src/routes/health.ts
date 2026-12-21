@@ -435,8 +435,7 @@ export function healthRoutes(
           : null;
       res.status(503).json({
         status: "unhealthy",
-        version: serverVersion,
-        serverVersion,
+        ...(exposeFullDetails ? { version: serverVersion, serverVersion } : {}),
         commit,
         error: "database_unreachable",
         // Consistent with the other full-details responses: expose the sweep

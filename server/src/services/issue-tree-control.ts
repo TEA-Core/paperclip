@@ -623,70 +623,45 @@ export function issueTreeControlService(db: Db) {
     companyId: string,
     issueId: string,
   ): Promise<ActiveIssueTreePauseHoldGate | null> {
-    const activePauseHolds = await db
-      .select({
-        id: issueTreeHolds.id,
-        rootIssueId: issueTreeHolds.rootIssueId,
-        reason: issueTreeHolds.reason,
-        releasePolicy: issueTreeHolds.releasePolicy,
-        recoveryCarrierPark: issueTreeHolds.recoveryCarrierPark,
-      })
-      .from(issueTreeHolds)
-      .where(
-        and(
-          eq(issueTreeHolds.companyId, companyId),
-          eq(issueTreeHolds.status, "active"),
-          eq(issueTreeHolds.mode, "pause"),
-        ),
-      )
-      .orderBy(asc(issueTreeHolds.createdAt), asc(issueTreeHolds.id));
-    if (activePauseHolds.length === 0) return null;
-
-    const holdByRootIssueId = new Map<string, typeof activePauseHolds[number]>();
-    const typedHoldByRootIssueId = new Map<string, typeof activePauseHolds[number]>();
-    for (const hold of activePauseHolds) {
-      if (hold.recoveryCarrierPark) typedHoldByRootIssueId.set(hold.rootIssueId, hold);
-      else holdByRootIssueId.set(hold.rootIssueId, hold);
-    }
-    let effectiveHold: typeof activePauseHolds[number] | null = null;
-
-    if (typedHoldByRootIssueId.size > 0) {
-      const ancestors = await db.execute<{ id: string }>(sql`
-        with recursive ancestors(id, parent_id) as (
-          select ${issues.id}, ${issues.parentId} from ${issues}
-            where ${issues.id} = ${issueId} and ${issues.companyId} = ${companyId}
-          union
-          select parent.id, parent.parent_id from ${issues} parent
-            inner join ancestors child on parent.id = child.parent_id
-            where parent.company_id = ${companyId}
+    const result = await db.execute<{
+      id: string;
+      rootIssueId: string;
+      reason: string | null;
+      releasePolicy: IssueTreeHoldReleasePolicy | null;
+      recoveryCarrierPark: (typeof issueTreeHolds.$inferSelect)["recoveryCarrierPark"];
+    }>(sql`
+      with recursive chain(id, depth, path) as (
+        select ${issueId}::uuid, 1, array[${issueId}::uuid]
+        where exists (
+          select 1 from issue_tree_holds hold
+          where hold.company_id = ${companyId}::uuid
+            and hold.status = 'active' and hold.mode = 'pause'
         )
-        select id from ancestors
-      `);
-      for (const ancestor of ancestors) {
-        effectiveHold = typedHoldByRootIssueId.get(ancestor.id) ?? null;
-        if (effectiveHold) break;
-      }
-    }
-
-    if (!effectiveHold) {
-      let currentIssueId: string | null = issueId;
-      const visited = new Set<string>();
-      while (currentIssueId && !visited.has(currentIssueId) && visited.size < MAX_PAUSE_HOLD_ANCESTOR_DEPTH) {
-        visited.add(currentIssueId);
-        const hold = holdByRootIssueId.get(currentIssueId);
-        if (hold) {
-          effectiveHold = hold;
-          break;
-        }
-        const parent: { parentId: string | null } | null = await db
-          .select({ parentId: issues.parentId })
-          .from(issues)
-          .where(and(eq(issues.id, currentIssueId), eq(issues.companyId, companyId)))
-          .then((rows) => rows[0] ?? null);
-        currentIssueId = parent?.parentId ?? null;
-      }
-    }
-
+        union all
+        select parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
+        from chain
+        join issues parent on parent.id = chain.id and parent.company_id = ${companyId}::uuid
+        where parent.parent_id is not null
+          and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
+          and not (parent.parent_id = any(chain.path))
+      )
+      select
+        hold.id::text as "id",
+        hold.root_issue_id::text as "rootIssueId",
+        hold.reason as "reason",
+        hold.release_policy as "releasePolicy",
+        hold.recovery_carrier_park as "recoveryCarrierPark"
+      from chain
+      join issue_tree_holds hold
+        on hold.company_id = ${companyId}::uuid
+       and hold.status = 'active' and hold.mode = 'pause'
+       and hold.root_issue_id = chain.id
+      order by case when hold.recovery_carrier_park is not null then 0 else 1 end asc,
+        chain.depth asc, hold.created_at desc, hold.id desc
+      limit 1
+    `);
+    const rows = Array.isArray(result) ? result : result.rows ?? [];
+    const effectiveHold = rows[0];
     if (!effectiveHold) return null;
     return {
       holdId: effectiveHold.id,

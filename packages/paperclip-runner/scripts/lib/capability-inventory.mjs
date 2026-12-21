@@ -73,6 +73,7 @@ const legacyMcpFoldTargets = {
   paperclipAskUserQuestions: "eval:ix-questions-01",
   paperclipRequestConfirmation: "eval:ix-confirmation-plan-01",
   paperclipRequestCheckboxConfirmation: "eval:ix-checkbox-01",
+  paperclipRequestDecisionView: "eval:ix-checkbox-01",
   paperclipUpsertIssueDocument: "eval:dp-plan-doc-01",
   paperclipRestoreIssueDocumentRevision: "eval:dp-base-revision-01",
   paperclipLinkIssueApproval: "eval:ap-board-approval-01",

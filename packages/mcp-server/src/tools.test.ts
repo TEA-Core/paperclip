@@ -2,8 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createPaperclipMcpServer } from "./index.js";
 import { PaperclipApiClient } from "./client.js";
+import { readConfigFromEnv } from "./config.js";
+import { createPaperclipMcpServer } from "./index.js";
 import { createToolDefinitions } from "./tools.js";
 
 function makeClient() {
@@ -813,5 +814,51 @@ describe("paperclip MCP tools", () => {
     const [prefixedUrl] = fetchMock.mock.calls[1] as [string];
     expect(String(relativeUrl)).toBe("http://localhost:3100/api/health");
     expect(String(prefixedUrl)).toBe("http://localhost:3100/api/health");
+  it("omits paperclipRequestDecisionView unless enableInteractiveDecisionViews is enabled", async () => {
+    const defaultTools = createToolDefinitions(makeClient());
+    expect(defaultTools.some((tool) => tool.name === "paperclipRequestDecisionView")).toBe(false);
+
+    const envDisabledConfig = readConfigFromEnv({
+      PAPERCLIP_API_URL: "http://localhost:3100/api",
+      PAPERCLIP_API_KEY: "token-123",
+    });
+    expect(envDisabledConfig.enableInteractiveDecisionViews).toBe(false);
+    expect(
+      createPaperclipMcpServer(envDisabledConfig).tools.some(
+        (tool) => tool.name === "paperclipRequestDecisionView",
+      ),
+    ).toBe(false);
+
+    const envEnabledConfig = readConfigFromEnv({
+      PAPERCLIP_API_URL: "http://localhost:3100/api",
+      PAPERCLIP_API_KEY: "token-123",
+      PAPERCLIP_ENABLE_INTERACTIVE_DECISION_VIEWS: "1",
+    });
+    expect(envEnabledConfig.enableInteractiveDecisionViews).toBe(true);
+    const enabledTools = createPaperclipMcpServer(envEnabledConfig).tools;
+    const decisionTool = enabledTools.find((tool) => tool.name === "paperclipRequestDecisionView");
+    expect(decisionTool).toBeDefined();
+
+    const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ id: "dv-1", kind: "request_decision_view" }, 201));
+    vi.stubGlobal("fetch", fetchMock);
+    await decisionTool!.execute({
+      issueId: "PAP-123",
+      title: "Review copy",
+      resolverPolicy: "human_only",
+      payload: {
+        version: 1,
+        prompt: "Review Wave 1 copy",
+        html: "<div>Hello</div>",
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(String(url)).toBe("http://localhost:3100/api/issues/PAP-123/interactions");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      kind: "request_decision_view",
+      title: "Review copy",
+      resolverPolicy: "human_only",
+    });
   });
 });

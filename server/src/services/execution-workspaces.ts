@@ -1,5 +1,8 @@
 import { deriveProjectDefaultWorkspaceBinding, hasActiveTaskWorkspaceRunHolder, isProjectDerivedWorkspaceBindingStale } from "./project-move-workspace-reconciliation.js";
+import { ifGitFails, ifGitGivesNoResult } from "@paperclipai/adapter-utils/server-git";
+import { ownTaskRepository, prepareTaskRepository } from "./task-repository-preparation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { PENDING_FOLDER_NOTICE_KEY } from "./heartbeat/unused-saved-settings.js";
 import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
 import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding, taskWorkspaceSelectionSchema, type TaskWorkspaceSelection, type TaskWorkspaceIntent, hasWorkspaceRestoreFailure, deriveProjectUrlKey, WORKSPACE_OVERVIEW_LINKED_ISSUE_LIMIT } from "@paperclipai/shared";
@@ -670,7 +673,7 @@ function preserveWorkspaceMetadataForPatch(
     }
   }
   const coreOwnedKeys = ["workspaceProviderFresh", "runnerTaskFreshWorkspace", "runnerTaskWorkspaceOwner", TERMINAL_WORKSPACE_RETRY_KEY,
-    TERMINAL_WORKSPACE_HOLD_KEY] as const;
+    TERMINAL_WORKSPACE_HOLD_KEY, PENDING_FOLDER_NOTICE_KEY] as const;
   if (patch.metadata !== undefined && (patch.metadata !== null || coreOwnedKeys.some(key => current.metadata?.[key] !== undefined))) {
     nextPatch.metadata = { ...(nextPatch.metadata ?? patch.metadata) };
     for (const key of coreOwnedKeys) {
@@ -702,8 +705,8 @@ export type ReopenClosedIsolatedExecutionWorkspaceResult =
   // at. It owns the reopen-pending flag. A later clear must present this same
   // generation, so a stale actor never clears a newer reopen's fence.
   | { ok: true; workspace: ExecutionWorkspace; reopened: true; generation: number; warning?: string }
-  | { ok: true; workspace: ExecutionWorkspace; reopened: false; generation: number; detached?: boolean }
-  | { ok: false; code: "not_reopenable" | "rebuild_failed" | "issue_not_live"; message: string; diagnostic?: WorkspaceReopenDiagnostic };
+  | { ok: true; workspace: ExecutionWorkspace; reopened: false; generation: number; detached?: true }
+  | { ok: false; code: "not_reopenable" | "rebuild_failed" | "issue_not_live"; message: string; diagnostic?: WorkspaceReopenDiagnostic; cause?: unknown };
 
 export type WorkspaceReopenFailureStep = GitCacheRestorationStep | "managed_base" | "copy_identity" | "expiration_locks"
   | "workspace_rebuild" | "publish" | "transaction";
@@ -1136,7 +1139,7 @@ async function inspectExecutionWorkspaceBranchForReconcile(
     ],
   })
     .then((output) => output.stdout)
-    .catch(() => null);
+    .catch(ifGitGivesNoResult(() => null));
   const statusLines = status === null
     ? null
     : status.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -2000,6 +2003,7 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
   companyId: string,
   rows: ExecutionWorkspaceRow[],
 ) {
+  if (rows.length === 0) return new Map<string, Array<WorkspaceRuntimeServiceRow & { configIndex?: number | null }>>();
   const inheritedRows = rows.filter((row) => usesInheritedProjectRuntimeServices(row));
   const projectWorkspaceIds = inheritedRows
     .map((row) => row.projectWorkspaceId)
@@ -2011,11 +2015,13 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
       companyId,
       rows.map((row) => row.id),
     ),
-    listCurrentRuntimeServicesForProjectWorkspaces(
-      db,
-      companyId,
-      uniqueProjectWorkspaceIds,
-    ),
+    uniqueProjectWorkspaceIds.length > 0
+      ? listCurrentRuntimeServicesForProjectWorkspaces(
+          db,
+          companyId,
+          uniqueProjectWorkspaceIds,
+        )
+      : Promise.resolve(new Map<string, WorkspaceRuntimeServiceRow[]>()),
     uniqueProjectWorkspaceIds.length > 0
       ? db
           .select({
@@ -4387,6 +4393,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         .from(executionWorkspaces)
         .where(and(...conditions))
         .orderBy(desc(executionWorkspaces.lastUsedAt), desc(executionWorkspaces.createdAt));
+      if (rows.length === 0) return [];
       const runtimeServicesByWorkspaceId = await loadEffectiveRuntimeServicesByExecutionWorkspace(db, companyId, rows);
       // Collection reads are deliberately DB-only. Delivery-state hydration
       // inspects git and may resolve pull requests, so doing it for every row
@@ -6461,13 +6468,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         });
         return row ? toExecutionWorkspace(row) : null;
       }
-      const [identity] = await measureRunPhase("workspace.identity_read", () => db.select({ companyId: executionWorkspaces.companyId }).from(executionWorkspaces)
-        .where(eq(executionWorkspaces.id, id)));
-      if (!identity) return null;
       return measureRunTransaction(db, "workspace", async tx => {
-        const [current] = await measureRunPhase("workspace.row_lock", () => tx.select().from(executionWorkspaces).where(and(
-          eq(executionWorkspaces.id, id), eq(executionWorkspaces.companyId, identity.companyId),
-        )).for("no key update"));
+        const [current] = await measureRunPhase("workspace.row_lock", () => tx.select().from(executionWorkspaces).where(
+          eq(executionWorkspaces.id, id),
+        ).for("no key update"));
         if (!current) return null;
         await revalidatePublishedPath(tx, current);
         const nextPatch = preserveWorkspaceMetadataForPatch(current, patch);
@@ -6665,7 +6669,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       rebuildBarrier?: () => Promise<void>;
     }): Promise<ReopenClosedIsolatedExecutionWorkspaceResult> => {
       const { issue, actor } = input;
-      const [boundSnapshot] = await db.select({ id: issues.id }).from(issues).where(and(
+      const [boundSnapshot] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(and(
         eq(issues.id, issue.id), eq(issues.companyId, issue.companyId),
         eq(issues.executionWorkspaceId, input.workspaceId),
         await issueReadSqlCondition(db, input.authorizationActor),
@@ -6674,6 +6678,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         eq(executionWorkspaces.id, input.workspaceId), eq(executionWorkspaces.companyId, issue.companyId),
         reopenableWorkspaceMode(),
       )).then(rows => rows[0] ?? null) : null;
+      const taskAgentId = boundSnapshot?.assigneeAgentId ?? actor.agentId;
       if (!authorizedSnapshot) return { ok: false, code: "not_reopenable", message: "Execution workspace is not reopenable" };
       await assertTaskWorkspaceExecutionAccess(db, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: authorizedSnapshot.id });
       const sourceIssueId = authorizedSnapshot.sourceIssueId;
@@ -6768,12 +6773,17 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         });
       }
       await assertTaskWorkspaceExecutionAccess(db, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: snapshot.id });
+      const folder = snapshot.providerRef ?? snapshot.cwd;
+      if (folder && await permittedHostFolder(folder, { companyId: issue.companyId, agentId: taskAgentId }) === null) {
+        return { ok: true, reopened: false, workspace: toExecutionWorkspace(snapshot),
+          generation: readExecutionWorkspaceLifecycleGeneration(snapshot.metadata) };
+      }
       let recipe: ReturnType<typeof readGitCacheRestoration> = null;
       const rebuildFailed = (step: WorkspaceReopenFailureStep, error: unknown, restoration = recipe !== null): ReopenClosedIsolatedExecutionWorkspaceResult => {
         const diagnostic = workspaceReopenDiagnostic(step, error);
         logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: snapshot.id,
           issueId: issue.id, companyId: issue.companyId, ...diagnostic }, "execution workspace reopen rebuild failed");
-        return { ok: false, code: "rebuild_failed", diagnostic,
+        return { ok: false, code: "rebuild_failed", diagnostic, cause: error,
           message: restoration ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
       };
       try { recipe = readGitCacheRestoration(snapshot); }
@@ -6810,6 +6820,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       try {
         if (projectWorkspace?.cwd) await retainCurrentWorkspaceSource(projectWorkspace.cwd);
         if (recipe?.sourcePath) await retainCurrentWorkspaceSource(recipe.sourcePath);
+        if (isClosedExecutionWorkspaceStatus(snapshot.status)) {
+          const repository = { companyId: snapshot.companyId, repoUrl: snapshot.repoUrl, resolveGitAuth: gitAuth };
+          const bases = snapshot.strategyType === "git_worktree" ? [recipe?.sourcePath, projectWorkspace?.cwd] : [];
+          for (const cwd of new Set(bases)) if (cwd) await prepareTaskRepository({ ...repository, cwd });
+          if (folder) await prepareTaskRepository({ ...repository, cwd: folder, own: await ownTaskRepository(snapshot, folder, [recipe?.sourcePath, projectWorkspace?.cwd], { db, executionWorkspaceId: snapshot.id }) });
+        }
         resolvedBaseCwd = recipe && isClosedExecutionWorkspaceStatus(snapshot.status)
           ? await restoreGitCacheBase(snapshot, recipe, gitAuth, undefined, { freshStart })
           : await verifiedRecordedIsolatedRemoteSource(snapshot) ?? projectWorkspace?.cwd ?? null;
@@ -7044,6 +7060,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         };
 
         let rebuildError: string | null = null;
+        let rebuildCause: unknown;
         let rebuildDiagnostic: WorkspaceReopenDiagnostic | null = null;
         let taskDirectoryWarning: string | null = null;
         const taskDirectoryState = readTaskDirectoryRetention(row);
@@ -7155,6 +7172,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             issue: row.sourceIssueId
               ? { id: row.sourceIssueId, identifier: null, title: row.name }
               : null,
+            taskAgentId,
             agent: {
               id: actor.agentId ?? null,
               name: actor.actorType === "user" ? "User" : "Agent",
@@ -7168,6 +7186,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
         } catch (error) {
           rebuildError = error instanceof Error ? error.message : String(error);
+          rebuildCause = error;
           rebuildDiagnostic = workspaceReopenDiagnostic("workspace_rebuild", error);
         }
 
@@ -7224,7 +7243,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               ...rebuildDiagnostic,
             },
           });
-          return { ok: false, code: "rebuild_failed", ...(rebuildDiagnostic ? { diagnostic: rebuildDiagnostic } : {}),
+          return { ok: false, code: "rebuild_failed", cause: rebuildCause, ...(rebuildDiagnostic ? { diagnostic: rebuildDiagnostic } : {}),
             message: recipe ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
         }
 
