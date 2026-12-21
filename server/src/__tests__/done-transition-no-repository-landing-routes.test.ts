@@ -4410,6 +4410,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     git(worktree, "add", "work.md");
     git(worktree, "commit", "-qm", "work");
     git(worktree, "push", "-q", "origin", name);
+    git(fixture.repoRoot, "worktree", "remove", worktree);
   }
 
   /** Another card of the same project whose execution workspace registers `branchName`. */
