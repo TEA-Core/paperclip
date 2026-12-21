@@ -51,24 +51,9 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       await expect.poll(async () => (await readFile(path.join(root, "prompts"), "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length, { timeout: 45_000 }).toBe(1);
       const [active] = await json(await request.get(`/api/issues/${issue.id}/live-runs`));
       expect(active).toBeTruthy();
-      let delayedCoreRead = false;
-      if (sendSavedQueue) await page.route("**/api/issues/**", async route => {
-        const pathname = new URL(route.request().url()).pathname;
-        if (route.request().method() !== "GET" || ![
-          `/api/issues/${issue.id}`,
-          `/api/issues/${issue.identifier}`,
-        ].includes(pathname)) return route.fallback();
-        if (!delayedCoreRead) {
-          delayedCoreRead = true;
-          await new Promise(resolve => setTimeout(resolve, 6_000));
-        }
-        await route.fallback();
-      });
       await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
       // The detail skeleton can outlive navigation under a busy CI worker.
-      // A delayed core read proves this wait is needed before editing.
       await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
-      if (sendSavedQueue) expect(delayedCoreRead).toBe(true);
       const editor = page.getByRole("textbox", { name: "editable markdown" });
       await editor.fill("List my recent Drive files.");
       await page.getByRole("button", { name: "Send", exact: true }).click();

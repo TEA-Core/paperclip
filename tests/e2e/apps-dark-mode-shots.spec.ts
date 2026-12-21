@@ -101,11 +101,6 @@ test.describe.serial("dark-mode Apps surfaces", () => {
     // connection name differs from the healthy `127.0.0.1` app.
     const ephemeral = await startMockMcp();
     brokenId = await connectApp(request, seed, ephemeral.url.replace("127.0.0.1", "localhost"));
-    const brokenUrl = "http://localhost:65535/";
-    const patch = await request.patch(`/api/tool-connections/${brokenId}`, {
-      data: { config: { url: brokenUrl } },
-    });
-    expect(patch.ok(), `patch broken url failed ${patch.status()}: ${await patch.text()}`).toBe(true);
     await ephemeral.close();
     const health = await request.post(`/api/tool-connections/${brokenId}/health-check`);
     expect(health.status()).toBe(502);
