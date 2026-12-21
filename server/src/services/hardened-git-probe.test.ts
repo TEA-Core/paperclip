@@ -1067,6 +1067,7 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
       git(worktree, "add", "work.md");
       git(worktree, "commit", "-qm", "work");
       git(worktree, "push", "-q", "origin", name);
+      git(layout.repoRoot, "worktree", "remove", worktree);
     }
 
     it.each([
@@ -1081,6 +1082,12 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
         ok: false,
         reason: `branch ${name} belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch`,
       });
+    });
+
+    it("accepts a branch held by a registered worktree after its workspace row is gone", async () => {
+      const layout = managedLayout();
+      layout.addWorktree("SUP-71-purged-workspace");
+      expect(await probeNoRepositoryWorktree(layout.input)).toMatchObject({ ok: true });
     });
 
     it("skips a local branch the project names and refuses it once the project does not", async () => {

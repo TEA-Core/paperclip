@@ -1373,9 +1373,10 @@ async function aheadOfBaseRefusal(
  * branch — that no other branch or worktree naming the issue in the managed
  * checkout carries one either, and that every other local branch belongs to a
  * card: one of the project's branches, a branch registered to another issue's
- * execution workspace, or the rescue branch of another existing card of the
- * company. Any other branch refuses, whatever its tip, so another card's name
- * cannot carry this card's work.
+ * execution workspace, a branch checked out in a registered linked worktree,
+ * or the rescue branch of another existing card of the company. Any other
+ * branch refuses, whatever its tip, so another card's name cannot carry this
+ * card's work.
  *
  * The recorded workspace path is only a candidate: it must resolve (symlinks
  * included) into `<managedProjectRoot>/<repo>/.paperclip/worktrees/…`, the
@@ -1446,6 +1447,16 @@ export async function probeNoRepositoryWorktree(
     const ownRefusal = await aheadOfBaseRefusal("the recorded worktree", own.headSha, input.countCommitsAheadOfBase);
     if (ownRefusal) return refuse(ownRefusal);
 
+    const worktreeRecords = (await runHardenedGit(["-C", repoRoot, "worktree", "list", "--porcelain", "-z"], options))
+      .split("\0\0")
+      .map((record) => record.split("\0").filter((field) => field.length > 0))
+      .filter((fields) => fields.length > 0);
+    const worktreeBranches = new Set(worktreeRecords.flatMap((fields) => {
+      const worktreeField = fields.find((field) => field.startsWith("worktree "));
+      const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
+      if (!worktreeField || !branchField || worktreeField.slice("worktree ".length) === repoRoot) return [];
+      return [branchField.slice("branch refs/heads/".length)];
+    }));
     const branches = (await runHardenedGit(
       ["-C", repoRoot, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/"],
       options,
@@ -1465,6 +1476,7 @@ export async function probeNoRepositoryWorktree(
         if (
           input.projectBranches.has(name) ||
           input.attributedBranches.has(name) ||
+          worktreeBranches.has(name) ||
           (rescueOwner !== null && rescuedCards.has(rescueOwner))
         ) {
           continue;
@@ -1484,10 +1496,6 @@ export async function probeNoRepositoryWorktree(
       if (refusal) return refuse(refusal);
     }
 
-    const worktreeRecords = (await runHardenedGit(["-C", repoRoot, "worktree", "list", "--porcelain", "-z"], options))
-      .split("\0\0")
-      .map((record) => record.split("\0").filter((field) => field.length > 0))
-      .filter((fields) => fields.length > 0);
     for (const fields of worktreeRecords) {
       const worktreeField = fields.find((field) => field.startsWith("worktree "));
       const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
