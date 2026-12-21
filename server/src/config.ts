@@ -131,6 +131,8 @@ export interface Config extends StorageConfig {
   recoveryActionWakeIntervalMs: number;
   companyDeletionEnabled: boolean;
   externalObjectRefreshIntervalMs: number;
+  /** Deletion is explicitly turned off. Unlike an unset toggle, this makes the server refuse it. */
+  companyDeletionDisabled: boolean;
   telemetryEnabled: boolean;
   announcementsEnabled: boolean;
   announcementsFeedUrl: string;
@@ -316,6 +318,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     companyDeletionEnvRaw !== undefined
       ? companyDeletionEnvRaw === "true"
       : deploymentMode === "local_trusted";
+  const companyDeletionDisabled = companyDeletionEnvRaw !== undefined && !companyDeletionEnabled;
   const databaseBackupEnabled =
     process.env.PAPERCLIP_DB_BACKUP_ENABLED !== undefined
       ? process.env.PAPERCLIP_DB_BACKUP_ENABLED === "true"
@@ -575,6 +578,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     pendingReviewRearmMaxCount: Math.max(1, Number(process.env.PENDING_REVIEW_REARM_MAX_COUNT) || 3),
     companyDeletionEnabled,
     externalObjectRefreshIntervalMs: Math.max(60000, Number(process.env.EXTERNAL_OBJECT_REFRESH_INTERVAL_MS) || 60_000),
+    companyDeletionDisabled,
     telemetryEnabled: fileConfig?.telemetry?.enabled ?? true,
     announcementsEnabled: process.env.PAPERCLIP_ANNOUNCEMENTS_ENABLED !== "false",
     announcementsFeedUrl: process.env.PAPERCLIP_ANNOUNCEMENTS_FEED_URL?.trim() || "https://pages.paperclip.ing/announcements/v1/current.json",

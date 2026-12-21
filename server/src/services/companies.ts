@@ -320,6 +320,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       id: string,
       data: Partial<typeof companies.$inferInsert> & { logoAssetId?: string | null },
       actor: CompanyActivityActor = SYSTEM_COMPANY_ACTOR,
+      /** Set when the caller was not checked for the archive role. The status is read again under the row lock. */
+      options: { refuseStatusChangeIfArchived?: boolean } = {},
     ) => {
       const budgetPublications: ActivityPublication[] = [];
       const result = await db.transaction(async (tx) => {
@@ -330,6 +332,9 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
+        if (options.refuseStatusChangeIfArchived && data.status !== undefined && existing.status === "archived") {
+          throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
+        }
 
         const { logoAssetId, ...companyPatch } = data;
         const willReactivate = existing.status !== "active" && companyPatch.status === "active";

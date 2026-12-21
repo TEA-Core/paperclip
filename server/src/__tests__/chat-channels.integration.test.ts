@@ -7420,7 +7420,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       try {
         await expect(db.transaction(async tx => {
           await githubChatManagementService(tx as unknown as typeof db, f.providerFetch)
-            .linkObservedIdentity(f.endpoint.id, "owner-user", verified);
+            .linkObservedIdentity(f.endpoint.id, "owner-user", verified, null);
           expect(events).toEqual(["intent"]);
           expect((await link()).status).toBe("revoked");
           throw new Error("rollback identity restoration");
@@ -7429,14 +7429,14 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         events.length = 0;
         await db.transaction(async tx => {
           await githubChatManagementService(tx as unknown as typeof db, f.providerFetch)
-            .linkObservedIdentity(f.endpoint.id, "owner-user", verified);
+            .linkObservedIdentity(f.endpoint.id, "owner-user", verified, null);
           expect(events).toEqual(["intent"]);
           expect((await link()).status).toBe("revoked");
         });
         expect(events).toEqual(["intent", "settled"]);
         expect((await link()).status).toBe("linked");
         events.length = 0;
-        await f.management.linkObservedIdentity(f.endpoint.id, "owner-user", verified);
+        await f.management.linkObservedIdentity(f.endpoint.id, "owner-user", verified, null);
         expect(events).toEqual([]);
       } finally { unsubscribe(); }
     });
@@ -10353,7 +10353,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   });
 
   describe("automatic Slack registration", () => {
-    const actor = { userId: "owner-user", sessionId: null, bypassPermissionCheck: false };
+    const actor = { userId: "owner-user", sessionId: null, bypassPermissionCheck: false, requester: null };
     const appDetails = { appName: "Maya Test", botName: "maya-test", command: "/maya" };
     const configToken = "configuration-token-canary";
     const signingSecret = "signing-secret-canary";
@@ -10565,7 +10565,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         expect(JSON.stringify(pending)).not.toContain(token);
         expect(await f.service.sendSlackTestMessage(f.endpoint.id, actor, input)).toEqual(pending);
         expect(posts(f)).toHaveLength(1);
-        await f.service.confirmIdentityLink(token, actor.userId);
+        await f.service.confirmIdentityLink(token, actor.userId, null);
         expect(await f.service.sendSlackTestMessage(f.endpoint.id, actor, input)).toMatchObject({ status: "sent" });
         expect(new URLSearchParams(String(posts(f).at(-1)![1]!.body)).get("text")).toContain("This is your test message");
       });
@@ -15571,11 +15571,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       endpoint.id,
       principal!.id,
       1_800,
-    );
+    null);
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token)
       throw new Error("GitHub identity-link confirmation token was absent");
-    await service.confirmIdentityLink(token, linkedUserId);
+    await service.confirmIdentityLink(token, linkedUserId, null);
 
     await send("59002", "@maya authorized GitHub task", "mention");
     const [conversation] = await service.listConversations(endpoint.id);
@@ -23007,7 +23007,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             kind: "user",
             isBot: false,
           }).returning();
-          const intent = await service.createLinkIntent(endpoint.id, principal.id, 1800);
+          const intent = await service.createLinkIntent(endpoint.id, principal.id, 1800, null);
           expect(intent.confirmationUrl).toMatch(
             /^https:\/\/claimed-fixture\.staging\.paperclip\.app\/chat-identity\/confirm\?token=/,
           );
@@ -23126,7 +23126,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           endpoint.id,
           principal.id,
           1800,
-        );
+        null);
         expect(intent.confirmationUrl).toMatch(
           new RegExp(
             `^${publicBaseUrl ? publicBaseUrl.replaceAll(".", "\\.") : ""}/chat-identity/confirm\\?token=`,
@@ -23676,10 +23676,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       endpoint.id,
       principal.id,
       1_800,
-    );
+    null);
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Expected Slack identity-link token");
-    await service.confirmIdentityLink(token, "owner-user");
+    await service.confirmIdentityLink(token, "owner-user", null);
 
     const eventSecond = Math.floor(Date.now() / 1_000);
     const runId = randomUUID();
@@ -24003,10 +24003,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       endpoint.id,
       principal.id,
       1_800,
-    );
+    null);
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Expected Slack identity-link token");
-    await service.confirmIdentityLink(token, "owner-user");
+    await service.confirmIdentityLink(token, "owner-user", null);
     await db
       .update(heartbeatRuns)
       .set({ status: "cancelled", finishedAt: new Date() })
@@ -31580,10 +31580,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       endpoint.id,
       principal.id,
       1_800,
-    );
+    null);
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Question-race identity token was absent");
-    await service.confirmIdentityLink(token, "owner-user");
+    await service.confirmIdentityLink(token, "owner-user", null);
 
     const interaction = await issueThreadInteractionService(db).create(
       { id: conversation.issueId, companyId: fixture.companyId },
@@ -33202,7 +33202,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       endpoint.id,
       principal.id,
       1_800,
-    );
+    null);
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Identity-link confirmation token was absent");
     await expect(service.previewIdentityLink(token)).resolves.toMatchObject({
@@ -33212,7 +33212,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       externalLabel: "Alex External",
     });
     await expect(
-      service.confirmIdentityLink(token, "linked-paperclip-user"),
+      service.confirmIdentityLink(token, "linked-paperclip-user", null),
     ).resolves.toEqual({
       ok: true,
       endpointId: endpoint.id,
@@ -33675,7 +33675,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       first.id,
       principal.id,
       1_800,
-    );
+    null);
     const firstToken = new URL(firstIntent.confirmationUrl).searchParams.get(
       "token",
     );
@@ -33683,13 +33683,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     await firstContext.service.confirmIdentityLink(
       firstToken,
       "paperclip-user-a",
-    );
+    null);
 
     const secondIntent = await secondContext.service.createLinkIntent(
       second.id,
       principal.id,
       1_800,
-    );
+    null);
     const secondToken = new URL(secondIntent.confirmationUrl).searchParams.get(
       "token",
     );
@@ -33698,7 +33698,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       secondContext.service.confirmIdentityLink(
         secondToken,
         "paperclip-user-b",
-      ),
+      null),
     ).rejects.toMatchObject({
       status: 409,
       details: { code: "chat_identity_link_conflict" },
@@ -41693,12 +41693,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         endpoint.id,
         principal.id,
         1_800,
-      );
+      null);
       const linkToken = new URL(intent.confirmationUrl).searchParams.get(
         "token",
       );
       if (!linkToken) throw new Error("Discord identity token was absent");
-      await service.confirmIdentityLink(linkToken, linkedUserId);
+      await service.confirmIdentityLink(linkToken, linkedUserId, null);
 
       const configuration = runtime.configurations.get(endpoint.id)!;
       const onAction = vi.fn(callbacks.onAction);
@@ -44218,10 +44218,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       endpoint.id,
       principal.id,
       1_800,
-    );
+    null);
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Question-user identity token was absent");
-    await service.confirmIdentityLink(token, linkedUserId);
+    await service.confirmIdentityLink(token, linkedUserId, null);
 
     const actionEvent = (
       overrides: Partial<{
@@ -44930,12 +44930,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         endpoint.id,
         principal.id,
         1_800,
-      );
+      null);
       const identityToken = new URL(intent.confirmationUrl).searchParams.get(
         "token",
       );
       if (!identityToken) throw new Error("Expected modal identity token");
-      await service.confirmIdentityLink(identityToken, linkedUserId);
+      await service.confirmIdentityLink(identityToken, linkedUserId, null);
       const interaction = await issueThreadInteractionService(db).create(
         { id: conversation.issueId, companyId: fixture.companyId },
         {
@@ -45638,12 +45638,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         endpoint.id,
         principal.id,
         1_800,
-      );
+      null);
       const identityToken = new URL(intent.confirmationUrl).searchParams.get(
         "token",
       );
       if (!identityToken) throw new Error("Modal identity token was absent");
-      await service.confirmIdentityLink(identityToken, linkedUserId);
+      await service.confirmIdentityLink(identityToken, linkedUserId, null);
 
       const interaction = await issueThreadInteractionService(db).create(
         { id: conversation.issueId, companyId: fixture.companyId },
@@ -47241,12 +47241,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       endpoint.id,
       principal.id,
       1_800,
-    );
+    null);
     const identityToken = new URL(intent.confirmationUrl).searchParams.get(
       "token",
     );
     if (!identityToken) throw new Error("Telegram identity token was absent");
-    await service.confirmIdentityLink(identityToken, linkedUserId);
+    await service.confirmIdentityLink(identityToken, linkedUserId, null);
 
     async function publishQuestion(title: string) {
       const interaction = await issueThreadInteractionService(db).create(
@@ -47722,12 +47722,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       endpoint.id,
       principal.id,
       1_800,
-    );
+    null);
     const linkToken = new URL(linkIntent.confirmationUrl).searchParams.get(
       "token",
     );
     if (!linkToken) throw new Error("Telegram identity token was absent");
-    await service.confirmIdentityLink(linkToken, linkedUserId);
+    await service.confirmIdentityLink(linkToken, linkedUserId, null);
 
     const interaction = await issueThreadInteractionService(db).create(
       {
@@ -55047,11 +55047,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         endpoint.id,
         principal.id,
         1800,
-      );
+      null);
       await context.service.confirmIdentityLink(
         new URL(intent.confirmationUrl).searchParams.get("token")!,
         "owner-user",
-      );
+      null);
       const scope = {
         companyId: fixture.companyId,
         endpointId: endpoint.id,
@@ -56340,8 +56340,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
               if (owner === "unlinked") {
                 restore = () => f.service.update(f.endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
               } else {
-                const intent = await f.service.createLinkIntent(f.endpoint.id, f.fresh.action.principalId!, 1800);
-                restore = () => f.service.confirmIdentityLink(new URL(intent.confirmationUrl).searchParams.get("token")!, "owner-user");
+                const intent = await f.service.createLinkIntent(f.endpoint.id, f.fresh.action.principalId!, 1800, null);
+                restore = () => f.service.confirmIdentityLink(new URL(intent.confirmationUrl).searchParams.get("token")!, "owner-user", null);
               }
             } else if (owner === "visibility") {
               await issueService(db).update(f.conversation.issueId, { hiddenAt: new Date() });
@@ -56427,8 +56427,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             if (owner === "identity") {
               await f.service.update(f.endpoint.id, { allowUnlinkedPeople: false }, "owner-user");
               await f.service.revokeLink(f.endpoint.id, f.fresh.action.principalId!);
-              const intent = await f.service.createLinkIntent(f.endpoint.id, f.fresh.action.principalId!, 1800);
-              restore = () => f.service.confirmIdentityLink(new URL(intent.confirmationUrl).searchParams.get("token")!, "owner-user");
+              const intent = await f.service.createLinkIntent(f.endpoint.id, f.fresh.action.principalId!, 1800, null);
+              restore = () => f.service.confirmIdentityLink(new URL(intent.confirmationUrl).searchParams.get("token")!, "owner-user", null);
             } else if (owner === "resource") {
               const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.id, f.conversation.id));
               expect(conversation.resourceId).not.toBeNull();
@@ -57172,25 +57172,25 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     await db.insert(authUsers).values({ id: outsiderId, name: "Outside Person", email: `${outsiderId}@example.test`, emailVerified: true, createdAt: now, updatedAt: now });
     const outsideApp = routesApp(db, randomUUID(), service, outsiderId);
     expect((await request(outsideApp).get(`/api/chat-identity-links/preview?token=${token}`)).body).toMatchObject({ selfService: true, canConfirm: false });
-    await expect(service.confirmIdentityLink(token, outsiderId)).rejects.toMatchObject({ status: 403 });
+    await expect(service.confirmIdentityLink(token, outsiderId, null)).rejects.toMatchObject({ status: 403 });
     await request(outsideApp).post("/api/chat-identity-links/confirm").send({ token }).expect(403);
     expect((await request(outsideApp).post("/api/chat-identity-links/request-access").send({ token })).body).toMatchObject({ status: "pending_approval" });
-    await service.requestIdentityAccess(token, outsiderId, "test");
+    await service.requestIdentityAccess(token, outsiderId, "test", null);
     expect(await db.select().from(joinRequests).where(eq(joinRequests.companyId, fixture.companyId))).toHaveLength(1);
     expect(await db.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, fixture.companyId), eq(companyMemberships.principalId, outsiderId)))).toHaveLength(0);
-    const adminOnly = await service.createLinkIntent(other.id, identity.principalId, 600);
+    const adminOnly = await service.createLinkIntent(other.id, identity.principalId, 600, null);
     const adminToken = new URL(adminOnly.confirmationUrl).searchParams.get("token")!;
     expect((await request(outsideApp).get(`/api/chat-identity-links/preview?token=${adminToken}`)).status).toBe(404);
-    await expect(service.requestIdentityAccess(adminToken, outsiderId, "test")).rejects.toMatchObject({ status: 403 });
+    await expect(service.requestIdentityAccess(adminToken, outsiderId, "test", null)).rejects.toMatchObject({ status: 403 });
     const providerRuntime = runtime.endpoints.get(endpoint.id)!;
     const originalThread = providerRuntime.thread.bind(providerRuntime);
     const confirmationNotice = vi.fn(async () => ({ id: "linked-notice", threadId: "C-CONNECT" }));
     providerRuntime.thread = (id: string) => ({ ...originalThread(id), postEphemeral: confirmationNotice });
-    await service.confirmIdentityLink(token, "owner-user");
+    await service.confirmIdentityLink(token, "owner-user", null);
     await vi.waitFor(() => expect(confirmationNotice).toHaveBeenCalledWith("U-CONNECT", expect.stringContaining("account is connected"), { fallbackToDM: false }));
     expect((await service.listPrincipals(endpoint.id))[0]).toMatchObject({ status: "linked", paperclipUserId: "owner-user" });
     await expect(service.test(endpoint.id)).rejects.toMatchObject({ details: { code: "chat_test_follow_up_missing" } });
-    await expect(service.confirmIdentityLink(token, "owner-user")).rejects.toMatchObject({ status: 422 });
+    await expect(service.confirmIdentityLink(token, "owner-user", null)).rejects.toMatchObject({ status: 422 });
     await request(outsideApp).post("/api/chat-identity-links/request-access").send({ token }).expect(422);
     expect(await service.setupTestStatus(endpoint.id, "owner-user")).toEqual({ messageReceivedAt: null });
     const finished = await service.finishSlackSetup(endpoint.id, "owner-user");
@@ -57203,12 +57203,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     const { endpoint, service } = await configuredSlackEndpoint(fixture);
     const now = new Date();
     const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: fixture.companyId, provider: "slack", providerAccountId: (await service.get(endpoint.id)).providerAccountId!, externalId: "U-TEST", kind: "user", displayName: "Test" }).returning();
-    const intent = await service.createLinkIntent(endpoint.id, principal.id, 600);
+    const intent = await service.createLinkIntent(endpoint.id, principal.id, 600, null);
     const token = new URL(intent.confirmationUrl).searchParams.get("token")!;
     await db.update(chatIdentityLinks).set({ expiresAt: new Date(now.getTime() - 1) }).where(eq(chatIdentityLinks.principalId, principal.id));
-    await expect(service.confirmIdentityLink(token, "owner-user")).rejects.toMatchObject({ status: 422 });
-    const fresh = await service.createLinkIntent(endpoint.id, principal.id, 600);
-    await service.confirmIdentityLink(new URL(fresh.confirmationUrl).searchParams.get("token")!, "owner-user");
+    await expect(service.confirmIdentityLink(token, "owner-user", null)).rejects.toMatchObject({ status: 422 });
+    const fresh = await service.createLinkIntent(endpoint.id, principal.id, 600, null);
+    await service.confirmIdentityLink(new URL(fresh.confirmationUrl).searchParams.get("token")!, "owner-user", null);
     await db.insert(chatActions).values({ companyId: fixture.companyId, endpointId: endpoint.id, principalId: principal.id, kind: "slash_task_start", providerActionId: "old-test-message", createdAt: new Date(now.getTime() - 60_000), status: "processed" });
     expect(await service.setupTestStatus(endpoint.id, "owner-user")).toEqual({ messageReceivedAt: null });
     if (kind === "slash") {
@@ -87950,10 +87950,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       endpoint.id,
       principal.id,
       1_800,
-    );
+    null);
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Expected Slack identity-link token");
-    await service.confirmIdentityLink(token, "owner-user");
+    await service.confirmIdentityLink(token, "owner-user", null);
 
     const eventSecond = Math.floor(Date.now() / 1_000);
     const runId = randomUUID();

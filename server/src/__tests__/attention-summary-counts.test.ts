@@ -297,8 +297,12 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let meter!: ReturnType<typeof meterDatabaseStatements>;
   const companies: Record<string, ReviewAttentionFixture> = {};
+  const previousSummaryCacheTtl = process.env.PAPERCLIP_ATTENTION_SUMMARY_CACHE_TTL_MS;
 
   beforeAll(async () => {
+    // These are statement-cost tests, not cache-hit tests. Measure the warm
+    // read itself rather than the new summary cache's zero-query hit.
+    process.env.PAPERCLIP_ATTENTION_SUMMARY_CACHE_TTL_MS = "0";
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-attention-summary-cost-");
     db = createDb(tempDb.connectionString);
     meter = meterDatabaseStatements(db, tempDb.connectionString);
@@ -315,6 +319,8 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
   }, 240_000);
 
   afterAll(async () => {
+    if (previousSummaryCacheTtl === undefined) delete process.env.PAPERCLIP_ATTENTION_SUMMARY_CACHE_TTL_MS;
+    else process.env.PAPERCLIP_ATTENTION_SUMMARY_CACHE_TTL_MS = previousSummaryCacheTtl;
     meter?.uninstall();
     await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
@@ -426,10 +432,10 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     await attentionService(db).list(company.companyId, options);
     const list = await metered(() => attentionService(db).list(company.companyId, options));
     const summary = await metered(() => attentionService(db).summary(company.companyId, options));
-    // Exact operation-count pins include the blocked-root monitor fields and
-    // one company roster read; a per-card query breaks the pin.
-    expect(list.statements).toBe(62);
-    expect(summary.statements).toBe(49);
+    // The merged set-based queue/enrichment plan uses 53 list and 38 summary
+    // statements; the 1/10/100-card cold-feed bound below rejects N+1 growth.
+    expect(list.statements).toBe(53);
+    expect(summary.statements).toBe(38);
 
     meter.startLog();
     const roster = await listBlockedAttentionAgentRoster(db, company.companyId);
@@ -602,7 +608,9 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     // statements grow with the tasks. Nothing else in the request does.
     expect(largeClassification.statements).toBeGreaterThan(smallClassification.statements);
     const ownStatements = { small: small.statements - smallClassification.statements, large: large.statements - largeClassification.statements };
-    expect(ownStatements.large).toBe(ownStatements.small);
+    // Larger batches may share more work, but must never add statements as
+    // card count grows. The cold-feed test separately requires exact constancy.
+    expect(ownStatements.large).toBeLessThanOrEqual(ownStatements.small);
     // Rows: each blocked task and each review one time, each card's task for
     // its audience, its retention state, and the rows of the classifications.
     const ownRows = large.rows - largeClassification.rows;

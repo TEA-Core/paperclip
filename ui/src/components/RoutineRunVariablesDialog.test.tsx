@@ -192,6 +192,9 @@ function createQueryClient(hiddenSettings: string[] = []) {
 async function renderRoutineRunDialog(container: HTMLDivElement, props: {
   variables: RoutineVariable[];
   onSubmit?: (data: unknown) => void;
+  projects?: Project[];
+  defaultProjectId?: string;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const root = createRoot(container);
   const queryClient = createQueryClient();
@@ -202,10 +205,11 @@ async function renderRoutineRunDialog(container: HTMLDivElement, props: {
       <QueryClientProvider client={queryClient}>
         <RoutineRunVariablesDialog
           open
-          onOpenChange={() => {}}
+          onOpenChange={props.onOpenChange ?? (() => {})}
           companyId="company-1"
-          projects={[]}
+          projects={props.projects ?? []}
           agents={[createAgent()]}
+          defaultProjectId={props.defaultProjectId}
           defaultAssigneeAgentId="agent-1"
           variables={props.variables}
           isPending={false}
@@ -625,5 +629,54 @@ describe("RoutineRunVariablesDialog", () => {
     await flushUi(() => {
       root.unmount();
     });
+  });
+
+  it("lets the project menu extend outside the run dialog so every option stays visible", async () => {
+    const projects = ["Paperclip Cloud", "Northwind", "Contoso", "Fabrikam"].map((name, index) => ({
+      ...createProject(),
+      id: `project-${index}`,
+      name,
+    }));
+    const onOpenChange = vi.fn();
+    const { root } = await renderRoutineRunDialog(container, {
+      variables: [],
+      projects,
+      defaultProjectId: projects[0]?.id,
+      onOpenChange,
+    });
+    const fieldTrigger = (labelText: string) => {
+      const label = [...document.querySelectorAll("label")].find((element) => element.textContent?.trim() === labelText);
+      const trigger = label?.parentElement?.querySelector("button");
+      if (!trigger) throw new Error(`Missing ${labelText} trigger`);
+      return trigger;
+    };
+    const clippingAncestor = (node: Element) => {
+      let current = node.parentElement;
+      while (current) {
+        const className = current.getAttribute("class") ?? "";
+        if (/(?:^|\s)overflow-(?:hidden|clip|auto|scroll|y-auto|y-scroll|x-auto)(?:\s|$)/.test(className)) return current;
+        current = current.parentElement;
+      }
+      return null;
+    };
+
+    await flushUi(() => fieldTrigger("Project").click());
+    const menu = document.body.querySelector("[data-slot='popover-content']");
+    expect(menu).not.toBeNull();
+    expect(clippingAncestor(menu!)).toBeNull();
+    const options = [...menu!.querySelectorAll("[data-mobile-entity-picker-list] button")].map((button) => button.textContent?.trim());
+    expect(options).toEqual(expect.arrayContaining(["No project", "Paperclip Cloud", "Northwind", "Contoso", "Fabrikam"]));
+
+    const northwind = [...menu!.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Northwind");
+    await flushUi(() => northwind?.click());
+    expect(fieldTrigger("Project").textContent).toContain("Northwind");
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+
+    await flushUi(() => fieldTrigger("Agent *").click());
+    const agentMenu = document.body.querySelector("[data-slot='popover-content']");
+    expect(agentMenu).not.toBeNull();
+    expect(clippingAncestor(agentMenu!)).toBeNull();
+    expect(agentMenu!.textContent).toContain("Routine Agent");
+    await flushUi(() => root.unmount());
   });
 });

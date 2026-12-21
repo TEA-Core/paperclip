@@ -4005,6 +4005,97 @@
       "when": 1797586345695,
       "tag": "0573_native_retention_covering_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 572,
+      "version": "7",
+      "when": 1797586346695,
+      "tag": "0574_yielding_havok",
+      "breakpoints": true
+    },
+    {
+      "idx": 573,
+      "version": "7",
+      "when": 1797586347695,
+      "tag": "0575_equal_junta",
+      "breakpoints": true
+    },
+    {
+      "idx": 574,
+      "version": "7",
+      "when": 1797586348695,
+      "tag": "0576_even_stature",
+      "breakpoints": true
+    },
+    {
+      "idx": 575,
+      "version": "7",
+      "when": 1797586349695,
+      "tag": "0577_equal_hitman",
+      "breakpoints": true
+    },
+    {
+      "idx": 576,
+      "version": "7",
+      "when": 1797586350695,
+      "tag": "0578_lovely_omega_flight",
+      "breakpoints": true
+    },
+    {
+      "idx": 577,
+      "version": "7",
+      "when": 1797586351695,
+      "tag": "0579_flowery_nekra",
+      "breakpoints": true
+    },
+    {
+      "idx": 578,
+      "version": "7",
+      "when": 1797586352695,
+      "tag": "0580_mean_inertia",
+      "breakpoints": true
+    },
+    {
+      "idx": 579,
+      "version": "7",
+      "when": 1797586353695,
+      "tag": "0581_woozy_proteus",
+      "breakpoints": true
+    },
+    {
+      "idx": 580,
+      "version": "7",
+      "when": 1797586354695,
+      "tag": "0582_free_stone_men",
+      "breakpoints": true
+    },
+    {
+      "idx": 581,
+      "version": "7",
+      "when": 1797586355695,
+      "tag": "0583_massive_virginia_dare",
+      "breakpoints": true
+    },
+    {
+      "idx": 582,
+      "version": "7",
+      "when": 1797586356695,
+      "tag": "0584_abnormal_namor",
+      "breakpoints": true
+    },
+    {
+      "idx": 583,
+      "version": "7",
+      "when": 1797586357695,
+      "tag": "0585_mature_corsair",
+      "breakpoints": true
+    },
+    {
+      "idx": 584,
+      "version": "7",
+      "when": 1797586358695,
+      "tag": "0586_lovely_morgan_stark",
+      "breakpoints": true
     }
   ]
 }

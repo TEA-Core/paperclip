@@ -27,30 +27,34 @@ const productionStage = dockerfileInstructions.slice(
 // what is pinned here is the set of edits that would silently void it while
 // leaving a working-looking image behind.
 
-test("the copy into the production stage does not hand /app to the runtime user", () => {
-  const copy = productionStage.match(/^COPY .*--from=build \/app \/app$/m);
-  assert.ok(copy, "the production stage must copy the built tree from the build stage");
-  assert.doesNotMatch(
-    copy[0],
-    /--chown=/,
-    "COPY must not --chown the runtime tree: node:node ownership is the write path this closes",
-  );
+function appCopies() {
+  const copies = productionStage.split("\n").filter((line) => {
+    if (!line.startsWith("COPY ")) return false;
+    const destination = line.trimEnd().split(/\s+/).at(-1) ?? "";
+    return destination === "/app" || destination.startsWith("/app/");
+  });
+  assert.ok(copies.length > 0, "the production stage must copy the runtime tree");
+  return copies;
+}
+
+test("every copy into the production stage root-owns its /app destination", () => {
+  for (const copy of appCopies()) {
+    assert.match(
+      copy,
+      /--chown=0:0/,
+      "every /app COPY must close the runtime-user write path by root-owning its destination",
+    );
+  }
 });
 
-test("/app is chowned to root recursively in the production stage", () => {
-  assert.match(
-    productionStage,
-    /chown -R root:root \/app/,
-    "the production stage must recursively root-own /app",
-  );
-});
-
-test("group and other lose write on /app", () => {
-  assert.match(
-    productionStage,
-    /chmod -R go-w \/app/,
-    "the production stage must strip group/other write from /app",
-  );
+test("every copy into the production stage strips group and other write", () => {
+  for (const copy of appCopies()) {
+    assert.match(
+      copy,
+      /--chmod=go-w/,
+      "every /app COPY must strip group/other write without dropping executable bits",
+    );
+  }
 });
 
 test("hardening does not strip executable bits from the runtime tree", () => {

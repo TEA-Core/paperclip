@@ -43,15 +43,21 @@ vi.mock("node:child_process", async importOriginal => {
   return { ...actual, execFile };
 });
 
-const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.test",
-  GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.test", GIT_TERMINAL_PROMPT: "0" };
-const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-const exists = (target: string) => fs.lstat(target).then(() => true, () => false);
+import {
+  crashWithExpirationLocks,
+  db,
+  describeEmbeddedPostgres,
+  exists,
+  fixture,
+  git,
+  gitEnv,
+  nestedFixture,
+  root,
+  useGitWorkspaceExpirationHarness,
+} from "./helpers/git-workspace-expiration-harness.js";
 
-const external = resolveExternalTestDatabaseUrl("PAPERCLIP_GIT_EXPIRATION_TEST_DATABASE_URL");
-const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 describeEmbeddedPostgres("reconstructable Git expiration", () => {
+  const external = resolveExternalTestDatabaseUrl("PAPERCLIP_GIT_EXPIRATION_TEST_DATABASE_URL");
   let db: ReturnType<typeof createDb>;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let root: string;
@@ -183,32 +189,6 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     expect(await fs.readFile(settingsPath, "utf8")).toBe("later task settings\n");
   });
 
-  async function nestedFixture(managed = true, shared = false) {
-    const f = await fixture(managed, !managed, true);
-    const nestedSource = path.join(path.dirname(f.source), "nested-author");
-    const nestedRemote = path.join(path.dirname(f.source), "nested.git");
-    await fs.mkdir(nestedSource);
-    git(nestedSource, "init", "--initial-branch=main");
-    await fs.writeFile(path.join(nestedSource, "nested.txt"), "nested A\n");
-    await fs.writeFile(path.join(nestedSource, ".gitignore"), ".claude/settings.local.json\n");
-    git(nestedSource, "add", "."); git(nestedSource, "commit", "-m", "Nested A");
-    const nestedA = git(nestedSource, "rev-parse", "HEAD");
-    git(path.dirname(nestedSource), "clone", "--bare", nestedSource, nestedRemote);
-    const [source] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.projectId!,
-      name: "Nested repository", repoUrl: pathToFileURL(nestedRemote).href, repoRef: "main" }).returning();
-    const preparation = { cwd: f.cwd, anchorRepoUrl: f.base.repoUrl, workspaces: [source!], resolveGitAuth: async () => null,
-      ...(shared ? { sharedBase: { companyId: f.companyId, projectId: f.projectId! } } : {}) };
-    const [nested] = await prepareProjectRepositoryWorkspaces(preparation);
-    const settings = Buffer.from('{"permissions":{"allow":["Read(/user/path)"]},"env":{"LOCAL_SETTING":"preserve-me"}}\n');
-    const settingsPath = path.join(f.cwd, ".claude/settings.local.json");
-    await fs.mkdir(path.dirname(settingsPath));
-    await fs.writeFile(settingsPath, settings, { mode: 0o600 });
-    const nestedSettingsPath = path.join(nested!.cwd, ".claude/settings.local.json");
-    await fs.mkdir(path.dirname(nestedSettingsPath));
-    await fs.writeFile(nestedSettingsPath, settings, { mode: 0o640 });
-    return { ...f, nestedSource, nestedRemote, nestedA, preparation, nested: nested!, settings, settingsPath, nestedSettingsPath,
-      sharedBase: resolveManagedProjectWorkspaceDir({ companyId: f.companyId, projectId: f.projectId!, repoName: "nested" }) };
-  }
 
   it("restores expired managed nested contents under the runtime-control source fence", async () => {
     const f = await nestedFixture(true, false);
@@ -570,24 +550,6 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     expect(await fs.readFile(exclude)).toEqual(original);
   });
 
-  async function crashWithExpirationLocks(f: Awaited<ReturnType<typeof nestedFixture>>, beforePublication = false) {
-    expect(await f.expire({ beforeDelete: async () => { throw new Error("stop_before_locks"); } }))
-      .toMatchObject({ expired: false, skipReason: "stop_before_locks" });
-    const row = await f.row();
-    const locations = await gitCacheExpirationLockLocations(row);
-    const token = readGitCacheExpiration(row)!.lockToken!;
-    const module = new URL("../services/git-workspace-expiration-locks.ts", import.meta.url).href;
-    const child = spawnSync(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"), "--input-type=module", "-e", `
-      import fs from 'node:fs/promises';
-      import { acquireGitExpirationLocks } from ${JSON.stringify(module)};
-      ${beforePublication ? "fs.link = async () => process.exit(71);" : ""}
-      await acquireGitExpirationLocks(${JSON.stringify(locations)}, ${JSON.stringify(token)});
-      process.exit(71);
-    `], { encoding: "utf8" });
-    expect(child.stderr).toBe("");
-    expect(child.status).toBe(71);
-    return locations;
-  }
 
   it("recovers expiration-owned main and nested locks after process exit before retrying cleanup", async () => {
     const f = await nestedFixture();

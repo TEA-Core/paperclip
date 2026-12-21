@@ -57,6 +57,11 @@ function createDbState(input: {
         responsibleUserId: input.agentKey.responsibleUserId ?? null,
         revokedAt: null,
         scopeConfig: null,
+        agentRecord: {
+          companyId: agentRow.companyId,
+          status: agentRow.status,
+          lifecycleHolds: agentRow.lifecycleHolds,
+        },
       }
     : null;
   const runRow = input.run
@@ -613,6 +618,9 @@ describe("agent auth middleware", () => {
       name: "read-only-key",
       keyHash: hashToken(token),
       scope: "read_only",
+      user: { id: userId, name: "Test User", email: "test@example.com" },
+      memberships: [],
+      isInstanceAdmin: false,
       lastUsedAt: null,
       revokedAt: null,
       expiresAt: null,
@@ -664,6 +672,9 @@ describe("agent auth middleware", () => {
       name: "all-access-key",
       keyHash: hashToken(token),
       scope: "all_access",
+      user: { id: userId, name: "Test User", email: "test@example.com" },
+      memberships: [],
+      isInstanceAdmin: false,
       lastUsedAt: null,
       revokedAt: null,
       expiresAt: null,

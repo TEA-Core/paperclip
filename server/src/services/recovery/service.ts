@@ -1,4 +1,7 @@
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
+import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "../workspace-source-restriction.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
@@ -27,22 +30,20 @@ import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAI
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
-import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
-import { isAiAuthenticationBlocked, isProviderAccessFailure } from "../ai-auth-failure.js";
+import { onboardingFirstTaskAwaitingUserSql, awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
+import { isAiAuthenticationBlocked, isProviderAccessFailure, isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
   CLAUDE_CODE_VERSION_FAILURE,
   describeClaudeCodeVersionFailure,
   isClaudeCodeVersionFailure,
 } from "../claude-code-version-failure.js";
-import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "../workspace-source-restriction.js";
-import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
-import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -280,7 +281,6 @@ import {
   type ExternalPullRecoveryExemption,
 } from "./external-pull-exemption.js";
 import {
-  DOT_CONFIGURATION_INCOMPLETE_REASONS,
   SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON,
   PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION,
   REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
@@ -318,7 +318,7 @@ import {
   isStrandedIssueRecoveryOriginKind,
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
-import { readWorkspaceProviderFailure } from "../workspace-provider-failure.js";
+import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UNAVAILABLE_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, resolveCanonicalWikiMaintainerAgentId, wikiHandoffWriteWouldViolate } from "../issue-assignee-review-gate.js";
@@ -995,8 +995,10 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
+  MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
@@ -1833,7 +1835,9 @@ export async function clearStaleRecoveryReplayHolds(
 const EXHAUSTED_RECOVERY_PARKED = { kind: "parked" } as const;
 const EXHAUSTED_RECOVERY_UNAVAILABLE = { kind: "unavailable" } as const;
 
-type RecoveryIssue = Omit<typeof issues.$inferSelect, "description">;
+type RecoveryIssue = Omit<typeof issues.$inferSelect, "description" | "parentLinkKind"> & {
+  parentLinkKind: string | null;
+};
 
 const { description: _unusedIssueDescription, ...recoveryIssueFields } = getTableColumns(issues);
 
@@ -3713,16 +3717,21 @@ export function recoveryService(
     });
   }
 
-  // The onboarding first task (origin `onboarding_first_task`) is created with
-  // its greeting pre-seeded and *no* assignment wake on purpose: the product
-  // contract is that nothing runs until the user types. Until a user-authored
-  // comment exists on it, the issue is intentionally idle rather than stranded.
-  async function isOnboardingFirstTaskAwaitingUser(
+  // Untouched onboarding first tasks and pre-speech voice conversations are
+  // deliberately created without an assignment wake: nothing runs until the
+  // user types or speaks. Until a user-authored comment exists, the issue is
+  // intentionally idle rather than stranded.
+  async function isAwaitingFirstUserInput(
     issue: RecoveryIssue,
   ) {
-    if (issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND) return false;
+    if (
+      issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
+      issue.originKind !== "chat_channel"
+    ) {
+      return false;
+    }
     const [result] = await db.execute<{ awaiting: boolean }>(sql`SELECT
-      ${onboardingFirstTaskAwaitingUserSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
+      ${awaitingFirstUserInputSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
     return result?.awaiting === true;
   }
 
@@ -5011,13 +5020,9 @@ export function recoveryService(
                               ?.pluginStatus,
                           ) ?? "error",
                         )}, then press Retry.`
-                      : DOT_CONFIGURATION_INCOMPLETE_REASONS.has(
-                          readNonEmptyString(readConfigurationIncompletePayload(input.latestRun)?.reason) ?? "",
-                        )
-                      ? buildConfigurationIncompleteRecoveryNoticeSeed(
+                      : buildConfigurationIncompleteRecoveryNoticeSeed(
                           readConfigurationIncompletePayload(input.latestRun),
-                        ).nextAction!
-                      : "A secret this agent needs is not set. Add it in the agent's settings, then press Retry. Bind the missing secret(s) named in the run failure to the agent/project/routine env before resuming adapter execution."
+                        ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again. Repair the failed review participant path, restore the source issue to in_review with a live reviewer, or record an intentional manual resolution."
                     : recoveryCause === "opencode_db_growth_limit"
@@ -7207,7 +7212,9 @@ export function recoveryService(
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
-        : input.notice,
+        : input.notice ?? (recoveryCause === "configuration_incomplete"
+          ? buildConfigurationIncompleteRecoveryNoticeSeed(readConfigurationIncompletePayload(input.latestRun))
+          : undefined),
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
@@ -7236,9 +7243,7 @@ export function recoveryService(
             agentId: input.latestRun.agentId,
             status: input.latestRun.status,
             errorCode: input.latestRun.errorCode,
-            errorSummary: input.latestRun.error
-              ? redactSensitiveText(input.latestRun.error)
-              : null,
+            errorSummary: summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
           }
         : null,
     });
@@ -7290,7 +7295,7 @@ export function recoveryService(
             if (!matchesNotice) return false;
             // Task threads attach notices to runs. A reused incident needs
             // one notice for each failed run so its latest repair stays visible.
-            return readConfigurationIncompletePayload(input.latestRun)?.reason !== "workspace_base_ref_unresolved"
+            return recoveryCause !== "configuration_incomplete" || !input.latestRun
               || row.metadata?.sourceRunId === input.latestRun?.id;
           }),
         );
@@ -9281,8 +9286,12 @@ export function recoveryService(
           // user comment exists (that comment wakes the assignee through the
           // normal comment path, and only then may recovery treat a lost wake
           // as stranded).
-          if (await isOnboardingFirstTaskAwaitingUser(issue)) {
-            result.onboardingFirstTaskExempted += 1;
+          if (await isAwaitingFirstUserInput(issue)) {
+            if (issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND) {
+              result.onboardingFirstTaskExempted += 1;
+            } else {
+              result.skipped += 1;
+            }
             return;
           }
 

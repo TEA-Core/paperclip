@@ -103,6 +103,17 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { subscribeAllCompanyLiveEvents } from "../live-events.js";
 
+import {
+  db,
+  externalTestDatabaseUrl,
+  finishReviewResponse,
+  placeWaitTurnInSetupTest,
+  seedPriorCompletionReview,
+  seedWaitTurn,
+  temporary,
+  useExternalChatWaitHarness,
+} from "./__tests__/external-chat-wait-harness.js";
+
 describe("native external-chat response wait", () => {
   const externalTestDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
   let temporary: Awaited<

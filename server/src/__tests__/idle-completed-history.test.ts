@@ -1261,12 +1261,12 @@ const DELETE_METHOD = "DELETE" as never;
         if (method === "chat.postMessage") return Response.json({ ok: true, channel: "DCHANNEL", ts: "123.456" });
         throw new Error(`Unexpected setup boundary ${method}`);
       } });
-    expect(await send(f.endpoint.id, { userId: f.userId, sessionId: null, bypassPermissionCheck: false }, { requestId: randomUUID(), slackUserId: "UREQUESTER" }))
+    expect(await send(f.endpoint.id, { userId: f.userId, sessionId: null, bypassPermissionCheck: false, requester: null }, { requestId: randomUUID(), slackUserId: "UREQUESTER" }))
       .toMatchObject({ status: "connection_pending" });
     expect(await blocked("chat_actions")).toBe(false);
     await db.insert(tables.chatIdentityLinks).values({ companyId: f.companyId, endpointId: f.endpoint.id,
       principalId: f.principal.id, paperclipUserId: f.userId, status: "linked", confirmedAt: now });
-    expect(await send(f.endpoint.id, { userId: f.userId, sessionId: null, bypassPermissionCheck: false }, { requestId: randomUUID(), slackUserId: "UREQUESTER" }))
+    expect(await send(f.endpoint.id, { userId: f.userId, sessionId: null, bypassPermissionCheck: false, requester: null }, { requestId: randomUUID(), slackUserId: "UREQUESTER" }))
       .toMatchObject({ status: "sent" });
     expect(await blocked("chat_actions")).toBe(false);
     const [comment] = await db.insert(tables.issueComments).values({ companyId: f.companyId, issueId: f.issueId,

@@ -200,7 +200,7 @@ function pathsByIssue<Path extends { companyId: string; issueId: string | null }
   };
 }
 
-function createIssueGraphLivenessIndex(input: IssueGraphLivenessInput): IssueGraphLivenessIndex {
+export function createIssueGraphLivenessIndex(input: IssueGraphLivenessInput): IssueGraphLivenessIndex {
   const agentsById = new Map(input.agents.map((agent) => [agent.id, agent]));
   const agentList = [...agentsById.values()];
   // Keyed by the agent record, not its id: the input may list an id twice.
@@ -384,8 +384,9 @@ export function classifyIssueReviewPaths(
  */
 export function createIssueReviewPathClassifier(
   input: IssueGraphLivenessInput,
+  options?: { index?: IssueGraphLivenessIndex },
 ): (issue: IssueLivenessIssueInput) => IssueReviewPathFact[] {
-  const index = createIssueGraphLivenessIndex(input);
+  const index = options?.index ?? createIssueGraphLivenessIndex(input);
   return (issue) => reviewPaths(index, issue);
 }
 
@@ -662,13 +663,36 @@ function finding(input: {
   };
 }
 
-export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): IssueLivenessFinding[] {
-  const index = createIssueGraphLivenessIndex(input);
+export function classifyIssueGraphLiveness(
+  input: IssueGraphLivenessInput,
+  options?: {
+    index?: IssueGraphLivenessIndex;
+    includeOwnerCandidates?: boolean;
+  },
+): IssueLivenessFinding[] {
+  const index = options?.index ?? createIssueGraphLivenessIndex(input);
+  const includeOwnerCandidates = options?.includeOwnerCandidates !== false;
   const { nowMs, agentsById } = index;
   const issuesById = new Map(input.issues.map((issue) => [issue.id, issue]));
   const blockersByBlockedIssueId = new Map<string, IssueLivenessRelationInput[]>();
   const unresolvedBlockers = new Set<string>();
   const findings: IssueLivenessFinding[] = [];
+
+  function resolveOwnerCandidates(recoveryIssue: IssueLivenessIssueInput): {
+    recommendedOwnerCandidateAgentIds: string[];
+    recommendedOwnerCandidates: IssueLivenessOwnerCandidate[];
+  } {
+    if (!includeOwnerCandidates) {
+      return { recommendedOwnerCandidateAgentIds: [], recommendedOwnerCandidates: [] };
+    }
+    const ownerCandidates = ownerCandidatesForRecoveryIssue(recoveryIssue, index, {
+      includeStalledAssignee: true,
+    });
+    return {
+      recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
+      recommendedOwnerCandidates: ownerCandidates,
+    };
+  }
 
   for (const relation of input.relations) {
     const list = blockersByBlockedIssueId.get(relation.blockedIssueId) ?? [];
@@ -718,10 +742,6 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     if (!isReviewLivenessEligible(reviewIssue, agentsById)) return null;
     if (reviewPaths(index, reviewIssue).length > 0) return null;
 
-    const ownerCandidates = ownerCandidatesForRecoveryIssue(reviewIssue, index, {
-      includeStalledAssignee: true,
-    });
-
     const hasPendingExecutionState = reviewIssue.executionState?.status === "pending";
     const participant = hasPendingExecutionState
       ? reviewIssue.executionState?.currentParticipant
@@ -737,8 +757,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
           reason: `${issueLabel(reviewIssue)} is in review; its execution participant ${participantAgent.name} holds no card-scoped wake or run since the stage armed, and no interaction, approval, user owner, active run, or recovery issue owns the next action.`,
           dependencyPath,
           recoveryIssue: reviewIssue,
-          recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
-          recommendedOwnerCandidates: ownerCandidates,
+          ...resolveOwnerCandidates(reviewIssue),
           recommendedAction:
             `Review ${issueLabel(reviewIssue)} and make the next action explicit: add a reviewer/interaction, return it to active work with a change request, mark it done if accepted, or open a bounded recovery issue.`,
           blockerIssueId: reviewIssue.id,
@@ -753,8 +772,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
           : `${issueLabel(reviewIssue)} is in review, but current participant agent cannot be resolved.`,
         dependencyPath,
         recoveryIssue: reviewIssue,
-        recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
-        recommendedOwnerCandidates: ownerCandidates,
+        ...resolveOwnerCandidates(reviewIssue),
         recommendedAction:
           `Repair ${issueLabel(reviewIssue)}'s review participant or return the issue to an active assignee with a clear change request.`,
         participantAgentId,
@@ -770,8 +788,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
         reason: `${issueLabel(reviewIssue)} is in review, but its current participant cannot be resolved.`,
         dependencyPath,
         recoveryIssue: reviewIssue,
-        recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
-        recommendedOwnerCandidates: ownerCandidates,
+        ...resolveOwnerCandidates(reviewIssue),
         recommendedAction:
           `Repair ${issueLabel(reviewIssue)}'s review participant or return the issue to an active assignee with a clear change request.`,
       });
@@ -785,8 +802,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
       reason: `${issueLabel(reviewIssue)} is in review with an agent assignee but no participant, interaction, approval, user owner, wake, active run, or recovery issue owning the next action.`,
       dependencyPath,
       recoveryIssue: reviewIssue,
-      recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
-      recommendedOwnerCandidates: ownerCandidates,
+      ...resolveOwnerCandidates(reviewIssue),
       recommendedAction:
         `Review ${issueLabel(reviewIssue)} and make the next action explicit: add a reviewer/interaction, return it to active work with a change request, mark it done if accepted, or open a bounded recovery issue.`,
       blockerIssueId: reviewIssue.id,
@@ -798,10 +814,6 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     blocker: IssueLivenessIssueInput,
     dependencyPath: IssueLivenessIssueInput[],
   ): IssueLivenessFinding | null {
-    const ownerCandidates = ownerCandidatesForRecoveryIssue(blocker, index, {
-      includeStalledAssignee: true,
-    });
-
     if (blocker.status === "cancelled") {
       return finding({
         issue: source,
@@ -809,8 +821,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
         reason: `${issueLabel(source)} is still blocked by cancelled issue ${issueLabel(blocker)}.`,
         dependencyPath,
         recoveryIssue: blocker,
-        recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
-        recommendedOwnerCandidates: ownerCandidates,
+        ...resolveOwnerCandidates(blocker),
         recommendedAction:
           `Inspect ${issueLabel(blocker)} and either remove it from ${issueLabel(source)}'s blockers or replace it with an actionable unblock issue.`,
         blockerIssueId: blocker.id,
@@ -830,8 +841,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
         reason: `${issueLabel(source)} is blocked by assigned backlog issue ${issueLabel(blocker)} with no wake, active run, human owner, interaction, approval, monitor, or recovery issue owning the next action.`,
         dependencyPath,
         recoveryIssue: blocker,
-        recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
-        recommendedOwnerCandidates: ownerCandidates,
+        ...resolveOwnerCandidates(blocker),
         recommendedAction:
           `Review ${issueLabel(blocker)} and either move it to todo so the assignee wakes, assign a human owner or interaction if it is intentionally parked, or remove it from ${issueLabel(source)}'s blockers if it is no longer required.`,
         blockerIssueId: blocker.id,
@@ -845,8 +855,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
         reason: `${issueLabel(source)} is blocked by unassigned issue ${issueLabel(blocker)} with no user owner.`,
         dependencyPath,
         recoveryIssue: blocker,
-        recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
-        recommendedOwnerCandidates: ownerCandidates,
+        ...resolveOwnerCandidates(blocker),
         recommendedAction:
           `Assign ${issueLabel(blocker)} to an owner who can complete it, or remove it from ${issueLabel(source)}'s blockers if it is no longer required.`,
         blockerIssueId: blocker.id,
@@ -868,8 +877,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
           : `${issueLabel(source)} is blocked by ${issueLabel(blocker)}, but its assignee no longer exists.`,
         dependencyPath,
         recoveryIssue: blocker,
-        recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
-        recommendedOwnerCandidates: ownerCandidates,
+        ...resolveOwnerCandidates(blocker),
         recommendedAction:
           `Review ${issueLabel(blocker)} and assign it to an active owner or replace the blocker with an actionable issue.`,
         blockerIssueId: blocker.id,

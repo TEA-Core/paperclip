@@ -1139,7 +1139,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     const routineId = await insertSelfSeatedRoutine(fixture, "Legacy self-reviewed routine");
     const { routineService } = await import("../services/routines.js");
     const svc = routineService(db);
-    const { trigger } = await svc.createTrigger(routineId, { kind: "schedule", cronExpression: "0 0 * * *", timezone: "UTC", enabled: true }, {});
+    const { trigger } = await svc.createTrigger(routineId, { kind: "schedule", cronExpression: "0 0 * * *", timezone: "UTC", enabled: true }, { requester: null });
     const dueAt = new Date("2020-01-01T00:00:00.000Z");
     await db.update(routineTriggers).set({ nextRunAt: dueAt }).where(eq(routineTriggers.id, trigger.id));
 
@@ -1178,7 +1178,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     const routineId = await insertSelfSeatedRoutine(fixture, "Legacy self-reviewed webhook routine");
     const { routineService } = await import("../services/routines.js");
     const svc = routineService(db);
-    const { trigger } = await svc.createTrigger(routineId, { kind: "webhook", signingMode: "none", enabled: true, replayWindowSec: 300 }, {});
+    const { trigger } = await svc.createTrigger(routineId, { kind: "webhook", signingMode: "none", enabled: true, replayWindowSec: 300 }, { requester: null });
 
     const run = await svc.firePublicTrigger(trigger.publicId!, {
       idempotencyKey: "seat-conflict-delivery",
