@@ -1451,10 +1451,22 @@ export async function probeNoRepositoryWorktree(
       .split("\0\0")
       .map((record) => record.split("\0").filter((field) => field.length > 0))
       .filter((fields) => fields.length > 0);
-    const worktreeBranches = new Set(worktreeRecords.flatMap((fields) => {
+    const existingWorktreeRecords: Array<{ fields: string[]; worktreePath: string }> = [];
+    for (const fields of worktreeRecords) {
       const worktreeField = fields.find((field) => field.startsWith("worktree "));
+      if (!worktreeField) continue;
+      try {
+        existingWorktreeRecords.push({
+          fields,
+          worktreePath: await realpath(worktreeField.slice("worktree ".length)),
+        });
+      } catch {
+        continue;
+      }
+    }
+    const worktreeBranches = new Set(existingWorktreeRecords.flatMap(({ fields, worktreePath }) => {
       const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
-      if (!worktreeField || !branchField || worktreeField.slice("worktree ".length) === repoRoot) return [];
+      if (!branchField || worktreePath === repoRoot) return [];
       return [branchField.slice("branch refs/heads/".length)];
     }));
     const branches = (await runHardenedGit(
@@ -1496,18 +1508,11 @@ export async function probeNoRepositoryWorktree(
       if (refusal) return refuse(refusal);
     }
 
-    for (const fields of worktreeRecords) {
-      const worktreeField = fields.find((field) => field.startsWith("worktree "));
+    for (const { fields, worktreePath } of existingWorktreeRecords) {
       const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
-      if (!worktreeField || !branchField) continue;
+      if (!branchField) continue;
       const branch = branchField.slice("branch refs/heads/".length);
       if (!branchNamesIssue(branch, input.issueIdentifier)) continue;
-      let worktreePath: string;
-      try {
-        worktreePath = await realpath(worktreeField.slice("worktree ".length));
-      } catch {
-        continue; // prunable: the directory is gone, so it holds no uncommitted content
-      }
       if (worktreePath === candidate) continue;
       const other = await verifyCleanLinkedWorktree(worktreePath, commonDir, options, false);
       if (!other.ok) return refuse(`another worktree on branch ${branch} ${other.reason}`);
