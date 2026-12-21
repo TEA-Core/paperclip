@@ -1447,28 +1447,33 @@ export async function probeNoRepositoryWorktree(
     const ownRefusal = await aheadOfBaseRefusal("the recorded worktree", own.headSha, input.countCommitsAheadOfBase);
     if (ownRefusal) return refuse(ownRefusal);
 
-    const worktreeRecords = (await runHardenedGit(["-C", repoRoot, "worktree", "list", "--porcelain", "-z"], options))
-      .split("\0\0")
-      .map((record) => record.split("\0").filter((field) => field.length > 0))
-      .filter((fields) => fields.length > 0);
-    const existingWorktreeRecords: Array<{ fields: string[]; worktreePath: string }> = [];
-    for (const fields of worktreeRecords) {
-      const worktreeField = fields.find((field) => field.startsWith("worktree "));
-      if (!worktreeField) continue;
-      try {
-        existingWorktreeRecords.push({
-          fields,
-          worktreePath: await realpath(worktreeField.slice("worktree ".length)),
-        });
-      } catch {
-        continue;
+    const readExistingWorktreeRecords = async () => {
+      const records = (await runHardenedGit(["-C", repoRoot, "worktree", "list", "--porcelain", "-z"], options))
+        .split("\0\0")
+        .map((record) => record.split("\0").filter((field) => field.length > 0))
+        .filter((fields) => fields.length > 0);
+      const existing: Array<{ fields: string[]; worktreePath: string }> = [];
+      for (const fields of records) {
+        const worktreeField = fields.find((field) => field.startsWith("worktree "));
+        if (!worktreeField) continue;
+        try {
+          existing.push({
+            fields,
+            worktreePath: await realpath(worktreeField.slice("worktree ".length)),
+          });
+        } catch {
+          continue;
+        }
       }
-    }
+      return existing;
+    };
+    const existingWorktreeRecords = await readExistingWorktreeRecords();
     const worktreeBranches = new Set(existingWorktreeRecords.flatMap(({ fields, worktreePath }) => {
       const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
       if (!branchField || worktreePath === repoRoot) return [];
       return [branchField.slice("branch refs/heads/".length)];
     }));
+    const usedWorktreeBranches = new Set<string>();
     const branches = (await runHardenedGit(
       ["-C", repoRoot, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/"],
       options,
@@ -1485,14 +1490,14 @@ export async function probeNoRepositoryWorktree(
       if (!SHA_RE.test(sha)) continue;
       if (!branchNamesIssue(name, input.issueIdentifier)) {
         const rescueOwner = rescueBranchOwner(name);
-        if (
-          input.projectBranches.has(name) ||
-          input.attributedBranches.has(name) ||
-          worktreeBranches.has(name) ||
-          (rescueOwner !== null && rescuedCards.has(rescueOwner))
-        ) {
+        if (input.projectBranches.has(name) || input.attributedBranches.has(name)) {
           continue;
         }
+        if (worktreeBranches.has(name)) {
+          usedWorktreeBranches.add(name);
+          continue;
+        }
+        if (rescueOwner !== null && rescuedCards.has(rescueOwner)) continue;
         return refuse(
           `branch ${name} belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch`,
         );
@@ -1524,6 +1529,24 @@ export async function probeNoRepositoryWorktree(
       return refuse(
         `the recorded worktree moved from ${own.branch} at ${own.headSha.slice(0, 12)} to ${final.branch} at ${final.headSha.slice(0, 12)} while it was being verified`,
       );
+    }
+    const finalWorktreeBranches = new Set((await readExistingWorktreeRecords()).flatMap(({ fields, worktreePath }) => {
+      const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
+      if (!branchField || worktreePath === repoRoot) return [];
+      return [branchField.slice("branch refs/heads/".length)];
+    }));
+    for (const branch of usedWorktreeBranches) {
+      if (!finalWorktreeBranches.has(branch)) {
+        return refuse(
+          `branch ${branch} belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch`,
+        );
+      }
+    }
+    if (
+      worktreeBranches.size !== finalWorktreeBranches.size ||
+      [...worktreeBranches].some((branch) => !finalWorktreeBranches.has(branch))
+    ) {
+      return refuse("the managed checkout's linked worktrees changed while they were being verified");
     }
     const stash = await cardStashRefusal(repoRoot, commonDir, options, input, own.branch);
     if (stash) return refuse(`the shared stash ${stash}`);
