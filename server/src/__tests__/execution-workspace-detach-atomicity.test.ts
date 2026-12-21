@@ -223,7 +223,7 @@ describeEmbeddedPostgres("direct archive detaches atomically (SUP-26233 class ro
     const published: string[] = [];
     const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
       if (event.type === "activity.logged" && event.payload.action === "issue.execution_workspace_detached") {
-        published.push(event.payload.entityId);
+        if (typeof event.payload.entityId === "string") published.push(event.payload.entityId);
       }
     });
     try {
