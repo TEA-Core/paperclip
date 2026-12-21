@@ -177,7 +177,13 @@ Entering `blocked` requires a routable waiting path. An issue may transition int
 - a pending issue-thread interaction or linked approval that names the responder
 - a structured unblock descriptor naming `{owner, action}`, where `owner` is an agent id, user id, or the board, and `action` is the concrete step that unblocks the issue
 
-When a structured unblock descriptor is the waiting path, Paperclip immediately notifies the named owner: an agent owner gets a wake, a user or board owner gets an inbox notification. Prose-only blocked — free-text that names an owner or action in a comment without any of the paths above — routes to nobody. It is rejected at the API or auto-classified as `needs_attention` with a board notification, never silently accepted as a healthy waiting state.
+When a structured unblock descriptor is the waiting path, entering `blocked`
+wakes a named agent owner once. A user- or board-owned descriptor does not wake
+an agent; it appears in the board attention feed, restricted to the named user
+when applicable. Prose-only blocked — free-text that names an owner or action in
+a comment without any of the paths above — routes to nobody. It is rejected at
+the API or auto-classified as `needs_attention` with a board notification, never
+silently accepted as a healthy waiting state.
 
 The attention feed treats a board- or current-user-owned unblock descriptor as
 an operator seat. Its descriptor card stays out of the feed only while that
