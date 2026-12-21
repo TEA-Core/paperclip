@@ -2226,9 +2226,9 @@ export function createToolGatewayService(
   ): Promise<ToolGatewayDescriptor[]> {
     const scope = matchingToolDiscoveryScope(db, { companyId, agentId, runId });
     return cachedInToolDiscoveryScope(scope, scope?.toolsForAgent ?? null, `${companyId}\0${agentId ?? ""}`, async () => {
+      if (pluginTools().length === 0) return [...BUILTIN_TOOLS];
       const allowlist = agentId ? await pluginToolAllowlistForAgent(companyId, agentId) : new Set<string>();
-      const installed = await legacyPluginToolKeys(companyId, agentId);
-      return [...BUILTIN_TOOLS, ...installedLegacyPluginTools(pluginTools(allowlist), installed)];
+      return [...BUILTIN_TOOLS, ...pluginTools(allowlist)];
     });
   }
 

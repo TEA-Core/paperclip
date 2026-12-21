@@ -50,7 +50,7 @@ import {
   parseSqlTimestamp,
   readUserCommentStatsForIssues,
 } from "./issue-comment-stats.js";
-import { resolveConfiguredProjectDefaultWorkspaceId, resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { resolveConfiguredProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import {
   assertTaskReassignmentStorageCompatible,
@@ -5852,6 +5852,10 @@ async function readIssueBlockerAttentionBatch(
                   ),
                 ),
               );
+            if (edgeCount !== 0) {
+              out.push(...(await wakeRows as IssueBlockerAttentionActivePathRow[]));
+              continue;
+            }
             const recoveryRows = dbOrTx
               .select({
                 issueId: sql<string>`${issueRecoveryActions.sourceIssueId}::text`,
@@ -5865,8 +5869,8 @@ async function readIssueBlockerAttentionBatch(
                 sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
                 inArray(issueRecoveryActions.sourceIssueId, chunk),
               ));
-            // One statement covers both queued wakes and zero-edge recovery
-            // roots; a standalone blocked issue must not need another wave.
+            // One statement covers isolated roots' queued wakes and recovery
+            // actions without adding another query wave.
             out.push(...(await unionAll(wakeRows, recoveryRows) as IssueBlockerAttentionActivePathRow[]));
           }
           return out;
@@ -13132,17 +13136,6 @@ export function issueService(
         if (executionWorkspaceId) {
           const workspace = await assertValidExecutionWorkspace(companyId, null, executionWorkspaceId, tx);
           projectWorkspaceId = workspace.projectWorkspaceId;
-        }
-        if (issueData.projectId && !projectWorkspaceId) {
-          const [projectRow] = await tx
-            .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
-            .from(projects)
-            .where(and(eq(projects.id, issueData.projectId), eq(projects.companyId, companyId)));
-          projectWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
-            companyId,
-            projectId: issueData.projectId,
-            policy: parseProjectExecutionWorkspacePolicy(projectRow?.executionWorkspacePolicy),
-          });
         }
         const projectGoalId = await getProjectDefaultGoalId(
           tx,

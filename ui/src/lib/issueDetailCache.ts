@@ -213,7 +213,8 @@ export function getIssueDetailQueryOptions(
   return {
     queryKey: queryKeys.issues.detail(issueRef),
     queryFn: ({ signal }: { signal?: AbortSignal }) => fetchIssueDetail(queryClient, issueRef, { signal }),
-    placeholderData: getCachedIssueDetail(queryClient, issueRef, options?.placeholderIssue ?? undefined),
+    placeholderData: getCachedIssueDetail(queryClient, issueRef, options?.placeholderIssue ?? undefined)
+      ?? (isCompleteIssueSnapshot(options?.placeholderIssue) ? options.placeholderIssue : undefined),
   };
 }
 

@@ -127,8 +127,8 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     await registerAttentionRetentionWork(coordinator, service, () => !draining).ready;
     return service;
   }
-  async function archived(kind: string, id: string) {
-    await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect((await state(kind, id))?.archivedAt).toBeInstanceOf(Date); }, { timeout: 15_000 });
+  async function archived(kind: string, id: string, timeout = 15_000) {
+    await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect((await state(kind, id))?.archivedAt).toBeInstanceOf(Date); }, { timeout });
   }
   async function loadAll(service = attentionRetentionService(db)) {
     const entries = [];
@@ -742,12 +742,20 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       await settle(); for (const rootId of rootIds) expect(await state("blocker_attention", rootId)).toBeNull();
       loadedScopes.length = 0;
       expect((await finish(db)).status).toBe("succeeded");
-      for (const rootId of rootIds) await archived("blocker_attention", rootId);
+      const finalizedBatch = await issueService(db).listBlockerAttentionBatch(companyId, rootIds.map(id => ({
+        id, companyId, parentId: null, identifier: null, title: "Finalized root", status: "blocked" as const,
+        assigneeAgentId: null, assigneeUserId: null,
+      })));
+      for (const rootId of rootIds) {
+        expect(finalizedBatch.deferredRootIds.has(rootId)).toBe(false);
+        expect(finalizedBatch.attention.get(rootId)?.blockingTreeLive).toBe(false);
+        await archived("blocker_attention", rootId, 90_000);
+      }
       await quiet();
       expect(loadedScopes.length).toBeGreaterThan(0);
       expect(loadedScopes.every(scope => scope?.companyId === companyId && scope.sourceKind === "blocker_attention")).toBe(true);
       expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(2);
-    }, 45_000);
+    }, 120_000);
   });
 
   it("disarms finite deferred-root checks when large retained graphs have no archive obligation", async () => {

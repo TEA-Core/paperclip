@@ -99,7 +99,9 @@ describe("stranded recovery notice seeds", () => {
     expect(buildConfigurationIncompleteRecoveryNoticeSeed({ reason: "secret_binding_missing" }).body).toContain(
       "a secret it needs is not set",
     );
-    expect(buildConfigurationIncompleteRecoveryNoticeSeed(null).body).toContain("a secret it needs is not set");
+    expect(buildConfigurationIncompleteRecoveryNoticeSeed(null).body).toBe(
+      "The agent did not start because its configuration is incomplete.",
+    );
   });
 
   it("explains an unresolved workspace base ref and carries its remedy into the recovery card", () => {
