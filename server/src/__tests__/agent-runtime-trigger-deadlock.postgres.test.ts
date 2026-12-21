@@ -192,7 +192,7 @@ describe("paperclip_connector_runtime_update trigger lock mode on agents", () =>
     // Wait until PostgreSQL explicitly reports tx2 blocked on the per-agent advisory lock
     // while tx1 is still uncommitted, proving tx2 cannot bypass tx1 and commit out of order.
     let tx2BlockedOnAdvisory = false;
-    for (let poll = 0; poll < 2_000 && !tx2BlockedOnAdvisory; poll++) {
+    for (let poll = 0; poll < 500 && !tx2BlockedOnAdvisory; poll++) {
       if (tx2Pid !== null) {
         const [activity] = await db.execute<{ wait_event_type: string | null; wait_event: string | null }>(
           sql`SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = ${tx2Pid}`,
@@ -211,7 +211,7 @@ describe("paperclip_connector_runtime_update trigger lock mode on agents", () =>
     allowFirstCommit();
     await Promise.all([tx1, tx2]);
 
-    expect(committedOrder).toHaveLength(2);
+    expect(committedOrder).toEqual(["tx1", "tx2"]);
     const committedEvents = await db
       .select({ id: resourceLifecycleEvents.id })
       .from(resourceLifecycleEvents)
