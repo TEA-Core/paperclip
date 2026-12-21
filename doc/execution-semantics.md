@@ -2504,8 +2504,9 @@ implicit return assignee, that seated assignee may still send either a
 monitor-only PATCH or the ADR-072 blocked-park shape with a monitor, comment,
 and unblock descriptor. Both spellings replace only the monitor and preserve
 every other stored policy field. These maintenance writes preserve the pending
-stage and record no decision. Adding any other execution-policy field, assignee
-change, or status transition remains subject to the self-gate refusal.
+stage and record no decision. Adding any other execution-policy field or
+assignee change, or making any other status transition, remains subject to the
+self-gate refusal.
 
 The alias does not grant access to release-assurance policies: those cards reject
 monitor PATCHes with `422`, including nested `{ executionPolicy: { monitor: null } }`.
