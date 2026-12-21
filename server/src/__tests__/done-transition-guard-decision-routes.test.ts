@@ -1098,6 +1098,36 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       beforeStatus: "in_review",
       afterStatus: "done",
     });
+    const details = rows[0]?.details as Record<string, unknown>;
+    expect(details.actorUserId).toBeNull();
+    expect(details.commentId).toBeNull();
+    expect(details.beforeStatusVersion).toBe(0);
+    expect(details.afterStatusVersion).toBe(1);
+    const [stored] = await db
+      .select({ executionWorkspaceId: issues.executionWorkspaceId })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    expect(details.executionWorkspaceId).toBe(stored?.executionWorkspaceId);
+    const attributed = await db
+      .select({
+        actorType: activityLog.actorType,
+        actorId: activityLog.actorId,
+        agentId: activityLog.agentId,
+        runId: activityLog.runId,
+      })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.record_only_disposition"),
+      ));
+    expect(attributed).toHaveLength(1);
+    expect(attributed[0]).toMatchObject({
+      actorType: "system",
+      actorId: "done-transition-guard",
+      agentId: null,
+      runId: null,
+    });
   });
 
   it("PATCH: record_only disposition failure rolls back the review-decision close (SUP-27723)", async () => {
@@ -1120,6 +1150,84 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(await statusOf(issueId)).toBe("in_review");
     expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toEqual(commentsBefore);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+  });
+
+  it("POST comment: record_only disposition failure rolls back the approval-comment close (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723E", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    await db.execute(sql.raw(
+      "alter table activity_log add constraint activity_log_reject_record_only_disposition check (action <> 'issue.record_only_disposition') not valid",
+    ));
+
+    const res = await request(app)
+      .post(`/api/issues/${identifier}/comments`)
+      .send({ body: "## Review: APPROVED\n\nReviewed the host repair and its verification record; no consumer probe exists." });
+
+    expect(res.status).toBe(500);
+    expect(await statusOf(issueId)).toBe("in_review");
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+  });
+
+  it("POST recovery resolve: record_only disposition failure rolls back the recovery close (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D27723F", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    const now = new Date();
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(),
+      companyId,
+      sourceIssueId: issueId,
+      recoveryIssueId: null,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: reviewerAgentId,
+      ownerUserId: null,
+      previousOwnerAgentId: null,
+      returnOwnerAgentId: null,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: `missing-disposition:${issueId}`,
+      evidence: { runId },
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      attemptCount: 1,
+      maxAttempts: null,
+      timeoutAt: null,
+      lastAttemptAt: now,
+      outcome: null,
+      resolutionNote: null,
+      resolvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    currentActor = agentActor(companyId, reviewerAgentId, runId);
+    await db.execute(sql.raw(
+      "alter table activity_log add constraint activity_log_reject_record_only_disposition check (action <> 'issue.record_only_disposition') not valid",
+    ));
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+      .send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(res.status).toBe(500);
+    expect(await statusOf(issueId)).toBe("in_review");
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
   });
 
   it("PATCH: repeating the close on an already done record_only card writes no extra disposition row (SUP-27723)", async () => {
