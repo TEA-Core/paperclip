@@ -109,7 +109,7 @@ import {
   WORKSPACE_PATH_HELD_REMEDIATION,
 } from "./execution-workspace-policy.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
-import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort } from "./activity-log.js";
+import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort, type LogActivityInput } from "./activity-log.js";
 import {
   createPullRequestMergeDetailsResolver,
   extractGitHubPullRequestReferences,
@@ -1681,6 +1681,8 @@ export async function detachIssuesFromClosedExecutionWorkspace(
     recoveringIssueId?: string | null;
     cleanupReason?: string | null;
     cause?: string | null;
+    archivedAt?: Date | null;
+    actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "boardApiKeyId">;
   },
 ) {
   const noLiveRun = notExists(
@@ -1719,14 +1721,19 @@ export async function detachIssuesFromClosedExecutionWorkspace(
     ))
     .returning({ id: issues.id });
   for (const issue of detached) {
-    await logActivityInTransactionBestEffort(db, {
+    await logActivityInTransaction(db, {
       companyId: input.companyId,
-      actorType: "system",
-      actorId: "execution_workspace_detach",
+      actorType: input.actor?.actorType ?? "system",
+      actorId: input.actor?.actorId ?? "execution_workspace_detach",
+      agentId: input.actor?.agentId,
+      runId: input.actor?.runId,
+      agentApiKeyId: input.actor?.agentApiKeyId,
+      boardApiKeyId: input.actor?.boardApiKeyId,
       action: "issue.execution_workspace_detached",
       entityType: "issue",
       entityId: issue.id,
       issueId: issue.id,
+      createdAt: input.archivedAt ?? undefined,
       details: {
         executionWorkspaceId: input.executionWorkspaceId,
         cleanupReason: input.cleanupReason ?? null,
@@ -3792,6 +3799,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           detachOpenIssues: true,
           cleanupReason: ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON,
           cause: "terminal_cleanup",
+          archivedAt: workspace.closedAt,
         });
       }
       if (cleanup.cleaned) {
@@ -6162,6 +6170,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               executionWorkspaceId: row.id,
               cleanupReason: recordOnlyReason,
               cause: "terminal_cleanup",
+              archivedAt: row.closedAt,
             });
           }
           return row;
@@ -6433,7 +6442,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // meaningful action the operator asked for.
     assessReprovisionClose: async (
       workspaceId: string,
-      scope: { companyId: string },
+      scope: {
+        companyId: string;
+        actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "boardApiKeyId">;
+      },
     ): Promise<{
       proceed: boolean;
       reason: "ok" | "already_closed" | "missing" | "reopening" | "not_live";
@@ -6510,7 +6522,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             companyId: scope.companyId,
             executionWorkspaceId: workspaceId,
             detachOpenIssues: true,
+            cleanupReason: fresh.cleanupReason,
             cause: "reprovision_close",
+            archivedAt: fresh.closedAt,
+            actor: scope.actor,
           });
           return { outcome: "already_closed" as const, workspace: toExecutionWorkspace(fresh) };
         }
@@ -6556,7 +6571,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               companyId: scope.companyId,
               executionWorkspaceId: workspaceId,
               detachOpenIssues: true,
+              cleanupReason: reread?.cleanupReason,
               cause: "reprovision_close",
+              archivedAt: reread?.closedAt,
+              actor: scope.actor,
             });
             return {
               outcome: "already_closed" as const,
@@ -6579,6 +6597,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           detachOpenIssues: true,
           cleanupReason: "re-provisioned_by_patch",
           cause: "reprovision_close",
+          archivedAt: row.closedAt,
+          actor: scope.actor,
         });
         return { outcome: "archived" as const, workspace: toExecutionWorkspace(row) };
       };

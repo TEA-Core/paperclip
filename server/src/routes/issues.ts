@@ -27857,7 +27857,7 @@ export function issueRoutes(
           if (workspaceReprovisionCloseId !== null) {
             const closeOutcome = await executionWorkspacesSvc.closePinnedWorkspaceForReprovision(
               workspaceReprovisionCloseId,
-              { companyId: existing.companyId },
+              { companyId: existing.companyId, actor },
               tx,
             );
             if (

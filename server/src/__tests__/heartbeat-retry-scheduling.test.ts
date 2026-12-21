@@ -2042,7 +2042,12 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     });
 
     const activity = await db
-      .select({ action: activityLog.action, entityId: activityLog.entityId, details: activityLog.details })
+      .select({
+        action: activityLog.action,
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+        createdAt: activityLog.createdAt,
+      })
       .from(activityLog)
       .where(and(
         eq(activityLog.companyId, companyId),
@@ -2075,6 +2080,10 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         cleanupReason: "workspace_validation_failed",
       }),
     });
+    const [archivedWorkspace] = await db.select({ closedAt: executionWorkspaces.closedAt })
+      .from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, executionWorkspaceId));
+    expect(issueActivity?.createdAt.getTime()).toBe(archivedWorkspace.closedAt?.getTime());
 
     const agent = await db
       .select({ id: agents.id })

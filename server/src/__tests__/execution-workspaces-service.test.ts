@@ -9752,12 +9752,19 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
     const svc = executionWorkspaceService(db);
     const result = await svc.closePinnedWorkspaceForReprovision(seeded.workspaceId, {
       companyId: seeded.companyId,
+      actor: {
+        actorType: "user",
+        actorId: "reviewer-user",
+      },
     });
 
     expect(result.outcome).toBe("archived");
     const rows = await db.select({
       entityId: activityLog.entityId,
       details: activityLog.details,
+      actorType: activityLog.actorType,
+      actorId: activityLog.actorId,
+      createdAt: activityLog.createdAt,
     }).from(activityLog).where(and(
       eq(activityLog.companyId, seeded.companyId),
       eq(activityLog.action, "issue.execution_workspace_detached"),
@@ -9766,11 +9773,18 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
       expect.arrayContaining([triggeringIssueId, inheritedSiblingId]),
     );
     for (const row of rows) {
+      expect(row).toMatchObject({
+        actorType: "user",
+        actorId: "reviewer-user",
+        createdAt: expect.any(Date),
+      });
       expect(row.details).toMatchObject({
         executionWorkspaceId: seeded.workspaceId,
         cleanupReason: "re-provisioned_by_patch",
       });
     }
+    const workspace = await readWorkspace(seeded.workspaceId);
+    expect(rows.every((row) => row.createdAt.getTime() === workspace.closedAt?.getTime())).toBe(true);
   });
 
   it("archives the vehicle while a live-run card stays bound", async () => {
@@ -9816,6 +9830,11 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
 
   it("detaches bound issues when the vehicle was already terminal", async () => {
     const seeded = await seed({ workspaceStatus: "archived" });
+    const archivedAt = new Date("2026-12-03T22:55:40.660Z");
+    await db.update(executionWorkspaces).set({
+      cleanupReason: "existing_archive_reason",
+      closedAt: archivedAt,
+    }).where(eq(executionWorkspaces.id, seeded.workspaceId));
     const issueId = await seedIssue(seeded, {
       issueNumber: 1,
       executionWorkspaceId: seeded.workspaceId,
@@ -9831,6 +9850,17 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
     expect(await readIssue(issueId)).toEqual({
       executionWorkspaceId: null,
       executionWorkspacePreference: null,
+    });
+    const [activity] = await db.select({
+      createdAt: activityLog.createdAt,
+      details: activityLog.details,
+    }).from(activityLog).where(and(
+      eq(activityLog.entityId, issueId),
+      eq(activityLog.action, "issue.execution_workspace_detached"),
+    ));
+    expect(activity).toMatchObject({
+      createdAt: archivedAt,
+      details: expect.objectContaining({ cleanupReason: "existing_archive_reason" }),
     });
   });
 

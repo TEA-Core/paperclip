@@ -1602,6 +1602,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               agentId: run.agentId,
               runId: run.id,
               issueId,
+              createdAt: now,
               action: "issue.execution_workspace_detached",
               entityType: "issue",
               entityId: issueId,
