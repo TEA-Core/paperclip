@@ -7385,6 +7385,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       id: string;
       patch: Partial<typeof executionWorkspaces.$inferInsert>;
       closedAt: Date;
+      detach?: {
+        companyId: string;
+        detachOpenIssues: boolean;
+        recoveringIssueId?: string | null;
+        cleanupReason?: string | null;
+        cause?: string | null;
+        archivedAt?: Date | null;
+        actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "boardApiKeyId">;
+      };
     }): Promise<
       | { outcome: "archived"; workspace: ExecutionWorkspace; capturedGeneration: number }
       | { outcome: "reopen_pending" }
@@ -7442,6 +7451,19 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           .returning()
           .then((rows) => rows[0] ?? null);
         if (!archived) return null;
+        if (input.detach) {
+          await notifyStatusCardIssueChange(tx, input.detach.companyId);
+          await detachIssuesFromClosedExecutionWorkspace(tx as unknown as Db, {
+            companyId: input.detach.companyId,
+            executionWorkspaceId: input.id,
+            detachOpenIssues: input.detach.detachOpenIssues,
+            recoveringIssueId: input.detach.recoveringIssueId ?? null,
+            cleanupReason: input.detach.cleanupReason ?? null,
+            cause: input.detach.cause ?? null,
+            archivedAt: input.detach.archivedAt ?? input.closedAt,
+            actor: input.detach.actor,
+          });
+        }
         return {
           outcome: "archived",
           workspace: toExecutionWorkspace(archived),

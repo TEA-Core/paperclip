@@ -9769,8 +9769,9 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
       eq(activityLog.companyId, seeded.companyId),
       eq(activityLog.action, "issue.execution_workspace_detached"),
     ));
-    expect(rows.map((row) => row.entityId)).toEqual(
-      expect.arrayContaining([triggeringIssueId, inheritedSiblingId]),
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((row) => row.entityId))).toEqual(
+      new Set([triggeringIssueId, inheritedSiblingId]),
     );
     for (const row of rows) {
       expect(row).toMatchObject({

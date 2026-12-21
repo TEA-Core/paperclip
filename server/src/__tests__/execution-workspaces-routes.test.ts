@@ -594,6 +594,100 @@ describe("execution workspace routes", () => {
     expect(inserts).toHaveLength(0);
   });
 
+  it("passes the board actor, reason, and archive instant into the archive detach", async () => {
+    // A shared-workspace archive must detach inside the archive transaction,
+    // carrying the board actor, the requested cleanup reason, and the
+    // archive instant the row timestamp must equal.
+    const archivedWorkspace = {
+      id: "workspace-1",
+      companyId: "company-1",
+      sourceIssueId: "issue-1",
+      status: "archived",
+      mode: "shared_workspace",
+      projectWorkspaceId: null,
+      projectId: null,
+      cwd: "/tmp/worktree",
+    };
+    mockExecutionWorkspaceService.getById.mockResolvedValue({
+      ...archivedWorkspace,
+      status: "active",
+      providerType: "git_worktree",
+      branchName: "feature-branch",
+    });
+    mockExecutionWorkspaceService.getCloseReadiness.mockResolvedValue({
+      state: "ready",
+      blockingReasons: [],
+    });
+    mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock.mockResolvedValue({
+      outcome: "archived",
+      workspace: archivedWorkspace,
+      capturedGeneration: 3,
+    });
+    mockExecutionWorkspaceService.fenceClosedWorkspaceDestruction.mockResolvedValue({
+      skippedReopened: false,
+      result: { cleaned: true, warnings: [] },
+    });
+
+    const res = await request(createApp())
+      .patch("/api/execution-workspaces/workspace-1")
+      .send({ status: "archived", cleanupReason: "board_close" });
+
+    expect(res.status).toBe(200);
+    expect(mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock).toHaveBeenCalledTimes(1);
+    const [call] = mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock.mock.calls;
+    expect(call[0]).toMatchObject({
+      id: "workspace-1",
+      closedAt: expect.any(Date),
+    });
+    expect(call[0].detach).toMatchObject({
+      companyId: "company-1",
+      detachOpenIssues: true,
+      cleanupReason: "board_close",
+      cause: "direct_archive",
+      actor: expect.objectContaining({ actorType: "user", actorId: "local-board" }),
+    });
+    expect(call[0].detach.archivedAt).toBe(call[0].closedAt);
+  });
+
+  it("archives without a detach spec for non-shared modes", async () => {
+    // Only shared workspaces detach cards on direct archive. Other modes
+    // must not gain a detach spec.
+    mockExecutionWorkspaceService.getById.mockResolvedValue({
+      id: "workspace-1",
+      companyId: "company-1",
+      sourceIssueId: "issue-1",
+      status: "active",
+      mode: "isolated_workspace",
+      providerType: "git_worktree",
+      branchName: "feature-branch",
+      projectWorkspaceId: null,
+      projectId: null,
+      cwd: "/tmp/worktree",
+    });
+    mockExecutionWorkspaceService.getCloseReadiness.mockResolvedValue({
+      state: "ready",
+      blockingReasons: [],
+    });
+    mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock.mockResolvedValue({
+      outcome: "archived",
+      workspace: { id: "workspace-1", companyId: "company-1", status: "archived" },
+      capturedGeneration: 3,
+    });
+    mockExecutionWorkspaceService.fenceClosedWorkspaceDestruction.mockResolvedValue({
+      skippedReopened: false,
+      result: { cleaned: true, warnings: [] },
+    });
+
+    const res = await request(createApp())
+      .patch("/api/execution-workspaces/workspace-1")
+      .send({ status: "archived" });
+
+    expect(res.status).toBe(200);
+    expect(mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock).toHaveBeenCalledTimes(1);
+    const [call] = mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock.mock.calls;
+    expect(call[0]).not.toHaveProperty("detach");
+  });
+
   it("archives and posts a preserved-commits comment when unpushed commits are preserved", async () => {
     const archivedWorkspace = {
       id: "workspace-1",

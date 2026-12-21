@@ -2062,7 +2062,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       }),
     });
 
-    const issueActivity = await db
+    const issueActivityRows = await db
       .select({
         action: activityLog.action,
         entityId: activityLog.entityId,
@@ -2074,8 +2074,9 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         eq(activityLog.companyId, companyId),
         eq(activityLog.action, "issue.execution_workspace_detached"),
         eq(activityLog.entityId, issueId),
-      ))
-      .then((rows) => rows[0] ?? null);
+      ));
+    expect(issueActivityRows).toHaveLength(1);
+    const [issueActivity] = issueActivityRows;
     expect(issueActivity).toMatchObject({
       action: "issue.execution_workspace_detached",
       entityId: issueId,

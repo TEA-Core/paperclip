@@ -419,11 +419,19 @@ export async function provisionIssueExecutionWorkspace(
   });
 
   if (workspaceReuseRequest.bindingUnrestorable && requestedExecutionWorkspaceId) {
-    await detachIssuesFromClosedExecutionWorkspace(db, {
-      companyId: agent.companyId,
-      executionWorkspaceId: requestedExecutionWorkspaceId,
-      detachOpenIssues: true,
-      recoveringIssueId: issueId,
+    // The pointer clear and the audit row commit together: a strict audit
+    // failure rolls the detach back instead of stranding a cleared card
+    // with no trail.
+    await db.transaction(async (tx) => {
+      await detachIssuesFromClosedExecutionWorkspace(tx as unknown as Db, {
+        companyId: agent.companyId,
+        executionWorkspaceId: requestedExecutionWorkspaceId,
+        detachOpenIssues: true,
+        recoveringIssueId: issueId,
+        cleanupReason: existingExecutionWorkspace?.cleanupReason ?? null,
+        cause: "recovery_detach",
+        archivedAt: existingExecutionWorkspace?.closedAt ?? undefined,
+      });
     });
     logger.warn(
       {
