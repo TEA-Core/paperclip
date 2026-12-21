@@ -2046,7 +2046,6 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         action: activityLog.action,
         entityId: activityLog.entityId,
         details: activityLog.details,
-        createdAt: activityLog.createdAt,
       })
       .from(activityLog)
       .where(and(
@@ -2064,7 +2063,12 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     });
 
     const issueActivity = await db
-      .select({ action: activityLog.action, entityId: activityLog.entityId, details: activityLog.details })
+      .select({
+        action: activityLog.action,
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+        createdAt: activityLog.createdAt,
+      })
       .from(activityLog)
       .where(and(
         eq(activityLog.companyId, companyId),
