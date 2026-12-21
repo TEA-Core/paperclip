@@ -7436,7 +7436,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           // terminal. A caller will consume the rebuilt worktree. Refuse the
           // archive and keep the flag, so the destructive path never removes the
           // rebuilt worktree. The route maps this to HTTP 409.
-          return { outcome: "reopen_pending" };
+          return { outcome: "reopen_pending" as const };
         }
         const nextPatch = preserveWorkspaceMetadataForPatch(fresh, input.patch);
         const baseMetadata =
@@ -7483,7 +7483,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           });
         }
         return {
-          outcome: "archived",
+          outcome: "archived" as const,
           workspace: toExecutionWorkspace(archived),
           capturedGeneration: readExecutionWorkspaceLifecycleGeneration(archiveMetadata),
         };
