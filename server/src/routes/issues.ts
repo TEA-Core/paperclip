@@ -18266,11 +18266,10 @@ export function issueRoutes(
         // SUP-23925: close rows deferred by the guard evaluator; persisted on
         // the resolution's transaction below, only after the terminal write.
         // The guard-skip row is written only after the resolution commits.
-        // Board closes already recorded their bypass rows immediately.
+        // The early board-bypass branch returns no callback, so this cannot
+        // write bypass rows twice.
         pendingRecoveryCloseRowAudits = recoveryDoneOutcome.closeRowAudits;
-        if (req.actor.type !== "board") {
-          recordRecoveryGuardSkipDisposition = recoveryDoneOutcome.recordGuardSkipDisposition;
-        }
+        recordRecoveryGuardSkipDisposition = recoveryDoneOutcome.recordGuardSkipDisposition;
         finalizeRecoveryLandingDebt = recoveryDoneOutcome.finalizeLandingDebt;
       }
       const result = await db.transaction(async (tx) => {
@@ -22040,12 +22039,10 @@ export function issueRoutes(
         // has no transaction handle to join, so the rows are written only AFTER
         // the terminal create commits — a refused or failed create can never
         // leave an orphan close row behind. The guard-skip row follows the
-        // same post-commit timing. Board creates already recorded their
-        // bypass rows immediately.
+        // same post-commit timing. The early board-bypass branch returns no
+        // callback, so this cannot write bypass rows twice.
         pendingCreateCloseRowAudits = outcome.closeRowAudits;
-        if (req.actor.type !== "board") {
-          recordCreateGuardSkipDisposition = outcome.recordGuardSkipDisposition;
-        }
+        recordCreateGuardSkipDisposition = outcome.recordGuardSkipDisposition;
       }
       const sourceTrust = await sourceTrustForActorWrite(
         {
@@ -26853,11 +26850,11 @@ export function issueRoutes(
       finalizePatchLandingDebt = outcome.finalizeLandingDebt;
       patchApprovalStampHeadSha = outcome.approvalStampHeadSha;
       // The guard-skip row is written only after this close commits, on every
-      // path. Board closes already recorded their bypass rows immediately, so
-      // they are excluded here.
-      if (req.actor.type !== "board") {
-        recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
-      }
+      // path. The early board-bypass branch already recorded its rows
+      // immediately and returns no callback, so invoking the returned callback
+      // here cannot write them twice — including for a board actor whose
+      // declared close takes the normal path.
+      recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
       if (outcome.noRepositoryLanding === true) {
         noRepositoryLandingCloser = closingActor;
       }
@@ -31313,11 +31310,10 @@ export function issueRoutes(
         // SUP-23925: close rows deferred by the guard evaluator; persisted on
         // the escalation decision's transaction below, only after the terminal
         // write. The guard-skip row is written only after the accept commits.
-        // Board closes already recorded their bypass rows immediately.
+        // The early board-bypass branch returns no callback, so this cannot
+        // write bypass rows twice.
         pendingInteractionCloseRowAudits = closeOutcome.closeRowAudits;
-        if (req.actor.type !== "board") {
-          recordEscalationGuardSkipDisposition = closeOutcome.recordGuardSkipDisposition;
-        }
+        recordEscalationGuardSkipDisposition = closeOutcome.recordGuardSkipDisposition;
         finalizeInteractionLandingDebt = closeOutcome.finalizeLandingDebt;
         const projected = applyIssueExecutionPolicyTransition({
           issue, policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
@@ -33617,11 +33613,10 @@ export function issueRoutes(
         // SUP-23925: close rows deferred by the guard evaluator; persisted on
         // the auto-approval transaction below, only after the terminal write.
         // The guard-skip row is written only after the comment close commits.
-        // Board closes already recorded their bypass rows immediately.
+        // The early board-bypass branch returns no callback, so this cannot
+        // write bypass rows twice.
         pendingAutoApproveCloseRowAudits = outcome.closeRowAudits;
-        if (req.actor.type !== "board") {
-          recordAutoApproveGuardSkipDisposition = outcome.recordGuardSkipDisposition;
-        }
+        recordAutoApproveGuardSkipDisposition = outcome.recordGuardSkipDisposition;
         finalizeAutoApproveLandingDebt = outcome.finalizeLandingDebt;
         autoApproveApprovalStampHeadSha = outcome.approvalStampHeadSha;
       }

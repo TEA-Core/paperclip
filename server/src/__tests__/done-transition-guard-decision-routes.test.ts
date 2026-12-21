@@ -247,7 +247,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     }
   }
 
-  async function seedIssueAwaitingReview(issuePrefix: string, opts: { stageCount?: 1 | 2; deliveryRequirement?: "repository_delivery" | "record_only" } = {}) {
+  async function seedIssueAwaitingReview(issuePrefix: string, opts: { stageCount?: 1 | 2; deliveryRequirement?: "repository_delivery" | "record_only"; userParticipantId?: string } = {}) {
     const stageCount = opts.stageCount ?? 1;
     const companyId = randomUUID();
     const reviewerAgentId = randomUUID();
@@ -336,12 +336,15 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       updatedAt: now,
     });
 
+    const firstParticipant = opts.userParticipantId
+      ? { type: "user" as const, agentId: null, userId: opts.userParticipantId }
+      : { type: "agent" as const, agentId: reviewerAgentId, userId: null };
     const stages = [
       {
         id: firstStageId,
         type: "review" as const,
         approvalsNeeded: 1 as const,
-        participants: [{ type: "agent" as const, agentId: reviewerAgentId, userId: null }],
+        participants: [firstParticipant],
       },
       ...(stageCount === 2
         ? [
@@ -378,7 +381,9 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         currentStageId: firstStageId,
         currentStageIndex: 0,
         currentStageType: "review",
-        currentParticipant: { type: "agent", agentId: reviewerAgentId, userId: null },
+        currentParticipant: opts.userParticipantId
+          ? { type: "user", agentId: null, userId: opts.userParticipantId }
+          : { type: "agent", agentId: reviewerAgentId, userId: null },
         returnAssignee: { type: "agent", agentId: implementerAgentId, userId: null },
         reviewRequest: null,
         completedStageIds: [],
@@ -1075,6 +1080,8 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(rows).toHaveLength(1);
     expect((rows[0]?.details as Record<string, unknown>).skipReason).toBe("record_only_review_decision");
     expect((rows[0]?.details as Record<string, unknown>).decisionCarried).toBe(true);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(1);
   });
 
   it("PATCH: record_only review-decision close emits a record_only_disposition row with afterStatus done (SUP-27723)", async () => {
@@ -1128,6 +1135,10 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       agentId: null,
       runId: null,
     });
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(1);
+    const guardSkips = await auditRows(companyId, issueId, "issue.done_transition_guard_skipped");
+    expect(guardSkips).toHaveLength(1);
+    expect(guardSkips[0]?.details).toMatchObject({ decisionCarried: true });
   });
 
   it("PATCH: record_only disposition failure rolls back the review-decision close (SUP-27723)", async () => {
@@ -1228,6 +1239,184 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
     expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
     expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+  });
+
+  it("POST recovery resolve: record_only review-decision close emits disposition and skip rows (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D27723H", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    const now = new Date();
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(),
+      companyId,
+      sourceIssueId: issueId,
+      recoveryIssueId: null,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: reviewerAgentId,
+      ownerUserId: null,
+      previousOwnerAgentId: null,
+      returnOwnerAgentId: null,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: `missing-disposition:${issueId}`,
+      evidence: { runId },
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      attemptCount: 1,
+      maxAttempts: null,
+      timeoutAt: null,
+      lastAttemptAt: now,
+      outcome: null,
+      resolutionNote: null,
+      resolvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    currentActor = agentActor(companyId, reviewerAgentId, runId);
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+      .send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(1);
+  });
+
+  it("PATCH: board-declared record_only close writes exactly one guard-skip row (SUP-27723)", async () => {
+    const { companyId, issueId, identifier } = await seedIssueAwaitingReview("D27723I", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: "Board verified the sweep evidence; closing on the live probe record.",
+        doneTier: {
+          tier: "tier2",
+          probeEvidence: "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records",
+        },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(1);
+    const guardSkips = await auditRows(companyId, issueId, "issue.done_transition_guard_skipped");
+    expect(guardSkips).toHaveLength(1);
+    expect(guardSkips[0]?.details).toMatchObject({ decisionCarried: false });
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  it("POST comment: board-declared record_only close writes exactly one guard-skip row (SUP-27723)", async () => {
+    const { companyId, issueId, identifier } = await seedIssueAwaitingReview("D27723J", { deliveryRequirement: "record_only", userParticipantId: "cloud-user-1" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+
+    const res = await request(app)
+      .post(`/api/issues/${identifier}/comments`)
+      .send({
+        body: "## Review: APPROVED\n\nBoard verified the sweep evidence.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  it("POST recovery resolve: board-declared record_only close writes exactly one guard-skip row (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D27723K", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    const now = new Date();
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(),
+      companyId,
+      sourceIssueId: issueId,
+      recoveryIssueId: null,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: reviewerAgentId,
+      ownerUserId: null,
+      previousOwnerAgentId: null,
+      returnOwnerAgentId: null,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: `missing-disposition:${issueId}`,
+      evidence: { runId },
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      attemptCount: 1,
+      maxAttempts: null,
+      timeoutAt: null,
+      lastAttemptAt: now,
+      outcome: null,
+      resolutionNote: null,
+      resolvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+      runId: randomUUID(),
+    };
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+      .send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Board verified the sweep evidence; closing on the live probe record.",
+        doneTier: {
+          tier: "tier2",
+          probeEvidence: "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records",
+        },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
   });
 
   it("PATCH: repeating the close on an already done record_only card writes no extra disposition row (SUP-27723)", async () => {
