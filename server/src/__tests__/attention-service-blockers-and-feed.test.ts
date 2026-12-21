@@ -72,6 +72,57 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
     expect(items[0]).toMatchObject({ sourceKind: "blocker_attention", whyNow: "Approve the exception" });
   });
 
+  it("surfaces a self-owned unblock descriptor while its blocker tree is live", async () => {
+    const { companyId, workerId } = await seedCompany("ASO");
+    const transitionAt = new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() + 1);
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ASO-1",
+      title: "Board must discharge the ask",
+      status: "blocked",
+      assigneeAgentId: workerId,
+      unblockDescriptor: { owner: { agentId: workerId }, action: "Approve the two-step close" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "ASO-2",
+      title: "Actively progressing ask",
+      status: "in_progress",
+      assigneeAgentId: workerId,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: blockedId,
+      type: "blocks",
+    });
+
+    const testApp = express();
+    testApp.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "local_implicit",
+        userId: "board-user",
+        companyIds: [companyId],
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    testApp.use("/api", attentionRoutes(db));
+    testApp.use(errorHandler);
+
+    const response = await request(testApp).get(`/api/companies/${companyId}/attention`).expect(200);
+
+    expect(response.body.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        dedupKey: `blocked-owner:${blockedId}:${transitionAt.toISOString()}`,
+        subject: expect.objectContaining({ id: blockedId }),
+        whyNow: "Approve the two-step close",
+      }),
+    ]));
+  });
+
   it("keeps legacy blocker attention visible for pre-rollout blocked issues", async () => {
     const { companyId } = await seedCompany("ATP");
     const issueId = await insertIssue({

@@ -111,7 +111,7 @@ export function createAttentionServiceHarness() {
     executionState?: Record<string, unknown> | null;
     updatedAt?: Date;
     createdAt?: Date;
-    unblockDescriptor?: { owner: { userId: string } | "board"; action: string } | null;
+    unblockDescriptor?: { owner: { agentId: string } | { userId: string } | "board"; action: string } | null;
     blockedTransitionAt?: Date | null;
     monitorNextCheckAt?: Date | null;
     monitorAttemptCount?: number;
