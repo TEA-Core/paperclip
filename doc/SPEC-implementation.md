@@ -669,8 +669,12 @@ Separately, when an approved review decision carries a `record_only` card to
 an `issue.record_only_disposition` activity whose details include
 `disposition: "close_record_only"` and `afterStatus: "done"`. That activity and the terminal
 status transition commit atomically: if the required activity cannot be
-written, the review decision, close comment and status change roll back. This
-automatic census evidence does not replace or invoke the board-only route
+written, the review decision, close comment and status change roll back. The
+allowed-close skip rows for that close ride the same transaction, so a refused
+or rolled-back close leaves no orphan skip evidence either. This provides the
+evidence row the external board census rule reads; no file in this repository
+consumes that row for audit counting (repo-wide search finds only writers and
+this note). This automatic evidence does not replace or invoke the board-only route
 above.
 
 ### Conditional first review entry for recorded deliverables
