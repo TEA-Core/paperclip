@@ -25044,6 +25044,15 @@ export function issueRoutes(
     // INV-LADDER-1 is re-asserted against the locked pointer (see the
     // re-check before `updateIssue`).
     const executionPolicyWriteRequested = req.body.executionPolicy !== undefined;
+    const monitorOnlyExecutionPolicyWrite =
+      (monitorAliasTranslation || (
+        typeof req.body.executionPolicy === "object"
+        && req.body.executionPolicy !== null
+        && Object.keys(req.body.executionPolicy).length === 1
+        && Object.prototype.hasOwnProperty.call(req.body.executionPolicy, "monitor")
+      ))
+      && normalizedAssigneeAgentId === undefined
+      && req.body.assigneeUserId === undefined;
     let executionPolicyNeedsLockedRevalidation = false;
     if (executionPolicyWriteRequested) {
       // SUP-13634: a PATCH must not strip the close ladder. An explicitly
@@ -25097,18 +25106,20 @@ export function issueRoutes(
       }
       // requestedAssigneeAgentId is the assignee AFTER this PATCH, so a PATCH that
       // moves the assignee off the collision in the same body is accepted.
-      assertIssueExecutionPolicySatisfiable({
-        companyId: existing.companyId,
-        executionPolicy: normalizedExecutionPolicy,
-        assigneeAgentId: requestedAssigneeAgentId ?? null,
-        // A board caller keeps the payload-fix remedy on a ladder that has run:
-        // its rearmExecutionPolicy is the board's own close-ladder lever.
-        refusalContext: {
-          caller: refusalCaller,
-          issue: existing as unknown as RefusalIssue,
-          boardActor: req.actor.type === "board",
-        },
-      });
+      if (!monitorOnlyExecutionPolicyWrite) {
+        assertIssueExecutionPolicySatisfiable({
+          companyId: existing.companyId,
+          executionPolicy: normalizedExecutionPolicy,
+          assigneeAgentId: requestedAssigneeAgentId ?? null,
+          // A board caller keeps the payload-fix remedy on a ladder that has run:
+          // its rearmExecutionPolicy is the board's own close-ladder lever.
+          refusalContext: {
+            caller: refusalCaller,
+            issue: existing as unknown as RefusalIssue,
+            boardActor: req.actor.type === "board",
+          },
+        });
+      }
       await assertExecutionPolicyAgentReferencesResolve({
         companyId: existing.companyId,
         executionPolicy: normalizedExecutionPolicy,

@@ -793,6 +793,70 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
     expectSeatConflict(moved, { seat: "approver", participantId: approverId, conflictingRole: "assignee" });
   });
 
+  it.each(["monitor-only", "blocked park with monitor"] as const)(
+    "PATCH: a seated assignee can maintain a stored self-gated review (%s)",
+    async (maintenance) => {
+      const { companyId, reviewerId } = await seed();
+      const stageId = randomUUID();
+      const issue = await insertIssue({
+        companyId,
+        assigneeAgentId: reviewerId,
+        createdByUserId: BOARD_USER,
+        status: "in_review",
+        executionPolicy: policy({ id: stageId, ...agentStage("review", reviewerId) }),
+      });
+      await db.update(issues).set({
+        executionState: {
+          status: "pending",
+          currentStageId: stageId,
+          currentStageIndex: 0,
+          currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: reviewerId },
+          returnAssignee: { type: "agent", agentId: reviewerId },
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      }).where(eq(issues.id, issue.id));
+      currentActor = agentKeyActor(companyId, reviewerId, await seedRun(companyId, reviewerId, issue.id));
+      const nextCheckAt = "2099-01-01T00:00:00.000Z";
+      const monitor = { nextCheckAt, notes: "Check whether the review can continue" };
+      const body = maintenance === "monitor-only"
+        ? { monitor }
+        : {
+            status: "blocked",
+            comment: "Park the stalled review without deciding its stage",
+            unblockDescriptor: { owner: { agentId: reviewerId }, action: "Resume when review evidence changes" },
+            monitor,
+          };
+
+      const res = await request(app())
+        .patch(`/api/issues/${issue.id}`)
+        .send(body);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const [stored] = await db.select().from(issues).where(eq(issues.id, issue.id));
+      expect(stored.status).toBe(maintenance === "monitor-only" ? "in_review" : "blocked");
+      expect(stored.monitorNextCheckAt).toEqual(new Date(nextCheckAt));
+      expect(stored.executionPolicy).toMatchObject({
+        stages: [{ id: stageId, type: "review", participants: [{ type: "agent", agentId: reviewerId }] }],
+        monitor,
+      });
+      expect(stored.executionPolicy).not.toHaveProperty("returnAssigneeAgentId");
+      expect(stored.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: stageId,
+        completedStageIds: [],
+      });
+      if (maintenance === "blocked park with monitor") {
+        expect(stored.unblockDescriptor).toEqual({
+          owner: { agentId: reviewerId },
+          action: "Resume when review evidence changes",
+        });
+      }
+    },
+  );
+
   // --------------------------------------------------------------- checkout
 
   it("checkout: refuses a seated agent taking an unassigned card", async () => {
