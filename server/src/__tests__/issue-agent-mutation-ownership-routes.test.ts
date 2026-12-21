@@ -3170,7 +3170,7 @@ describe("agent issue mutation checkout ownership", () => {
       );
       expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
         pinnedWorkspaceId,
-        reprovisionCloseScope,
+        { ...reprovisionCloseScope, postCommitPublications: expect.any(Array) },
         expect.anything(),
       );
     });
@@ -3226,7 +3226,7 @@ describe("agent issue mutation checkout ownership", () => {
       );
       expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
         pinnedWorkspaceId,
-        reprovisionCloseScope,
+        { ...reprovisionCloseScope, postCommitPublications: expect.any(Array) },
         expect.anything(),
       );
     });
@@ -3302,7 +3302,7 @@ describe("agent issue mutation checkout ownership", () => {
       expect(res.body.details.pinnedExecutionWorkspaceId).toBe(pinnedWorkspaceId);
       expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
         pinnedWorkspaceId,
-        reprovisionCloseScope,
+        { ...reprovisionCloseScope, postCommitPublications: expect.any(Array) },
         expect.anything(),
       );
       expect(mockIssueService.update).not.toHaveBeenCalled();
