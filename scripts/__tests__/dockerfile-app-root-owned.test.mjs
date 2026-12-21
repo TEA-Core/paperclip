@@ -16,9 +16,10 @@ const dockerfileInstructions = dockerfile
   .filter(line => !line.trimStart().startsWith("#"))
   .join("\n");
 
-const productionStage = dockerfileInstructions.slice(
-  dockerfileInstructions.indexOf("FROM base AS production"),
-);
+const productionStage = dockerfileInstructions
+  .split(/^FROM /m)
+  .find((stage) => stage.startsWith("base AS production\n"));
+assert.ok(productionStage, "Dockerfile must have an exact production stage");
 
 // The runtime tree at /app holds the code the control plane actually executes.
 // The server runs as uid 1000 and agent runs land on the same or a neighbouring
