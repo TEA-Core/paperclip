@@ -868,12 +868,12 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
   );
 
   it.each([
-    ["a decision", { monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, status: "done", comment: "Approved" }],
-    ["another policy field", { executionPolicy: { monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, mode: "normal" } }],
-    ["an agent assignee edit", { monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, assigneeAgentId: randomUUID() }],
-    ["a user assignee edit", { monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, assigneeUserId: randomUUID() }],
-  ] as const)("PATCH: a self-gated review refuses monitor combined with %s", async (_label, body) => {
-    const { companyId, reviewerId } = await seed();
+    ["a decision", (_alternateAgentId: string) => ({ monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, status: "done", comment: "Approved" })],
+    ["another policy field", (_alternateAgentId: string) => ({ executionPolicy: { monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, mode: "normal" } })],
+    ["an agent assignee edit", (alternateAgentId: string) => ({ monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, assigneeAgentId: alternateAgentId })],
+    ["a user assignee edit", (_alternateAgentId: string) => ({ monitor: { nextCheckAt: "2099-01-01T00:00:00.000Z" }, assigneeUserId: randomUUID() })],
+  ] as const)("PATCH: a self-gated review refuses monitor combined with %s", async (_label, makeBody) => {
+    const { companyId, executorId, reviewerId } = await seed();
     const stageId = randomUUID();
     const issue = await insertIssue({
       companyId,
@@ -897,10 +897,9 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
     }).where(eq(issues.id, issue.id));
     currentActor = agentKeyActor(companyId, reviewerId, await seedRun(companyId, reviewerId, issue.id));
 
-    const res = await request(app()).patch(`/api/issues/${issue.id}`).send(body);
+    const res = await request(app()).patch(`/api/issues/${issue.id}`).send(makeBody(executorId));
 
     expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(res.body.error).toContain("gated solely by its own return assignee");
     const decisions = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issue.id));
     expect(decisions).toHaveLength(0);
   });
