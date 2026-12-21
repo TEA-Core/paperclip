@@ -670,10 +670,9 @@ an `issue.record_only_disposition` activity whose details include
 `disposition: "close_record_only"` and `afterStatus: "done"`. That activity and the terminal
 status transition commit atomically: if the required activity cannot be
 written, the review decision, close comment and status change roll back. The
-allowed-close tier-skip row for that close rides the same transaction; the
-delivery-guard skip row is a post-commit best-effort write, so a rejecting
-write leaves done, disposition and tier skip in place while the close still
-returns success. This provides the
+allowed-close tier-skip row is attempted best-effort inside that transaction;
+its insertion failure does not fail the close. The delivery-guard skip row is
+a post-commit best-effort write. This provides the
 evidence row the external board census rule reads; no file in this repository
 consumes that row for audit counting (repo-wide search finds only writers and
 this note). This automatic evidence does not replace or invoke the board-only route
