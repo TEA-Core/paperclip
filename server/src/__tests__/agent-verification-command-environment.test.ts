@@ -36,10 +36,13 @@ describePostgres("verification on a remote target uses only the agent's own envi
   beforeEach(async () => {
     fixture = await createRemoteCommandFixture();
     await fixture.preinstall();
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", "0123456789abcdef0123456789abcdef");
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [] }));
   });
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     const unexpected = await fixture.unexpectedPrograms();
     await fixture.cleanup();
     expect(unexpected, "A command used a program that has no stand-in").toEqual([]);

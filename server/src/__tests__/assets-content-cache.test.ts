@@ -4,6 +4,7 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 import type { StorageService } from "../storage/types.js";
 
 const { createAssetMock, getAssetByIdMock, canActorReadAssetContentMock } = vi.hoisted(() => ({
@@ -74,7 +75,7 @@ async function buildApp(
     req.actor = resolveActor(req);
     next();
   });
-  app.use("/api", assetRoutes({} as never, storage));
+  app.use("/api", assetRoutes(makeRouteDbStub() as never, storage));
   app.use(errorHandler);
   return app;
 }

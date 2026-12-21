@@ -50,7 +50,7 @@ import {
   parseSqlTimestamp,
   readUserCommentStatsForIssues,
 } from "./issue-comment-stats.js";
-import { resolveConfiguredProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { resolveConfiguredProjectDefaultWorkspaceId, resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import {
   assertTaskReassignmentStorageCompatible,
@@ -4911,6 +4911,9 @@ type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
 };
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
+  recoveryActionId?: string | null;
+  recoveryStatus?: string | null;
+  recoveryOutcome?: string | null;
 };
 type IssueBlockerAttentionAgentRow = {
   id: string;
@@ -5297,7 +5300,7 @@ async function ensurePreviousResponsibleUserAccessGrant(
   dbOrTx: any,
   issue: typeof issues.$inferSelect,
   previous: Pick<typeof issues.$inferSelect, "responsibleUserId" | "createdByUserId"> | null,
-  actor: { agentId?: string | null; userId?: string | null },
+  actor: { agentId?: string | null; userId?: string | null; boardApiKeyId?: string | null },
 ) {
   if (
     issue.visibility !== "private" ||
@@ -5342,6 +5345,7 @@ async function ensurePreviousResponsibleUserAccessGrant(
     actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
     actorId: actor.agentId ?? actor.userId ?? "issue_service",
     agentId: actor.agentId ?? null,
+    boardApiKeyId: actor.boardApiKeyId ?? null,
     action: "issue_access_grant.created",
     entityType: "issue_access_grant",
     entityId: grant.id,
@@ -5806,7 +5810,7 @@ async function readIssueBlockerAttentionBatch(
           return out;
         })(),
     preloaded?.activeWakes !== undefined && preloadedLiveRunIdSet !== undefined
-      ? Promise.resolve(
+      ? Promise.resolve<IssueBlockerAttentionActivePathRow[]>(
           preloaded.activeWakes.flatMap((row) => {
             if (row.companyId !== companyId) return [];
             if (row.status !== "queued" && row.status !== "deferred_issue_execution") return [];
@@ -5819,36 +5823,51 @@ async function readIssueBlockerAttentionBatch(
       : (async () => {
           const out: IssueBlockerAttentionActivePathRow[] = [];
           for (const chunk of chunkList(nodeIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-            out.push(
-              ...(await dbOrTx
-                .select({
-                  issueId: sql<
-                    string | null
-                  >`${agentWakeupRequests.payload} ->> 'issueId'`,
-                })
-                .from(agentWakeupRequests)
-                .leftJoin(
-                  heartbeatRuns,
-                  and(
-                    eq(heartbeatRuns.id, agentWakeupRequests.runId),
-                    eq(heartbeatRuns.companyId, companyId),
+            const wakeRows = dbOrTx
+              .select({
+                issueId: sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`,
+                recoveryActionId: sql<string | null>`null`,
+                recoveryStatus: sql<string | null>`null`,
+                recoveryOutcome: sql<string | null>`null`,
+              })
+              .from(agentWakeupRequests)
+              .leftJoin(
+                heartbeatRuns,
+                and(
+                  eq(heartbeatRuns.id, agentWakeupRequests.runId),
+                  eq(heartbeatRuns.companyId, companyId),
+                ),
+              )
+              .where(
+                and(
+                  eq(agentWakeupRequests.companyId, companyId),
+                  blockerAttentionActiveWakeStatusCondition(),
+                  or(
+                    sql`${agentWakeupRequests.runId} is null`,
+                    sql`${heartbeatRuns.status} in ('queued', 'running')`,
                   ),
-                )
-                .where(
-                  and(
-                    eq(agentWakeupRequests.companyId, companyId),
-                    blockerAttentionActiveWakeStatusCondition(),
-                    or(
-                      sql`${agentWakeupRequests.runId} is null`,
-                      sql`${heartbeatRuns.status} in ('queued', 'running')`,
-                    ),
-                    inArray(
-                      sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
-                      chunk,
-                    ),
+                  inArray(
+                    sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
+                    chunk,
                   ),
-                )),
-            );
+                ),
+              );
+            const recoveryRows = dbOrTx
+              .select({
+                issueId: sql<string>`${issueRecoveryActions.sourceIssueId}::text`,
+                recoveryActionId: sql<string>`${issueRecoveryActions.id}::text`,
+                recoveryStatus: issueRecoveryActions.status,
+                recoveryOutcome: issueRecoveryActions.outcome,
+              })
+              .from(issueRecoveryActions)
+              .where(and(
+                eq(issueRecoveryActions.companyId, companyId),
+                sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+                inArray(issueRecoveryActions.sourceIssueId, chunk),
+              ));
+            // One statement covers both queued wakes and zero-edge recovery
+            // roots; a standalone blocked issue must not need another wave.
+            out.push(...(await unionAll(wakeRows, recoveryRows) as IssueBlockerAttentionActivePathRow[]));
           }
           return out;
         })(),
@@ -5961,7 +5980,7 @@ async function readIssueBlockerAttentionBatch(
             (row) =>
               row.companyId === companyId &&
               (row.status === "active" || row.status === "escalated") &&
-              explicitWaitCandidateIdSet.has(row.sourceIssueId),
+              nodeIdSet.has(row.sourceIssueId),
           ),
         )
       : (async () => {
@@ -6025,7 +6044,10 @@ async function readIssueBlockerAttentionBatch(
     if (issueId) activeIssueIds.add(issueId);
   }
   for (const row of activeWakeRows) {
-    if (row.issueId) activeIssueIds.add(row.issueId);
+    if (row.issueId && !row.recoveryActionId) activeIssueIds.add(row.issueId);
+    if (row.issueId && row.recoveryActionId && !isTerminalRecoveryAction({
+      status: row.recoveryStatus!, outcome: row.recoveryOutcome,
+    })) zeroEdgeWaitingIssueIds.add(row.issueId);
   }
   for (const row of explicitInteractionRows) {
     const interactionHost = evidenceNodes.get(row.issueId);
@@ -13110,6 +13132,17 @@ export function issueService(
         if (executionWorkspaceId) {
           const workspace = await assertValidExecutionWorkspace(companyId, null, executionWorkspaceId, tx);
           projectWorkspaceId = workspace.projectWorkspaceId;
+        }
+        if (issueData.projectId && !projectWorkspaceId) {
+          const [projectRow] = await tx
+            .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
+            .from(projects)
+            .where(and(eq(projects.id, issueData.projectId), eq(projects.companyId, companyId)));
+          projectWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
+            companyId,
+            projectId: issueData.projectId,
+            policy: parseProjectExecutionWorkspacePolicy(projectRow?.executionWorkspacePolicy),
+          });
         }
         const projectGoalId = await getProjectDefaultGoalId(
           tx,

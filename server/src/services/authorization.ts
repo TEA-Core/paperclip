@@ -3839,10 +3839,10 @@ export function authorizationService(
   if (memoContext) return createAuthorizationService(db, undefined, memoContext);
   return {
     decide: (input, options) => createAuthorizationService(db, undefined, createAuthorizationMemoContext()).decide(input as never, options),
-    decideReads: (actor, resources) =>
-      createAuthorizationService(db, undefined, createAuthorizationMemoContext()).decideReads(actor, resources),
-    decideReadsForActors: (actors, resources) =>
-      createAuthorizationService(db, undefined, createAuthorizationMemoContext()).decideReadsForActors(actors, resources),
+    decideReads: (actor, resources, options) =>
+      createAuthorizationService(db, undefined, createAuthorizationMemoContext()).decideReads(actor, resources, options),
+    decideReadsForActors: (actors, resources, options) =>
+      createAuthorizationService(db, undefined, createAuthorizationMemoContext()).decideReadsForActors(actors, resources, options),
     decidePrincipalGrant: (input) =>
       createAuthorizationService(db, undefined, createAuthorizationMemoContext()).decidePrincipalGrant(input),
     projectDiscoveryCandidateIds: (actor, companyId) =>

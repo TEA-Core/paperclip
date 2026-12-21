@@ -50,7 +50,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     db.$client.options.onnotice = () => {};
     db.$client.options.debug = (_connection, query, parameters) => {
       statements.push(query); parameterCounts.push(parameters.length);
-      if (captureBlockerPlan && !blockerPlanQuery && query.includes("latest_blocker_operation") && query.includes("issue_relations"))
+      if (captureBlockerPlan && !blockerPlanQuery && query.includes("latest_blocker_operation"))
         blockerPlanQuery = { query, parameters: [...parameters] };
     };
   }, 30_000);
@@ -614,7 +614,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     const batch = await issueService(db).listBlockerAttentionBatch(companyId, [root]);
     captureBlockerPlan = false;
     if (kind === "completed") {
-      expect(blockerPlanQuery).toBeTruthy();
+      expect(blockerPlanQuery, statements.filter(query => query.includes("workspace_operations")).join("\n---\n")).toBeTruthy();
       const explain = await db.$client.unsafe("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + blockerPlanQuery!.query,
         blockerPlanQuery!.parameters as never[]);
       type Plan = { "Relation Name"?: string; "Actual Rows": number; "Actual Loops": number; "Rows Removed by Filter"?: number; Plans?: Plan[] };

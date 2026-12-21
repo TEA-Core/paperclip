@@ -88,6 +88,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       membershipRole: "member",
     });
     await db.insert(projects).values({ id: projectId, companyId, name: "Warm cache project" });
+    const [environment] = await db.insert(environments).values({ name: `Warm cache sandbox ${companyId}`, driver: "sandbox" as const }).returning();
     await db.insert(agents).values({
       id: agentId,
       companyId,
@@ -107,7 +108,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       responsibleUserId: userId,
       issueNumber: 1,
     });
-    return { companyId, agentId, issueId, projectId, userId };
+    return { companyId, agentId, issueId, projectId, userId, environment };
   }
 
   async function runPrepare(
@@ -161,8 +162,8 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
         explicitTaskDirectory: false,
       },
       environment: {
-        selectedEnvironmentId: null,
-        selectedEnvironmentForConfig: null,
+        selectedEnvironmentId: f.environment.id,
+        selectedEnvironmentForConfig: f.environment as never,
         existingExecutionWorkspace: overrides?.existingExecutionWorkspace ?? null,
         resolvedInstanceSettings: await instanceSettingsService(db).get(),
         persistedNativeExecutionInput: null,

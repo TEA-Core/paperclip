@@ -4146,7 +4146,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const f = await toolReplyFixture();
       const initialEndpoint = await f.service.get(f.endpoint.id);
       const toolsBefore = await githubBotToolsForSession(db, f.session);
-      expect(toolsBefore).toHaveLength(7);
+      expect(toolsBefore).toHaveLength(9);
       const runtime = f.runtime.endpoints.get(f.endpoint.id)!;
       runtime.postError = Object.assign(new Error("Provider rejected publication"), { status });
       const comment = await issueService(db).addComment(f.conversation.issueId!, "Rejected response",
@@ -4194,8 +4194,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         providerUrl: "https://github.com/paperclipai/paperclip/pull/418#discussion_r41901",
       });
       const tools = await githubBotToolsForSession(db, f.session);
-      expect(tools).toHaveLength(7);
-      expect(new Set(tools.map(tool => tool.name)).size).toBe(7);
+      expect(tools).toHaveLength(9);
+      expect(new Set(tools.map(tool => tool.name)).size).toBe(9);
       expect(await githubBotToolsForSession(db, { ...f.session, issueId: randomUUID() })).toEqual([]);
       expect(await readChatConversationsByEndpointId(f.endpoint.id)).toHaveLength(2);
     });
@@ -8733,7 +8733,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         issueId: conversation.issueId,
         runId: run.id,
       };
-      expect(await githubBotToolsForSession(db, session)).toHaveLength(7);
+      expect(await githubBotToolsForSession(db, session)).toHaveLength(9);
       expect(
         await githubBotToolsForSession(db, { ...session, issueId: randomUUID() }),
       ).toHaveLength(0);
@@ -73758,29 +73758,15 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         // per-message catch. Recovery's credential leases must keep working.
         const sentinel = new Error("injected ordinary drain lease failure");
         let ordinaryFailed = false;
-        const originalInsert = db.insert.bind(db);
-        const insertSpy = vi.spyOn(db, "insert").mockImplementation((table) => {
-          const builder = originalInsert(table);
-          if (table === chatEndpointLeases) {
-            const originalValues = builder.values.bind(builder);
-            builder.values = ((values: {
-              endpointId?: string;
-              leaseKey?: string;
-            }) => {
-              if (
-                !ordinaryFailed &&
-                values.endpointId === endpoint.id &&
-                values.leaseKey?.startsWith("inbound:")
-              ) {
-                ordinaryFailed = true;
-                throw sentinel;
-              }
-              return originalValues(values);
-            }) as typeof builder.values;
+        const previousDebug = db.$client.options.debug;
+        db.$client.options.debug = (_connection, query, parameters) => {
+          if (!ordinaryFailed && query.includes('insert into "chat_endpoint_leases"')
+            && parameters.includes(endpoint.id) && parameters.some(value => typeof value === "string" && value.startsWith("inbound:"))) {
+            ordinaryFailed = true;
+            throw sentinel;
           }
-          return builder;
-        });
-        restoreMocks.push(() => insertSpy.mockRestore());
+        };
+        restoreMocks.push(() => { db.$client.options.debug = previousDebug; });
         // Order-stable comparison: these selects have no natural order, and a
         // recovery write settling between the baseline read and this final
         // read can move a row's heap position without changing the id set.
@@ -73851,7 +73837,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         const outcome = await sweep;
         expect(outcome.ok).toBe(false);
         if (outcome.ok) throw new Error("Expected the ordinary drain failure");
-        expect(outcome.error).toBe(sentinel);
+        expect(outcome.error).toMatchObject({ cause: sentinel });
         expect(await actionState()).toBe("processed");
         await expect(
           readChatDeliveriesById(reaction.id),

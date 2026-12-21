@@ -509,7 +509,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     const resolved = target ?? transports.get(key(row))?.target;
     if (resolved?.kind !== "remote" || row.localRoot !== projectionRoot(row)) return undefined;
     try {
-      const previous = row.receipt?.checkpointManifest as AgentFileManifest | undefined ?? checkpointBaseline(baseline(row));
+      const previous = row.receipt?.checkpointManifest as AgentFileManifest | undefined ?? checkpointBaseline(stagedBaseline(row));
       const captured = await captureAgentFileCheckpoint({ runId: row.runId, localRoot: row.localRoot, executionRoot: row.executionRoot, previous, target: resolved });
       return { row, target: resolved, captured };
     } catch (error) {
@@ -532,7 +532,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     for (let attempt = 0; attempt < 3; attempt++) {
       let captured: Capture | undefined;
       try {
-        const previous = row.receipt?.checkpointManifest as AgentFileManifest | undefined ?? checkpointBaseline(baseline(row));
+        const previous = row.receipt?.checkpointManifest as AgentFileManifest | undefined ?? checkpointBaseline(stagedBaseline(row));
         captured = attempt === 0 && reusable ? reusable
           : await captureAgentFileCheckpoint({ runId: row.runId, localRoot: row.localRoot, executionRoot: row.executionRoot, previous, target });
         const manifest = canonicalManifest(captured.manifest, baseline(row), stagingFormula(row));

@@ -3,6 +3,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { deriveProjectUrlKey } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 import { projectRoutes } from "../routes/projects.js";
 import { projectService, resolveProjectNameForUniqueShortname } from "../services/projects.ts";
 
@@ -126,7 +127,7 @@ describe("project route slug resolution and getById parallelism", () => {
       };
       next();
     });
-    app.use("/api", projectRoutes({} as never));
+    app.use("/api", projectRoutes(makeRouteDbStub() as never));
     app.use(errorHandler);
     return app;
   }

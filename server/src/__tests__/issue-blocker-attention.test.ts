@@ -1910,9 +1910,10 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
     }
 
-    // With 0 edges and no executionRunId: only explicit-blocker BFS + child BFS + activeWakeRows (3 queries, 0 workspace_operations!).
+    // With 0 edges and no executionRunId: the carrier-park snapshot plus
+    // explicit-blocker BFS + child BFS + combined active-wake/recovery query.
     expect(recordedQueries.some((q) => q.sql.includes("workspace_operations"))).toBe(false);
-    expect(recordedQueries).toHaveLength(3);
+    expect(recordedQueries).toHaveLength(4);
 
     // Now test with an open blocker and many historical closed liveness escalations:
     const blockerId = await insertIssue({

@@ -55,6 +55,7 @@ const mockIssueRecoveryActionService = vi.hoisted(() => ({
 const mockAccessService = vi.hoisted(() => ({
   canUser: vi.fn(async () => false),
   decide: vi.fn(),
+  decideReads: vi.fn(),
   hasPermission: vi.fn(async () => false),
 }));
 const mockDbSelectWhere = vi.hoisted(() => vi.fn((): Record<string, unknown> => ({
@@ -520,6 +521,8 @@ describe("issue execution policy routes", () => {
       parentBlockerAdded: false,
     });
     mockAccessService.canUser.mockResolvedValue(false);
+    mockAccessService.decideReads.mockImplementation(async (_actor: unknown, resources: unknown[]) =>
+      resources.map(() => ({ allowed: true, reason: "allow_test_read" })));
     mockAccessService.decide.mockImplementation(async (input: { actor?: { type?: string; source?: string }; action?: string }) => {
       const allowed = input.actor?.type === "board" && input.actor.source === "local_implicit"
         ? true

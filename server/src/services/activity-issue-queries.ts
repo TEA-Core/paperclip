@@ -191,9 +191,10 @@ export function buildMatchedRunsForIssuesSubquery(input: {
   selectedRunIds?: readonly string[];
 }) {
   const { companyId, validIssueIds, conversationIssueIds, selectedRunIds } = input;
+  const effectiveLimit = input.limitPerIssue ?? 100;
   const limitClause =
-    input.limitPerIssue !== undefined && !(selectedRunIds && selectedRunIds.length > 0)
-      ? sql` limit ${sqlPositiveIntLiteral(input.limitPerIssue)}`
+    !(selectedRunIds && selectedRunIds.length > 0)
+      ? sql` limit ${sqlPositiveIntLiteral(effectiveLimit)}`
       : sql``;
   const selectedFilter =
     selectedRunIds && selectedRunIds.length > 0

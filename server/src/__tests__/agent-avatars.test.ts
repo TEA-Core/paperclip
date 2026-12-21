@@ -348,7 +348,7 @@ describe("on-demand agent avatars", () => {
     expect(avatarMount).toBeGreaterThan(source.indexOf("privateHostnameGuard({"));
     expect(avatarMount).toBeGreaterThan(source.indexOf("app.use(cloudRuntimeIdentityMiddleware(db))"));
     expect(avatarMount).toBeGreaterThan(source.indexOf("app.use(cloudWarmStandbyMiddleware("));
-    expect(avatarMount).toBeLessThan(source.indexOf("actorMiddleware(db,"));
+    expect(avatarMount).toBeLessThan(source.indexOf("releaseScopedActor(db,"));
 
     let standby = true;
     const resolveSession = vi.fn(async () => {

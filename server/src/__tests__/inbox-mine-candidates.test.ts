@@ -2036,7 +2036,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     const fullCompanyPriority = await svc.list(companyId, {
       ...baseFilters,
       participantAgentId: undefined,
-      sortField: undefined,
+      sortField: "created",
       sortDir: undefined,
       limit: undefined,
       offset: 0,
@@ -2044,7 +2044,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     const megaPriorityReference = fullCompanyPriority.filter((row) => !row.title.startsWith("Noise "));
     const priorityBoundaryPage = await svc.list(companyId, {
       ...baseFilters,
-      sortField: undefined,
+      sortField: "created",
       sortDir: undefined,
       limit: 20,
       offset: 10,
@@ -2062,7 +2062,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         offset: 0,
       }),
     );
-    expect(unboundedQueries.some((q) => q.query.includes("unbounded_comments_agg AS MATERIALIZED"))).toBe(true);
+    expect(unboundedQueries.some((q) => q.query.includes("unbounded_comments_agg AS MATERIALIZED"))).toBe(false);
     expect(JSON.parse(JSON.stringify(unboundedMegaPriority))).toEqual(
       JSON.parse(JSON.stringify(megaPriorityReference)),
     );
@@ -2210,7 +2210,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(narrowQuery).toBeDefined();
       const nodes = await explainGenericPlan(planDb, narrowQuery!);
       expect(
-        nodes.some((n) => n.index === "issue_comments_company_created_at_idx" && (n.loops ?? 0) > 0),
+        nodes.some((n) => ["issue_comments_company_created_at_idx", "issue_comments_company_issue_created_at_idx"].includes(n.index ?? "") && (n.loops ?? 0) > 0),
         `nodes: ${JSON.stringify(nodes)}`,
       ).toBe(true);
       expect(
@@ -2224,7 +2224,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     }
   });
 
-  it("routes default touchedByUserId and unreadForUserId through participation candidates with priority-bucket cutoff parity", async () => {
+  it("routes default touchedByUserId and unreadForUserId through participation candidates with created-order parity", async () => {
     const companyId = randomUUID();
     const userA = `user-a-${randomUUID()}`;
     const userB = `user-b-${randomUUID()}`;
@@ -2388,27 +2388,27 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     };
 
     const defaultTouched = await checkParity(
-      { readCondition, touchedByUserId: userA, limit: 8, offset: 0 },
+      { readCondition, touchedByUserId: userA, sortField: "updated", limit: 20, offset: 0 },
       true,
-      true,
+      false,
     );
     expect(defaultTouched.map((r) => r.id)).toContain(medBoostedByComment);
     expect(defaultTouched.map((r) => r.id)).toContain(medBoostedByLog);
 
     await checkParity(
-      { readCondition, touchedByUserId: userA, limit: 5, offset: 3 },
+      { readCondition, touchedByUserId: userA, sortField: "created", limit: 5, offset: 3 },
       true,
-      true,
+      false,
     );
     await checkParity(
-      { readCondition, touchedByUserId: userA, inboxArchivedByUserId: userA, limit: 6, offset: 0 },
+      { readCondition, touchedByUserId: userA, inboxArchivedByUserId: userA, sortField: "created", limit: 6, offset: 0 },
       true,
-      true,
+      false,
     );
     await checkParity(
-      { readCondition, touchedByUserId: userA, projectId: project!.id, limit: 5, offset: 0 },
+      { readCondition, touchedByUserId: userA, projectId: project!.id, sortField: "created", limit: 5, offset: 0 },
       true,
-      true,
+      false,
     );
     await checkParity(
       { readCondition, touchedByUserId: userA, sortField: "updated", sortDir: "desc", limit: 6, offset: 0 },
@@ -2421,19 +2421,19 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       false,
     );
     await checkParity(
-      { readCondition, unreadForUserId: userA, limit: 5, offset: 0 },
+      { readCondition, unreadForUserId: userA, sortField: "created", limit: 5, offset: 0 },
       true,
-      true,
+      false,
     );
     await checkParity(
-      { readCondition, touchedByUserId: userA, unreadForUserId: userA, limit: 5, offset: 0 },
+      { readCondition, touchedByUserId: userA, unreadForUserId: userA, sortField: "created", limit: 5, offset: 0 },
       true,
-      true,
+      false,
     );
     const crossUser = await checkParity(
-      { readCondition, touchedByUserId: userA, unreadForUserId: userB, limit: 5, offset: 0 },
+      { readCondition, touchedByUserId: userA, unreadForUserId: userB, sortField: "created", limit: 5, offset: 0 },
       true,
-      true,
+      false,
     );
     expect(crossUser.map((r) => r.id)).toEqual([dualTouched]);
   });

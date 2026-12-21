@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  companies,
   controllerInstances,
   createDb,
   pluginJobRuns,
@@ -414,6 +415,8 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
         leaderGuard: elector,
         processRole: "worker",
       });
+      const companyId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Single Conn Company", issuePrefix: `S${companyId.slice(0, 7).toUpperCase()}` });
       coordinator.start();
       for (const fn of listeners.get("plugin.loaded") ?? []) {
         fn({ pluginId, pluginKey: manifestJson.id });
@@ -835,9 +838,11 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       status: "ready",
     });
 
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Real Scheduler Company", issuePrefix: `R${companyId.slice(0, 7).toUpperCase()}` });
     const jobStoreA = pluginJobStore(workerDbA);
     const jobStoreB = pluginJobStore(workerDbB);
-    await jobStoreA.syncJobDeclarations(pluginId, manifestJson.jobs, []);
+    await jobStoreA.syncJobDeclarations(pluginId, manifestJson.jobs, [companyId]);
     await db
       .update(pluginJobs)
       .set({ nextRunAt: sql`now() - interval '1 minute'` })
@@ -1029,8 +1034,10 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       status: "ready",
     });
 
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Pending Settlement Company", issuePrefix: `P${companyId.slice(0, 7).toUpperCase()}` });
     const storeA = pluginJobStore(workerDbA);
-    await storeA.syncJobDeclarations(pluginId, manifestJson.jobs, []);
+    await storeA.syncJobDeclarations(pluginId, manifestJson.jobs, [companyId]);
     await db
       .update(pluginJobs)
       .set({ nextRunAt: sql`now() - interval '1 minute'` })

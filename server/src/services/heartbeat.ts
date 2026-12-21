@@ -3452,7 +3452,9 @@ export function heartbeatService(
       // project-default auto-fill still stores the project's isolated mode in
       // the card's settings; only that exact card shape selects `agent_default`
       // (failed-source workspace recovery card), every other issue keeps its policy.
-      const resolvedExecutionWorkspaceMode = isFailedSourceWorkspaceRecoveryCardIssue(issueContext)
+      const failedSourceRecoveryCard = isFailedSourceWorkspaceRecoveryCardIssue(issueContext);
+      const freshIsolatedWorkspace = freshWorkspace?.mode === "fresh_isolated_workspace" && !failedSourceRecoveryCard;
+      const resolvedExecutionWorkspaceMode = failedSourceRecoveryCard
         ? "agent_default"
         : resolveExecutionWorkspaceMode({
         projectPolicy: projectExecutionWorkspacePolicy,
@@ -3461,7 +3463,8 @@ export function heartbeatService(
           issueAssigneeOverrides?.useProjectWorkspace ?? null,
       });
       const workspaceInputs = () => {
-        const requestedExecutionWorkspaceMode = freshWorkspace?.mode === "fresh_isolated_workspace"
+        const requestedExecutionWorkspaceMode = failedSourceRecoveryCard
+          ? "agent_default" : freshIsolatedWorkspace
           ? "isolated_workspace" : trustPreset.kind === "low_trust_review" &&
           resolvedExecutionWorkspaceMode === "shared_workspace"
             ? "isolated_workspace"
@@ -3482,8 +3485,8 @@ export function heartbeatService(
               description: issueContext.description,
               projectId: issueContext.projectId,
               projectWorkspaceId: issueContext.projectWorkspaceId,
-              executionWorkspaceId: freshWorkspace?.mode === "fresh_isolated_workspace" ? null : issueContext.executionWorkspaceId,
-              executionWorkspacePreference: freshWorkspace?.mode === "fresh_isolated_workspace" ? "create_new" : issueContext.executionWorkspacePreference,
+              executionWorkspaceId: freshIsolatedWorkspace ? null : issueContext.executionWorkspaceId,
+              executionWorkspacePreference: freshIsolatedWorkspace ? "create_new" : issueContext.executionWorkspacePreference,
             }
           : null;
         return { requestedExecutionWorkspaceMode, issueRef };

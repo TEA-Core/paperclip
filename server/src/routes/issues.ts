@@ -13875,6 +13875,8 @@ export function issueRoutes(
       id: string;
       companyId: string;
       channelId?: string | null;
+      parentId?: string | null;
+      parentLinkKind?: string | null;
     },
   >(
     req: Request,
@@ -13897,8 +13899,9 @@ export function issueRoutes(
         ? Promise.resolve(preloaded.channelPath ?? null)
         : resolveVisibleChannelPathForIssue(req, issue),
     ]);
+    const detail = issue.parentId == null ? { ...issue, parentLinkKind: null } : issue;
     return {
-      ...stripIssueClaimTokenHash(issue),
+      ...stripIssueClaimTokenHash(detail),
       ...documentPayload,
       workProducts,
       channelPath,
@@ -27949,6 +27952,9 @@ export function issueRoutes(
       expectedExecutionStageId,
       expectedExecutionStageAttemptId,
       expectedStatusVersion,
+      ...(expectedPersonalProjectResponsibleUserId
+        ? { expectedPersonalProjectResponsibleUserId }
+        : {}),
       ...(transition.workflowControlledAssignment
         ? { workflowControlledAssignment: true }
         : {}),
@@ -34498,12 +34504,23 @@ export function issueRoutes(
         }),
       },
     });
-    if (keyedComment) await completeIssueCommentReceipt(db, issueReferencesSvc, {
-      companyId: currentIssue.companyId, issueId: currentIssue.id, commentId: comment.id,
-      referenceSummaryBefore: commentReferenceSummaryBefore, activity: buildCommentActivity,
+    const commentFanOut = Promise.all([
+      keyedComment ? completeIssueCommentReceipt(db, issueReferencesSvc, {
+        companyId: currentIssue.companyId, issueId: currentIssue.id, commentId: comment.id,
+        referenceSummaryBefore: commentReferenceSummaryBefore, activity: buildCommentActivity,
+      }) : issueReferencesSvc.syncComment(comment.id),
+      externalObjectsSvc.syncCommentSafely(comment.id),
+    ]);
+    // Mark rejection handled while wake preparation runs; the original promise
+    // is still awaited below before the HTTP response can settle.
+    void commentFanOut.catch(() => {});
+    let assigneeWakeStarted = false;
+    let resolveAssigneeWakeReceipt: ((receipt: AssigneeCommentWakeReceipt | null) => void) | undefined;
+    const assigneeWakeReceipt = new Promise<AssigneeCommentWakeReceipt | null>((resolve) => {
+      resolveAssigneeWakeReceipt = resolve;
     });
-    else await issueReferencesSvc.syncComment(comment.id);
-    await externalObjectsSvc.syncCommentSafely(comment.id);
+    let wakeReceipt: Awaited<typeof assigneeWakeReceipt>;
+    try {
     if (
       currentIssue.assigneeAgentId &&
       // Slack-linked messages need the normal attributed wake boundary so
@@ -34607,11 +34624,6 @@ export function issueRoutes(
       blockedToTodoRecovery: reopened && reopenFromStatus === "blocked" && currentIssue.status === "todo",
     });
 
-    let assigneeWakeStarted = false;
-    let resolveAssigneeWakeReceipt: ((receipt: AssigneeCommentWakeReceipt | null) => void) | undefined;
-    const assigneeWakeReceipt = new Promise<AssigneeCommentWakeReceipt | null>((resolve) => {
-      resolveAssigneeWakeReceipt = resolve;
-    });
     // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
     void (async () => {
       type WakeupRequest = NonNullable<Parameters<typeof heartbeat.wakeup>[1]>;
@@ -35051,8 +35063,13 @@ export function issueRoutes(
       if (!assigneeWakeStarted) resolveAssigneeWakeReceipt?.(null);
     });
 
+    } catch (error) {
+      await commentFanOut;
+      throw error;
+    }
+    await commentFanOut;
     await queueTaskWatchdogEvaluation(currentIssue, actor.runId);
-    const wakeReceipt = await assigneeWakeReceipt;
+    wakeReceipt = await assigneeWakeReceipt;
     const [response] = swarmRequested
       ? await withAntigravitySwarmMarkers(db, currentIssue.companyId, currentIssue.id, [comment])
       : [comment];

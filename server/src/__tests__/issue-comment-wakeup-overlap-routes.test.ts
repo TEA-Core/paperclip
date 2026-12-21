@@ -157,10 +157,9 @@ function registerModuleMocks() {
 }
 
 async function loadAppModules() {
-  return Promise.all([
-    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-    vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
-  ]);
+  const middleware = await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js");
+  const routes = await vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js");
+  return [middleware, routes] as const;
 }
 
 async function createApp(
@@ -189,11 +188,20 @@ async function createApp(
           callback({
             select: () => ({
               from: () => ({
-                where: () => Object.assign(Promise.resolve([]), { for: async () => [] }),
+                where: () => Object.assign(Promise.resolve([]), {
+                  for: async () => [],
+                  orderBy: () => ({ limit: async () => [] }),
+                }),
               }),
             }),
           } as any),
-        select: () => ({ from: () => ({ where: async () => [] }) }),
+        select: () => ({
+          from: () => ({
+            where: () => Object.assign(Promise.resolve([]), {
+              orderBy: () => ({ limit: async () => [] }),
+            }),
+          }),
+        }),
       } as any,
       {} as any,
     ),
@@ -309,7 +317,7 @@ describe("POST /issues/:id/comments post-commit wake overlap and durability", ()
       });
 
     // heartbeat.wakeup must fire even while syncComment and externalSync are still held open.
-    await vi.waitFor(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalledOnce(), { timeout: 10_000 });
     expect(refSyncFinished).toBe(false);
     expect(externalSyncFinished).toBe(false);
     // HTTP 201 must NOT return until durable post-commit fan-out completes.

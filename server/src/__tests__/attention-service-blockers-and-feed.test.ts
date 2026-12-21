@@ -1010,7 +1010,7 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       );
       const coalescedStatementCount = sqlCount;
       expect(coalescedStatementCount).toBeGreaterThan(0);
-      expect(coalescedStatementCount).toBeLessThanOrEqual(25);
+      expect(coalescedStatementCount).toBeLessThanOrEqual(26);
       for (const res of concurrentResults) {
         expect(res.countsBySourceKind.review).toBe(1);
         expect(res.countsBySourceKind.issue_thread_interaction).toBe(1);

@@ -661,7 +661,7 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
     ] as const;
 
     const migrationSql = await readFile(
-      new URL("../../../packages/db/src/migrations/0549_mature_corsair.sql", import.meta.url),
+      new URL("../../../packages/db/src/migrations/0585_mature_corsair.sql", import.meta.url),
       "utf8",
     );
     const migrationHash = createHash("sha256").update(migrationSql).digest("hex");

@@ -1241,6 +1241,7 @@ export async function assertProjectPrimaryBaseWorkspaceReady(input: {
   base: ExecutionWorkspaceInput;
 }) {
   if (!input.issue) return;
+  if (isFailedSourceWorkspaceRecoveryCardIssue(input.issue)) return;
 
   const strategyType = resolveEffectiveWorkspaceStrategyType(
     input.requestedExecutionWorkspaceMode,
@@ -1351,7 +1352,6 @@ export function isFailedSourceWorkspaceRecoveryCardIssue(issue: {
     issue &&
       issue.deliveryRequirement === "record_only" &&
       issue.executionWorkspaceId == null &&
-      issue.projectWorkspaceId == null &&
       issue.executionWorkspacePreference === "agent_default" &&
       isStrandedIssueRecoveryOriginKind(issue.originKind),
   );
@@ -4009,6 +4009,10 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           .select({
             projectId: issues.projectId,
             projectWorkspaceId: issues.projectWorkspaceId,
+            executionWorkspaceId: issues.executionWorkspaceId,
+            executionWorkspacePreference: issues.executionWorkspacePreference,
+            deliveryRequirement: issues.deliveryRequirement,
+            originKind: issues.originKind,
             workspaceSelection: issues.workspaceSelection,
           })
           .from(issues)
@@ -4018,12 +4022,13 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           .then((rows) => rows[0] ?? null)
       : null;
     const issueProjectId = issueProjectRef?.projectId ?? null;
-    const workspaceSelection = opts?.ignoreIssueWorkspaceSelection
+    const failedSourceRecoveryCard = isFailedSourceWorkspaceRecoveryCardIssue(issueProjectRef);
+    const workspaceSelection = failedSourceRecoveryCard || opts?.ignoreIssueWorkspaceSelection
       ? undefined
       : issueProjectRef?.workspaceSelection?.selection;
     const configuredSourceId = workspaceSelection?.kind === "configured_source"
       ? workspaceSelection.projectWorkspaceId : null;
-    const preferredProjectWorkspaceId = opts?.ignoreIssueWorkspaceSelection
+    const preferredProjectWorkspaceId = failedSourceRecoveryCard || opts?.ignoreIssueWorkspaceSelection
       ? null
       : configuredSourceId ?? issueProjectRef?.projectWorkspaceId ?? contextProjectWorkspaceId ?? null;
     const [selectedSource] = preferredProjectWorkspaceId ? await db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
@@ -4031,7 +4036,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const resolvedProjectId = selectedSource?.projectId ?? issueProjectId ?? contextProjectId;
     const forceTaskDirectory = workspaceSelection?.kind === "task_directory";
     const useProjectWorkspace = opts?.useProjectWorkspace !== false;
-    const workspaceProjectId = useProjectWorkspace && !forceTaskDirectory ? resolvedProjectId : null;
+    const workspaceProjectId = failedSourceRecoveryCard ? null : useProjectWorkspace && !forceTaskDirectory ? resolvedProjectId : null;
 
     const unorderedProjectWorkspaceRows = workspaceProjectId
       ? await db

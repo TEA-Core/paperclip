@@ -213,7 +213,9 @@ describePostgres("every GET route and a Paperclip support session", () => {
     const [blocked] = await db.insert(issues).values({ companyId, projectId: project!.id, title: "Answer", identifier: "SWP-2", issueNumber: 2,
       status: "blocked", assigneeAgentId: agentId, responsibleUserId: userId }).returning();
     await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: blocked!.id, type: "blocks" });
-    for (const sourceIssueId of [issueId, blocked!.id]) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId, kind: "stranded_assigned_issue", ownerType: "board", cause: "stranded_assigned_issue",
+    // Read revalidation settles stranded-source actions on these owned cards.
+    // Keep this redaction fixture active across every route read.
+    for (const sourceIssueId of [issueId, blocked!.id]) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId, kind: "manual_recovery", ownerType: "board", cause: "manual_recovery",
       fingerprint: "sweep", nextAction: QUOTE, resolutionNote: QUOTE, evidence: { runId: failed!.id, summary: QUOTE } });
     // This task waits on the first one. Its own run did not use Google, but its recovery note quotes one that did.
     const [waitingRun] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: blocked!.id, scopeKind: "issue", invocationSource: "assignment",

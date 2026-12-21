@@ -2123,7 +2123,7 @@ export function createToolGatewayService(
   }
 
   function pluginKeyFromName(name: string): string {
-    const sepIndex = name.lastIndexOf(":");
+    const sepIndex = name.indexOf(":");
     return sepIndex > 0 ? name.slice(0, sepIndex) : name;
   }
 
@@ -2206,17 +2206,19 @@ export function createToolGatewayService(
     return keys;
   }
 
-  /**
-   * The plugin key of a legacy plugin tool, from its namespaced name
-   * (`<pluginKey>:<tool>`). Descriptors carry the plugin's database id in
-   * `pluginId`, so the name is the stable key shared with connections.
-   */
-  function legacyToolPluginKey(tool: { name: string }): string | null {
-    const separator = tool.name.indexOf(":");
-    return separator > 0 ? tool.name.slice(0, separator) : null;
+  function installedLegacyPluginTools(
+    tools: ToolGatewayDescriptor[],
+    installed: Set<string>,
+  ): ToolGatewayDescriptor[] {
+    const installedPluginIds = new Set(tools
+      .filter((tool) => tool.name.includes(":") && installed.has(pluginKeyFromName(tool.name)))
+      .map((tool) => tool.pluginId));
+    return tools.filter((tool) => installed.has(pluginKeyFromName(tool.name))
+      || (!tool.name.includes(":") && installedPluginIds.has(tool.pluginId)));
   }
 
-  /** Built-in tools plus the legacy plugin tools this agent may use. */
+  /** Built-in tools plus installed legacy plugin tools allowed by the fork's
+   * explicit permissions.pluginTools binding. */
   async function toolsForAgent(
     companyId: string,
     agentId: string | null | undefined,
@@ -2224,10 +2226,9 @@ export function createToolGatewayService(
   ): Promise<ToolGatewayDescriptor[]> {
     const scope = matchingToolDiscoveryScope(db, { companyId, agentId, runId });
     return cachedInToolDiscoveryScope(scope, scope?.toolsForAgent ?? null, `${companyId}\0${agentId ?? ""}`, async () => {
-      const plugin = pluginTools();
-      if (plugin.length === 0) return [...BUILTIN_TOOLS];
-      const allowed = await legacyPluginToolKeys(companyId, agentId);
-      return [...BUILTIN_TOOLS, ...plugin.filter((tool) => allowed.has(legacyToolPluginKey(tool) ?? ""))];
+      const allowlist = agentId ? await pluginToolAllowlistForAgent(companyId, agentId) : new Set<string>();
+      const installed = await legacyPluginToolKeys(companyId, agentId);
+      return [...BUILTIN_TOOLS, ...installedLegacyPluginTools(pluginTools(allowlist), installed)];
     });
   }
 
@@ -15645,8 +15646,12 @@ export function createToolGatewayService(
         : null;
       const tool = findStaticTool(input.tool, pluginToolAllowlist);
 
+      const installed = tool.providerType === "paperclip_plugin"
+        ? await legacyPluginToolKeys(input.runContext.companyId, input.runContext.agentId)
+        : new Set<string>();
       if (tool.providerType !== "paperclip_plugin"
-        || !(await legacyPluginToolKeys(input.runContext.companyId, input.runContext.agentId)).has(legacyToolPluginKey(tool) ?? "")) {
+        || !installedLegacyPluginTools(pluginTools(pluginToolAllowlist), installed)
+          .some((candidate) => candidate.name === tool.name && candidate.pluginId === tool.pluginId)) {
         throw new ToolGatewayHttpError(
           404,
           `Tool "${input.tool}" is not a plugin tool`,

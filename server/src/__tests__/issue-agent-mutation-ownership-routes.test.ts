@@ -16,6 +16,7 @@ const companyId = "22222222-2222-4222-8222-222222222222";
 const ownerAgentId = "33333333-3333-4333-8333-333333333333";
 const peerAgentId = "44444444-4444-4444-8444-444444444444";
 const ownerRunId = "55555555-5555-4555-8555-555555555555";
+const thirdAgentId = "66666666-6666-4666-8666-666666666666";
 const recoveryActionId = "77777777-7777-4777-8777-777777777777";
 
 const mockIssueService = vi.hoisted(() => ({
@@ -2846,6 +2847,7 @@ describe("agent issue mutation checkout ownership", () => {
         actorUserId: "board-user",
         actorAgentId: null,
       }),
+      expect.anything(),
     );
     expect(mockIssueService.update.mock.calls.at(-1)?.[1]?.workflowControlledAssignment).toBeUndefined();
 
@@ -2859,7 +2861,7 @@ describe("agent issue mutation checkout ownership", () => {
       ownerAgentId,
       ["todo"],
       null,
-      { actorUserId: "board-user" },
+      { actorUserId: "board-user", enforceExecutionPolicySeatRules: true },
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -2922,6 +2924,7 @@ describe("agent issue mutation checkout ownership", () => {
       ownerAgentId,
       ["todo"],
       ownerRunId,
+      { enforceExecutionPolicySeatRules: true },
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -2944,8 +2947,9 @@ describe("agent issue mutation checkout ownership", () => {
       projectId: null,
       assigneeAgentId: null,
       assigneeUserId: null,
-      status: "todo",
+      status: "in_review",
       responsibleUserId: "original-creator",
+      executionState: { status: "completed", currentStageId: null, currentParticipant: null, completedStageIds: [stageId] },
       executionPolicy: {
         mode: "normal",
         commentRequired: false,
@@ -2955,7 +2959,8 @@ describe("agent issue mutation checkout ownership", () => {
             type: "review",
             approvalsNeeded: 1,
             participants: [
-              { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaf", type: "agent", agentId: ownerAgentId, userId: null },
+              { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaf", type: "agent", agentId: peerAgentId, userId: null },
+              { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", type: "agent", agentId: thirdAgentId, userId: null },
             ],
           },
         ],
@@ -3009,6 +3014,7 @@ describe("agent issue mutation checkout ownership", () => {
       assigneeAgentId: null,
       assigneeUserId: null,
       responsibleUserId: "original-creator",
+      executionState: { status: "pending", currentStageId: stageId, currentParticipant: { type: "agent", agentId: peerAgentId } },
       executionPolicy: {
         mode: "normal",
         commentRequired: false,
@@ -3018,7 +3024,8 @@ describe("agent issue mutation checkout ownership", () => {
             type: "review",
             approvalsNeeded: 1,
             participants: [
-              { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaf", type: "agent", agentId: ownerAgentId, userId: null },
+              { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaf", type: "agent", agentId: peerAgentId, userId: null },
+              { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", type: "agent", agentId: ownerAgentId, userId: null },
             ],
           },
         ],
@@ -3036,6 +3043,7 @@ describe("agent issue mutation checkout ownership", () => {
       ownerType: "board",
       ownerAgentId: null,
       returnOwnerAgentId: null,
+      evidence: {},
     });
 
     const res = await request(await createApp(boardActor()))
@@ -3047,7 +3055,7 @@ describe("agent issue mutation checkout ownership", () => {
       issueId,
       expect.objectContaining({
         status: "in_review",
-        assigneeAgentId: ownerAgentId,
+        assigneeAgentId: peerAgentId,
         workflowControlledAssignment: true,
       }),
       expect.anything(),

@@ -438,8 +438,11 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
     return { ...unavailableSecret, title: "Configuration incomplete", tone: "danger" };
   }
   return {
-    body: "The agent did not start because its configuration is incomplete.",
-    nextAction: "Check the run details and correct the reported settings, then press Retry.",
+    body:
+      "The agent did not start because a secret it needs is not set. " +
+      "Add the secret in the agent's settings, then press Retry. " +
+      "Paperclip stopped before dispatching the adapter because required secret/env bindings are missing.",
+    nextAction: "Check the run details and correct the reported secret/env bindings, then press Retry.",
     title: "Configuration incomplete",
     tone: "danger",
   };

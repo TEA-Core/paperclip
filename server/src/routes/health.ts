@@ -417,6 +417,41 @@ export function healthRoutes(
           return {};
         })
       : Promise.resolve(undefined);
+    const secretsDirectoryPromise = exposeFullDetails
+      ? (async () => {
+          try {
+            const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+            const [unexpectedCountRows, latestUnexpected] = await Promise.all([
+              db
+                .select({ count: count() })
+                .from(secretsDirectoryObservations)
+                .where(and(eq(secretsDirectoryObservations.classification, "unexpected"), gte(secretsDirectoryObservations.createdAt, since))),
+              db
+                .select({
+                  fileName: secretsDirectoryObservations.observedFileName,
+                  sha256FingerprintPrefix: secretsDirectoryObservations.sha256FingerprintPrefix,
+                  mode: secretsDirectoryObservations.mode,
+                  uid: secretsDirectoryObservations.uid,
+                  gid: secretsDirectoryObservations.gid,
+                  size: secretsDirectoryObservations.size,
+                  mtimeMs: secretsDirectoryObservations.mtimeMs,
+                  observedAt: secretsDirectoryObservations.createdAt,
+                })
+                .from(secretsDirectoryObservations)
+                .where(eq(secretsDirectoryObservations.classification, "unexpected"))
+                .orderBy(desc(secretsDirectoryObservations.createdAt))
+                .limit(5),
+            ]);
+            return { unexpectedCount24h: Number(unexpectedCountRows[0]?.count ?? 0), latestUnexpected };
+          } catch (err) {
+            // The table may not exist yet if the migration is pending on an
+            // embedded database; omit the summary rather than fail the probe.
+            logger.warn({ err }, "secrets directory health summary unavailable");
+            return null;
+          }
+        })()
+      : Promise.resolve(null);
+    secretsDirectoryPromise.catch(() => {});
 
     try {
       await probePromise;
@@ -450,24 +485,27 @@ export function healthRoutes(
       return;
     }
 
-    const [settledBootstrap, settledDevServer, settledWorkspace, settledDatabaseBackup, settledNativeRecovery] =
+    const [settledBootstrap, settledDevServer, settledWorkspace, settledDatabaseBackup, settledNativeRecovery, settledSecretsDirectory] =
       await Promise.allSettled([
         bootstrapPromise,
         devServerPromise,
         workspaceReadinessPromise,
         databaseBackupPromise,
         nativeRecoveryPromise,
+        secretsDirectoryPromise,
       ]);
     if (settledBootstrap.status === "rejected") throw settledBootstrap.reason;
     if (settledDevServer.status === "rejected") throw settledDevServer.reason;
     if (settledWorkspace.status === "rejected") throw settledWorkspace.reason;
     if (settledDatabaseBackup.status === "rejected") throw settledDatabaseBackup.reason;
     if (settledNativeRecovery.status === "rejected") throw settledNativeRecovery.reason;
+    if (settledSecretsDirectory.status === "rejected") throw settledSecretsDirectory.reason;
     const { bootstrapStatus, bootstrapInviteActive } = settledBootstrap.value;
     const devServer = settledDevServer.value;
     const workspaceReadiness = settledWorkspace.value;
     const databaseBackup = settledDatabaseBackup.value;
     const nativeRecovery = settledNativeRecovery.value;
+    const secretsDirectory = settledSecretsDirectory.value;
     const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
 
     markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
@@ -496,43 +534,6 @@ export function healthRoutes(
       });
       return;
     }
-
-    const secretsDirectory = await (async () => {
-      try {
-        const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-        const unexpectedCount = await db
-          .select({ count: count() })
-          .from(secretsDirectoryObservations)
-          .where(
-            and(
-              eq(secretsDirectoryObservations.classification, "unexpected"),
-              gte(secretsDirectoryObservations.createdAt, since),
-            ),
-          )
-          .then((rows) => Number(rows[0]?.count ?? 0));
-        const latestUnexpected = await db
-          .select({
-            fileName: secretsDirectoryObservations.observedFileName,
-            sha256FingerprintPrefix: secretsDirectoryObservations.sha256FingerprintPrefix,
-            mode: secretsDirectoryObservations.mode,
-            uid: secretsDirectoryObservations.uid,
-            gid: secretsDirectoryObservations.gid,
-            size: secretsDirectoryObservations.size,
-            mtimeMs: secretsDirectoryObservations.mtimeMs,
-            observedAt: secretsDirectoryObservations.createdAt,
-          })
-          .from(secretsDirectoryObservations)
-          .where(eq(secretsDirectoryObservations.classification, "unexpected"))
-          .orderBy(desc(secretsDirectoryObservations.createdAt))
-          .limit(5);
-        return { unexpectedCount24h: unexpectedCount, latestUnexpected };
-      } catch (err) {
-        // The table may not exist yet if the migration is pending on an
-        // embedded database; omit the summary rather than fail the probe.
-        logger.warn({ err }, "secrets directory health summary unavailable");
-        return null;
-      }
-    })();
 
     res.json({
       status: healthStatus,

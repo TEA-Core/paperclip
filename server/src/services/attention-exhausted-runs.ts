@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 
 import { providerWorkResumed, usageLimitFailure } from "./attention-provider-limits.js";
@@ -134,8 +134,8 @@ export function listAttentionExhaustedRuns(
     .where(and(
       eq(heartbeatRuns.companyId, companyId),
       eq(agents.companyId, companyId),
-      notInArray(agents.status, ["terminated", "deleted"]),
-      inArray(heartbeatRuns.status, ["failed", "timed_out"]),
+      sql`${agents.status} not in ('terminated', 'deleted')`,
+      sql`${heartbeatRuns.status} in ('failed', 'timed_out')`,
       options.excludeClosedIssues
         ? or(
             sql`${resolvedIssueText} is null`,

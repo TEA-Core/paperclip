@@ -83,7 +83,7 @@ describe("createPluginJobCoordinator", () => {
 
     expect(jobStore.syncJobDeclarations).toHaveBeenCalledWith("p-1", [
       { jobKey: "tick", displayName: "Tick", schedule: "*/5 * * * *" },
-    ]);
+    ], []);
     expect(scheduler.registerPlugin).toHaveBeenCalledWith("p-1");
 
     emit("plugin.disabled", { pluginId: "p-1", pluginKey: "acme.cron", reason: "operator" });
