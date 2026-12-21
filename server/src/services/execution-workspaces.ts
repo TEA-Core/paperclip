@@ -6493,7 +6493,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // together.
     closePinnedWorkspaceForReprovision: async (
       workspaceId: string,
-      scope: { companyId: string },
+      scope: {
+        companyId: string;
+        actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "boardApiKeyId">;
+      },
       tx?: unknown,
     ): Promise<{
       outcome: "archived" | "already_closed" | "reopening" | "not_live" | "missing";
