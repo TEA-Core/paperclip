@@ -13152,6 +13152,14 @@ export function issueService(
             projectId: issueData.projectId,
             policy: parseProjectExecutionWorkspacePolicy(projectRow?.executionWorkspacePolicy),
           });
+          const mode = executionWorkspaceSettings?.mode;
+          if (projectWorkspaceId && isolatedWorkspacesEnabled && mode !== "shared_workspace" && mode !== "agent_default") {
+            workspaceIntent = {
+              version: 1,
+              source: "project",
+              selection: { kind: "configured_source", projectWorkspaceId, mode: "managed_isolated" },
+            };
+          }
         }
         const projectGoalId = await getProjectDefaultGoalId(
           tx,
