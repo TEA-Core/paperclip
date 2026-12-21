@@ -1100,20 +1100,24 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
       });
     });
 
-    it("refuses a worktree-held branch that becomes unattributed during the probe", async () => {
+    it("refuses a worktree-held branch that becomes unattributed during stash verification", async () => {
       const layout = managedLayout();
       const worktree = layout.addWorktree("SUP-71-purged-workspace");
-      branchAt(layout, "paperclip/rescue/SUP-9/20261106T000000Z", false);
-      expect(await probeNoRepositoryWorktree({
-        ...layout.input,
-        existingOtherCardIdentifiers: async () => {
+      writeFileSync(path.join(worktree, "a.txt"), "stashed foreign work\n");
+      git(worktree, "stash", "push", "-qm", "foreign work");
+      let removed = false;
+      fsControl.observeOpen = (file) => {
+        if (file === path.join(layout.repoRoot, ".git", "logs", "refs", "stash")) {
+          fsControl.observeOpen = null;
           git(layout.repoRoot, "worktree", "remove", worktree);
-          return new Set(["SUP-9"]);
-        },
-      })).toEqual({
+          removed = true;
+        }
+      };
+      expect(await probeNoRepositoryWorktree(layout.input)).toEqual({
         ok: false,
         reason: "branch SUP-71-purged-workspace belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch",
       });
+      expect(removed).toBe(true);
     });
 
     it("skips a local branch the project names and refuses it once the project does not", async () => {

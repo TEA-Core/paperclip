@@ -1530,6 +1530,8 @@ export async function probeNoRepositoryWorktree(
         `the recorded worktree moved from ${own.branch} at ${own.headSha.slice(0, 12)} to ${final.branch} at ${final.headSha.slice(0, 12)} while it was being verified`,
       );
     }
+    const stash = await cardStashRefusal(repoRoot, commonDir, options, input, own.branch);
+    if (stash) return refuse(`the shared stash ${stash}`);
     const finalWorktreeBranches = new Set((await readExistingWorktreeRecords()).flatMap(({ fields, worktreePath }) => {
       const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
       if (!branchField || worktreePath === repoRoot) return [];
@@ -1548,8 +1550,6 @@ export async function probeNoRepositoryWorktree(
     ) {
       return refuse("the managed checkout's linked worktrees changed while they were being verified");
     }
-    const stash = await cardStashRefusal(repoRoot, commonDir, options, input, own.branch);
-    if (stash) return refuse(`the shared stash ${stash}`);
     return {
       ok: true,
       branch: own.branch,
