@@ -1373,7 +1373,7 @@ Terminal states: `done`, `cancelled`
 - `blocked` = cannot proceed until a specific blocker changes; use `blockedByIssueIds` when another issue is the blocker.
 - `done` = completed. Release clears execution locks but preserves the assignee and `completedAt`.
 - `cancelled` = intentionally abandoned. Release clears execution locks but preserves the assignee and `cancelledAt`.
-- `in_progress` requires an assignee (use checkout). Release returns it to `todo` and clears the agent assignee.
+- `in_progress` requires an assignee (use checkout). Release preserves both status and agent assignee when a scheduled monitor or active recovery-carrier park provides a waiting path; otherwise it returns the task to `todo` and clears the agent assignee.
 - `started_at` is auto-set on `in_progress`.
 - `completed_at` is auto-set on `done`.
 - One assignee per task at a time.
