@@ -9433,10 +9433,14 @@ describeEmbeddedPostgres("detachIssuesFromClosedExecutionWorkspace", () => {
     const [activity] = await db.select({
       action: activityLog.action,
       entityId: activityLog.entityId,
+      details: activityLog.details,
     }).from(activityLog).where(eq(activityLog.entityId, issueId));
     expect(activity).toMatchObject({
       action: "issue.execution_workspace_detached",
       entityId: issueId,
+      details: expect.objectContaining({
+        executionWorkspaceId: seeded.sharedWorkspaceId,
+      }),
     });
   });
 
@@ -9730,6 +9734,43 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
       executionWorkspaceId: seeded.otherWorkspaceId,
       executionWorkspacePreference: "reuse_existing",
     });
+  });
+
+  it("records one issue-side activity row per detached sibling", async () => {
+    const seeded = await seed();
+    const triggeringIssueId = await seedIssue(seeded, {
+      issueNumber: 1,
+      executionWorkspaceId: seeded.workspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+    const inheritedSiblingId = await seedIssue(seeded, {
+      issueNumber: 2,
+      executionWorkspaceId: seeded.workspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+
+    const svc = executionWorkspaceService(db);
+    const result = await svc.closePinnedWorkspaceForReprovision(seeded.workspaceId, {
+      companyId: seeded.companyId,
+    });
+
+    expect(result.outcome).toBe("archived");
+    const rows = await db.select({
+      entityId: activityLog.entityId,
+      details: activityLog.details,
+    }).from(activityLog).where(and(
+      eq(activityLog.companyId, seeded.companyId),
+      eq(activityLog.action, "issue.execution_workspace_detached"),
+    ));
+    expect(rows.map((row) => row.entityId)).toEqual(
+      expect.arrayContaining([triggeringIssueId, inheritedSiblingId]),
+    );
+    for (const row of rows) {
+      expect(row.details).toMatchObject({
+        executionWorkspaceId: seeded.workspaceId,
+        cleanupReason: "re-provisioned_by_patch",
+      });
+    }
   });
 
   it("archives the vehicle while a live-run card stays bound", async () => {

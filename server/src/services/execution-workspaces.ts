@@ -1679,6 +1679,8 @@ export async function detachIssuesFromClosedExecutionWorkspace(
     executionWorkspaceId: string;
     detachOpenIssues?: boolean;
     recoveringIssueId?: string | null;
+    cleanupReason?: string | null;
+    cause?: string | null;
   },
 ) {
   const noLiveRun = notExists(
@@ -1727,6 +1729,8 @@ export async function detachIssuesFromClosedExecutionWorkspace(
       issueId: issue.id,
       details: {
         executionWorkspaceId: input.executionWorkspaceId,
+        cleanupReason: input.cleanupReason ?? null,
+        cause: input.cause ?? null,
         reason: "closed_execution_workspace",
       },
     });
@@ -3786,6 +3790,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           companyId: workspace.companyId,
           executionWorkspaceId: workspace.id,
           detachOpenIssues: true,
+          cleanupReason: ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON,
+          cause: "terminal_cleanup",
         });
       }
       if (cleanup.cleaned) {
@@ -6154,6 +6160,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             await detachIssuesFromClosedExecutionWorkspace(tx as unknown as Db, {
               companyId: row.companyId,
               executionWorkspaceId: row.id,
+              cleanupReason: recordOnlyReason,
+              cause: "terminal_cleanup",
             });
           }
           return row;
@@ -6502,6 +6510,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             companyId: scope.companyId,
             executionWorkspaceId: workspaceId,
             detachOpenIssues: true,
+            cause: "reprovision_close",
           });
           return { outcome: "already_closed" as const, workspace: toExecutionWorkspace(fresh) };
         }
@@ -6547,6 +6556,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               companyId: scope.companyId,
               executionWorkspaceId: workspaceId,
               detachOpenIssues: true,
+              cause: "reprovision_close",
             });
             return {
               outcome: "already_closed" as const,
@@ -6567,6 +6577,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           companyId: scope.companyId,
           executionWorkspaceId: workspaceId,
           detachOpenIssues: true,
+          cleanupReason: "re-provisioned_by_patch",
+          cause: "reprovision_close",
         });
         return { outcome: "archived" as const, workspace: toExecutionWorkspace(row) };
       };

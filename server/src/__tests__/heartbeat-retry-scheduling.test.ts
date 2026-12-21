@@ -2058,6 +2058,24 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       }),
     });
 
+    const issueActivity = await db
+      .select({ action: activityLog.action, entityId: activityLog.entityId, details: activityLog.details })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.action, "issue.execution_workspace_detached"),
+        eq(activityLog.entityId, issueId),
+      ))
+      .then((rows) => rows[0] ?? null);
+    expect(issueActivity).toMatchObject({
+      action: "issue.execution_workspace_detached",
+      entityId: issueId,
+      details: expect.objectContaining({
+        executionWorkspaceId,
+        cleanupReason: "workspace_validation_failed",
+      }),
+    });
+
     const agent = await db
       .select({ id: agents.id })
       .from(agents)
