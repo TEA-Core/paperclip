@@ -11,6 +11,7 @@ import {
   documentRevisions,
   documents,
   heartbeatRuns,
+  issueExecutionDecisions,
   issueDocuments,
   issuePlanDecompositions,
   issueThreadInteractions,
@@ -793,7 +794,12 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
     expectSeatConflict(moved, { seat: "approver", participantId: approverId, conflictingRole: "assignee" });
   });
 
-  it.each(["monitor-only", "blocked park with monitor"] as const)(
+  it.each([
+    "monitor-only alias",
+    "monitor-only canonical",
+    "blocked park with monitor alias",
+    "blocked park with monitor canonical",
+  ] as const)(
     "PATCH: a seated assignee can maintain a stored self-gated review (%s)",
     async (maintenance) => {
       const { companyId, reviewerId } = await seed();
@@ -821,14 +827,18 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
       currentActor = agentKeyActor(companyId, reviewerId, await seedRun(companyId, reviewerId, issue.id));
       const nextCheckAt = "2099-01-01T00:00:00.000Z";
       const monitor = { nextCheckAt, notes: "Check whether the review can continue" };
-      const body = maintenance === "monitor-only"
+      const body = maintenance === "monitor-only alias"
         ? { monitor }
-        : {
-            status: "blocked",
-            comment: "Park the stalled review without deciding its stage",
-            unblockDescriptor: { owner: { agentId: reviewerId }, action: "Resume when review evidence changes" },
-            monitor,
-          };
+        : maintenance === "monitor-only canonical"
+          ? { executionPolicy: { monitor } }
+          : {
+              status: "blocked",
+              comment: "Park the stalled review without deciding its stage",
+              unblockDescriptor: { owner: { agentId: reviewerId }, action: "Resume when review evidence changes" },
+              ...(maintenance === "blocked park with monitor alias"
+                ? { monitor }
+                : { executionPolicy: { monitor } }),
+            };
 
       const res = await request(app())
         .patch(`/api/issues/${issue.id}`)
@@ -836,7 +846,7 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       const [stored] = await db.select().from(issues).where(eq(issues.id, issue.id));
-      expect(stored.status).toBe(maintenance === "monitor-only" ? "in_review" : "blocked");
+      expect(stored.status).toBe(maintenance.startsWith("blocked park") ? "blocked" : "in_review");
       expect(stored.monitorNextCheckAt).toEqual(new Date(nextCheckAt));
       expect(stored.executionPolicy).toMatchObject({
         stages: [{ id: stageId, type: "review", participants: [{ type: "agent", agentId: reviewerId }] }],
@@ -848,7 +858,7 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
         currentStageId: stageId,
         completedStageIds: [],
       });
-      if (maintenance === "blocked park with monitor") {
+      if (maintenance.startsWith("blocked park")) {
         expect(stored.unblockDescriptor).toEqual({
           owner: { agentId: reviewerId },
           action: "Resume when review evidence changes",
@@ -891,6 +901,8 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
 
     expect(res.status, JSON.stringify(res.body)).toBe(422);
     expect(res.body.error).toContain("gated solely by its own return assignee");
+    const decisions = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issue.id));
+    expect(decisions).toHaveLength(0);
   });
 
   // --------------------------------------------------------------- checkout

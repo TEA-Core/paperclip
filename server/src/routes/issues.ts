@@ -24033,6 +24033,9 @@ export function issueRoutes(
       const policy = (req.body as { executionPolicy?: unknown } | undefined)?.executionPolicy;
       const policyIsObject =
         policy !== null && typeof policy === "object" && !Array.isArray(policy);
+      (req as unknown as Record<string, unknown>).issuePatchClientKeys = Object.keys(req.body ?? {});
+      (req as unknown as Record<string, unknown>).executionPolicyClientKeys =
+        policyIsObject ? Object.keys(policy) : null;
       (req as unknown as Record<string, unknown>).executionPolicyStagesExplicitlyEmpty =
         policyIsObject &&
         Array.isArray((policy as { stages?: unknown }).stages) &&
@@ -25019,7 +25022,10 @@ export function issueRoutes(
     const previousExecutionPolicy = normalizeIssueExecutionPolicy(storedExecutionPolicyRaw, {
       preserveEmptyPolicy: storedExecutionPolicyStagesExplicitEmpty,
     });
-    const requestedPatchKeys = Object.keys(req.body);
+    const requestedPatchKeys =
+      (req as unknown as Record<string, unknown>).issuePatchClientKeys as string[];
+    const executionPolicyClientKeys =
+      (req as unknown as Record<string, unknown>).executionPolicyClientKeys as string[] | null;
     const monitorAliasTranslation = monitorAliasRaw !== undefined && req.body.executionPolicy === undefined;
     // Use the canonical nested monitor payload and preserve the existing ladder.
     // This does not grant release-assurance authority: those stored policies
@@ -25047,10 +25053,8 @@ export function issueRoutes(
     const executionPolicyWriteRequested = req.body.executionPolicy !== undefined;
     const monitorPolicyFragmentOnly =
       monitorAliasTranslation || (
-        typeof req.body.executionPolicy === "object"
-        && req.body.executionPolicy !== null
-        && Object.keys(req.body.executionPolicy).length === 1
-        && Object.prototype.hasOwnProperty.call(req.body.executionPolicy, "monitor")
+        executionPolicyClientKeys?.length === 1
+        && executionPolicyClientKeys[0] === "monitor"
       );
     const monitorPatchKey = monitorAliasTranslation ? "monitor" : "executionPolicy";
     const monitorOnlyExecutionPolicyWrite =
