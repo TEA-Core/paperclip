@@ -2502,8 +2502,9 @@ nested policy. `scheduledBy` is derived from the authenticated actor, and
 When a pending review is self-gated because its sole participant is also its
 implicit return assignee, that seated assignee may still send either a
 monitor-only PATCH or the ADR-072 blocked-park shape with a monitor, comment,
-and unblock descriptor. These maintenance writes preserve the pending stage
-and record no decision. Adding any other execution-policy field, assignee
+and unblock descriptor. Both spellings replace only the monitor and preserve
+every other stored policy field. These maintenance writes preserve the pending
+stage and record no decision. Adding any other execution-policy field, assignee
 change, or status transition remains subject to the self-gate refusal.
 
 The alias does not grant access to release-assurance policies: those cards reject

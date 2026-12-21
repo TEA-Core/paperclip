@@ -179,6 +179,19 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
     participants: [{ type: "user", userId }],
   });
   const policy = (...stages: unknown[]) => ({ mode: "normal", commentRequired: true, stages });
+  const selfGatedPolicy = (stageId: string, reviewerId: string) => ({
+    mode: "auto",
+    commentRequired: false,
+    stages: [{
+      id: stageId,
+      type: "review",
+      phase: "pre_merge",
+      approvalsNeeded: 1,
+      participants: [{ id: randomUUID(), type: "agent", agentId: reviewerId, userId: null }],
+    }],
+    baseRef: "refs/heads/maintenance-fixture",
+    maxReviewRounds: 4,
+  });
 
   async function insertIssue(input: {
     companyId: string;
@@ -213,6 +226,23 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
       seat: expected.seat,
       participantId: expected.participantId,
       conflictingRole: expected.conflictingRole,
+    });
+  }
+
+  function expectSelfGateRefusal(res: request.Response, reviewerId: string) {
+    const nextAction = "Your seat: currentParticipant. This is a seat-authority refusal: see control-plane-403.md §7 for the next step.";
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body).toEqual({
+      error: `Execution policy stage 0 (review) is gated solely by its own return assignee ${reviewerId}, taken from the issue's own assigneeAgentId (returnAssigneeAgentId is unset, so the runtime seeds the return assignee from the assignee at transition time); the return assignee is excluded from participant selection, so the stage could never be decided by anyone else. ${nextAction}`,
+      details: {
+        stageIndex: 0,
+        stageType: "review",
+        returnAssigneeAgentId: reviewerId,
+        returnAssigneeSource: "assigneeAgentId",
+        callerSeat: "currentParticipant",
+        ladderHasRun: true,
+        nextAction,
+      },
     });
   }
 
@@ -794,76 +824,83 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
     expectSeatConflict(moved, { seat: "approver", participantId: approverId, conflictingRole: "assignee" });
   });
 
-  it.each([
-    "monitor-only alias",
-    "monitor-only canonical",
-    "blocked park with monitor alias",
-    "blocked park with monitor canonical",
-  ] as const)(
-    "PATCH: a seated assignee can maintain a stored self-gated review (%s)",
+  it.each(["monitor-only", "blocked park"] as const)(
+    "PATCH: a seated assignee can maintain a stored self-gated review without changing other policy fields (%s)",
     async (maintenance) => {
       const { companyId, reviewerId } = await seed();
       const stageId = randomUUID();
-      const issue = await insertIssue({
-        companyId,
-        assigneeAgentId: reviewerId,
-        createdByUserId: BOARD_USER,
-        status: "in_review",
-        executionPolicy: policy({ id: stageId, ...agentStage("review", reviewerId) }),
-      });
-      await db.update(issues).set({
-        executionState: {
-          status: "pending",
-          currentStageId: stageId,
-          currentStageIndex: 0,
-          currentStageType: "review",
-          currentParticipant: { type: "agent", agentId: reviewerId },
-          returnAssignee: { type: "agent", agentId: reviewerId },
-          completedStageIds: [],
-          lastDecisionId: null,
-          lastDecisionOutcome: null,
-        },
-      }).where(eq(issues.id, issue.id));
-      currentActor = agentKeyActor(companyId, reviewerId, await seedRun(companyId, reviewerId, issue.id));
-      const nextCheckAt = "2099-01-01T00:00:00.000Z";
-      const monitor = { nextCheckAt, notes: "Check whether the review can continue" };
-      const body = maintenance === "monitor-only alias"
-        ? { monitor }
-        : maintenance === "monitor-only canonical"
-          ? { executionPolicy: { monitor } }
+      const storedPolicy = selfGatedPolicy(stageId, reviewerId);
+      const storedPolicies: Record<string, unknown> = {};
+      for (const spelling of ["alias", "canonical"] as const) {
+        const issue = await insertIssue({
+          companyId,
+          assigneeAgentId: reviewerId,
+          createdByUserId: BOARD_USER,
+          status: "in_review",
+          executionPolicy: storedPolicy,
+        });
+        await db.update(issues).set({
+          executionState: {
+            status: "pending",
+            currentStageId: stageId,
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: reviewerId },
+            returnAssignee: { type: "agent", agentId: reviewerId },
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          },
+        }).where(eq(issues.id, issue.id));
+        currentActor = agentKeyActor(companyId, reviewerId, await seedRun(companyId, reviewerId, issue.id));
+        const nextCheckAt = "2099-01-01T00:00:00.000Z";
+        const monitor = { nextCheckAt, notes: "Check whether the review can continue" };
+        const monitorWrite = spelling === "alias" ? { monitor } : { executionPolicy: { monitor } };
+        const body = maintenance === "monitor-only"
+          ? monitorWrite
           : {
               status: "blocked",
               comment: "Park the stalled review without deciding its stage",
               unblockDescriptor: { owner: { agentId: reviewerId }, action: "Resume when review evidence changes" },
-              ...(maintenance === "blocked park with monitor alias"
-                ? { monitor }
-                : { executionPolicy: { monitor } }),
+              ...monitorWrite,
             };
+        const [before] = await db.select().from(issues).where(eq(issues.id, issue.id));
 
-      const res = await request(app())
-        .patch(`/api/issues/${issue.id}`)
-        .send(body);
+        const res = await request(app())
+          .patch(`/api/issues/${issue.id}`)
+          .send(body);
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
-      const [stored] = await db.select().from(issues).where(eq(issues.id, issue.id));
-      expect(stored.status).toBe(maintenance.startsWith("blocked park") ? "blocked" : "in_review");
-      expect(stored.monitorNextCheckAt).toEqual(new Date(nextCheckAt));
-      expect(stored.executionPolicy).toMatchObject({
-        stages: [{ id: stageId, type: "review", participants: [{ type: "agent", agentId: reviewerId }] }],
-        monitor,
-      });
-      expect(stored.executionPolicy).not.toHaveProperty("returnAssigneeAgentId");
-      expect(stored.executionState).toMatchObject({
-        status: "pending",
-        currentStageId: stageId,
-        completedStageIds: [],
-      });
-      if (maintenance.startsWith("blocked park")) {
-        expect(stored.unblockDescriptor).toEqual({
-          owner: { agentId: reviewerId },
-          action: "Resume when review evidence changes",
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        const [stored] = await db.select().from(issues).where(eq(issues.id, issue.id));
+        expect(stored.status).toBe(maintenance === "blocked park" ? "blocked" : "in_review");
+        expect(stored.monitorNextCheckAt).toEqual(new Date(nextCheckAt));
+        expect(stored.executionPolicy).toEqual({
+          ...before.executionPolicy,
+          monitor: {
+            ...monitor,
+            scheduledBy: "assignee",
+            kind: null,
+            serviceName: null,
+            externalRef: null,
+            timeoutAt: null,
+            maxAttempts: null,
+            recoveryPolicy: null,
+          },
         });
+        expect(stored.executionState).toMatchObject({
+          status: "pending",
+          currentStageId: stageId,
+          completedStageIds: [],
+        });
+        if (maintenance === "blocked park") {
+          expect(stored.unblockDescriptor).toEqual({
+            owner: { agentId: reviewerId },
+            action: "Resume when review evidence changes",
+          });
+        }
+        storedPolicies[spelling] = stored.executionPolicy;
       }
+      expect(JSON.stringify(storedPolicies.canonical)).toBe(JSON.stringify(storedPolicies.alias));
     },
   );
 
@@ -880,7 +917,7 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
       assigneeAgentId: reviewerId,
       createdByUserId: BOARD_USER,
       status: "in_review",
-      executionPolicy: policy({ id: stageId, ...agentStage("review", reviewerId) }),
+      executionPolicy: selfGatedPolicy(stageId, reviewerId),
     });
     await db.update(issues).set({
       executionState: {
@@ -896,12 +933,31 @@ describeEmbeddedPostgres("execution policy seat rules on every write path", () =
       },
     }).where(eq(issues.id, issue.id));
     currentActor = agentKeyActor(companyId, reviewerId, await seedRun(companyId, reviewerId, issue.id));
+    const [before] = await db.select().from(issues).where(eq(issues.id, issue.id));
 
     const res = await request(app()).patch(`/api/issues/${issue.id}`).send(makeBody(executorId));
 
-    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    if (_label === "an agent assignee edit") {
+      const nextAction = "Your seat: currentParticipant. This is a seat-authority refusal: see control-plane-403.md §7 for the next step.";
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body).toEqual({
+        error: `Only the active reviewer or approver can advance the current execution stage. ${nextAction}`,
+        details: {
+          currentParticipant: { agentId: reviewerId, type: "agent", userId: null },
+          stageId,
+          stageType: "review",
+          callerSeat: "currentParticipant",
+          nextAction,
+        },
+      });
+    } else {
+      expectSelfGateRefusal(res, reviewerId);
+    }
+    const [stored] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(stored.status).toBe("in_review");
+    expect(stored.executionPolicy).toEqual(before.executionPolicy);
     const decisions = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issue.id));
-    expect(decisions).toHaveLength(0);
+    expect(decisions).toEqual([]);
   });
 
   // --------------------------------------------------------------- checkout

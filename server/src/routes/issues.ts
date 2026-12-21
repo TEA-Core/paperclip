@@ -25071,6 +25071,7 @@ export function issueRoutes(
         key === monitorPatchKey || key === "status" || key === "comment" || key === "unblockDescriptor"
       );
     const selfGateMaintenanceWrite = monitorOnlyExecutionPolicyWrite || blockedParkExecutionPolicyWrite;
+    const preserveMonitorMaintenancePolicy = selfGateMaintenanceWrite && (previousExecutionPolicy?.stages.length ?? 0) > 0;
     let executionPolicyNeedsLockedRevalidation = false;
     if (executionPolicyWriteRequested) {
       // SUP-13634: a PATCH must not strip the close ladder. An explicitly
@@ -25087,7 +25088,7 @@ export function issueRoutes(
         (req as unknown as Record<string, unknown>).executionPolicyStagesKeyAbsent,
       );
       const parsedExecutionState = parseIssueExecutionState(existing.executionState);
-      const normalizedExecutionPolicy = resolvePatchExecutionPolicy({
+      const resolvedExecutionPolicy = resolvePatchExecutionPolicy({
         raw: req.body.executionPolicy,
         currentPolicy: previousExecutionPolicy,
         stagesKeyAbsent,
@@ -25095,6 +25096,15 @@ export function issueRoutes(
         executionState: parsedExecutionState,
         rearmPointer: rearmExecutionPolicyRequested,
       });
+      let normalizedExecutionPolicy = resolvedExecutionPolicy;
+      if (preserveMonitorMaintenancePolicy && previousExecutionPolicy) {
+        const { monitor: _previousMonitor, ...previousPolicyWithoutMonitor } = previousExecutionPolicy;
+        normalizedExecutionPolicy = {
+          ...previousPolicyWithoutMonitor,
+          ...(storedExecutionPolicyRaw?.commentRequired === false ? { commentRequired: false } : {}),
+          ...(resolvedExecutionPolicy?.monitor ? { monitor: resolvedExecutionPolicy.monitor } : {}),
+        };
+      }
       if (
         req.actor.type !== "board" &&
         previousExecutionPolicy?.stages.some(
@@ -27331,6 +27341,7 @@ export function issueRoutes(
     });
     const issueUpdateData = {
       ...updateFields,
+      ...(preserveMonitorMaintenancePolicy ? { preserveMonitorMaintenancePolicy: true } : {}),
       ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
       ...(req.actor.type === "agent" && (updateFields.resultSchemaRef !== undefined || effectiveStatus === "done")
         || validatedDescriptionOnlyFenceBlocks.length > 0
