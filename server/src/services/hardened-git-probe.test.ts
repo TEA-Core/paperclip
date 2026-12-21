@@ -1070,6 +1070,11 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
       git(layout.repoRoot, "worktree", "remove", worktree);
     }
 
+    function stashForeignWork(worktree: string) {
+      writeFileSync(path.join(worktree, "a.txt"), "stashed foreign work\n");
+      git(worktree, "stash", "push", "-qm", "foreign work");
+    }
+
     it.each([
       ["an ahead OTHER-999-work", "OTHER-999-work", true],
       ["an ahead lower-case other-999-work", "other-999-work", true],
@@ -1100,6 +1105,17 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
       });
     });
 
+    it("refuses a prunable worktree registration whose directory was recreated empty", async () => {
+      const layout = managedLayout();
+      const worktree = layout.addWorktree("SUP-71-purged-workspace");
+      rmSync(worktree, { recursive: true, force: true });
+      mkdirSync(worktree);
+      expect(await probeNoRepositoryWorktree(layout.input)).toEqual({
+        ok: false,
+        reason: "branch SUP-71-purged-workspace belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch",
+      });
+    });
+
     it("refuses a worktree-held branch that becomes unattributed during stash verification", async () => {
       const layout = managedLayout();
       const worktree = layout.addWorktree("SUP-71-purged-workspace");
@@ -1118,6 +1134,84 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
         reason: "branch SUP-71-purged-workspace belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch",
       });
       expect(removed).toBe(true);
+    });
+
+    it("refuses a worktree added during stash verification", async () => {
+      const layout = managedLayout();
+      stashForeignWork(layout.addWorktree("SUP-70-stash-source"));
+      let added = false;
+      fsControl.observeOpen = (file) => {
+        if (file === path.join(layout.repoRoot, ".git", "logs", "refs", "stash")) {
+          fsControl.observeOpen = null;
+          layout.addWorktree("SUP-71-added-during-probe");
+          added = true;
+        }
+      };
+      expect(await probeNoRepositoryWorktree(layout.input)).toEqual({
+        ok: false,
+        reason: "the managed checkout's linked worktrees changed while they were being verified",
+      });
+      expect(added).toBe(true);
+    });
+
+    it("refuses a detached worktree added during stash verification", async () => {
+      const layout = managedLayout();
+      stashForeignWork(layout.addWorktree("SUP-70-stash-source"));
+      let added = false;
+      fsControl.observeOpen = (file) => {
+        if (file === path.join(layout.repoRoot, ".git", "logs", "refs", "stash")) {
+          fsControl.observeOpen = null;
+          git(layout.repoRoot, "worktree", "add", "-q", "--detach", path.join(layout.repoRoot, ".paperclip", "worktrees", "detached-during-probe"), "origin/main");
+          added = true;
+        }
+      };
+      expect(await probeNoRepositoryWorktree(layout.input)).toEqual({
+        ok: false,
+        reason: "the managed checkout's linked worktrees changed while they were being verified",
+      });
+      expect(added).toBe(true);
+    });
+
+    it("refuses a worktree moved during stash verification", async () => {
+      const layout = managedLayout();
+      const worktree = layout.addWorktree("SUP-71-purged-workspace");
+      stashForeignWork(worktree);
+      let moved = false;
+      fsControl.observeOpen = (file) => {
+        if (file === path.join(layout.repoRoot, ".git", "logs", "refs", "stash")) {
+          fsControl.observeOpen = null;
+          git(layout.repoRoot, "worktree", "move", worktree, `${worktree}-moved`);
+          moved = true;
+        }
+      };
+      expect(await probeNoRepositoryWorktree(layout.input)).toEqual({
+        ok: false,
+        reason: "the managed checkout's linked worktrees changed while they were being verified",
+      });
+      expect(moved).toBe(true);
+    });
+
+    it("refuses a worktree that switches between attributed branches during stash verification", async () => {
+      const layout = managedLayout();
+      const worktree = layout.addWorktree("release-one");
+      git(layout.repoRoot, "branch", "release-two", "SUP-7-record-ruling");
+      stashForeignWork(worktree);
+      let switched = false;
+      fsControl.observeOpen = (file) => {
+        if (file === path.join(layout.repoRoot, ".git", "logs", "refs", "stash")) {
+          fsControl.observeOpen = null;
+          git(worktree, "switch", "-q", "release-two");
+          switched = true;
+        }
+      };
+      expect(await probeNoRepositoryWorktree({
+        ...layout.input,
+        projectBranches: new Set(["main", "release-one", "release-two"]),
+      })).toEqual({
+        ok: false,
+        reason: "the managed checkout's linked worktrees changed while they were being verified",
+      });
+      expect(switched).toBe(true);
     });
 
     it("skips a local branch the project names and refuses it once the project does not", async () => {

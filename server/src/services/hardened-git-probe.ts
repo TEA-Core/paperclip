@@ -1452,14 +1452,21 @@ export async function probeNoRepositoryWorktree(
         .split("\0\0")
         .map((record) => record.split("\0").filter((field) => field.length > 0))
         .filter((fields) => fields.length > 0);
-      const existing: Array<{ fields: string[]; worktreePath: string }> = [];
+      const existing: Array<{ fields: string[]; worktreePath: string; registration: string }> = [];
       for (const fields of records) {
         const worktreeField = fields.find((field) => field.startsWith("worktree "));
-        if (!worktreeField) continue;
+        if (!worktreeField || fields.some((field) => field === "prunable" || field.startsWith("prunable "))) continue;
         try {
+          const worktreePath = await realpath(worktreeField.slice("worktree ".length));
+          const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
           existing.push({
             fields,
-            worktreePath: await realpath(worktreeField.slice("worktree ".length)),
+            worktreePath,
+            registration: JSON.stringify([
+              worktreePath,
+              branchField ? branchField.slice("branch refs/heads/".length) : null,
+              fields.includes("detached"),
+            ]),
           });
         } catch {
           continue;
@@ -1468,6 +1475,7 @@ export async function probeNoRepositoryWorktree(
       return existing;
     };
     const existingWorktreeRecords = await readExistingWorktreeRecords();
+    const worktreeRegistrations = new Set(existingWorktreeRecords.map(({ registration }) => registration));
     const worktreeBranches = new Set(existingWorktreeRecords.flatMap(({ fields, worktreePath }) => {
       const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
       if (!branchField || worktreePath === repoRoot) return [];
@@ -1532,7 +1540,8 @@ export async function probeNoRepositoryWorktree(
     }
     const stash = await cardStashRefusal(repoRoot, commonDir, options, input, own.branch);
     if (stash) return refuse(`the shared stash ${stash}`);
-    const finalWorktreeBranches = new Set((await readExistingWorktreeRecords()).flatMap(({ fields, worktreePath }) => {
+    const finalWorktreeRecords = await readExistingWorktreeRecords();
+    const finalWorktreeBranches = new Set(finalWorktreeRecords.flatMap(({ fields, worktreePath }) => {
       const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
       if (!branchField || worktreePath === repoRoot) return [];
       return [branchField.slice("branch refs/heads/".length)];
@@ -1544,9 +1553,10 @@ export async function probeNoRepositoryWorktree(
         );
       }
     }
+    const finalWorktreeRegistrations = new Set(finalWorktreeRecords.map(({ registration }) => registration));
     if (
-      worktreeBranches.size !== finalWorktreeBranches.size ||
-      [...worktreeBranches].some((branch) => !finalWorktreeBranches.has(branch))
+      worktreeRegistrations.size !== finalWorktreeRegistrations.size ||
+      [...worktreeRegistrations].some((registration) => !finalWorktreeRegistrations.has(registration))
     ) {
       return refuse("the managed checkout's linked worktrees changed while they were being verified");
     }
