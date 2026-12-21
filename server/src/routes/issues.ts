@@ -6320,6 +6320,18 @@ export function issueRoutes(
       }
     | { ok: false; status: number; body: Record<string, unknown> };
 
+  async function persistCloseRowAudit(
+    tx: Db,
+    audit: Parameters<typeof logActivity>[1],
+    postCommitPublications: ActivityPublication[],
+  ) {
+    if (audit.action === "issue.record_only_disposition") {
+      await logActivityInTransaction(tx, audit, postCommitPublications);
+      return;
+    }
+    await logActivityInTransactionBestEffort(tx, audit, postCommitPublications);
+  }
+
   // SUP-25336: every door that accepts a structured doneTier resolves the comment
   // and structured sources here, BEFORE any rendering, status write or comment
   // write. A dual-source conflict leaves one refusal row and throws a typed 422
@@ -18877,7 +18889,7 @@ export function issueRoutes(
           // raced close cannot leave an orphan close row behind.
           if (pendingRecoveryCloseRowAudits.length > 0 && issue.status === "done") {
             for (const audit of pendingRecoveryCloseRowAudits) {
-              await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
+              await persistCloseRowAudit(tx as unknown as Db, audit, postCommitActivityPublications);
             }
           }
           // SUP-21910: persist a structured done-tier declaration as an issue
@@ -28142,7 +28154,7 @@ export function issueRoutes(
           // cannot leave an orphan close row behind.
           if (pendingCloseRowAudits.length > 0 && updated.status === "done") {
             for (const audit of pendingCloseRowAudits) {
-              await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
+              await persistCloseRowAudit(tx as unknown as Db, audit, postCommitActivityPublications);
             }
           }
           if (commentAttachmentIds?.length) {
@@ -31410,7 +31422,7 @@ export function issueRoutes(
                 acceptedEscalationDecision.value?.issue.status === "done"
               ) {
                 for (const audit of pendingInteractionCloseRowAudits) {
-                  await logActivityInTransactionBestEffort(tx as unknown as Db, audit, deferredPostCommit.activityPublications);
+                  await persistCloseRowAudit(tx as unknown as Db, audit, deferredPostCommit.activityPublications);
                 }
               }
               if (acceptedEscalationDecision.value && escalationCertifiedDelivery) {
@@ -33691,7 +33703,7 @@ export function issueRoutes(
           // transaction, only after the terminal write landed.
           if (pendingAutoApproveCloseRowAudits.length > 0 && updated.status === "done") {
             for (const audit of pendingAutoApproveCloseRowAudits) {
-              await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
+              await persistCloseRowAudit(tx as unknown as Db, audit, postCommitActivityPublications);
             }
           }
 
