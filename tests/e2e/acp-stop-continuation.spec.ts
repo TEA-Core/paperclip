@@ -2,7 +2,6 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, expect, type APIResponse } from "@playwright/test";
-import { recordTier2MergedDelivery, seedTier2Project } from "./fixtures/tier2-delivery";
 
 async function json(response: APIResponse) {
   const body = await response.text();
@@ -29,31 +28,20 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
         name: "ACP Stop fixture", role: "engineer", adapterType: "claude_local", runner: "legacy",
         adapterConfig: { engine: "acp", cwd: root, stateDir: path.join(root, "state"),
           agentCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve("scripts/mcp-fixtures/servers/acp-stop-agent.mjs"))}`,
-          // Fork divergence (SUP-13716 local ACP credential gate, slice 2c): upstream 018ca5daa
-          // runs this claude_local fixture with no Claude login, but the fork's
-          // prepareClaudeLocalManagedHome refuses a local ACP run whose agent-side home holds no
-          // OAuth credentials unless fileless auth is configured. Upstream also requires a fixture
-          // API key so setup stays offline. The fixture never reads either value.
-          env: { ANTHROPIC_API_KEY: "acp-stop-fixture-key", PAPERCLIP_STOP_FIXTURE_ROOT: root, PAPERCLIP_STOP_FIXTURE_FINISH_TASK: "1", CLAUDE_CODE_OAUTH_TOKEN: "paperclip-e2e-fixture-placeholder", ...(unfinishedWrite ? { PAPERCLIP_STOP_FIXTURE_TOOL: "write" } : {}) },
+          // The ACP fixture has no provider login. Use a fixture key to keep setup offline.
+          env: { ANTHROPIC_API_KEY: "acp-stop-fixture-key", PAPERCLIP_STOP_FIXTURE_ROOT: root, PAPERCLIP_STOP_FIXTURE_FINISH_TASK: "1", ...(unfinishedWrite ? { PAPERCLIP_STOP_FIXTURE_TOOL: "write" } : {}) },
         }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
       } }));
-      // SUP-21902: the fixture closes this task at Tier 2, so the task needs a repo-backed
-      // project, the company GitHub credential, and a recorded merged pull_request work product.
-      const project = await seedTier2Project(request, company.id, "ACP Stop repo", root);
       await expect.poll(async () => (await json(await request.get(`/api/agents/${owner.id}`))).lifecycleState,
         { timeout: 45_000 }).toBe("ready");
       const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: {
         title: "ACP Stop continuation", status: "backlog", assigneeAgentId: owner.id,
-        projectId: project.id, deliveryRequirement: "record_only",
       } }));
-      await recordTier2MergedDelivery(request, issue.id);
       await json(await request.patch(`/api/issues/${issue.id}`, { data: { status: "todo" } }));
       await expect.poll(async () => (await readFile(path.join(root, "prompts"), "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length, { timeout: 45_000 }).toBe(1);
       const [active] = await json(await request.get(`/api/issues/${issue.id}/live-runs`));
       expect(active).toBeTruthy();
       await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
-      // The detail skeleton can outlive navigation under a busy CI worker.
-      await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
       const editor = page.getByRole("textbox", { name: "editable markdown" });
       await editor.fill("List my recent Drive files.");
       await page.getByRole("button", { name: "Send", exact: true }).click();
@@ -75,17 +63,11 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       expect(stopped.resultJson?.executionCancellation?.state).toBe("acknowledged");
       const writesAtStop = unfinishedWrite ? await readFile(path.join(root, "writes"), "utf8") : null;
       await page.reload();
-      await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
       if (stopResponse) {
         await expect(page.getByTestId("paused-composer-takeover")).toHaveCount(0);
         await expect(editor).toBeVisible();
         expect((await json(await request.get(`/api/issues/${issue.id}/tree-control/state`))).activePauseHold).toBeNull();
         await expect(page.getByRole("button", { name: "Resume task", exact: true })).toHaveCount(0);
-        // Upstream's contract: Stop ends only the response and saves the queued input; the next
-        // explicit send (a new direction, or "Send queued messages") delivers it once. The fork arm
-        // that adopted the saved input into a successor at Stop is gone: the in-file release now
-        // carries upstream's operator-stop pre-drain exit and holds deferred input while the stopped
-        // execution still owns its lease (heartbeat/run-control.ts releaseIssueExecutionAndPromote).
         const saved = await json(await request.get(`/api/issues/${issue.id}/queued-comments`));
         expect(JSON.stringify(saved.entries)).toContain("List my recent Drive files.");
         expect((await readFile(path.join(root, "prompts"), "utf8")).trim().split("\n")).toHaveLength(1);
@@ -96,12 +78,7 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
           await page.getByRole("button", { name: "Send", exact: true }).click();
         }
       }
-      // Fork divergence (SUP-12693 done-tier close comment, slice 2c): upstream 018ca5daa posts
-      // this reply only when the run finalizes, but the fork fixture closes with a reply-bearing
-      // Tier 2 comment mid-turn, so until the run settles the reply also renders as the live
-      // transcript interstitial and an unscoped getByText hits a strict-mode violation. Assert
-      // on the posted agent reply bubble, which is the answer this journey checks for.
-      await expect(page.getByTestId("task-chat-agent-bubble").getByText("Answered the pending follow-up once.", { exact: false })).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText("Answered the pending follow-up once.", { exact: false })).toBeVisible({ timeout: 30_000 });
       await expect.poll(async () => (await json(await request.get(`/api/issues/${issue.id}/live-runs`))).length).toBe(0);
       const prompts = (await readFile(path.join(root, "prompts"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
       expect(prompts).toHaveLength(2);
@@ -117,8 +94,7 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       await expect(page.getByRole("dialog")).toHaveCount(0);
     } finally {
       await request.patch(`/api/companies/${company.id}`, { data: { status: "archived" } });
-      await request.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: originalSettings.enableClassicTaskInterface } });
-      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await rm(root, { recursive: true, force: true });
     }
   });
 }
