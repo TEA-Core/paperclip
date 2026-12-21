@@ -2731,6 +2731,8 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     expect(stored?.inputTokens).toBe(2_500_000_000);
     expect(stored?.cachedInputTokens).toBe(3_000_000_000);
     expect(stored?.outputTokens).toBe(2_200_000_000);
+  });
+
   it("joins heartbeat_runs without a lateral LIMIT 1 subquery on all-time byUser and preserves attribution parity", async () => {
     const companyId = randomUUID();
     const foreignCompanyId = randomUUID();

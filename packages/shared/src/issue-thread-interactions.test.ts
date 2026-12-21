@@ -729,6 +729,8 @@ describe("issue thread interaction schemas", () => {
       version: 1,
       outcome: "resolved",
     })).toThrow();
+  });
+
   it("parses request_decision_view payloads with defaults and safe media", () => {
     const parsed = createIssueThreadInteractionSchema.parse({
       kind: "request_decision_view",

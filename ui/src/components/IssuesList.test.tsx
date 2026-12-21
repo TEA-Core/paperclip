@@ -49,6 +49,7 @@ const mockAccessApi = vi.hoisted(() => ({
 const mockExecutionWorkspacesApi = vi.hoisted(() => ({
   list: vi.fn(),
   listSummaries: vi.fn(),
+  listSummariesByIds: vi.fn(),
 }));
 
 const mockInstanceSettingsApi = vi.hoisted(() => ({
@@ -358,6 +359,7 @@ describe("IssuesList", () => {
     mockAccessApi.listUserDirectory.mockReset();
     mockExecutionWorkspacesApi.list.mockReset();
     mockExecutionWorkspacesApi.listSummaries.mockReset();
+    mockExecutionWorkspacesApi.listSummariesByIds.mockReset();
     mockInstanceSettingsApi.getExperimental.mockReset();
     mockExternalObjectsApi.getIssueSummaries.mockReset();
     mockIssuesApi.list.mockResolvedValue([]);
@@ -368,6 +370,7 @@ describe("IssuesList", () => {
     mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
     mockExecutionWorkspacesApi.list.mockResolvedValue([]);
     mockExecutionWorkspacesApi.listSummaries.mockResolvedValue([]);
+    mockExecutionWorkspacesApi.listSummariesByIds.mockResolvedValue([]);
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({
       enableIsolatedWorkspaces: false,
       enableExternalObjects: false,
@@ -969,7 +972,7 @@ describe("IssuesList", () => {
       JSON.stringify({ groupBy: "workspace", sortField: "updated", sortDir: "desc" }),
     );
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableIsolatedWorkspaces: true });
-    mockExecutionWorkspacesApi.listSummaries.mockResolvedValue([
+    mockExecutionWorkspacesApi.listSummariesByIds.mockResolvedValue([
       {
         id: "execution-workspace-1",
         name: "Feature Branch",
@@ -991,7 +994,7 @@ describe("IssuesList", () => {
       workspaces: [{ id: "project-workspace-1", name: "Primary workspace" }],
       primaryWorkspace: { id: "project-workspace-1" },
       executionWorkspacePolicy: { defaultProjectWorkspaceId: "project-workspace-1" },
-    } as Project;
+    } as unknown as Project;
 
     const { root } = renderWithQueryClient(
       <IssuesList
@@ -2140,7 +2143,7 @@ describe("IssuesList", () => {
   it("filters the list to a single workspace when a workspace name is clicked", async () => {
     localStorage.setItem("paperclip:test-issues:company-1:issue-columns", JSON.stringify(["id", "workspace"]));
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableIsolatedWorkspaces: true });
-    mockExecutionWorkspacesApi.listSummaries.mockResolvedValue([
+    mockExecutionWorkspacesApi.listSummariesByIds.mockResolvedValue([
       {
         id: "workspace-alpha",
         name: "Alpha",
@@ -2485,9 +2488,9 @@ describe("IssuesList", () => {
     });
   });
 
-  it("uses workspace summaries instead of the full workspace list on the issues page", async () => {
+  it("does not request workspace summaries when no workspace ids are referenced", async () => {
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableIsolatedWorkspaces: true });
-    mockExecutionWorkspacesApi.listSummaries.mockResolvedValue([]);
+    mockExecutionWorkspacesApi.listSummariesByIds.mockResolvedValue([]);
 
     const { root } = renderWithQueryClient(
       <IssuesList
@@ -2501,7 +2504,9 @@ describe("IssuesList", () => {
     );
 
     await waitForAssertion(() => {
-      expect(mockExecutionWorkspacesApi.listSummaries).toHaveBeenCalledWith("company-1");
+      expect(container.textContent).toContain("PAP-1");
+      expect(mockExecutionWorkspacesApi.listSummariesByIds).not.toHaveBeenCalled();
+      expect(mockExecutionWorkspacesApi.listSummaries).not.toHaveBeenCalled();
       expect(mockExecutionWorkspacesApi.list).not.toHaveBeenCalled();
     });
 

@@ -351,6 +351,7 @@ describe("paperclip MCP tools", () => {
       title: "Assigned follow-up",
       workMode: "standard",
       priority: "medium",
+      visibility: "open",
       assigneeAgentId: "22222222-2222-2222-2222-222222222222",
       parkDeliberately: false,
       requestDepth: 0,
@@ -814,6 +815,8 @@ describe("paperclip MCP tools", () => {
     const [prefixedUrl] = fetchMock.mock.calls[1] as [string];
     expect(String(relativeUrl)).toBe("http://localhost:3100/api/health");
     expect(String(prefixedUrl)).toBe("http://localhost:3100/api/health");
+  });
+
   it("omits paperclipRequestDecisionView unless enableInteractiveDecisionViews is enabled", async () => {
     const defaultTools = createToolDefinitions(makeClient());
     expect(defaultTools.some((tool) => tool.name === "paperclipRequestDecisionView")).toBe(false);

@@ -831,7 +831,7 @@ export async function mergeDirectoryWithBaseline(input: {
   snapshots?: { source: DirectorySnapshot; current?: DirectorySnapshot };
   /** Mode for directories the merge creates; defaults to mkdir's umask mode. */
   newDirectoryMode?: number;
-  checkRepositories: boolean;
+  checkRepositories?: boolean;
   runDir?: string;
   publishedDir?: string;
   repositoryLimits?: Partial<RestoredSettingsLimits>;

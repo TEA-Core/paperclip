@@ -26,6 +26,7 @@ import {
   type RequestCheckboxConfirmationInteraction,
   type RequestConfirmationInteraction,
   type RequestConfirmationTarget,
+  type RequestDecisionViewInteraction,
   type RequestBoardApprovalInteraction,
   type RequestItemVerdictsInteraction,
   type RequestItemVerdictsItem,

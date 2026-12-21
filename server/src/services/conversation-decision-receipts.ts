@@ -28,6 +28,7 @@ export function conversationDecisionReceiptsService(db: Db) {
     identifier: issues.identifier,
     projectId: issues.projectId,
     parentId: issues.parentId,
+    createdByAgentId: issues.createdByAgentId,
     assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId,
     status: issues.status,

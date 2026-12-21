@@ -660,8 +660,7 @@ export function issueTreeControlService(db: Db) {
         chain.depth asc, hold.created_at desc, hold.id desc
       limit 1
     `);
-    const rows = Array.isArray(result) ? result : result.rows ?? [];
-    const effectiveHold = rows[0];
+    const effectiveHold = result[0];
     if (!effectiveHold) return null;
     return {
       holdId: effectiveHold.id,

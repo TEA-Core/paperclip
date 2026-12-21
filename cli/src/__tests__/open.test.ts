@@ -114,14 +114,15 @@ describe("paperclipai open", () => {
     expect(resolveRunInstanceId({ config: "/elsewhere/config.json" })).toBe("default");
   });
 
-  it("loads the selected instance's .env, not another instance's, before choosing the mode", async () => {
-    const { loadPaperclipEnvFile } = await import("../config/env.js");
+  it("reads the selected instance's .env, not another instance's, before choosing the mode", async () => {
+    const { readPaperclipEnvEntries, resolvePaperclipEnvFile } = await import("../config/env.js");
     const { resolveLocalBoardConfigPath } = await import("../commands/open.js");
-    writeInstanceConfig("default", "local_trusted");
+    const defaultConfig = writeInstanceConfig("default", "local_trusted");
     writeFileSync(path.join(home, "instances", "default", ".env"), "PAPERCLIP_DEPLOYMENT_MODE=authenticated\n");
     const fooConfig = writeInstanceConfig("foo", "local_trusted");
     expect(resolveLocalBoardConfigPath({ instance: "foo" })).toBe(fooConfig);
-    loadPaperclipEnvFile(resolveLocalBoardConfigPath({ instance: "foo" }));
+    expect(readPaperclipEnvEntries(resolvePaperclipEnvFile(defaultConfig)).PAPERCLIP_DEPLOYMENT_MODE).toBe("authenticated");
+    expect(readPaperclipEnvEntries(resolvePaperclipEnvFile(fooConfig)).PAPERCLIP_DEPLOYMENT_MODE).toBeUndefined();
     expect(process.env.PAPERCLIP_DEPLOYMENT_MODE).toBeUndefined();
     expect(resolveLocalBoardTarget({ instance: "foo" }).deploymentMode).toBe("local_trusted");
   });

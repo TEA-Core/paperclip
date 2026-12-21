@@ -76,9 +76,9 @@ export const expandedMcpCapabilities: Capability[] = [
     schema: z.object({
       ...task,
       requestId,
-      comment: updateIssueSchema.shape.comment,
-      summary: updateIssueSchema.shape.summary,
-      output: updateIssueSchema.shape.output,
+      comment: updateIssueObjectSchema.shape.comment,
+      summary: updateIssueObjectSchema.shape.summary,
+      output: updateIssueObjectSchema.shape.output,
       schemaBlocks: z.array(mcpFinishSchemaBlockItem).max(MAX_ISSUE_SCHEMA_BLOCKS).optional(),
     }).strict(),
     run: async (p, a, api) => {

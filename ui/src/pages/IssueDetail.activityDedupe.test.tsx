@@ -67,6 +67,7 @@ const BASE_ISSUE: Issue = {
   status: "in_progress",
   priority: "medium",
   reviewPolicy: null,
+  deliveryRequirement: "repository_delivery",
   assigneeAgentId: null,
   assigneeUserId: "user-1",
   responsibleUserId: null,

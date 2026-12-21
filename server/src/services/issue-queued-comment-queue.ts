@@ -157,6 +157,7 @@ const queuedCommentsIssueContextColumns = {
   identifier: issues.identifier,
   projectId: issues.projectId,
   parentId: issues.parentId,
+  createdByAgentId: issues.createdByAgentId,
   assigneeAgentId: issues.assigneeAgentId,
   assigneeUserId: issues.assigneeUserId,
   status: issues.status,
@@ -165,6 +166,7 @@ const queuedCommentsIssueContextColumns = {
   responsibleUserId: issues.responsibleUserId,
   executionWorkspaceId: issues.executionWorkspaceId,
   conversationAgentId: issues.conversationAgentId,
+  conversationUserId: issues.conversationUserId,
   executionRunId: issues.executionRunId,
 };
 

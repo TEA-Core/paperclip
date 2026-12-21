@@ -229,7 +229,8 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
       expect(next.resolvedWorkspace.unusedSavedFolder).toBeUndefined();
       const services = () => startHeartbeatRuntimeServices(db, { run: base.input.run, agent: base.input.agent, issueId: base.issue.id, issueRef: null,
         executionWorkspace: next.executionWorkspace, persistedExecutionWorkspace: next.persistedExecutionWorkspace, context: {},
-        issuesSvc: issueService(db), onLog: async () => {}, hostExecutionWorkspaceConfig: {}, adapterEnv: {}, workspaceOperationRecorder: next.workspaceOperationRecorder });
+        issuesSvc: issueService(db), onLog: async () => {}, hostExecutionWorkspaceConfig: {}, adapterEnv: {}, workspaceOperationRecorder: next.workspaceOperationRecorder,
+        guardContextSnapshotWrite: async ({ write }) => write() });
       await services();
       await services();
     }

@@ -80,6 +80,9 @@ describeEmbedded("Paperclip semantic mock/production conformance", () => {
     },
   };
 
+  const TIER_1_DECLARATION =
+    "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: semantic conformance fixture probe confirms the changed path is live.";
+
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-semantic-conformance-");
     const db = createDb(temporary.connectionString);
@@ -152,8 +155,6 @@ describeEmbedded("Paperclip semantic mock/production conformance", () => {
     // contract does not model. So the finish_task vectors run through BOTH adapters with a Tier-2
     // declaration appended to the summary — mock and production must still agree on every other
     // field — and one production-only check pins the divergence: an undeclared close is refused.
-    const TIER_1_DECLARATION =
-      "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: semantic conformance fixture probe confirms the changed path is live.";
     const upstreamVectors = CAPABILITY_HIGH_RISK_SEMANTIC_VECTORS.filter(
       (vector) => vector.operationId !== "finish_task",
     );
@@ -212,6 +213,9 @@ describeEmbedded("Paperclip semantic mock/production conformance", () => {
     const db = createDb(temporary.connectionString);
     const taskId = randomUUID();
     const runId = randomUUID();
+    const [seededTask] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId })
+      .from(issues)
+      .where(eq(issues.id, ids.worlds.default.taskId));
     await db.insert(issues).values({
       id: taskId,
       companyId: ids.companyId,
@@ -222,6 +226,14 @@ describeEmbedded("Paperclip semantic mock/production conformance", () => {
       priority: "medium",
       assigneeAgentId: ids.actorId,
       resultSchemaRef: "finding@1",
+      executionWorkspaceId: seededTask?.executionWorkspaceId ?? null,
+    });
+    await db.insert(issueWorkProducts).values({
+      companyId: ids.companyId, issueId: taskId, type: "pull_request", provider: "github",
+      externalId: "TEA-Core/paperclip#404", title: "PR #404 TEA-Core/paperclip",
+      url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
+      reviewState: "none", isPrimary: true, healthStatus: "unknown",
+      metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
     });
     await db.insert(heartbeatRuns).values({
       id: runId,
@@ -318,7 +330,7 @@ describeEmbedded("Paperclip semantic mock/production conformance", () => {
             operationId: "finish_task",
             input: {
               idempotencyKey: "structured-valid-1",
-              summary: "Verified structured conformance output",
+              summary: `Verified structured conformance output\n\n${TIER_1_DECLARATION}`,
               output: { severity: "high", title: "Parity finding" },
               schemaBlocks: [
                 {

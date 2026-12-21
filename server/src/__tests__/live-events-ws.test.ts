@@ -301,6 +301,8 @@ describe("setupLiveEventsWebSocketServer", () => {
       client.terminate();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
+  });
+
   it("rejects expired agent API keys and inactive/setup-held agents on WebSocket upgrade", async () => {
     const makeAgentUpgradeDb = (
       keyRow: Record<string, unknown> | null,

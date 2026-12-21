@@ -157,6 +157,7 @@ function makeProject(): Project {
     pauseReason: null,
     pausedAt: null,
     executionWorkspacePolicy: null,
+    defaultExecutionPolicy: null,
     codebase: { workspaceId: null, repoUrl: null, repoRef: null, defaultRef: null, repoName: null, localFolder: null, managedFolder: "", effectiveLocalFolder: "", origin: "managed_checkout" },
     workspaces: [],
     primaryWorkspace: null,

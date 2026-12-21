@@ -300,7 +300,6 @@ function registerModuleMocks() {
     goalService: () => ({}),
     heartbeatService: () => mockHeartbeatService,
     instanceSettingsService: () => ({
-      getExperimental: vi.fn(async () => ({ enableExternalObjects: false })),
       get: vi.fn(async () => ({
         id: "instance-settings-1",
         general: {
@@ -5129,6 +5128,8 @@ describe("issue thread interaction routes", () => {
         expect(res.status).toBe(403);
         expect(mockInteractionService.reconcileAcceptedConfirmationClose).not.toHaveBeenCalled();
       });
+  });
+
   describe("request_decision_view experimental gate (enableInteractiveDecisionViews)", () => {
     const decisionViewBody = {
       kind: "request_decision_view",
@@ -5236,4 +5237,5 @@ describe("issue thread interaction routes", () => {
       expect(mockInteractionService.submitDecisionView).toHaveBeenCalledTimes(1);
     });
   });
+});
 });

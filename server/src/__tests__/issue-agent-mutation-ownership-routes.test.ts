@@ -1888,7 +1888,7 @@ describe("agent issue mutation checkout ownership", () => {
     });
   });
 
-  it("allows comment-only PATCH with summary under issue:comment without requiring issue:mutate", async () => {
+  it("keeps summary-only PATCH under issue:mutate rather than the upstream comment grant", async () => {
     mockAccessService.decide.mockImplementation(async (input: { action: string }) => ({
       allowed: input.action === "issue:comment" || input.action === "issue:read",
       action: input.action,
@@ -1907,17 +1907,8 @@ describe("agent issue mutation checkout ownership", () => {
       .patch(`/api/issues/${issueId}`)
       .send({ summary: "Status note via summary alias." });
 
-    expect(commentRes.status, JSON.stringify(commentRes.body)).toBe(200);
-    expect(mockAccessService.decide).not.toHaveBeenCalledWith(
-      expect.objectContaining({ action: "issue:mutate" }),
-    );
-    expect(mockIssueService.addComment).toHaveBeenCalledWith(
-      issueId,
-      "Status note via summary alias.",
-      expect.any(Object),
-      expect.any(Object),
-      expect.any(Object),
-    );
+    expect(commentRes.status, JSON.stringify(commentRes.body)).toBe(403);
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
 
     const mutateRes = await request(app)
       .patch(`/api/issues/${issueId}`)
@@ -2883,6 +2874,7 @@ describe("agent issue mutation checkout ownership", () => {
         actorUserId: "board-user",
         actorAgentId: null,
       }),
+      expect.anything(),
     );
     expect(mockIssueService.update.mock.calls.at(-1)?.[1]?.workflowControlledAssignment).toBeUndefined();
 
@@ -2896,7 +2888,7 @@ describe("agent issue mutation checkout ownership", () => {
       ownerAgentId,
       ["todo"],
       null,
-      { actorUserId: "board-user" },
+      { actorUserId: "board-user", enforceExecutionPolicySeatRules: true },
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -2959,6 +2951,7 @@ describe("agent issue mutation checkout ownership", () => {
       ownerAgentId,
       ["todo"],
       ownerRunId,
+      { enforceExecutionPolicySeatRules: true },
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -3020,7 +3013,7 @@ describe("agent issue mutation checkout ownership", () => {
     const boardApp = await createApp(boardActor());
     const res = await request(boardApp)
       .patch(`/api/issues/${issueId}`)
-      .send({ visibility: "private", status: "done", assigneeAgentId: ownerAgentId });
+      .send({ visibility: "private", status: "done" });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockEnsurePersonalPrivateProject).toHaveBeenCalledWith(
@@ -3073,6 +3066,7 @@ describe("agent issue mutation checkout ownership", () => {
       ownerType: "board",
       ownerAgentId: null,
       returnOwnerAgentId: null,
+      evidence: {},
     });
 
     const res = await request(await createApp(boardActor()))
