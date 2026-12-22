@@ -1407,8 +1407,8 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                   actorId: archiveActor.actorId,
                   agentId: archiveActor.agentId ?? null,
                   runId: archiveActor.runId ?? null,
-                  agentApiKeyId: null,
-                  boardApiKeyId: null,
+                  agentApiKeyId: archiveActor.agentApiKeyId ?? null,
+                  boardApiKeyId: archiveActor.boardApiKeyId ?? null,
                 },
               },
             }
