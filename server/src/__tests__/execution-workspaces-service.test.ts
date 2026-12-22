@@ -12,8 +12,11 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
+  agentApiKeys,
   applyPendingMigrations,
   agents,
+  authUsers,
+  boardApiKeys,
   companies,
   createDb,
   databaseWorkPending,
@@ -9622,7 +9625,10 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
+    await db.delete(agentApiKeys);
+    await db.delete(boardApiKeys);
     await db.delete(agents);
+    await db.delete(authUsers);
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
@@ -10062,6 +10068,266 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
         responsibleUserId: null,
         details: rows[0]!.details,
       });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("persists every attribution input on its own column across the detach and close paths", async () => {
+    // Every actor and key field carries a distinct non-null value, so a
+    // dropped, swapped, or misrouted field lands on the wrong column and
+    // fails. The agent API key resolves the responsible user through its key
+    // row; the board key stamps its own id; the run must exist for its id to
+    // stamp without tripping the run foreign key.
+    const seeded = await seed();
+    const agentId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId: seeded.companyId,
+      name: "Attribution Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const keyResponsibleUserId = "credential-responsible";
+    const agentKeyId = randomUUID();
+    await db.insert(agentApiKeys).values({
+      id: agentKeyId,
+      agentId,
+      companyId: seeded.companyId,
+      name: "Attribution key",
+      keyHash: `synthetic-hash-${agentKeyId}`,
+      responsibleUserId: keyResponsibleUserId,
+    });
+    const boardUserId = `synthetic-user-${randomUUID()}`;
+    await db.insert(authUsers).values({
+      id: boardUserId,
+      name: "Synthetic User",
+      email: `${boardUserId}@example.test`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const boardKeyId = randomUUID();
+    await db.insert(boardApiKeys).values({
+      id: boardKeyId,
+      userId: boardUserId,
+      companyId: seeded.companyId,
+      name: "Synthetic board key",
+      keyHash: `synthetic-hash-${boardKeyId}`,
+    });
+    const runCarrierId = randomUUID();
+    await db.insert(issues).values({
+      id: runCarrierId,
+      companyId: seeded.companyId,
+      projectId: seeded.projectId,
+      projectWorkspaceId: seeded.projectWorkspaceId,
+      title: "Run carrier",
+      status: "todo",
+      priority: "medium",
+      issueNumber: 900,
+      identifier: "T-900",
+    });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: seeded.companyId,
+      agentId,
+      status: "running",
+      issueId: runCarrierId,
+    });
+    const actorId = randomUUID();
+    const fullActor = {
+      actorType: "agent" as const,
+      actorId,
+      agentId,
+      runId,
+      agentApiKeyId: agentKeyId,
+      boardApiKeyId: boardKeyId,
+    };
+    const keyOnlyActor = {
+      actorType: "system" as const,
+      actorId: "terminal-cleanup",
+      agentId,
+      runId,
+      agentApiKeyId: agentKeyId,
+      boardApiKeyId: boardKeyId,
+    };
+
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    try {
+      const svc = executionWorkspaceService(db);
+      const outcomes: Array<Record<string, unknown>> = [];
+      const variants = [
+        {
+          name: "detach",
+          archived: true,
+          actor: fullActor,
+          expectedDetails: {
+            cleanupReason: "existing_archive_reason",
+            cause: "reprovision_close",
+          },
+        },
+        {
+          name: "close",
+          archived: false,
+          actor: fullActor,
+          expectedDetails: {
+            cleanupReason: "re-provisioned_by_patch",
+            cause: "reprovision_close",
+          },
+        },
+        {
+          name: "unattributed-detach",
+          archived: true,
+          actor: keyOnlyActor,
+          expectedDetails: {
+            cleanupReason: "existing_archive_reason",
+            cause: "reprovision_close",
+          },
+        },
+      ];
+      let issueNumber = 100;
+      for (const variant of variants) {
+        issueNumber += 1;
+        const workspaceId = randomUUID();
+        await db.insert(executionWorkspaces).values({
+          id: workspaceId,
+          companyId: seeded.companyId,
+          projectId: seeded.projectId,
+          projectWorkspaceId: seeded.projectWorkspaceId,
+          mode: "isolated_workspace",
+          strategyType: "git_worktree",
+          name: `Attribution vehicle ${variant.name}`,
+          status: variant.archived ? "archived" : "active",
+          providerType: "git_worktree",
+        });
+        const issueId = await seedIssue(seeded, {
+          issueNumber,
+          executionWorkspaceId: workspaceId,
+          executionWorkspacePreference: "reuse_existing",
+        });
+        const archivedAt = new Date("2026-12-04T05:00:00.000Z");
+        if (variant.archived) {
+          await db.update(executionWorkspaces).set({
+            closedAt: archivedAt,
+            cleanupReason: "existing_archive_reason",
+            updatedAt: archivedAt,
+          }).where(eq(executionWorkspaces.id, workspaceId));
+          await detachIssuesFromClosedExecutionWorkspace(db, {
+            companyId: seeded.companyId,
+            executionWorkspaceId: workspaceId,
+            detachOpenIssues: true,
+            cleanupReason: "existing_archive_reason",
+            cause: "reprovision_close",
+            archivedAt,
+            actor: variant.actor,
+          });
+        } else {
+          const queue: ActivityPublication[] = [];
+          const result = await svc.closePinnedWorkspaceForReprovision(workspaceId, {
+            companyId: seeded.companyId,
+            actor: variant.actor,
+            postCommitPublications: queue,
+          });
+          expect(result.outcome).toBe("archived");
+          for (const publication of queue) publishActivity(publication);
+        }
+        const [workspace] = await db.select({
+          closedAt: executionWorkspaces.closedAt,
+        }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+        const [row] = await db.select({
+          entityId: activityLog.entityId,
+          actorType: activityLog.actorType,
+          actorId: activityLog.actorId,
+          agentId: activityLog.agentId,
+          runId: activityLog.runId,
+          boardApiKeyId: activityLog.boardApiKeyId,
+          responsibleUserId: activityLog.responsibleUserId,
+          details: activityLog.details,
+          createdAt: activityLog.createdAt,
+        }).from(activityLog).where(and(
+          eq(activityLog.entityId, issueId),
+          eq(activityLog.action, "issue.execution_workspace_detached"),
+        ));
+        outcomes.push({
+          name: variant.name,
+          workspaceId,
+          issueId,
+          actor: variant.actor,
+          expectedDetails: variant.expectedDetails,
+          expectedCreatedAt: (variant.archived ? archivedAt : workspace?.closedAt)?.getTime(),
+          row: { ...row, createdAt: row?.createdAt.getTime() },
+          events: received.filter(
+            (payload) => payload.entityId === issueId
+              && payload.action === "issue.execution_workspace_detached",
+          ),
+        });
+      }
+      // One assertion pins the whole table: each persisted column and each
+      // published field equals the input that owns it, on every path.
+      expect(outcomes.map((outcome) => {
+        const typed = outcome as {
+          name: string;
+          workspaceId: string;
+          issueId: string;
+          actor: {
+            actorType: string;
+            actorId: string;
+            agentId: string;
+            runId: string;
+            agentApiKeyId: string;
+            boardApiKeyId: string;
+          };
+          expectedDetails: Record<string, unknown>;
+          expectedCreatedAt: number | undefined;
+          row: Record<string, unknown>;
+          events: Array<Record<string, unknown>>;
+        };
+        const details = {
+          executionWorkspaceId: typed.workspaceId,
+          ...typed.expectedDetails,
+          reason: "closed_execution_workspace",
+        };
+        return {
+          name: typed.name,
+          row: typed.row,
+          events: typed.events,
+          expectedRow: {
+            entityId: typed.issueId,
+            actorType: typed.actor.actorType,
+            actorId: typed.actor.actorId,
+            agentId,
+            runId,
+            boardApiKeyId: boardKeyId,
+            responsibleUserId: keyResponsibleUserId,
+            details,
+            createdAt: typed.expectedCreatedAt,
+          },
+          expectedEvents: [{
+            issueId: typed.issueId,
+            actorType: typed.actor.actorType,
+            actorId: typed.actor.actorId,
+            action: "issue.execution_workspace_detached",
+            entityType: "issue",
+            entityId: typed.issueId,
+            agentId,
+            runId,
+            boardApiKeyId: boardKeyId,
+            responsibleUserId: keyResponsibleUserId,
+            details,
+          }],
+        };
+      }).map(({ name, row, events, expectedRow, expectedEvents }) => {
+        expect(row, name).toEqual(expectedRow);
+        expect(events, name).toEqual(expectedEvents);
+        return name;
+      })).toEqual(["detach", "close", "unattributed-detach"]);
     } finally {
       unsubscribe();
     }
