@@ -177,7 +177,13 @@ Entering `blocked` requires a routable waiting path. An issue may transition int
 - a pending issue-thread interaction or linked approval that names the responder
 - a structured unblock descriptor naming `{owner, action}`, where `owner` is an agent id, user id, or the board, and `action` is the concrete step that unblocks the issue
 
-When a structured unblock descriptor is the waiting path, Paperclip immediately notifies the named owner: an agent owner gets a wake, a user or board owner gets an inbox notification. Prose-only blocked — free-text that names an owner or action in a comment without any of the paths above — routes to nobody. It is rejected at the API or auto-classified as `needs_attention` with a board notification, never silently accepted as a healthy waiting state.
+When a structured unblock descriptor is the waiting path, entering `blocked`
+wakes a named agent owner once. A user- or board-owned descriptor does not wake
+an agent; it appears in the board attention feed, restricted to the named user
+when applicable. Prose-only blocked — free-text that names an owner or action in
+a comment without any of the paths above — routes to nobody. It is rejected at
+the API or auto-classified as `needs_attention` with a board notification, never
+silently accepted as a healthy waiting state.
 
 The attention feed treats a board- or current-user-owned unblock descriptor as
 an operator seat. Its descriptor card stays out of the feed only while that
@@ -190,6 +196,13 @@ missing or expired monitor, a mismatched policy, or an exhausted monitor also
 keeps the descriptor card visible. This suppression is limited to the descriptor
 card; a terminal blocker that independently needs attention remains in the feed
 and its summary count.
+
+The feed also surfaces an agent-owned descriptor when the descriptor names the
+blocked issue's current assignee and the blocker tree is live. This condition
+reads only the descriptor owner, the current assignee, and live dependency
+state; it does not suppress the descriptor action from the board. Other
+agent-owned descriptors continue to route to their named agent rather than
+becoming board decisions.
 
 An agent-owned unblock request can become a passive wait after its exact notification finishes. Idle sleep requires the current owner, action, blocked transition, and same-company wake receipt to match. A coalesced notification also requires its target run to finish cleanup and accounting. The issue and its unblock action stay unchanged; pending work and ready dependencies still prevent sleep.
 
