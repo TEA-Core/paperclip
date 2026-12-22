@@ -384,15 +384,15 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 
   it.each(capEvidenceCases)("bounds aggregate $field evidence from $evidenceLength characters at $count", async ({ field, evidenceLength, count }) => {
     const owner = await seed({ usageJson: {
-      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
-      inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, [field]: count,
-      pricingProvenance: { source: "provider_reported", version: "test", evidence: "x".repeat(evidenceLength) },
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.02,
+      inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, [field]: count,
+      pricingProvenance: { source: "provider_reported", version: "ra", evidence: "x".repeat(evidenceLength) },
     } });
     expect(await accountRunCost(db, owner.runId)).toBe(true);
     const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
     expect(charge).toMatchObject({ costStatus: "estimated" });
     expect(charge[field]).toBe(Number.MAX_SAFE_INTEGER);
-    expect(charge.pricingProvenance).toMatchObject({ source: "provider_reported", version: "test" });
+    expect(charge.pricingProvenance).toMatchObject({ source: "provider_reported", version: "ra" });
     const evidence = charge.pricingProvenance?.evidence as string | undefined;
     expect(evidence).toHaveLength(1000);
     expect(evidence?.startsWith("x")).toBe(true);
@@ -402,7 +402,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("preserves estimated status and provenance below the cap", async () => {
     const owner = await seed({ usageJson: {
       accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
-      costStatus: "estimated", inputTokens: 1, cachedInputTokens: 0, outputTokens: 0,
+      costStatus: "estimated", inputTokens: Number.MAX_SAFE_INTEGER - 1, cachedInputTokens: 0, outputTokens: 0,
       pricingProvenance: { source: "rate_card", version: "rates-v1", evidence: "estimated from the rate card" },
     } });
     expect(await accountRunCost(db, owner.runId)).toBe(true);
@@ -653,6 +653,20 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const growth = events.find(event => event.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
     expect(growth).toMatchObject({ costStatus: "estimated" });
     expect(growth?.pricingProvenance?.evidence).toContain("token count capped at Number.MAX_SAFE_INTEGER");
+  });
+
+  it("keeps missing-price late usage unpriced below the cap", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0, 20);
+    late.receipt = { ...late.receipt, costUsd: null, costStatus: "reported" };
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const events = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    const growth = events.find(event => event.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
+    expect(growth).toMatchObject({ costStatus: "unpriced", costCents: 0 });
   });
 
   it("keeps unpriced late usage capped at Number.MAX_SAFE_INTEGER unpriced", async () => {
