@@ -150,8 +150,7 @@ function scanRecord(table: EvidenceTable, row: Row, state: ScanState, uuids: Set
     if (column.structural) return { table: table.name, column: column.name, label: "a project or workspace reference" };
     const encoded = typeof value === "string" ? value : JSON.stringify(value);
     const bytes = Buffer.byteLength(encoded);
-    state.bytes += bytes;
-    if (bytes > VALUE_BYTES || state.bytes > CARD_BYTES) return { table: table.name, column: column.name, label: "evidence exceeds the scan size budget" };
+    if (bytes > VALUE_BYTES) return { table: table.name, column: column.name, label: "evidence exceeds the scan size budget" };
     strings(value, (text) => {
       for (const match of text.matchAll(UUID)) {
         const id = match[0].toLowerCase();
@@ -294,15 +293,16 @@ export async function scanCardEvidence(
     }
     const remaining = Math.max(0, CARD_BYTES - state.bytes);
     const selected = await db.execute(sql`
-      select tbl, row_key,
+      select tbl, row_key, row_bytes,
         case when row_bytes > ${VALUE_BYTES}
-          or sum(case when fresh then row_bytes else 0 end) over (order by tbl, row_key rows unbounded preceding) > ${remaining}
+          or sum(row_bytes) over (order by tbl, row_key rows unbounded preceding) > ${remaining}
           then null else row end as row
       from (
         select u.*, not ((u.tbl || ':' || u.row_key) in (select jsonb_array_elements_text(${JSON.stringify([...state.seen])}::jsonb))) as fresh
         from (${sql.join(queries, sql` union all `)}) u
       ) w
-    `) as unknown as Array<{ tbl: string; row_key: string; row: Row | null }>;
+      where fresh
+    `) as unknown as Array<{ tbl: string; row_key: string; row_bytes: number | string; row: Row | null }>;
     const counts = new Map<string, number>();
     const uuids = new Set<string>();
     for (const selectedRow of selected) {
@@ -313,6 +313,8 @@ export async function scanCardEvidence(
       if (state.seen.has(identity)) continue;
       state.seen.add(identity);
       if (selectedRow.row === null) return { table: selectedRow.tbl, column: "", label: "evidence exceeds the scan size budget" };
+      state.bytes += Number(selectedRow.row_bytes);
+      if (state.bytes > CARD_BYTES) return { table: selectedRow.tbl, column: "", label: "evidence exceeds the scan size budget" };
       const table = byName.get(selectedRow.tbl)!;
       const hit = scanRecord(table, selectedRow.row, state, uuids);
       if (hit) return hit;

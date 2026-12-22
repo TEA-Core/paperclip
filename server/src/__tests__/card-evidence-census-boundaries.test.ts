@@ -128,6 +128,70 @@ describe.skipIf(!support.supported)("card evidence census budget boundaries", ()
     expect(await scanCardEvidence(db, card)).not.toBeNull();
   }, 60_000);
 
+  it("refuses serialized bytes that value-byte accounting would allow across rounds", async () => {
+    const card = await seedCard();
+    const firstRun = randomUUID();
+    const secondRun = randomUUID();
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, issue_id, run_id, next_run_id)
+      values (${card.companyId}::uuid, ${card.id}::uuid, ${firstRun}::uuid, ${secondRun}::uuid)`);
+    await insertRows(card, 32);
+    await sizeRows(card.companyId, 1_000_000);
+    const roundOne = await cardBytes(card);
+    const target = 33_554_432 - roundOne + 1000;
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, run_id)
+      values (${card.companyId}::uuid, ${secondRun}::uuid)`);
+    await db.execute(sql`
+      with sized as (
+        select id, ${target} - octet_length(to_jsonb(p)::text) + octet_length(note) as payload_bytes
+        from zz_census_budget_evidence p
+        where company_id = ${card.companyId}::uuid and issue_id is null
+      )
+      update zz_census_budget_evidence p
+      set note = repeat('n ', sized.payload_bytes / 2)
+        || case when sized.payload_bytes % 2 = 1 then 'n' else '' end
+      from sized where p.id = sized.id
+    `);
+    expect(await scanCardEvidence(db, card)).not.toBeNull();
+  }, 60_000);
+
+  it("transfers each attributed row exactly once across rounds", async () => {
+    const card = await seedCard();
+    const firstRun = randomUUID();
+    const secondRun = randomUUID();
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, issue_id, run_id, next_run_id)
+      values (${card.companyId}::uuid, ${card.id}::uuid, ${firstRun}::uuid, ${secondRun}::uuid)`);
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, run_id)
+      select ${card.companyId}::uuid, ${secondRun}::uuid from generate_series(1, 3)`);
+    const identities: string[] = [];
+    let transferred = 0;
+    const counting: Db = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === "execute") {
+          return async (query: Parameters<Db["execute"]>[0]) => {
+            const result = await target.execute(query);
+            if (Array.isArray(result)) {
+              for (const entry of result) {
+                if (typeof entry === "object" && entry !== null && "row_key" in entry && "row" in entry) {
+                  const candidate = entry as { tbl: unknown; row_key: unknown; row: unknown };
+                  if (candidate.row !== null) {
+                    transferred += 1;
+                    identities.push(`${String(candidate.tbl)}:${String(candidate.row_key)}`);
+                  }
+                }
+              }
+            }
+            return result;
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect(await scanCardEvidence(counting, card)).toBeNull();
+    expect(transferred).toBe(5);
+    expect(new Set(identities).size).toBe(identities.length);
+  });
+
   it("allows convergence in exactly four rounds and refuses a fifth round", async () => {
     const card = await seedCard();
     const runIds = Array.from({ length: 4 }, () => randomUUID());
