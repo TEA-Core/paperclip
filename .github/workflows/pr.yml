@@ -589,8 +589,25 @@ jobs:
       - name: Unit-test the baseline diff logic
         run: pnpm run test:check-server-test-typecheck
 
+      - name: Record pre-typecheck memory
+        run: |
+          free -m
+          nproc
+
       - name: Typecheck server test files (baseline-aware)
-        run: pnpm run check:server-test-typecheck
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          if [ -x /usr/bin/time ]; then
+            /usr/bin/time -v pnpm run check:server-test-typecheck
+          else
+            echo "/usr/bin/time not found; running without resource measurement"
+            pnpm run check:server-test-typecheck
+          fi
+
+      - name: Record post-typecheck memory
+        if: always()
+        run: free -m
 
   general_tests:
     name: General tests (${{ matrix.group_label }})
