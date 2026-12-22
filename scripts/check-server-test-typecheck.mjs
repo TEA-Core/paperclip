@@ -18,20 +18,27 @@
  * upstream debt. Diagnostics are compared as `file(line,column): TScode`
  * with the message text stripped, so a reworded message does not trip the gate.
  *
- * The check runs ONE compiler program on the real tsconfig: splitting the
- * test files into separate programs silently loses cross-file diagnostics
- * (conflicting global declarations pass) and invents false ones (a global
- * declared in one file and used in another fails). The single program runs
- * with `--singleThreaded`, the same low-memory mode
- * `PAPERCLIP_TYPECHECK_LOW_MEMORY=1` selects in scripts/run-tsc.mjs:
- * multi-threaded checking duplicates type data per checker and is the
- * dominant peak driver here. TypeScript 7 is a native binary, so Node heap
- * flags cannot limit it.
+ * The check runs ONE compiler program on the real tsconfig: separate
+ * per-shard programs silently lose cross-file diagnostics (conflicting global
+ * declarations pass) and invent false ones (a global declared in one file and
+ * used in another fails). The single program runs with `--singleThreaded`,
+ * the same low-memory mode `PAPERCLIP_TYPECHECK_LOW_MEMORY=1` selects in
+ * scripts/run-tsc.mjs: multi-threaded checking duplicates type data per
+ * checker and is the dominant peak driver here. TypeScript 7 is a native
+ * binary, so Node heap flags cannot limit it.
+ *
+ * The check also reports its own resource context, so the CI job is a single
+ * script call with no shell conditionals: `free -m` and `nproc` before the
+ * run, the tsc run under `/usr/bin/time -v` (with a plain unmeasured fallback
+ * that says so when the binary is absent), and `free -m` again afterwards,
+ * even when the gate itself fails. A tsc killed by a signal, or a tsc that
+ * cannot start at all, fails the gate.
  *
  * Re-record the baseline after intentionally changing the error set:
  *   node scripts/check-server-test-typecheck.mjs --update
  */
 
+import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -41,6 +48,7 @@ import { fileURLToPath } from "node:url";
 export const TSCONFIG_RELATIVE_PATH = "server/src/__tests__/tsconfig.json";
 export const BASELINE_RELATIVE_PATH = "server/src/__tests__/typecheck-baseline.txt";
 export const TSC_RELATIVE_PATH = "node_modules/typescript/bin/tsc";
+export const TIME_PATH = "/usr/bin/time";
 
 /**
  * Extra tsc flags for the check. `--singleThreaded` is the same low-memory
@@ -106,12 +114,43 @@ export function renderBaseline(entries) {
   return `${header}\n${entries.join("\n")}\n`;
 }
 
-export function runTsc({ repoRoot, spawn = spawnSync } = {}) {
-  return spawn(
-    process.execPath,
-    [path.join(repoRoot, TSC_RELATIVE_PATH), "--noEmit", ...TSC_FLAGS, "-p", TSCONFIG_RELATIVE_PATH],
-    { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-  );
+function splitLines(text) {
+  return `${text ?? ""}`.split("\n").filter((line) => line.length > 0);
+}
+
+function defaultExec(cmd, args) {
+  return spawnSync(cmd, args, { encoding: "utf8" });
+}
+
+/**
+ * Capture one host snapshot: `free -m` and `nproc` output lines. The CI job
+ * used to run these as separate steps; they live here so the workflow holds
+ * no shell logic of its own.
+ */
+export function snapshotHost({ exec = defaultExec } = {}) {
+  const lines = [];
+  for (const [cmd, args] of [["free", ["-m"]], ["nproc", []]]) {
+    lines.push(...splitLines(exec(cmd, args).stdout));
+  }
+  return lines;
+}
+
+function defaultTimeExists() {
+  return existsSync(TIME_PATH);
+}
+
+/**
+ * Run tsc under `/usr/bin/time -v` when it exists so the log reports peak
+ * memory, otherwise run tsc directly and say so. Returns whether the run was
+ * measured plus the raw spawn result.
+ */
+export function runTsc({ repoRoot, spawn = spawnSync, timeExists = defaultTimeExists } = {}) {
+  const tscArgs = [path.join(repoRoot, TSC_RELATIVE_PATH), "--noEmit", ...TSC_FLAGS, "-p", TSCONFIG_RELATIVE_PATH];
+  const options = { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 };
+  if (timeExists()) {
+    return { measured: true, result: spawn(TIME_PATH, ["-v", process.execPath, ...tscArgs], options) };
+  }
+  return { measured: false, result: spawn(process.execPath, tscArgs, options) };
 }
 
 export function runCheck({
@@ -120,17 +159,32 @@ export function runCheck({
   log = console.log,
   error = console.error,
   spawn = spawnSync,
+  exec = defaultExec,
+  timeExists = defaultTimeExists,
 } = {}) {
   const baselinePath = path.join(repoRoot, BASELINE_RELATIVE_PATH);
-  const tscResult = runTsc({ repoRoot, spawn });
+
+  for (const line of snapshotHost({ exec })) log(line);
+
+  const finish = (code) => {
+    for (const line of snapshotHost({ exec })) log(line);
+    return code;
+  };
+
+  const { measured, result: tscResult } = runTsc({ repoRoot, spawn, timeExists });
+  if (!measured) {
+    log("/usr/bin/time not found; running without resource measurement");
+  }
+  for (const line of splitLines(tscResult.stderr)) log(line);
+
   if (tscResult.error) {
     error(`ERROR: could not run tsc: ${tscResult.error.message}`);
-    return 1;
+    return finish(1);
   }
   if (tscResult.signal || tscResult.status === null) {
     error(`ERROR: tsc was terminated by ${tscResult.signal ?? "an unknown signal"}; failing closed:\n`);
     error(`${tscResult.stdout ?? ""}${tscResult.stderr ?? ""}`.trim() || "(no output)");
-    return 1;
+    return finish(1);
   }
 
   const output = `${tscResult.stdout ?? ""}${tscResult.stderr ?? ""}`;
@@ -140,13 +194,13 @@ export function runCheck({
     mkdirSync(path.dirname(baselinePath), { recursive: true });
     writeFileSync(baselinePath, renderBaseline(actual), "utf8");
     log(`  ✓  Recorded ${actual.length} server-test type error(s) to ${BASELINE_RELATIVE_PATH}.`);
-    return 0;
+    return finish(0);
   }
 
   if (tscResult.status !== 0 && actual.length === 0) {
     error("ERROR: tsc failed without reporting a located type error (configuration problem or crash):\n");
     error(output.trim() || "(no output)");
-    return 1;
+    return finish(1);
   }
 
   let baseline;
@@ -155,7 +209,7 @@ export function runCheck({
   } catch {
     error(`ERROR: baseline file not found: ${BASELINE_RELATIVE_PATH}`);
     error("Record it from the repository root with: node scripts/check-server-test-typecheck.mjs --update");
-    return 1;
+    return finish(1);
   }
 
   const { newErrors, staleEntries } = compareAgainstBaseline(actual, baseline);
@@ -167,7 +221,7 @@ export function runCheck({
     error("");
     error("Fix the new errors. If they are genuinely pre-existing upstream debt,");
     error("re-record the baseline with: node scripts/check-server-test-typecheck.mjs --update");
-    return 1;
+    return finish(1);
   }
 
   log(
@@ -178,7 +232,7 @@ export function runCheck({
       `  … ${staleEntries.length} baseline entr${staleEntries.length === 1 ? "y" : "ies"} no longer reported; refresh with --update when convenient.`,
     );
   }
-  return 0;
+  return finish(0);
 }
 
 function isMainModule() {

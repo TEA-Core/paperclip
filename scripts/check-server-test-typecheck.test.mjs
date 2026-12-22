@@ -6,9 +6,6 @@ import test from "node:test";
 
 import {
   BASELINE_RELATIVE_PATH,
-  TSCONFIG_RELATIVE_PATH,
-  TSC_FLAGS,
-  TSC_RELATIVE_PATH,
   compareAgainstBaseline,
   extractTypeErrors,
   parseBaseline,
@@ -78,25 +75,128 @@ test("renderBaseline writes a comment header and every entry", () => {
   assert.ok(rendered.endsWith("a(1,1): TS1\n"));
 });
 
-test("runTsc checks the real tsconfig with --noEmit --singleThreaded", () => {
+function tscExe(repoRoot) {
+  return path.join(repoRoot, "node_modules/typescript/bin/tsc");
+}
+
+test("runTsc runs the compiler under time with the literal argv", () => {
   withTempRepo((repoRoot) => {
     let seen = null;
-    runTsc({
+    const out = runTsc({
       repoRoot,
       spawn: (execPath, args, options) => {
         seen = { execPath, args, options };
         return { status: 0, stdout: "", stderr: "" };
       },
+      timeExists: () => true,
     });
-    assert.equal(seen.execPath, process.execPath);
+    assert.equal(out.measured, true);
+    assert.equal(seen.execPath, "/usr/bin/time");
     assert.deepEqual(seen.args, [
-      path.join(repoRoot, TSC_RELATIVE_PATH),
+      "-v",
+      process.execPath,
+      tscExe(repoRoot),
       "--noEmit",
-      ...TSC_FLAGS,
+      "--singleThreaded",
       "-p",
-      TSCONFIG_RELATIVE_PATH,
+      "server/src/__tests__/tsconfig.json",
     ]);
     assert.equal(seen.options.cwd, repoRoot);
+  });
+});
+
+test("runTsc runs the compiler directly with the literal argv when time is absent", () => {
+  withTempRepo((repoRoot) => {
+    let seen = null;
+    const out = runTsc({
+      repoRoot,
+      spawn: (execPath, args, options) => {
+        seen = { execPath, args, options };
+        return { status: 0, stdout: "", stderr: "" };
+      },
+      timeExists: () => false,
+    });
+    assert.equal(out.measured, false);
+    assert.equal(seen.execPath, process.execPath);
+    assert.deepEqual(seen.args, [
+      tscExe(repoRoot),
+      "--noEmit",
+      "--singleThreaded",
+      "-p",
+      "server/src/__tests__/tsconfig.json",
+    ]);
+    assert.equal(seen.options.cwd, repoRoot);
+  });
+});
+
+function markerExec() {
+  return (cmd, args) => {
+    if (cmd === "free") return { status: 0, stdout: "FREE_MARKER total used free\n" };
+    if (cmd === "nproc") return { status: 0, stdout: "NPROC_MARKER\n" };
+    throw new Error(`unexpected exec ${cmd} ${args}`);
+  };
+}
+
+test("runCheck prints memory lines before and after on success", () => {
+  withTempRepo((repoRoot) => {
+    writeBaseline(repoRoot, extractTypeErrors(TSC_OUTPUT));
+    const logs = [];
+    const code = runCheck({
+      repoRoot,
+      spawn: fakeSpawn({ status: 1, stdout: TSC_OUTPUT, stderr: "TIME_MARKER line\n" }),
+      exec: markerExec(),
+      timeExists: () => true,
+      log: (line) => logs.push(line),
+      error: () => {},
+    });
+    assert.equal(code, 0);
+    assert.ok(!logs.some((line) => line.includes("without resource measurement")));
+    assert.ok(logs.some((line) => line.includes("TIME_MARKER")));
+    const passIndex = logs.findIndex((line) => line.includes("No new server-test type errors"));
+    assert.ok(passIndex !== -1);
+    for (const marker of ["FREE_MARKER", "NPROC_MARKER"]) {
+      const first = logs.findIndex((line) => line.includes(marker));
+      const last = logs.length - 1 - [...logs].reverse().findIndex((line) => line.includes(marker));
+      assert.ok(first !== -1 && last !== -1 && first < passIndex && passIndex < last);
+    }
+  });
+});
+
+test("runCheck prints memory lines before and after on failure", () => {
+  withTempRepo((repoRoot) => {
+    writeBaseline(repoRoot, []);
+    const logs = [];
+    const errors = [];
+    const code = runCheck({
+      repoRoot,
+      spawn: fakeSpawn({ status: 1, stdout: TSC_OUTPUT, stderr: "" }),
+      exec: markerExec(),
+      timeExists: () => true,
+      log: (line) => logs.push(line),
+      error: (line) => errors.push(line),
+    });
+    assert.equal(code, 1);
+    assert.ok(errors.some((line) => line.includes("new server-test type error")));
+    for (const marker of ["FREE_MARKER", "NPROC_MARKER"]) {
+      assert.ok(logs.filter((line) => line.includes(marker)).length >= 2);
+    }
+  });
+});
+
+test("runCheck explains the unmeasured fallback when time is absent", () => {
+  withTempRepo((repoRoot) => {
+    writeBaseline(repoRoot, extractTypeErrors(TSC_OUTPUT));
+    const logs = [];
+    const code = runCheck({
+      repoRoot,
+      spawn: fakeSpawn({ status: 1, stdout: TSC_OUTPUT, stderr: "" }),
+      exec: markerExec(),
+      timeExists: () => false,
+      log: (line) => logs.push(line),
+      error: () => {},
+    });
+    assert.equal(code, 0);
+    assert.ok(logs.some((line) => line.includes("without resource measurement")));
   });
 });
 
