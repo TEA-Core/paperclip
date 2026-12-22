@@ -480,6 +480,98 @@ describeEmbeddedPostgres("review-escalation accept closes the final stage done",
     });
   });
 
+  it("a non-closing escalation accept writes no guard-skip row", async () => {
+    const seeded = await seedCompany("NCL");
+    const issueId = randomUUID();
+    const firstStageId = randomUUID();
+    const secondStageId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      identifier: "NCL-1",
+      title: "NCL-1",
+      status: "in_review",
+      priority: "medium",
+      assigneeAgentId: null,
+      assigneeUserId: seeded.escalationUserId,
+      responsibleUserId: seeded.escalationUserId,
+      deliveryRequirement: "repository_delivery",
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [
+          {
+            id: firstStageId,
+            type: "review",
+            approvalsNeeded: 1,
+            participants: [{ id: randomUUID(), type: "agent", agentId: seeded.reviewerAgentId }],
+          },
+          {
+            id: secondStageId,
+            type: "review",
+            approvalsNeeded: 1,
+            participants: [{ id: randomUUID(), type: "user", userId: seeded.escalationUserId }],
+          },
+        ],
+      },
+      executionState: {
+        status: "pending",
+        currentStageId: firstStageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "user", userId: seeded.escalationUserId },
+        returnAssignee: { type: "agent", agentId: seeded.returnAgentId },
+        completedStageIds: [],
+        changesRequestedCount: 3,
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    });
+    await db.insert(issueExecutionDecisions).values(
+      Array.from({ length: 3 }, () => ({
+        companyId: seeded.companyId,
+        issueId,
+        stageId: firstStageId,
+        stageType: "review",
+        actorAgentId: seeded.reviewerAgentId,
+        outcome: "changes_requested",
+        body: "Changes requested.",
+      })),
+    );
+    const [interaction] = await db
+      .insert(issueThreadInteractions)
+      .values({
+        companyId: seeded.companyId,
+        issueId,
+        kind: "request_confirmation",
+        status: "pending",
+        createdByUserId: seeded.escalationUserId,
+        addresseeUserId: seeded.escalationUserId,
+        continuationPolicy: "wake_assignee",
+        requestedResolverPolicy: "human_only",
+        effectiveResolverPolicy: "human_only",
+        idempotencyKey: `review-escalation:${issueId}:${firstStageId}:3:0123456789abcdef`,
+        payload: {
+          version: 1,
+          prompt: "Approve this review, or request further changes (round cap reached).",
+        },
+      })
+      .returning();
+
+    const res = await request(app(boardActor(seeded.companyId, seeded.escalationUserId)))
+      .post(`/api/issues/${issueId}/interactions/${interaction.id}/accept`)
+      .send({});
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const [row] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(row?.status).toBe("in_review");
+    const guardSkips = await db
+      .select({ action: activityLog.action })
+      .from(activityLog)
+      .where(eq(activityLog.entityId, issueId));
+    expect(guardSkips.filter((entry) => entry.action === "issue.done_transition_guard_skipped")).toHaveLength(0);
+  });
+
   it("refuses a decision close from a cancelled run and leaves the review and monitor untouched", async () => {
     const { seeded, issue, run, key, nextCheckAt } = await seedAgentSeatedFinalReview();
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));

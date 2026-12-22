@@ -32,6 +32,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { activityService } from "../services/activity.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createAuthorityGuard, ladderIsTerminallyApproved } from "../services/merge-arming.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
@@ -738,6 +739,32 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId), eq(activityLog.action, action)));
   }
 
+  const RECORD_ONLY_REVIEW_REASON =
+    "Record-only participant review decision carried the close without consumer probe evidence";
+  const RECORD_ONLY_DELIVERY_REASON =
+    "Record-only delivery requirement: repository/PR delivery is not required; transition allowed";
+
+  async function fullAuditRows(companyId: string, issueId: string) {
+    return db
+      .select({
+        companyId: activityLog.companyId,
+        actorType: activityLog.actorType,
+        actorId: activityLog.actorId,
+        action: activityLog.action,
+        entityType: activityLog.entityType,
+        entityId: activityLog.entityId,
+        agentId: activityLog.agentId,
+        runId: activityLog.runId,
+        boardApiKeyId: activityLog.boardApiKeyId,
+        responsibleUserId: activityLog.responsibleUserId,
+        details: activityLog.details,
+        createdAt: activityLog.createdAt,
+      })
+      .from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId)))
+      .orderBy(activityLog.createdAt, activityLog.action);
+  }
+
   /** Branch is ahead of the default ref with no merged PR: nothing landed. */
   function mockUnmergedBranch() {
     mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
@@ -1084,6 +1111,102 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(1);
   });
 
+  async function expectRecordOnlyReviewCloseEvidence(companyId: string, issueId: string, identifier: string) {
+    const [stored] = await db
+      .select({ executionWorkspaceId: issues.executionWorkspaceId })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    const dispositionDetails = {
+      disposition: "close_record_only",
+      reason: RECORD_ONLY_REVIEW_REASON,
+      actorUserId: null,
+      executionWorkspaceId: stored?.executionWorkspaceId,
+      beforeStatus: "in_review",
+      afterStatus: "done",
+      beforeStatusVersion: 0,
+      afterStatusVersion: 1,
+      commentId: null,
+    };
+    const closeRows = await fullAuditRows(companyId, issueId);
+    const closeByAction = (action: string) =>
+      closeRows.filter((row) => row.action === action).map(({ createdAt: _createdAt, ...rest }) => rest);
+    expect(closeByAction("issue.record_only_disposition")).toEqual([{
+      companyId,
+      actorType: "system",
+      actorId: "done-transition-guard",
+      action: "issue.record_only_disposition",
+      entityType: "issue",
+      entityId: issueId,
+      agentId: null,
+      runId: null,
+      boardApiKeyId: null,
+      responsibleUserId: "cloud-user-1",
+      details: dispositionDetails,
+    }]);
+    expect(closeByAction("issue.done_tier_declaration_skipped")).toEqual([{
+      companyId,
+      actorType: "system",
+      actorId: "done-transition-guard",
+      action: "issue.done_tier_declaration_skipped",
+      entityType: "issue",
+      entityId: issueId,
+      agentId: null,
+      runId: null,
+      boardApiKeyId: null,
+      responsibleUserId: "cloud-user-1",
+      details: {
+        identifier,
+        reason: RECORD_ONLY_REVIEW_REASON,
+        skipReason: "record_only_review_decision",
+        decisionCarried: true,
+      },
+    }]);
+    const guardSkips = closeByAction("issue.done_transition_guard_skipped");
+    expect(guardSkips).toHaveLength(1);
+    expect(guardSkips[0]).toEqual({
+      companyId,
+      actorType: "system",
+      actorId: "done-transition-guard",
+      action: "issue.done_transition_guard_skipped",
+      entityType: "issue",
+      entityId: issueId,
+      agentId: null,
+      runId: null,
+      boardApiKeyId: null,
+      responsibleUserId: "cloud-user-1",
+      details: {
+        identifier,
+        reason: RECORD_ONLY_DELIVERY_REASON,
+        skipReason: "record_only_delivery_skipped",
+        branch: null,
+        defaultRef: null,
+        owner: null,
+        repo: null,
+        decisionCarried: true,
+        source: "done_transition_guard",
+      },
+    });
+    expect(closeRows
+      .filter((row) => [
+        "issue.done_tier_declaration_skipped",
+        "issue.record_only_disposition",
+        "issue.done_transition_guard_skipped",
+      ].includes(row.action))
+      .map((row) => row.action)).toEqual([
+      "issue.done_tier_declaration_skipped",
+      "issue.record_only_disposition",
+      "issue.done_transition_guard_skipped",
+    ]);
+    const rowTs = (action: string) => closeRows.find((row) => row.action === action)?.createdAt;
+    expect(new Date(String(rowTs("issue.done_transition_guard_skipped"))).getTime())
+      .toBeGreaterThanOrEqual(new Date(String(rowTs("issue.done_tier_declaration_skipped"))).getTime());
+    const feed = await activityService(db).forIssue(issueId, undefined, companyId);
+    const feedDispositions = feed.filter((row) => row.action === "issue.record_only_disposition");
+    expect(feedDispositions).toHaveLength(1);
+    expect(feedDispositions[0]?.entityType).toBe("issue");
+    expect(feedDispositions[0]?.details).toEqual(dispositionDetails);
+  }
+
   it("PATCH: record_only review-decision close emits a record_only_disposition row with afterStatus done (SUP-27723)", async () => {
     const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723A", { deliveryRequirement: "record_only" });
     await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
@@ -1098,47 +1221,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(await statusOf(issueId)).toBe("done");
-    const rows = await auditRows(companyId, issueId, "issue.record_only_disposition");
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.details).toMatchObject({
-      disposition: "close_record_only",
-      beforeStatus: "in_review",
-      afterStatus: "done",
-    });
-    const details = rows[0]?.details as Record<string, unknown>;
-    expect(details.actorUserId).toBeNull();
-    expect(details.commentId).toBeNull();
-    expect(details.beforeStatusVersion).toBe(0);
-    expect(details.afterStatusVersion).toBe(1);
-    const [stored] = await db
-      .select({ executionWorkspaceId: issues.executionWorkspaceId })
-      .from(issues)
-      .where(eq(issues.id, issueId));
-    expect(details.executionWorkspaceId).toBe(stored?.executionWorkspaceId);
-    const attributed = await db
-      .select({
-        actorType: activityLog.actorType,
-        actorId: activityLog.actorId,
-        agentId: activityLog.agentId,
-        runId: activityLog.runId,
-      })
-      .from(activityLog)
-      .where(and(
-        eq(activityLog.companyId, companyId),
-        eq(activityLog.entityId, issueId),
-        eq(activityLog.action, "issue.record_only_disposition"),
-      ));
-    expect(attributed).toHaveLength(1);
-    expect(attributed[0]).toMatchObject({
-      actorType: "system",
-      actorId: "done-transition-guard",
-      agentId: null,
-      runId: null,
-    });
-    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(1);
-    const guardSkips = await auditRows(companyId, issueId, "issue.done_transition_guard_skipped");
-    expect(guardSkips).toHaveLength(1);
-    expect(guardSkips[0]?.details).toMatchObject({ decisionCarried: true });
+    await expectRecordOnlyReviewCloseEvidence(companyId, issueId, identifier);
   });
 
   it("PATCH: record_only disposition failure rolls back the review-decision close (SUP-27723)", async () => {
@@ -1164,6 +1247,14 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
     expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
     expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+    const checkFeed = await activityService(db).forIssue(issueId, undefined, companyId);
+    expect(checkFeed.map((row) => row.action)).toEqual(["issue.patch_unhandled_error"]);
+    expect(checkFeed[0]?.details).toEqual({
+      identifier,
+      errorClass: "Error",
+      method: "PATCH",
+      path: `/api/issues/${identifier}`,
+    });
   });
 
   it("POST comment: record_only disposition failure rolls back the approval-comment close (SUP-27723)", async () => {
@@ -1185,6 +1276,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
     expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
     expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+    expect(await activityService(db).forIssue(issueId, undefined, companyId)).toEqual([]);
   });
 
   it("POST recovery resolve: record_only disposition failure rolls back the recovery close (SUP-27723)", async () => {
@@ -1239,10 +1331,11 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
     expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
     expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+    expect(await activityService(db).forIssue(issueId, undefined, companyId)).toEqual([]);
   });
 
   it("POST recovery resolve: record_only review-decision close emits disposition and skip rows (SUP-27723)", async () => {
-    const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D27723H", { deliveryRequirement: "record_only" });
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723H", { deliveryRequirement: "record_only" });
     await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
     const runId = await seedRun(companyId, reviewerAgentId, issueId);
     const now = new Date();
@@ -1286,13 +1379,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(await statusOf(issueId)).toBe("done");
-    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(1);
-    const recoveryTierSkips = await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped");
-    expect(recoveryTierSkips).toHaveLength(1);
-    expect(recoveryTierSkips[0]?.details).toMatchObject({ skipReason: "record_only_review_decision", decisionCarried: true });
-    const recoveryGuardSkips = await auditRows(companyId, issueId, "issue.done_transition_guard_skipped");
-    expect(recoveryGuardSkips).toHaveLength(1);
-    expect(recoveryGuardSkips[0]?.details).toMatchObject({ decisionCarried: true, source: "done_transition_guard" });
+    await expectRecordOnlyReviewCloseEvidence(companyId, issueId, identifier);
   });
 
   it("PATCH: board-declared record_only close writes exactly one guard-skip row (SUP-27723)", async () => {
@@ -1327,6 +1414,20 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(guardSkips).toHaveLength(1);
     expect(guardSkips[0]?.details).toMatchObject({ decisionCarried: true });
     expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  it("POST comment: record_only review-decision close emits disposition and skip rows (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723R", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+
+    const res = await request(app)
+      .post(`/api/issues/${identifier}/comments`)
+      .send({ body: "## Review: APPROVED\n\nReviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(await statusOf(issueId)).toBe("done");
+    await expectRecordOnlyReviewCloseEvidence(companyId, issueId, identifier);
   });
 
   it("POST comment: board-declared record_only close writes exactly one guard-skip row (SUP-27723)", async () => {
@@ -1573,6 +1674,21 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
       expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
       expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+      const patchFeed = await activityService(db).forIssue(issueId, undefined, companyId);
+      expect(patchFeed.map((row) => row.action)).toEqual(["issue.patch_unhandled_error"]);
+      expect(patchFeed[0]).toMatchObject({
+        companyId,
+        actorType: "system",
+        actorId: "issue-patch-error-recorder",
+        entityType: "issue",
+        entityId: issueId,
+      });
+      expect(patchFeed[0]?.details).toEqual({
+        identifier,
+        errorClass: "PostgresError",
+        method: "PATCH",
+        path: `/api/issues/${identifier}`,
+      });
     } finally {
       await dropRejectIssueUpdate();
     }
@@ -1595,6 +1711,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
       expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
       expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+      expect(await activityService(db).forIssue(issueId, undefined, companyId)).toEqual([]);
     } finally {
       await dropRejectIssueUpdate();
     }
@@ -1652,11 +1769,60 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
       expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
       expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+      expect(await activityService(db).forIssue(issueId, undefined, companyId)).toEqual([]);
       const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId));
       expect(action?.status).toBe("active");
     } finally {
       await dropRejectIssueUpdate();
     }
+  });
+
+  it("POST create: a deduplicated board done-create replay writes no additional close rows (SUP-27723)", async () => {
+    const companyId = randomUUID();
+    const now = new Date();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "D27723S" });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "cloud-user-1",
+      status: "active",
+      membershipRole: "owner",
+      updatedAt: now,
+    });
+    const [project] = await db.insert(projects).values({
+      id: randomUUID(),
+      companyId,
+      name: "Dedup",
+      status: "active",
+      createdAt: now,
+      updatedAt: now,
+    }).returning({ id: projects.id });
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+    const key = randomUUID();
+    const first = await request(app)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Dedup close", status: "done", projectId: project!.id, deliveryRequirement: "record_only", idempotencyKey: key });
+
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    const createdId = (first.body as { id: string }).id;
+    const replay = await request(app)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Dedup retry", status: "done", projectId: project!.id, deliveryRequirement: "record_only", idempotencyKey: key });
+
+    expect(replay.status, JSON.stringify(replay.body)).toBe(200);
+    expect(replay.body).toMatchObject({ id: createdId, deduplicated: true, deduplicationReason: "idempotency_key" });
+    const tierSkips = await auditRows(companyId, createdId, "issue.done_tier_declaration_skipped");
+    expect(tierSkips).toHaveLength(1);
+    expect(tierSkips[0]?.details).toMatchObject({ skipReason: "board_actor_bypass" });
+    expect(await auditRows(companyId, createdId, "issue.done_transition_guard_skipped")).toHaveLength(1);
+    expect(await auditRows(companyId, createdId, "issue.record_only_disposition")).toHaveLength(0);
   });
 
   it("PATCH: repeating the close on an already done record_only card writes no extra disposition row (SUP-27723)", async () => {
