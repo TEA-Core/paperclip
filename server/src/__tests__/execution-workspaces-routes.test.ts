@@ -694,7 +694,6 @@ describe("execution workspace routes", () => {
       type: "agent",
       agentId: "agent-2222",
       runId: "run-3333",
-      keyId: "agent-key-4444",
       companyId: "company-1",
       source: "agent_key",
     }))
@@ -713,7 +712,7 @@ describe("execution workspace routes", () => {
         actorId: "agent-2222",
         agentId: "agent-2222",
         runId: "run-3333",
-        agentApiKeyId: "agent-key-4444",
+        agentApiKeyId: null,
         boardApiKeyId: null,
       },
     });
@@ -758,7 +757,6 @@ describe("execution workspace routes", () => {
       type: "agent",
       agentId: "agent-2222",
       runId: "run-3333",
-      keyId: "agent-key-4444",
       companyId: "company-1",
       source: "agent_key",
     }))
@@ -777,7 +775,7 @@ describe("execution workspace routes", () => {
         actorId: "agent-2222",
         agentId: "agent-2222",
         runId: "run-3333",
-        agentApiKeyId: "agent-key-4444",
+        agentApiKeyId: null,
         boardApiKeyId: null,
       },
     });
