@@ -84,6 +84,24 @@ describe("routable blocked notifications", () => {
     });
   });
 
+  it("does not wake an agent for a board-owned descriptor", async () => {
+    const wakeup = vi.fn(async () => undefined);
+    const markNotified = vi.fn(async () => undefined);
+    const issue = {
+      ...blockedIssue(),
+      unblockDescriptor: { owner: "board" as const, action: "Approve the exception" },
+    };
+
+    await expect(deliverAgentUnblockNotification({
+      issue,
+      wakeup,
+      markNotified,
+      onError: vi.fn(async () => undefined),
+    })).resolves.toBe(false);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(markNotified).not.toHaveBeenCalled();
+  });
+
   it("keeps a committed blocked transition successful when the wake fails", async () => {
     const error = new Error("wake dispatch failed");
     const wakeup = vi.fn(async () => {
