@@ -664,19 +664,9 @@ call the delivery guard or alter the review ladder. Existing required human
 quality-review checks still apply. The board UI action is a separate follow-up;
 this feature is API-only.
 
-Separately, when an approved review decision carries a `record_only` card to
-`done` without a close-timed tier declaration, the done-transition guard emits
-an `issue.record_only_disposition` activity whose details include
-`disposition: "close_record_only"` and `afterStatus: "done"`. That activity and the terminal
-status transition commit atomically: if the required activity cannot be
-written, the review decision, close comment and status change roll back. The
-allowed-close tier-skip row is attempted best-effort inside that transaction;
-its insertion failure does not fail the close. The delivery-guard skip row is
-a post-commit best-effort write. This provides the
-evidence row the external board census rule reads; no file in this repository
-consumes that row for audit counting (repo-wide search finds only writers and
-this note). This automatic evidence does not replace or invoke the board-only route
-above.
+The automatic disposition and close-audit transaction rules for approved
+`record_only` review decisions are documented in
+[`docs/guides/execution-policy.md`](../docs/guides/execution-policy.md).
 
 ### Conditional first review entry for recorded deliverables
 
