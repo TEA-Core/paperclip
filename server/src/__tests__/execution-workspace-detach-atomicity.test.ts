@@ -1332,7 +1332,9 @@ describeEmbeddedPostgres("physical terminal cleanup detaches atomically (SUP-262
     tempRoots.push(remotePath);
     execSync("git init --bare", { cwd: remotePath, stdio: "pipe" });
     execSync(`git remote add origin ${remotePath}`, { cwd: repoRoot, stdio: "pipe" });
+    // paperclip:allow-git-push: publish fixtures only to the repository-local bare remote above
     execSync("git push origin main", { cwd: repoRoot, stdio: "pipe" });
+    // paperclip:allow-git-push: publish fixtures only to the repository-local bare remote above
     execSync(`git push -u origin ${branchName}`, { cwd: worktreePath, stdio: "pipe" });
 
     await db.insert(companies).values({
