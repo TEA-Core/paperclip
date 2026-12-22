@@ -38,6 +38,12 @@ const UNDETERMINED_VERSION_OUTCOMES: Array<{
     message: /Unsupported OpenCode CLI version: 2\.2\.4-beta\.1 reported by .*Prerelease builds are not supported/,
   },
   {
+    name: "a larger token containing a stable version",
+    versionBody: "printf '2.2.4-dev1.2.3\\n'",
+    code: "opencode_cli_version_unsupported",
+    message: /Unsupported OpenCode CLI version: 2\.2\.4-dev1\.2\.3 reported by .*Prerelease builds are not supported/,
+  },
+  {
     name: "empty output",
     versionBody: ":",
     code: "opencode_cli_version_unknown",
@@ -255,6 +261,31 @@ describe("classifyOpenCodeCliVersionOutput", () => {
     expect(classifyOpenCodeCliVersionOutput("2.2.4-beta.1\n")).toMatchObject({ ok: false, reason: "prerelease", detail: "2.2.4-beta.1" });
     expect(classifyOpenCodeCliVersionOutput("opencode 1.19.0-rc.2")).toMatchObject({ ok: false, reason: "prerelease", detail: "1.19.0-rc.2" });
     expect(classifyOpenCodeCliVersionOutput("2.2.4+build.7")).toMatchObject({ ok: false, reason: "prerelease" });
+  });
+
+  it("accepts the stable forms the CLI prints", () => {
+    for (const output of ["1.19.5\n", "opencode v2.2.4\n", "  2.2.4  \n", "Opencode 1.18.33\n"]) {
+      expect(classifyOpenCodeCliVersionOutput(output).ok).toBe(true);
+    }
+  });
+
+  it("refuses a stable-looking version inside a larger token", () => {
+    expect(classifyOpenCodeCliVersionOutput("2.2.4-dev1.2.3\n")).toMatchObject({ ok: false, reason: "prerelease", detail: "2.2.4-dev1.2.3" });
+    expect(classifyOpenCodeCliVersionOutput("1.14.40-rc.1 build v9.9.9\n")).toMatchObject({ ok: false, reason: "prerelease" });
+    expect(classifyOpenCodeCliVersionOutput("2.2.4-beta.1\n1.18.33\n")).toMatchObject({ ok: false, reason: "prerelease" });
+    for (const output of ["dev1.2.3\n", "2.2.4dev1.2.3\n", "1.2.3 2.2.4\n"]) {
+      expect(classifyOpenCodeCliVersionOutput(output)).toMatchObject({ ok: false, reason: "unparseable_output" });
+    }
+  });
+
+  it("refuses leading-zero components and unsupported majors", () => {
+    for (const output of ["01.02.03\n", "1.02.3\n", "3.0.0\n", "0.9.1\n", "99999999999999999999.0.0\n"]) {
+      expect(classifyOpenCodeCliVersionOutput(output)).toMatchObject({ ok: false, reason: "unparseable_output" });
+    }
+  });
+
+  it("refuses an ANSI-colour-wrapped version", () => {
+    expect(classifyOpenCodeCliVersionOutput("\u001b[32m2.2.4\u001b[0m\n")).toMatchObject({ ok: false, reason: "unparseable_output" });
   });
 
   it("separates empty from unrecognized output", () => {

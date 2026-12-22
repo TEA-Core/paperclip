@@ -9,12 +9,18 @@ export type OpenCodeCliVersion = {
   supported: boolean;
 };
 
+const VERSION_COMPONENT = "(?:0|[1-9]\\d*)";
+const STABLE_VERSION_RE = new RegExp(
+  `^\\s*(?:opencode\\s+)?v?(${VERSION_COMPONENT}\\.${VERSION_COMPONENT}\\.${VERSION_COMPONENT})\\s*$`,
+  "i",
+);
+
 export function parseOpenCodeCliVersion(value: string): OpenCodeCliVersion | null {
-  const match = value.match(/(?:^|\s|v)(\d+\.\d+\.\d+)(?:\s|$)/);
-  if (!match?.[1]) return null;
-  const version = match[1];
+  const version = STABLE_VERSION_RE.exec(value)?.[1];
+  if (!version) return null;
   const major = Number(version.split(".")[0]);
-  return { version, major, supported: major === 1 || major === 2 };
+  if (major !== 1 && major !== 2) return null;
+  return { version, major, supported: true };
 }
 
 // The single V2 rule: a CLI version string (configured or detected) is V2 when
