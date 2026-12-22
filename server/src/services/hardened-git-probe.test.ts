@@ -1234,6 +1234,44 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
       expect(await probeNoRepositoryWorktree(layout.input)).toMatchObject({ ok: true });
     });
 
+    it("refuses a locked stale worktree registration whose directory was recreated empty", async () => {
+      const layout = managedLayout();
+      const worktree = layout.addWorktree("FOREIGN-91-work");
+      git(layout.repoRoot, "worktree", "lock", worktree);
+      rmSync(worktree, { recursive: true, force: true });
+      mkdirSync(worktree);
+      expect(await probeNoRepositoryWorktree(layout.input)).toEqual({
+        ok: false,
+        reason: "branch FOREIGN-91-work belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch",
+      });
+    });
+
+    it.each(["file", "directory"])("refuses a locked stale registration with an unrelated .git %s", async (kind) => {
+      const layout = managedLayout();
+      const worktree = layout.addWorktree("FOREIGN-91-work");
+      git(layout.repoRoot, "worktree", "lock", worktree);
+      rmSync(worktree, { recursive: true, force: true });
+      mkdirSync(worktree);
+      if (kind === "file") {
+        writeFileSync(path.join(worktree, ".git"), `gitdir: ${layout.repoRoot}\n`);
+      } else {
+        mkdirSync(path.join(worktree, ".git"));
+      }
+      expect(await probeNoRepositoryWorktree(layout.input)).toMatchObject({ ok: false });
+    });
+
+    it("accepts a locked registration restored as a genuine worktree", async () => {
+      const layout = managedLayout();
+      const worktree = layout.addWorktree("FOREIGN-91-work");
+      const gitFile = readFileSync(path.join(worktree, ".git"), "utf8");
+      git(layout.repoRoot, "worktree", "lock", worktree);
+      rmSync(worktree, { recursive: true, force: true });
+      mkdirSync(worktree);
+      writeFileSync(path.join(worktree, ".git"), gitFile);
+      expect(git(worktree, "rev-parse", "--is-inside-work-tree")).toBe("true");
+      expect(await probeNoRepositoryWorktree(layout.input)).toMatchObject({ ok: true });
+    });
+
     it("accepts a foreign worktree path ending in a space", async () => {
       const layout = managedLayout();
       const worktree = `${path.join(layout.repoRoot, ".paperclip", "worktrees", "FOREIGN-91-work")} `;

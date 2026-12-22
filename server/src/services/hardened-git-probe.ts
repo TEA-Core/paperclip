@@ -1458,6 +1458,15 @@ export async function probeNoRepositoryWorktree(
         if (!worktreeField || fields.some((field) => field === "prunable" || field.startsWith("prunable "))) continue;
         try {
           const worktreePath = await realpath(worktreeField.slice("worktree ".length));
+          if (worktreePath !== repoRoot) {
+            const identity = await readWorktreeIdentity(worktreePath, { ...options, ceilingDirectory: path.dirname(worktreePath) });
+            if (identity.topLevel !== worktreePath || identity.commonDir !== commonDir ||
+                path.dirname(identity.gitDir) !== path.join(commonDir, "worktrees")) continue;
+            const backlink = await readOptionalRegularFile(path.join(identity.gitDir, "gitdir"), MAX_GITDIR_FILE_BYTES);
+            const target = backlink?.endsWith("\n") ? backlink.slice(0, -1) : backlink;
+            if (!target || /[\0\r\n]/.test(target) ||
+                await realpath(path.isAbsolute(target) ? target : `${identity.gitDir}/${target}`) !== path.join(worktreePath, ".git")) continue;
+          }
           const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
           existing.push({
             fields,
