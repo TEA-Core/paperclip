@@ -278,6 +278,12 @@ describe("classifyOpenCodeCliVersionOutput", () => {
     }
   });
 
+  it("refuses non-dot separators", () => {
+    for (const output of ["1-2-3\n", "1_2_3\n", "1a2b3\n"]) {
+      expect(classifyOpenCodeCliVersionOutput(output)).toMatchObject({ ok: false, reason: "unparseable_output" });
+    }
+  });
+
   it("refuses leading-zero components and unsupported majors", () => {
     for (const output of ["01.02.03\n", "1.02.3\n", "3.0.0\n", "0.9.1\n", "99999999999999999999.0.0\n"]) {
       expect(classifyOpenCodeCliVersionOutput(output)).toMatchObject({ ok: false, reason: "unparseable_output" });
