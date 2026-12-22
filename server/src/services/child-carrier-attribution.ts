@@ -22,6 +22,17 @@ export const CHILD_CARRIER_OWNER_GATE_SKIP =
   "status:skipped:child-carrier-owner-gate: a required child attribution is missing, pending, stale, incomplete, or extra; the carrier owner does not stamp or arm";
 
 const SHA_RE = /^[0-9a-f]{40,64}$/;
+const CHILD_BRANCH_REASON_LIMIT = 200;
+
+type CommitEnumeration =
+  | { ok: true; shas: string[] }
+  | { ok: false; reason: string; httpStatus?: number };
+
+function childBranchForReason(branch: string): string {
+  return branch.length <= CHILD_BRANCH_REASON_LIMIT
+    ? branch
+    : `${branch.slice(0, CHILD_BRANCH_REASON_LIMIT - 1)}…`;
+}
 
 export type ChildCarrierLivePullRequest = {
   owner: string;
@@ -64,7 +75,7 @@ type CommitEnumerator = (input: {
   baseRef: string | null;
   childBranch: string;
   comparisonBase?: { sha?: string };
-}) => Promise<{ ok: true; shas: string[] } | { ok: false; reason: string }>;
+}) => Promise<CommitEnumeration>;
 
 export const childCarrierCommits: { enumerate: CommitEnumerator } = {
   enumerate: enumerateChildCarrierCommits,
@@ -216,7 +227,7 @@ async function enumerateChildCarrierCommits(input: {
   baseRef: string | null;
   childBranch: string;
   comparisonBase?: { sha?: string };
-}): Promise<{ ok: true; shas: string[] } | { ok: false; reason: string }> {
+}): Promise<CommitEnumeration> {
   const headers = {
     accept: "application/vnd.github+json",
     authorization: `Bearer ${input.token}`,
@@ -227,12 +238,12 @@ async function enumerateChildCarrierCommits(input: {
   // Each is bounded to 20 pages / 2,000 commits; larger complete sets are
   // deliberately refused to bound verification work, not treated as partial proof.
   let baseSha: string | null = input.comparisonBase?.sha ?? null;
-  const completeComparison = async (headRef: string): Promise<{ ok: true; shas: string[] } | { ok: false; reason: string }> => {
+  const completeComparison = async (headRef: string): Promise<CommitEnumeration> => {
     const root = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}`;
     try {
       if (!baseSha) {
         const response = await ghFetch(`${root}/commits/${encodeURIComponent(input.baseRef!)}`, { headers, signal: AbortSignal.timeout(8_000) });
-        if (!response.ok) return { ok: false, reason: `child carrier comparison failed: HTTP ${response.status}` };
+        if (!response.ok) return { ok: false, reason: `child carrier comparison failed: HTTP ${response.status}`, httpStatus: response.status };
         const body = await response.json().catch(() => null);
         if (typeof body?.sha !== "string" || !SHA_RE.test(body.sha)) return { ok: false, reason: "child carrier comparison has no immutable base" };
         const resolvedBase: string = body.sha.toLowerCase();
@@ -242,7 +253,7 @@ async function enumerateChildCarrierCommits(input: {
       let headSha = headRef.toLowerCase();
       if (!SHA_RE.test(headSha)) {
         const response = await ghFetch(`${root}/commits/${encodeURIComponent(headRef)}`, { headers, signal: AbortSignal.timeout(8_000) });
-        if (!response.ok) return { ok: false, reason: `child carrier commit enumeration could not resolve child branch ${headRef}: HTTP ${response.status}` };
+        if (!response.ok) return { ok: false, reason: `child carrier commit enumeration could not resolve child branch ${childBranchForReason(headRef)}: HTTP ${response.status}`, httpStatus: response.status };
         const body = await response.json().catch(() => null);
         if (typeof body?.sha !== "string" || !SHA_RE.test(body.sha)) return { ok: false, reason: "child carrier comparison has no immutable head" };
         headSha = body.sha.toLowerCase();
@@ -252,7 +263,7 @@ async function enumerateChildCarrierCommits(input: {
       let total: number | undefined;
       for (let page = 1; page <= 20; page += 1) {
         const response = await ghFetch(`${root}/compare/${baseSha}...${headSha}?per_page=100&page=${page}`, { headers, signal: AbortSignal.timeout(8_000) });
-        if (!response.ok) return { ok: false, reason: `child carrier comparison failed: HTTP ${response.status}` };
+        if (!response.ok) return { ok: false, reason: `child carrier comparison failed: HTTP ${response.status}`, httpStatus: response.status };
         const body = await response.json().catch(() => null) as {
           total_commits?: number; base_commit?: { sha?: string }; commits?: Array<{ sha?: string }>;
         } | null;
@@ -540,7 +551,7 @@ async function enumerateWithCredentials(input: {
   baseRef: string | null;
   childBranch: string;
   comparisonBase?: { sha?: string };
-}): Promise<{ ok: true; shas: string[] } | { ok: false; reason: string }> {
+}): Promise<CommitEnumeration> {
   const candidates = await resolveGitHubTokenCandidatesForRepo(input.db, input.companyId, input.owner, input.repo);
   if (candidates.length === 0) {
     return { ok: false, reason: "child carrier commit enumeration has no GitHub token" };
@@ -557,7 +568,7 @@ async function enumerateWithCredentials(input: {
       childBranch: input.childBranch,
       comparisonBase: input.comparisonBase,
     });
-    if (enumerated.ok || !/HTTP 401|HTTP 403/.test(enumerated.reason)) return enumerated;
+    if (enumerated.ok || (enumerated.httpStatus !== 401 && enumerated.httpStatus !== 403)) return enumerated;
     last = enumerated.reason;
   }
   return { ok: false, reason: last };

@@ -166,7 +166,7 @@ describePg("child carrier attribution", () => {
     companyId = company!.id;
   });
 
-  async function seedPair(opts: { ancestor?: boolean; childRepo?: string } = {}) {
+  async function seedPair(opts: { ancestor?: boolean; childRepo?: string; childBranch?: string } = {}) {
     const ancestor = opts.ancestor !== false;
     const [project] = await db.insert(projects).values({
       id: randomUUID(),
@@ -219,7 +219,7 @@ describePg("child carrier attribution", () => {
         strategyType: "git_worktree",
         name: "child",
         status: "active",
-        branchName: CHILD_BRANCH,
+        branchName: opts.childBranch ?? CHILD_BRANCH,
         repoUrl: `https://github.com/${opts.childRepo ?? OWNER}/${REPO}`,
         sourceIssueId: childId,
       },
@@ -420,14 +420,15 @@ describePg("child carrier attribution", () => {
     expect((await realEnumerate(input)).ok).toBe(false);
   });
 
-  it("names the child branch when its commit ref cannot be resolved", async () => {
-    const { childId } = await seedPair();
+  it("kills P03 by naming slash-bearing child branch review/child-diagnostic when its commit ref cannot be resolved", async () => {
+    const childBranch = "review/child-diagnostic";
+    const { childId } = await seedPair({ childBranch });
     childCarrierCommits.enumerate = realEnumerate;
     mockCommitSources();
     const transport = github.getMockImplementation()!;
     github.mockImplementation(async (url: unknown) => {
       const target = new URL(String(url));
-      if (target.pathname === `/repos/${OWNER}/${REPO}/commits/${encodeURIComponent(CHILD_BRANCH)}`) {
+      if (target.pathname === `/repos/${OWNER}/${REPO}/commits/${encodeURIComponent(childBranch)}`) {
         return { ok: false, status: 422, json: async () => ({ message: "No commit found for ref" }) };
       }
       return transport(url);
@@ -437,9 +438,93 @@ describePg("child carrier attribution", () => {
 
     expect(result).toEqual({
       kind: "unresolvable",
-      reason: `delivery_identity_unresolved: child carrier commit enumeration could not resolve child branch ${CHILD_BRANCH}: HTTP 422`,
+      reason: `delivery_identity_unresolved: child carrier commit enumeration could not resolve child branch ${childBranch}: HTTP 422`,
     });
     expect(await db.select().from(issueChildCarrierAttributions)).toEqual([]);
+  });
+
+  it.each(["review/HTTP 401", "review/HTTP 403"])("does not retry credentials when unresolved child branch %s resembles an authentication failure", async (childBranch) => {
+    const { childId } = await seedPair({ childBranch });
+    credentialCandidates.mockResolvedValue([
+      { token: "sandbox-token", scope: "company", secretName: "GITHUB_TOKEN" },
+      { token: "sandbox-visible", scope: "company", secretName: "OTHER_TOKEN" },
+    ]);
+    childCarrierCommits.enumerate = realEnumerate;
+    mockCommitSources();
+    const transport = github.getMockImplementation()!;
+    const childRefPath = `/repos/${OWNER}/${REPO}/commits/${encodeURIComponent(childBranch)}`;
+    github.mockImplementation(async (url: unknown) => {
+      if (new URL(String(url)).pathname === childRefPath) {
+        return { ok: false, status: 422, json: async () => ({ message: "No commit found for ref" }) };
+      }
+      return transport(url);
+    });
+
+    const result = await resolveChildCarrierDecisionHead(db, companyId, childId);
+
+    expect(result).toEqual({
+      kind: "unresolvable",
+      reason: `delivery_identity_unresolved: child carrier commit enumeration could not resolve child branch ${childBranch}: HTTP 422`,
+    });
+    expect(github.mock.calls.filter(([url]) => new URL(String(url)).pathname === childRefPath)).toHaveLength(1);
+  });
+
+  it.each([
+    { site: "base", status: 401 },
+    { site: "child", status: 403 },
+    { site: "comparison", status: 401 },
+  ])("retries a genuine $site HTTP $status with the next credential", async ({ site, status }) => {
+    const { childId } = await seedPair();
+    credentialCandidates.mockResolvedValue([
+      { token: "sandbox-token", scope: "company", secretName: "GITHUB_TOKEN" },
+      { token: "sandbox-visible", scope: "company", secretName: "OTHER_TOKEN" },
+    ]);
+    childCarrierCommits.enumerate = realEnumerate;
+    mockCommitSources();
+    const transport = github.getMockImplementation()!;
+    const childRefPath = `/repos/${OWNER}/${REPO}/commits/${encodeURIComponent(CHILD_BRANCH)}`;
+    const baseRefPath = `/repos/${OWNER}/${REPO}/commits/${encodeURIComponent("fold/tea-patches-v2026.722.0")}`;
+    let failedRequests = 0;
+    github.mockImplementation(async (url: unknown, init?: { headers?: Record<string, string> }) => {
+      const target = new URL(String(url));
+      const selected = site === "base" ? target.pathname === baseRefPath
+        : site === "child" ? target.pathname === childRefPath
+          : target.pathname.includes("/compare/");
+      if (selected && init?.headers?.authorization === "Bearer sandbox-token") {
+        failedRequests += 1;
+        return { ok: false, status, json: async () => ({ message: "Credential rejected" }) };
+      }
+      return transport(url);
+    });
+
+    const result = await resolveChildCarrierDecisionHead(db, companyId, childId);
+
+    expect(result.kind).toBe("resolved");
+    expect(failedRequests).toBe(1);
+  });
+
+  it("bounds the child branch in an unresolved commit ref diagnostic", async () => {
+    const childBranch = `review/${"x".repeat(220)}`;
+    const { childId } = await seedPair({ childBranch });
+    childCarrierCommits.enumerate = realEnumerate;
+    mockCommitSources();
+    const transport = github.getMockImplementation()!;
+    github.mockImplementation(async (url: unknown) => {
+      const target = new URL(String(url));
+      if (target.pathname === `/repos/${OWNER}/${REPO}/commits/${encodeURIComponent(childBranch)}`) {
+        return { ok: false, status: 422, json: async () => ({ message: "No commit found for ref" }) };
+      }
+      return transport(url);
+    });
+
+    const result = await resolveChildCarrierDecisionHead(db, companyId, childId);
+    const diagnosticBranch = `${childBranch.slice(0, 199)}…`;
+
+    expect(diagnosticBranch).toHaveLength(200);
+    expect(result).toEqual({
+      kind: "unresolvable",
+      reason: `delivery_identity_unresolved: child carrier commit enumeration could not resolve child branch ${diagnosticBranch}: HTTP 422`,
+    });
   });
 
   it("refuses a compare page that names a next link even when the visible commits are on the pull request", async () => {
