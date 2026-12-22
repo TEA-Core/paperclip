@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { execSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ import {
   executionWorkspaces,
   heartbeatRuns,
   issues,
+  issueWorkProducts,
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
@@ -168,6 +169,7 @@ describeEmbeddedPostgres("direct archive detaches atomically (SUP-26233 class ro
       details: activityLog.details,
       actorType: activityLog.actorType,
       actorId: activityLog.actorId,
+      responsibleUserId: activityLog.responsibleUserId,
       createdAt: activityLog.createdAt,
     }).from(activityLog).where(and(
       eq(activityLog.companyId, companyId),
@@ -246,9 +248,6 @@ describeEmbeddedPostgres("direct archive detaches atomically (SUP-26233 class ro
     const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
       if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
     });
-    const detachEvents = () => received.filter(
-      (payload) => payload.action === "issue.execution_workspace_detached",
-    );
     try {
       await installDeferredAuditRejectTrigger(db);
       const failure = await executionWorkspaceService(db).archiveWorkspaceUnderLifecycleLock({
@@ -275,7 +274,10 @@ describeEmbeddedPostgres("direct archive detaches atomically (SUP-26233 class ro
         .from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.workspaceId));
       expect(stillActive?.status).toBe("active");
       expect(await detachRows(seeded.companyId)).toHaveLength(0);
-      expect(detachEvents()).toEqual([]);
+      // The deferred trigger rejects the detach row at COMMIT, so the whole
+      // archive rolls back and the queued publications never drain: the feed
+      // sees every event class, not only detach rows.
+      expect(received).toEqual([]);
 
       const result = await executionWorkspaceService(db).archiveWorkspaceUnderLifecycleLock({
         id: seeded.workspaceId,
@@ -294,26 +296,32 @@ describeEmbeddedPostgres("direct archive detaches atomically (SUP-26233 class ro
 
       const rows = await detachRows(seeded.companyId);
       expect(rows.map((row) => row.entityId).sort()).toEqual([...seeded.cardIds].sort());
-      const events = detachEvents();
-      expect(events.map((payload) => payload.entityId).sort()).toEqual([...seeded.cardIds].sort());
-      for (const cardId of seeded.cardIds) {
-        const row = rows.find((candidate) => candidate.entityId === cardId);
-        const payload = events.find((candidate) => candidate.entityId === cardId);
-        expect(row?.details).toEqual({
+      for (const row of rows) {
+        expect(row.details).toEqual({
           executionWorkspaceId: seeded.workspaceId,
           cleanupReason: "board_close",
           cause: "direct_archive",
           reason: "closed_execution_workspace",
         });
-        expect(payload).toMatchObject({
-          action: "issue.execution_workspace_detached",
-          entityType: "issue",
-          entityId: cardId,
-          actorType: "user",
-          actorId: "board-user",
-          details: row?.details,
-        });
       }
+      // The retry drains one queued publication per detached card, so the
+      // feed carries exactly one detach event per card with the board actor.
+      // The queue order follows the detach loop, so both sides sort by card.
+      const sortedEvents = [...received].sort((a, b) => String(a.entityId).localeCompare(String(b.entityId)));
+      const sortedRows = [...rows].sort((a, b) => a.entityId.localeCompare(b.entityId));
+      expect(sortedEvents).toEqual(sortedRows.map((row) => ({
+        issueId: row.entityId,
+        actorType: "user",
+        actorId: "board-user",
+        action: "issue.execution_workspace_detached",
+        entityType: "issue",
+        entityId: row.entityId,
+        agentId: null,
+        runId: null,
+        boardApiKeyId: null,
+        responsibleUserId: row.responsibleUserId,
+        details: row.details,
+      })));
     } finally {
       unsubscribe();
     }
@@ -578,6 +586,7 @@ describeEmbeddedPostgres("recovery provisioning detaches atomically (SUP-26233 c
     return db.select({
       entityId: activityLog.entityId,
       details: activityLog.details,
+      responsibleUserId: activityLog.responsibleUserId,
       createdAt: activityLog.createdAt,
     }).from(activityLog).where(and(
       eq(activityLog.companyId, companyId),
@@ -628,9 +637,6 @@ describeEmbeddedPostgres("recovery provisioning detaches atomically (SUP-26233 c
     const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
       if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
     });
-    const detachEvents = () => received.filter(
-      (payload) => payload.action === "issue.execution_workspace_detached",
-    );
     try {
       await installDeferredAuditRejectTrigger(db);
       const failure = await provisionIssueExecutionWorkspace(provisionInput(seeded) as never).then(
@@ -646,7 +652,10 @@ describeEmbeddedPostgres("recovery provisioning detaches atomically (SUP-26233 c
       }).from(issues).where(eq(issues.id, seeded.issueId));
       expect(stillBound?.executionWorkspaceId).toBe(seeded.archivedId);
       expect(await detachRows(seeded.companyId)).toHaveLength(0);
-      expect(detachEvents()).toEqual([]);
+      // The deferred trigger rejects the detach row at COMMIT, so the whole
+      // provisioning transaction rolls back and the queued publication never
+      // drains: the feed sees every event class, not only detach rows.
+      expect(received).toEqual([]);
 
       await provisionIssueExecutionWorkspace(provisionInput(seeded) as never);
 
@@ -665,13 +674,21 @@ describeEmbeddedPostgres("recovery provisioning detaches atomically (SUP-26233 c
         },
         createdAt: seeded.closedAt.getTime(),
       }]);
-      const events = detachEvents();
-      expect(events.map((payload) => payload.entityId)).toEqual([seeded.issueId]);
-      expect(events[0]).toMatchObject({
+      // The retry drains the single queued detach publication, so the feed
+      // carries exactly that event with the unattended system actor.
+      expect(received).toEqual([{
+        issueId: seeded.issueId,
+        actorType: "system",
+        actorId: "execution_workspace_detach",
         action: "issue.execution_workspace_detached",
         entityType: "issue",
+        entityId: seeded.issueId,
+        agentId: null,
+        runId: null,
+        boardApiKeyId: null,
+        responsibleUserId: rows[0]!.responsibleUserId,
         details: rows[0]!.details,
-      });
+      }]);
     } finally {
       unsubscribe();
     }
@@ -876,12 +893,10 @@ describeEmbeddedPostgres("environment selection detaches atomically (SUP-26233 c
     const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
       if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
     });
-    const detachEvents = () => received.filter(
-      (payload) => payload.action === "issue.execution_workspace_detached",
-    );
     const readRows = () => db.select({
       entityId: activityLog.entityId,
       details: activityLog.details,
+      responsibleUserId: activityLog.responsibleUserId,
       createdAt: activityLog.createdAt,
     }).from(activityLog).where(and(
       eq(activityLog.companyId, seeded.companyId),
@@ -901,7 +916,10 @@ describeEmbeddedPostgres("environment selection detaches atomically (SUP-26233 c
         .from(issues).where(eq(issues.id, seeded.issueId));
       expect(stillBound?.executionWorkspaceId).toBe(seeded.archivedId);
       expect(await readRows()).toHaveLength(0);
-      expect(detachEvents()).toEqual([]);
+      // The deferred trigger rejects the detach row at COMMIT, so the whole
+      // selection transaction rolls back and the queued publication never
+      // drains: the feed sees every event class, not only detach rows.
+      expect(received).toEqual([]);
 
       await selectHeartbeatEnvironment(db, selectionInput(seeded));
 
@@ -920,13 +938,21 @@ describeEmbeddedPostgres("environment selection detaches atomically (SUP-26233 c
         },
         createdAt: seeded.closedAt.getTime(),
       }]);
-      const events = detachEvents();
-      expect(events.map((payload) => payload.entityId)).toEqual([seeded.issueId]);
-      expect(events[0]).toMatchObject({
+      // The retry drains the single queued detach publication, so the feed
+      // carries exactly that event with the unattended system actor.
+      expect(received).toEqual([{
+        issueId: seeded.issueId,
+        actorType: "system",
+        actorId: "execution_workspace_detach",
         action: "issue.execution_workspace_detached",
         entityType: "issue",
+        entityId: seeded.issueId,
+        agentId: null,
+        runId: null,
+        boardApiKeyId: null,
+        responsibleUserId: rows[0]!.responsibleUserId,
         details: rows[0]!.details,
-      });
+      }]);
     } finally {
       unsubscribe();
     }
@@ -1080,14 +1106,44 @@ describeEmbeddedPostgres("terminal sweep detaches atomically (SUP-26233 class ro
         createdAt: workspace?.closedAt?.getTime(),
       }]);
 
-      const events = received.filter(
-        (payload) => payload.action === "issue.execution_workspace_detached",
-      );
-      expect(events.map((payload) => payload.entityId)).toEqual([seeded.issueId]);
-      expect(events[0]).toMatchObject({
-        entityType: "issue",
-        details: rows[0]!.details,
-      });
+      const [archivedRow] = await db.select({
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+      }).from(activityLog).where(and(
+        eq(activityLog.companyId, seeded.companyId),
+        eq(activityLog.action, "execution_workspace.issue_terminal_archived"),
+      ));
+      // The sweep drains the terminal-cleanup queue after the fence commits:
+      // the card-side detach first, then the workspace-side archive row. The
+      // sweep runs unattended, so both rows record the system actor.
+      expect(received).toEqual([
+        {
+          issueId: seeded.issueId,
+          actorType: "system",
+          actorId: "execution_workspace_detach",
+          action: "issue.execution_workspace_detached",
+          entityType: "issue",
+          entityId: seeded.issueId,
+          agentId: null,
+          runId: null,
+          boardApiKeyId: null,
+          responsibleUserId: null,
+          details: rows[0]!.details,
+        },
+        {
+          issueId: null,
+          actorType: "system",
+          actorId: "workspace_terminality_reaper",
+          action: "execution_workspace.issue_terminal_archived",
+          entityType: "execution_workspace",
+          entityId: seeded.workspaceId,
+          agentId: null,
+          runId: null,
+          boardApiKeyId: null,
+          responsibleUserId: null,
+          details: archivedRow!.details,
+        },
+      ]);
     } finally {
       unsubscribe();
     }
@@ -1134,11 +1190,409 @@ describeEmbeddedPostgres("terminal sweep detaches atomically (SUP-26233 class ro
           eq(activityLog.action, "issue.execution_workspace_detached"),
         ));
       expect(rows).toHaveLength(0);
-      expect(received.filter(
-        (payload) => payload.action === "issue.execution_workspace_detached",
-      )).toEqual([]);
+      expect(received).toEqual([]);
+
+      // The retry reaps the still-active workspace: the archive, the pointer
+      // clear, the audit row, and the queued publication commit together, so
+      // the feed carries exactly one detach event for the bound card.
+      const retrySvc = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0,
+        workspaceCompactionDelayMs: 0,
+      });
+      await retrySvc.sweepTerminalWorkspaces();
+
+      const [retriedCard] = await db.select({
+        executionWorkspaceId: issues.executionWorkspaceId,
+        executionWorkspacePreference: issues.executionWorkspacePreference,
+      }).from(issues).where(eq(issues.id, seeded.issueId));
+      expect(retriedCard).toEqual({ executionWorkspaceId: null, executionWorkspacePreference: null });
+
+      const retryRows = await db.select({
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+        createdAt: activityLog.createdAt,
+      }).from(activityLog).where(and(
+        eq(activityLog.companyId, seeded.companyId),
+        eq(activityLog.action, "issue.execution_workspace_detached"),
+      ));
+      expect(retryRows).toHaveLength(1);
+      const [retryWorkspace] = await db.select({
+        closedAt: executionWorkspaces.closedAt,
+      }).from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.workspaceId));
+      expect(retryRows.map((row) => ({
+        entityId: row.entityId,
+        details: row.details,
+        createdAt: row.createdAt.getTime(),
+      }))).toEqual([{
+        entityId: seeded.issueId,
+        details: {
+          executionWorkspaceId: seeded.workspaceId,
+          cleanupReason: "shared session record",
+          cause: "terminal_cleanup",
+          reason: "closed_execution_workspace",
+        },
+        createdAt: retryWorkspace?.closedAt?.getTime(),
+      }]);
+      const [retryArchivedRow] = await db.select({
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+      }).from(activityLog).where(and(
+        eq(activityLog.companyId, seeded.companyId),
+        eq(activityLog.action, "execution_workspace.issue_terminal_archived"),
+      ));
+      expect(received).toEqual([
+        {
+          issueId: seeded.issueId,
+          actorType: "system",
+          actorId: "execution_workspace_detach",
+          action: "issue.execution_workspace_detached",
+          entityType: "issue",
+          entityId: seeded.issueId,
+          agentId: null,
+          runId: null,
+          boardApiKeyId: null,
+          responsibleUserId: null,
+          details: retryRows[0]!.details,
+        },
+        {
+          issueId: null,
+          actorType: "system",
+          actorId: "workspace_terminality_reaper",
+          action: "execution_workspace.issue_terminal_archived",
+          entityType: "execution_workspace",
+          entityId: seeded.workspaceId,
+          agentId: null,
+          runId: null,
+          boardApiKeyId: null,
+          responsibleUserId: null,
+          details: retryArchivedRow!.details,
+        },
+      ]);
     } finally {
       unsubscribe();
     }
   }, 60_000);
+});
+
+// The physical terminal cleanup detaches through the storage-cleanup call
+// site, not the archive call site. A shared vehicle whose earlier cleanup
+// failed is retried with merged delivery recorded, so the archive is already
+// terminal and the record-only path does not apply: the fence runs the
+// worktree removal and the detach together, and the terminal-cleanup queue
+// drains only after the fence commits.
+describeEmbeddedPostgres("physical terminal cleanup detaches atomically (SUP-26233 class round)", () => {
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let tempRoots: string[] = [];
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-cleanup-detach-");
+    db = createDb(tempDb.connectionString);
+  }, 20_000);
+
+  afterEach(async () => {
+    for (const root of tempRoots.splice(0)) {
+      await rm(root, { recursive: true, force: true }).catch(() => undefined);
+    }
+    await db.delete(activityLog);
+    await db.delete(issueWorkProducts);
+    await db.delete(heartbeatRuns);
+    await db.delete(issues);
+    await db.delete(agents);
+    await db.delete(executionWorkspaces);
+    await db.delete(projectWorkspaces);
+    await db.delete(projects);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  async function seedFailedCleanupSharedTree() {
+    const companyId = randomUUID();
+    const projectId = randomUUID();
+    const projectWorkspaceId = randomUUID();
+    const issueId = randomUUID();
+    const workspaceId = randomUUID();
+    const prefix = `C${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "paperclip-cleanup-detach-"));
+    tempRoots.push(repoRoot);
+    execSync("git init --initial-branch=main", { cwd: repoRoot, stdio: "pipe" });
+    execSync("git config user.email paperclip-test@example.com", { cwd: repoRoot, stdio: "pipe" });
+    execSync("git config user.name 'Paperclip Test'", { cwd: repoRoot, stdio: "pipe" });
+    execSync("git commit --allow-empty -m init", { cwd: repoRoot, stdio: "pipe" });
+    const branchName = "cleanup-detach-worktree";
+    const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", branchName);
+    execSync(`git worktree add -b ${branchName} ${worktreePath} main`, { cwd: repoRoot, stdio: "pipe" });
+    await writeFile(path.join(worktreePath, "delivered.txt"), "delivered\n", "utf8");
+    execSync("git add delivered.txt", { cwd: worktreePath, stdio: "pipe" });
+    execSync("git commit -m 'Delivered change'", { cwd: worktreePath, stdio: "pipe" });
+    const remotePath = await mkdtemp(path.join(os.tmpdir(), "paperclip-cleanup-remote-"));
+    tempRoots.push(remotePath);
+    execSync("git init --bare", { cwd: remotePath, stdio: "pipe" });
+    execSync(`git remote add origin ${remotePath}`, { cwd: repoRoot, stdio: "pipe" });
+    execSync("git push origin main", { cwd: repoRoot, stdio: "pipe" });
+    execSync(`git push -u origin ${branchName}`, { cwd: worktreePath, stdio: "pipe" });
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: prefix,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Cleanup", status: "in_progress" });
+    await db.insert(projectWorkspaces).values({
+      id: projectWorkspaceId,
+      companyId,
+      projectId,
+      name: "Primary",
+      cwd: repoRoot,
+      isPrimary: true,
+    });
+    const closedAt = new Date("2026-11-04T10:00:00.000Z");
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      projectId,
+      projectWorkspaceId,
+      mode: "shared_workspace",
+      strategyType: "git_worktree",
+      name: "Shared vehicle",
+      status: "cleanup_failed",
+      closedAt,
+      cleanupReason: "issue_terminal | simulated earlier failure",
+      cwd: worktreePath,
+      providerRef: worktreePath,
+      providerType: "git_worktree",
+      baseRef: "main",
+      branchName,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      projectId,
+      projectWorkspaceId,
+      title: "Finished card",
+      status: "done",
+      priority: "medium",
+      issueNumber: 1,
+      identifier: `${prefix}-1`,
+      completedAt: new Date("2026-11-03T10:00:00.000Z"),
+      executionWorkspaceId: workspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+    await db
+      .update(executionWorkspaces)
+      .set({ sourceIssueId: issueId })
+      .where(eq(executionWorkspaces.id, workspaceId));
+    await db.insert(issueWorkProducts).values({
+      companyId,
+      issueId,
+      executionWorkspaceId: workspaceId,
+      type: "pull_request",
+      provider: "github",
+      title: "Delivered PR",
+      url: "https://github.com/paperclipai/paperclip/pull/10623",
+      status: "merged",
+      metadata: { mergedAt: "2026-01-01T00:00:00Z" },
+    });
+    return { companyId, issueId, workspaceId, worktreePath, closedAt };
+  }
+
+  async function readDetachRows(companyId: string) {
+    return db.select({
+      entityId: activityLog.entityId,
+      details: activityLog.details,
+      createdAt: activityLog.createdAt,
+    }).from(activityLog).where(and(
+      eq(activityLog.companyId, companyId),
+      eq(activityLog.action, "issue.execution_workspace_detached"),
+    ));
+  }
+
+  it("detaches the bound card with an issue_terminal row and event on the physical cleanup", async () => {
+    const seeded = await seedFailedCleanupSharedTree();
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    try {
+      const svc = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0,
+        workspaceCompactionDelayMs: 0,
+      });
+      const result = await svc.sweepTerminalWorkspaces();
+      expect(result).toMatchObject({ archived: 1, cleanupFailed: 0 });
+
+      const [card] = await db.select({
+        executionWorkspaceId: issues.executionWorkspaceId,
+        executionWorkspacePreference: issues.executionWorkspacePreference,
+      }).from(issues).where(eq(issues.id, seeded.issueId));
+      expect(card).toEqual({ executionWorkspaceId: null, executionWorkspacePreference: null });
+
+      const rows = await readDetachRows(seeded.companyId);
+      const [workspace] = await db.select({
+        status: executionWorkspaces.status,
+        closedAt: executionWorkspaces.closedAt,
+      }).from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.workspaceId));
+      expect(workspace?.status).toBe("archived");
+      expect(rows.map((row) => ({
+        entityId: row.entityId,
+        details: row.details,
+        createdAt: row.createdAt.getTime(),
+      }))).toEqual([{
+        entityId: seeded.issueId,
+        details: {
+          executionWorkspaceId: seeded.workspaceId,
+          cleanupReason: "issue_terminal",
+          cause: "terminal_cleanup",
+          reason: "closed_execution_workspace",
+        },
+        createdAt: (workspace?.closedAt ?? seeded.closedAt).getTime(),
+      }]);
+
+      const [archivedRow] = await db.select({
+        details: activityLog.details,
+      }).from(activityLog).where(and(
+        eq(activityLog.companyId, seeded.companyId),
+        eq(activityLog.action, "execution_workspace.issue_terminal_archived"),
+      ));
+      expect(received).toEqual([
+        {
+          issueId: seeded.issueId,
+          actorType: "system",
+          actorId: "execution_workspace_detach",
+          action: "issue.execution_workspace_detached",
+          entityType: "issue",
+          entityId: seeded.issueId,
+          agentId: null,
+          runId: null,
+          boardApiKeyId: null,
+          responsibleUserId: null,
+          details: rows[0]!.details,
+        },
+        {
+          issueId: null,
+          actorType: "system",
+          actorId: "workspace_terminality_reaper",
+          action: "execution_workspace.issue_terminal_archived",
+          entityType: "execution_workspace",
+          entityId: seeded.workspaceId,
+          agentId: null,
+          runId: null,
+          boardApiKeyId: null,
+          responsibleUserId: null,
+          details: archivedRow!.details,
+        },
+      ]);
+    } finally {
+      unsubscribe();
+    }
+  }, 120_000);
+
+  it("rolls the physical cleanup back on a commit-time audit failure without publishing, and the retry detaches cleanly", async () => {
+    const seeded = await seedFailedCleanupSharedTree();
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    try {
+      // The deferred trigger rejects the detach row at COMMIT, after the
+      // worktree is already removed from disk. The database writes roll back
+      // together and the queued publication never drains; the contained
+      // failure is recorded instead of propagating out of the sweep.
+      await installDeferredAuditRejectTrigger(db);
+      const svc = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0,
+        workspaceCompactionDelayMs: 0,
+      });
+      const result = await svc.sweepTerminalWorkspaces();
+      await dropDeferredAuditRejectTrigger(db);
+      expect(result).toMatchObject({ archived: 0, cleanupFailed: 1 });
+
+      const [card] = await db.select({
+        executionWorkspaceId: issues.executionWorkspaceId,
+        executionWorkspacePreference: issues.executionWorkspacePreference,
+      }).from(issues).where(eq(issues.id, seeded.issueId));
+      expect(card).toEqual({
+        executionWorkspaceId: seeded.workspaceId,
+        executionWorkspacePreference: "reuse_existing",
+      });
+      expect(await readDetachRows(seeded.companyId)).toHaveLength(0);
+      const [failedRow] = await db.select({
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+      }).from(activityLog).where(and(
+        eq(activityLog.companyId, seeded.companyId),
+        eq(activityLog.action, "execution_workspace.issue_terminal_cleanup_failed"),
+      ));
+      expect(failedRow?.entityId).toBe(seeded.workspaceId);
+      expect(received).toEqual([
+        {
+          issueId: null,
+          actorType: "system",
+          actorId: "workspace_terminality_reaper",
+          action: "execution_workspace.issue_terminal_cleanup_failed",
+          entityType: "execution_workspace",
+          entityId: seeded.workspaceId,
+          agentId: null,
+          runId: null,
+          boardApiKeyId: null,
+          responsibleUserId: null,
+          details: failedRow!.details,
+        },
+      ]);
+
+      // The retry finds the checkout already gone, which the cleanup gate
+      // accepts: the pointer clear, the audit row, and the queued publication
+      // commit together, and the feed carries the detach exactly once. The
+      // recorded failure carries a ten-minute backoff, so the retry moves the
+      // row's clock past it the way a later sweep would see it.
+      await db
+        .update(executionWorkspaces)
+        .set({ updatedAt: new Date("2026-11-04T10:00:00.000Z") })
+        .where(eq(executionWorkspaces.id, seeded.workspaceId));
+      const retrySvc = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0,
+        workspaceCompactionDelayMs: 0,
+      });
+      const retryResult = await retrySvc.sweepTerminalWorkspaces();
+      expect(retryResult).toMatchObject({ archived: 1, cleanupFailed: 0 });
+
+      const [retriedCard] = await db.select({
+        executionWorkspaceId: issues.executionWorkspaceId,
+        executionWorkspacePreference: issues.executionWorkspacePreference,
+      }).from(issues).where(eq(issues.id, seeded.issueId));
+      expect(retriedCard).toEqual({ executionWorkspaceId: null, executionWorkspacePreference: null });
+
+      const retryRows = await readDetachRows(seeded.companyId);
+      expect(retryRows).toHaveLength(1);
+      expect(retryRows[0]!.details).toEqual({
+        executionWorkspaceId: seeded.workspaceId,
+        cleanupReason: "issue_terminal",
+        cause: "terminal_cleanup",
+        reason: "closed_execution_workspace",
+      });
+      const detachEvents = received.filter(
+        (payload) => payload.action === "issue.execution_workspace_detached",
+      );
+      expect(detachEvents).toHaveLength(1);
+      expect(detachEvents[0]).toEqual({
+        issueId: seeded.issueId,
+        actorType: "system",
+        actorId: "execution_workspace_detach",
+        action: "issue.execution_workspace_detached",
+        entityType: "issue",
+        entityId: seeded.issueId,
+        agentId: null,
+        runId: null,
+        boardApiKeyId: null,
+        responsibleUserId: null,
+        details: retryRows[0]!.details,
+      });
+    } finally {
+      unsubscribe();
+    }
+  }, 120_000);
 });

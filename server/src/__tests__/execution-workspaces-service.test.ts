@@ -9959,12 +9959,152 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
     });
   });
 
+  it("persists the actor and run credential on the already_closed detach row and emits exactly one event", async () => {
+    const seeded = await seed();
+    const agentId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId: seeded.companyId,
+      name: "Attribution Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const issueId = await seedIssue(seeded, {
+      issueNumber: 1,
+      executionWorkspaceId: seeded.workspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+    const runCarrierId = randomUUID();
+    await db.insert(issues).values({
+      id: runCarrierId,
+      companyId: seeded.companyId,
+      projectId: seeded.projectId,
+      projectWorkspaceId: seeded.projectWorkspaceId,
+      title: "Run carrier",
+      status: "todo",
+      priority: "medium",
+      issueNumber: 2,
+      identifier: "T-2",
+    });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: seeded.companyId,
+      agentId,
+      status: "running",
+      issueId: runCarrierId,
+    });
+    const archivedAt = new Date("2026-12-04T05:00:00.000Z");
+    await db.update(executionWorkspaces).set({
+      status: "archived",
+      closedAt: archivedAt,
+      cleanupReason: "existing_archive_reason",
+      updatedAt: archivedAt,
+    }).where(eq(executionWorkspaces.id, seeded.workspaceId));
+
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    try {
+      const svc = executionWorkspaceService(db);
+      const result = await svc.closePinnedWorkspaceForReprovision(seeded.workspaceId, {
+        companyId: seeded.companyId,
+        actor: { actorType: "agent", actorId: agentId, agentId, runId },
+      });
+      expect(result.outcome).toBe("already_closed");
+
+      const rows = await db.select({
+        entityId: activityLog.entityId,
+        actorType: activityLog.actorType,
+        actorId: activityLog.actorId,
+        agentId: activityLog.agentId,
+        runId: activityLog.runId,
+        details: activityLog.details,
+        createdAt: activityLog.createdAt,
+      }).from(activityLog).where(and(
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.execution_workspace_detached"),
+      ));
+      expect(rows.map((row) => ({ ...row, createdAt: row.createdAt.getTime() }))).toEqual([{
+        entityId: issueId,
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        runId,
+        details: {
+          executionWorkspaceId: seeded.workspaceId,
+          cleanupReason: "existing_archive_reason",
+          cause: "reprovision_close",
+          reason: "closed_execution_workspace",
+        },
+        createdAt: archivedAt.getTime(),
+      }]);
+
+      const events = received.filter(
+        (payload) => payload.action === "issue.execution_workspace_detached",
+      );
+      expect(events).toHaveLength(1);
+      expect(events[0]).toEqual({
+        issueId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.execution_workspace_detached",
+        entityType: "issue",
+        entityId: issueId,
+        agentId,
+        runId,
+        boardApiKeyId: null,
+        responsibleUserId: null,
+        details: rows[0]!.details,
+      });
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it("attributes the detach to the concurrent winner when the archive loses the race", async () => {
     const seeded = await seed();
     const issueId = await seedIssue(seeded, {
       issueNumber: 1,
       executionWorkspaceId: seeded.workspaceId,
       executionWorkspacePreference: "reuse_existing",
+    });
+    const agentId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId: seeded.companyId,
+      name: "Race Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const runCarrierId = randomUUID();
+    await db.insert(issues).values({
+      id: runCarrierId,
+      companyId: seeded.companyId,
+      projectId: seeded.projectId,
+      projectWorkspaceId: seeded.projectWorkspaceId,
+      title: "Run carrier",
+      status: "todo",
+      priority: "medium",
+      issueNumber: 2,
+      identifier: "T-2",
+    });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: seeded.companyId,
+      agentId,
+      status: "running",
+      issueId: runCarrierId,
     });
     const winnerClosedAt = new Date("2026-12-04T05:00:00.000Z");
     const received: Array<Record<string, unknown>> = [];
@@ -9984,7 +10124,7 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
             seeded.workspaceId,
             {
               companyId: seeded.companyId,
-              actor: { actorType: "user", actorId: "race-user" },
+              actor: { actorType: "agent", actorId: agentId, agentId, runId },
             },
           );
           await waitForBlockedTuple(winnerTx, "execution_workspaces");
@@ -10003,29 +10143,48 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
         executionWorkspaceId: null,
         executionWorkspacePreference: null,
       });
-      const [activity] = await db.select({
-        createdAt: activityLog.createdAt,
+      const rows = await db.select({
+        entityId: activityLog.entityId,
+        actorType: activityLog.actorType,
+        actorId: activityLog.actorId,
+        agentId: activityLog.agentId,
+        runId: activityLog.runId,
         details: activityLog.details,
+        createdAt: activityLog.createdAt,
       }).from(activityLog).where(and(
         eq(activityLog.entityId, issueId),
         eq(activityLog.action, "issue.execution_workspace_detached"),
       ));
-      expect(activity?.createdAt).toEqual(winnerClosedAt);
-      expect(activity?.details).toEqual({
-        executionWorkspaceId: seeded.workspaceId,
-        cleanupReason: "race_winner_reason",
-        cause: "reprovision_close",
-        reason: "closed_execution_workspace",
-      });
+      expect(rows.map((row) => ({ ...row, createdAt: row.createdAt.getTime() }))).toEqual([{
+        entityId: issueId,
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        runId,
+        details: {
+          executionWorkspaceId: seeded.workspaceId,
+          cleanupReason: "race_winner_reason",
+          cause: "reprovision_close",
+          reason: "closed_execution_workspace",
+        },
+        createdAt: winnerClosedAt.getTime(),
+      }]);
       const events = received.filter(
         (payload) => payload.action === "issue.execution_workspace_detached",
       );
-      expect(events.map((payload) => payload.entityId)).toEqual([issueId]);
-      expect(events[0]).toMatchObject({
+      expect(events).toHaveLength(1);
+      expect(events[0]).toEqual({
+        issueId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.execution_workspace_detached",
         entityType: "issue",
-        actorType: "user",
-        actorId: "race-user",
-        details: activity?.details,
+        entityId: issueId,
+        agentId,
+        runId,
+        boardApiKeyId: null,
+        responsibleUserId: null,
+        details: rows[0]!.details,
       });
     } finally {
       unsubscribe();

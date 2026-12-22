@@ -644,7 +644,14 @@ describe("execution workspace routes", () => {
       detachOpenIssues: true,
       cleanupReason: "board_close",
       cause: "direct_archive",
-      actor: expect.objectContaining({ actorType: "user", actorId: "local-board" }),
+      actor: {
+        actorType: "user",
+        actorId: "local-board",
+        agentId: null,
+        runId: null,
+        agentApiKeyId: null,
+        boardApiKeyId: null,
+      },
     });
     expect(call[0].detach.archivedAt).toBe(call[0].closedAt);
   });

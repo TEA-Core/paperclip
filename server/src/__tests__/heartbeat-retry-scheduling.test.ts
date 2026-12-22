@@ -2265,9 +2265,6 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
       if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
     });
-    const detachEvents = () => received.filter(
-      (payload) => payload.action === "issue.execution_workspace_detached",
-    );
     try {
       await installQuarantineAuditRejectTrigger();
       await db.execute(sql.raw(`DROP TRIGGER ra_reject_quarantine_detach ON activity_log;`));
@@ -2288,28 +2285,68 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         .from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
       expect(workspace?.status).toBe("active");
       expect(await readQuarantineDetachRows(seeded.companyId, seeded.issueId)).toHaveLength(0);
-      expect(detachEvents()).toEqual([]);
+      // The deferred trigger rejects the detach row at COMMIT, so the queued
+      // workspace row rolls back with it and neither publication drains: the
+      // company feed sees every event class, not only detach rows.
+      expect(received).toEqual([]);
 
       const scheduled = await driveWorkspaceValidationRetry(seeded.runId, seeded.now);
       expect(scheduled.outcome).toBe("scheduled");
 
       const rows = await readQuarantineDetachRows(seeded.companyId, seeded.issueId);
       expect(rows).toHaveLength(1);
-      const events = detachEvents();
-      expect(events.map((payload) => payload.entityId)).toEqual([seeded.issueId]);
-      expect(events[0]).toMatchObject({
-        action: "issue.execution_workspace_detached",
-        entityType: "issue",
-        actorType: "system",
-        actorId: "heartbeat",
-        details: rows[0]!.details,
-      });
       expect(rows[0]!.details).toEqual({
         executionWorkspaceId: seeded.executionWorkspaceId,
         cleanupReason: "workspace_validation_failed",
         cause: "workspace_validation_quarantine",
         reason: "closed_execution_workspace",
       });
+      const [quarantineRow] = await db.select({
+        entityId: activityLog.entityId,
+        responsibleUserId: activityLog.responsibleUserId,
+        details: activityLog.details,
+      }).from(activityLog).where(and(
+        eq(activityLog.companyId, seeded.companyId),
+        eq(activityLog.action, "execution_workspace.workspace_validation_quarantined"),
+      ));
+      const [detachRow] = await db.select({
+        responsibleUserId: activityLog.responsibleUserId,
+      }).from(activityLog).where(and(
+        eq(activityLog.companyId, seeded.companyId),
+        eq(activityLog.action, "issue.execution_workspace_detached"),
+        eq(activityLog.entityId, seeded.issueId),
+      ));
+      // The retry commits the workspace quarantine row and the issue detach
+      // row in one transaction and drains both queued publications in insert
+      // order, so the feed carries exactly these two events.
+      expect(received).toEqual([
+        {
+          issueId: null,
+          actorType: "system",
+          actorId: "heartbeat",
+          action: "execution_workspace.workspace_validation_quarantined",
+          entityType: "execution_workspace",
+          entityId: seeded.executionWorkspaceId,
+          agentId: seeded.agentId,
+          runId: seeded.runId,
+          boardApiKeyId: null,
+          responsibleUserId: quarantineRow!.responsibleUserId,
+          details: quarantineRow!.details,
+        },
+        {
+          issueId: seeded.issueId,
+          actorType: "system",
+          actorId: "heartbeat",
+          action: "issue.execution_workspace_detached",
+          entityType: "issue",
+          entityId: seeded.issueId,
+          agentId: seeded.agentId,
+          runId: seeded.runId,
+          boardApiKeyId: null,
+          responsibleUserId: detachRow!.responsibleUserId,
+          details: rows[0]!.details,
+        },
+      ]);
     } finally {
       unsubscribe();
     }
