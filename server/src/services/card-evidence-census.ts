@@ -295,11 +295,14 @@ export async function scanCardEvidence(
         octet_length(to_jsonb(x)::text) as row_bytes
         from public.${sql.raw(ident(table.name))} x where ${predicate}
           and not ((${table.name}::text || ':' || x.tableoid::text || ':' || x.ctid::text)
-            in (select jsonb_array_elements_text(${JSON.stringify([...state.seen])}::jsonb)))
+            in (select identity from seen))
         limit ${ROW_LIMIT + 1})`);
     }
     const remaining = Math.max(0, CARD_BYTES - state.bytes);
     const selected = await db.execute(sql`
+      with seen(identity) as (
+        select jsonb_array_elements_text(${JSON.stringify([...state.seen])}::jsonb)
+      )
       select tbl, row_key, row_bytes,
         case when row_bytes > ${VALUE_BYTES}
           or sum(row_bytes) over (order by tbl, row_key rows unbounded preceding) > ${remaining}
