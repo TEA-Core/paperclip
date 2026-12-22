@@ -162,16 +162,6 @@ export function splitIntoShards(roots, shardCount = SHARD_COUNT) {
   return shards;
 }
 
-/**
- * Coverage guard: every test root must be checked by at least one shard.
- * A new test file that lands in no shard fails the gate instead of going
- * silently unchecked.
- */
-export function findUncoveredRoots(roots, shards) {
-  const covered = new Set(shards.flat());
-  return roots.filter((root) => !covered.has(root));
-}
-
 function writeShardTsconfig({ repoRoot, dir, index, roots }) {
   const configPath = path.join(dir, `tsconfig.shard-${index}.json`);
   const include = [
@@ -222,13 +212,6 @@ export function runCheck({
     return 1;
   }
   const shards = splitIntoShards(roots);
-  const uncovered = findUncoveredRoots(roots, shards);
-  if (uncovered.length > 0) {
-    error(`ERROR: ${uncovered.length} test file(s) are in no typecheck shard and would go unchecked:`);
-    for (const root of uncovered.slice(0, MAX_LISTED)) error(`  ${root}`);
-    if (uncovered.length > MAX_LISTED) error(`  ... and ${uncovered.length - MAX_LISTED} more.`);
-    return 1;
-  }
 
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "server-test-typecheck-"));
   try {

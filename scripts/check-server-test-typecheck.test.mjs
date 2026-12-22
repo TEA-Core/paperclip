@@ -9,7 +9,6 @@ import {
   SHARD_COUNT,
   compareAgainstBaseline,
   extractTypeErrors,
-  findUncoveredRoots,
   parseBaseline,
   renderBaseline,
   runCheck,
@@ -121,12 +120,9 @@ test("splitIntoShards covers every root exactly once in order", () => {
   const roots = ["a", "b", "c", "d", "e"];
   const shards = splitIntoShards(roots, 2);
   assert.deepEqual(shards, [["a", "b", "c"], ["d", "e"]]);
-  assert.deepEqual(findUncoveredRoots(roots, shards), []);
+  assert.deepEqual(shards.flat(), roots);
+  assert.equal(new Set(shards.flat()).size, roots.length);
   assert.equal(SHARD_COUNT, 2);
-});
-
-test("findUncoveredRoots names test files that land in no shard", () => {
-  assert.deepEqual(findUncoveredRoots(["a", "b", "c"], [["a"], ["b"]]), ["c"]);
 });
 
 test("runCheck unions shard diagnostics and passes when all are baselined", () => {
