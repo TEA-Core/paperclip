@@ -33,6 +33,13 @@ describe.skipIf(!support.supported)("card evidence census budget boundaries", ()
       next_run_id uuid,
       note text not null default ''
     )`);
+    await db.execute(sql`create table zz_census_budget_evidence2 (
+      id integer generated always as identity primary key,
+      company_id uuid not null,
+      issue_id uuid references issues(id),
+      run_id uuid,
+      note text not null default ''
+    )`);
   }, 60_000);
 
   afterAll(async () => {
@@ -323,6 +330,83 @@ describe.skipIf(!support.supported)("card evidence census budget boundaries", ()
       expect(shape.split("select identity from seen").length - 1).toBeGreaterThan(1);
     }
     expect(payloads[1]!.split(JSON.stringify(rounds[0])).length - 1).toBe(1);
+  });
+
+  it("projects no more than the card byte budget on a one-byte overrun", async () => {
+    const card = await seedCard();
+    const firstRun = randomUUID();
+    const secondRun = randomUUID();
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, issue_id, run_id, next_run_id)
+      values (${card.companyId}::uuid, ${card.id}::uuid, ${firstRun}::uuid, ${secondRun}::uuid)`);
+    await insertRows(card, 32);
+    await sizeRows(card.companyId, 1_000_000);
+    const roundOne = await cardBytes(card);
+    const target = 33_554_432 - roundOne + 1;
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, run_id)
+      values (${card.companyId}::uuid, ${secondRun}::uuid)`);
+    await db.execute(sql`
+      with sized as (
+        select id, ${target} - octet_length(to_jsonb(p)::text) + octet_length(note) as payload_bytes
+        from zz_census_budget_evidence p
+        where company_id = ${card.companyId}::uuid and issue_id is null
+      )
+      update zz_census_budget_evidence p
+      set note = repeat('n ', sized.payload_bytes / 2)
+        || case when sized.payload_bytes % 2 = 1 then 'n' else '' end
+      from sized where p.id = sized.id
+    `);
+    const projected: number[] = [];
+    const moved: number[] = [];
+    const inner = db.execute.bind(db);
+    const measuring: Db = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === "execute") {
+          return async (query: Parameters<Db["execute"]>[0]) => {
+            const result = await target.execute(query);
+            if (Array.isArray(result) && result.some((entry) => typeof entry === "object" && entry !== null && "row_key" in entry)) {
+              let bytes = 0;
+              const rows: unknown[] = [];
+              for (const entry of result) {
+                if (typeof entry === "object" && entry !== null && "row" in entry) {
+                  const candidate = entry as { row_bytes: unknown; row: unknown };
+                  if (candidate.row !== null) {
+                    bytes += Number(candidate.row_bytes);
+                    rows.push(candidate.row);
+                  }
+                }
+              }
+              projected.push(bytes);
+              const [measured] = await inner<{ bytes: string }>(sql`
+                select coalesce(sum(octet_length(v::text)), 0) as bytes
+                from jsonb_array_elements(${JSON.stringify(rows)}::jsonb) as v`);
+              moved.push(Number(measured!.bytes));
+            }
+            return result;
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect(await scanCardEvidence(measuring, card)).not.toBeNull();
+    expect(projected).toHaveLength(2);
+    expect(projected[0]).toBe(roundOne);
+    expect(projected[1]).toBe(0);
+    expect(moved).toEqual(projected);
+    const charged = projected.reduce((total, bytes) => total + bytes, 0);
+    expect(charged).toBeLessThanOrEqual(33_554_432);
+  }, 60_000);
+
+  it("refuses the 201st unique row across two attributed tables", async () => {
+    const card = await seedCard();
+    const runId = randomUUID();
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, issue_id, run_id)
+      select ${card.companyId}::uuid, ${card.id}::uuid, ${runId}::uuid from generate_series(1, 150)`);
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, run_id)
+      select ${card.companyId}::uuid, ${runId}::uuid from generate_series(1, 51)`);
+    await db.execute(sql`insert into zz_census_budget_evidence2 (company_id, issue_id)
+      values (${card.companyId}::uuid, ${card.id}::uuid)`);
+    expect(await scanCardEvidence(db, card)).not.toBeNull();
   });
 
   it("allows convergence in exactly four rounds and refuses a fifth round", async () => {
