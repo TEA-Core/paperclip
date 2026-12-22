@@ -595,8 +595,6 @@ jobs:
           nproc
 
       - name: Typecheck server test files (baseline-aware)
-        env:
-          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           if [ -x /usr/bin/time ]; then
             /usr/bin/time -v pnpm run check:server-test-typecheck
