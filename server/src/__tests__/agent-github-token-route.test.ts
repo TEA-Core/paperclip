@@ -1120,7 +1120,7 @@ describe("resolveAppInstallationToken — wire encoding, name limits, response s
   });
 });
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport({ localOnly: true });
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 describeEmbeddedPostgres("POST /api/agents/me/github/installation-tokens database scopes", () => {
@@ -1128,7 +1128,7 @@ describeEmbeddedPostgres("POST /api/agents/me/github/installation-tokens databas
   let db!: Db;
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-github-token-scope-");
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-github-token-scope-", { localOnly: true });
     db = createDb(tempDb.connectionString);
   }, 30_000);
 
@@ -1230,4 +1230,23 @@ describeEmbeddedPostgres("POST /api/agents/me/github/installation-tokens databas
     expect(res.status).toBe(404);
     expect(resolveToken).not.toHaveBeenCalled();
   });
+
+  it("uses private local Postgres when an admin server is configured", async () => {
+    const previousAdminUrl = process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
+    process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = "postgresql://paperclip:paperclip@127.0.0.1:1/paperclip";
+    let configuredDb: EmbeddedPostgresTestDatabase | null = null;
+    try {
+      const support = await getEmbeddedPostgresTestSupport({ localOnly: true });
+      expect(support.supported).toBe(true);
+      configuredDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-github-token-local-only-", { localOnly: true });
+      const connection = new URL(configuredDb.connectionString);
+      expect(connection.hostname).toBe("127.0.0.1");
+      expect(connection.port).not.toBe("1");
+      expect(connection.pathname).toBe("/paperclip");
+    } finally {
+      if (previousAdminUrl === undefined) delete process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
+      else process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = previousAdminUrl;
+      await configuredDb?.cleanup();
+    }
+  }, 60_000);
 });
