@@ -7,6 +7,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type * as NativeHumanSelfHandoff from "../services/native-runtime/native-human-self-handoff.js";
 import { HttpError } from "../errors.js";
 import type { LogActivityInput } from "../services/activity-log.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import type { ActivityPublication } from "../types/activity-publication.js";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import { inboxBlockedActivity } from "../../../tests/runner-e2e/product-journeys/inbox-triage-fixture.js";
@@ -91,7 +93,9 @@ const mockStorageService = vi.hoisted(() => ({
 }));
 const mockExecutionWorkspaceService = vi.hoisted(() => ({
   getStoredById: vi.fn(async (): Promise<Record<string, unknown> | null> => null),
-  closePinnedWorkspaceForReprovision: vi.fn(async () => ({ outcome: "archived", workspace: null })),
+  // Rest args keep the mock assignable to implementations that inspect the
+  // received scope (the route-queue identity pin pushes a marker into it).
+  closePinnedWorkspaceForReprovision: vi.fn(async (..._args: any[]) => ({ outcome: "archived", workspace: null })),
   assessReprovisionClose: vi.fn(async () => ({
     proceed: true,
     reason: "ok",
@@ -331,74 +335,87 @@ function registerRouteMocks() {
     RunnerGoalConflictError: class RunnerGoalConflictError extends Error {},
   }));
 
-  vi.doMock("../services/index.js", () => ({
-    issueTreeControlService: () => mockIssueTreeControlService,
-    ISSUE_LIST_DEFAULT_LIMIT: 100,
-    ISSUE_LIST_MAX_LIMIT: 500,
-    accessService: () => mockAccessService,
-    agentService: () => mockAgentService,
-    budgetService: () => mockBudgetService,
-    clampIssueListLimit: (value: number) => Math.min(Math.max(value, 1), 500),
-    companySkillService: () => ({
-      completeTestRunForIssue: vi.fn(async () => null),
-    }),
-    companyService: () => mockCompanyService,
-    documentAnnotationService: () => ({ remapOpenThreadsForDocument: async () => [] }),
-    documentService: () => mockDocumentService,
-    enrichWorkProductMetadataWithDiff: (
-      metadata: Record<string, unknown> | null | undefined,
-      summary: { additions: number | null; deletions: number | null; changedFiles: number } | null,
-    ) => summary ? {
-      ...(metadata ?? {}),
-      ...(summary.additions === null ? {} : { additions: summary.additions }),
-      ...(summary.deletions === null ? {} : { deletions: summary.deletions }),
-      changedFiles: summary.changedFiles,
-    } : metadata ?? null,
-    executionWorkspaceService: () => mockExecutionWorkspaceService,
-    feedbackService: () => ({
-      listIssueVotesForUser: vi.fn(async () => []),
-      saveIssueVote: vi.fn(async () => ({ vote: null, consentEnabledNow: false, sharingEnabled: false })),
-    }),
-    goalService: () => ({}),
-    heartbeatService: () => mockHeartbeatService,
-    instanceSettingsService: () => ({
-      getExperimental: mockGetExperimental,
-      get: vi.fn(async () => ({
-        id: "instance-settings-1",
-        general: {
-          censorUsernameInLogs: false,
-          feedbackDataSharingPreference: "prompt",
-        },
-      })),
-      listCompanyIds: vi.fn(async () => [companyId]),
-    }),
-    issueApprovalService: () => mockIssueApprovalService,
-    issueRecoveryActionService: () => mockIssueRecoveryActionService,
-    issueReferenceService: () => ({
-      deleteDocumentSource: async () => undefined,
-      diffIssueReferenceSummary: () => ({
-        addedReferencedIssues: [],
-        removedReferencedIssues: [],
-        currentReferencedIssues: [],
+  vi.doMock("../services/index.js", async () => {
+    // The route drains its post-commit publication queue through the real
+    // publishActivity; without it any queued publication throws a vitest
+    // missing-export error. Nothing else in this suite fills a queue (all
+    // logActivity variants are mocked), so no existing test publishes.
+    // Import publishActivity straight from activity-log: resolving it through
+    // the index re-export would hand back this very mock (which replaces the
+    // log functions), leaving publishActivity undefined again.
+    const actualActivityLog = await vi.importActual<typeof import("../services/activity-log.js")>(
+      "../services/activity-log.js",
+    );
+    return {
+      issueTreeControlService: () => mockIssueTreeControlService,
+      ISSUE_LIST_DEFAULT_LIMIT: 100,
+      ISSUE_LIST_MAX_LIMIT: 500,
+      accessService: () => mockAccessService,
+      agentService: () => mockAgentService,
+      budgetService: () => mockBudgetService,
+      clampIssueListLimit: (value: number) => Math.min(Math.max(value, 1), 500),
+      companySkillService: () => ({
+        completeTestRunForIssue: vi.fn(async () => null),
       }),
-      emptySummary: () => ({ outbound: [], inbound: [] }),
-      listIssueReferenceSummary: async () => ({ outbound: [], inbound: [] }),
-      syncComment: async () => undefined,
-      syncDocument: async () => undefined,
-      syncIssue: async () => undefined,
-    }),
-    issueService: () => mockIssueService,
-    issueThreadInteractionService: () => mockIssueThreadInteractionService,
-    taskWatchdogService: () => mockTaskWatchdogService,
-    logActivity: mockLogActivity,
-    logActivityInTransactionBestEffort: vi.fn(async () => undefined),
-    logActivityInTransaction: mockLogActivity,
-    projectService: () => mockProjectService,
-    routineService: () => ({
-      syncRunStatusForIssue: vi.fn(async () => undefined),
-    }),
-    workProductService: () => mockWorkProductService,
-  }));
+      companyService: () => mockCompanyService,
+      documentAnnotationService: () => ({ remapOpenThreadsForDocument: async () => [] }),
+      documentService: () => mockDocumentService,
+      enrichWorkProductMetadataWithDiff: (
+        metadata: Record<string, unknown> | null | undefined,
+        summary: { additions: number | null; deletions: number | null; changedFiles: number } | null,
+      ) => summary ? {
+        ...(metadata ?? {}),
+        ...(summary.additions === null ? {} : { additions: summary.additions }),
+        ...(summary.deletions === null ? {} : { deletions: summary.deletions }),
+        changedFiles: summary.changedFiles,
+      } : metadata ?? null,
+      executionWorkspaceService: () => mockExecutionWorkspaceService,
+      feedbackService: () => ({
+        listIssueVotesForUser: vi.fn(async () => []),
+        saveIssueVote: vi.fn(async () => ({ vote: null, consentEnabledNow: false, sharingEnabled: false })),
+      }),
+      goalService: () => ({}),
+      heartbeatService: () => mockHeartbeatService,
+      instanceSettingsService: () => ({
+        getExperimental: mockGetExperimental,
+        get: vi.fn(async () => ({
+          id: "instance-settings-1",
+          general: {
+            censorUsernameInLogs: false,
+            feedbackDataSharingPreference: "prompt",
+          },
+        })),
+        listCompanyIds: vi.fn(async () => [companyId]),
+      }),
+      issueApprovalService: () => mockIssueApprovalService,
+      issueRecoveryActionService: () => mockIssueRecoveryActionService,
+      issueReferenceService: () => ({
+        deleteDocumentSource: async () => undefined,
+        diffIssueReferenceSummary: () => ({
+          addedReferencedIssues: [],
+          removedReferencedIssues: [],
+          currentReferencedIssues: [],
+        }),
+        emptySummary: () => ({ outbound: [], inbound: [] }),
+        listIssueReferenceSummary: async () => ({ outbound: [], inbound: [] }),
+        syncComment: async () => undefined,
+        syncDocument: async () => undefined,
+        syncIssue: async () => undefined,
+      }),
+      issueService: () => mockIssueService,
+      issueThreadInteractionService: () => mockIssueThreadInteractionService,
+      taskWatchdogService: () => mockTaskWatchdogService,
+      logActivity: mockLogActivity,
+      logActivityInTransactionBestEffort: vi.fn(async () => undefined),
+      logActivityInTransaction: mockLogActivity,
+      publishActivity: actualActivityLog.publishActivity,
+      projectService: () => mockProjectService,
+      routineService: () => ({
+        syncRunStatusForIssue: vi.fn(async () => undefined),
+      }),
+      workProductService: () => mockWorkProductService,
+    };
+  });
 }
 
 function makeIssue(overrides: Record<string, unknown> = {}) {
@@ -3068,6 +3085,60 @@ describe("agent issue mutation checkout ownership", () => {
   describe("authorized in-place execution-workspace re-provision (SUP-15543)", () => {
     const parentIssueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const pinnedWorkspaceId = "99999999-9999-4999-8999-999999999999";
+    const reprovisionCloseScope = {
+      companyId,
+      actor: {
+        actorType: "agent",
+        actorId: peerAgentId,
+        agentId: peerAgentId,
+        runId: "66666666-6666-4666-8666-666666666666",
+        actorSource: "agent_key",
+        agentApiKeyId: null,
+        boardApiKeyId: null,
+      },
+    };
+
+    // The marker proves the route drains the SAME array it hands the close
+    // service: the mock pushes it into the received queue, and the route's
+    // post-commit drain is the only path that can publish it. A route that
+    // hands the service a throwaway array strands the marker, so no event
+    // arrives.
+    const routeQueueMarker: ActivityPublication = {
+      companyId,
+      payload: {
+        issueId,
+        actorType: "agent",
+        actorId: peerAgentId,
+        action: "issue.execution_workspace_detached",
+        entityType: "issue",
+        entityId: pinnedWorkspaceId,
+        agentId: peerAgentId,
+        runId: "66666666-6666-4666-8666-666666666666",
+        boardApiKeyId: null,
+        responsibleUserId: null,
+        details: { marker: "reprovision-route-queue" },
+      },
+      pluginEvent: null,
+    };
+
+    function armCloseWithMarkerPublication(outcome: string) {
+      let captured: Array<unknown> | null = null;
+      mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision.mockImplementation(
+        async (_id: string, scope: { postCommitPublications?: Array<unknown> }) => {
+          captured = scope.postCommitPublications ?? null;
+          scope.postCommitPublications?.push(routeQueueMarker);
+          return { outcome, workspace: null };
+        },
+      );
+      return () => captured;
+    }
+
+    function markerDetachEvents(received: Array<Record<string, unknown>>) {
+      return received.filter(
+        (payload) => payload.action === "issue.execution_workspace_detached"
+          && payload.entityId === pinnedWorkspaceId,
+      );
+    }
 
     function ancestorActor() {
       return {
@@ -3142,25 +3213,37 @@ describe("agent issue mutation checkout ownership", () => {
     });
 
     it("lets an ancestor correct the card's provisioning inputs, clear the pointer, and close the pinned row", async () => {
-      const res = await request(await createApp(ancestorActor()))
-        .patch(`/api/issues/${issueId}`)
-        .send({ parentId: null, executionWorkspacePreference: "isolated_workspace" });
+      const getQueue = armCloseWithMarkerPublication("archived");
+      const received: Array<Record<string, unknown>> = [];
+      const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
+        if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+      });
+      try {
+        const res = await request(await createApp(ancestorActor()))
+          .patch(`/api/issues/${issueId}`)
+          .send({ parentId: null, executionWorkspacePreference: "isolated_workspace" });
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
-      expect(mockIssueService.update).toHaveBeenCalledWith(
-        issueId,
-        expect.objectContaining({
-          parentId: null,
-          executionWorkspacePreference: "isolated_workspace",
-          executionWorkspaceId: null,
-        }),
-        expect.anything(),
-      );
-      expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
-        pinnedWorkspaceId,
-        { companyId },
-        expect.anything(),
-      );
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockIssueService.update).toHaveBeenCalledWith(
+          issueId,
+          expect.objectContaining({
+            parentId: null,
+            executionWorkspacePreference: "isolated_workspace",
+            executionWorkspaceId: null,
+          }),
+          expect.anything(),
+        );
+        expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
+          pinnedWorkspaceId,
+          { ...reprovisionCloseScope, postCommitPublications: getQueue() },
+          expect.anything(),
+        );
+        // The route drained the same queue the service filled: the marker the
+        // mock pushed into the received array arrives as a live event.
+        expect(markerDetachEvents(received)).toEqual([routeQueueMarker.payload]);
+      } finally {
+        unsubscribe();
+      }
     });
 
     it("rejects a re-provision while the card holds a running execution run (409)", async () => {
@@ -3198,25 +3281,35 @@ describe("agent issue mutation checkout ownership", () => {
         status: "scheduled_retry",
         startedAt: null,
       });
-      const res = await request(await createApp(ancestorActor()))
-        .patch(`/api/issues/${issueId}`)
-        .send({ parentId: null, executionWorkspacePreference: "isolated_workspace" });
+      const getQueue = armCloseWithMarkerPublication("archived");
+      const received: Array<Record<string, unknown>> = [];
+      const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
+        if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+      });
+      try {
+        const res = await request(await createApp(ancestorActor()))
+          .patch(`/api/issues/${issueId}`)
+          .send({ parentId: null, executionWorkspacePreference: "isolated_workspace" });
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
-      expect(mockIssueService.update).toHaveBeenCalledWith(
-        issueId,
-        expect.objectContaining({
-          parentId: null,
-          executionWorkspacePreference: "isolated_workspace",
-          executionWorkspaceId: null,
-        }),
-        expect.anything(),
-      );
-      expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
-        pinnedWorkspaceId,
-        { companyId },
-        expect.anything(),
-      );
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockIssueService.update).toHaveBeenCalledWith(
+          issueId,
+          expect.objectContaining({
+            parentId: null,
+            executionWorkspacePreference: "isolated_workspace",
+            executionWorkspaceId: null,
+          }),
+          expect.anything(),
+        );
+        expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
+          pinnedWorkspaceId,
+          { ...reprovisionCloseScope, postCommitPublications: getQueue() },
+          expect.anything(),
+        );
+        expect(markerDetachEvents(received)).toEqual([routeQueueMarker.payload]);
+      } finally {
+        unsubscribe();
+      }
     });
 
     it("still 403s when a correction field is mixed with a forbidden substance field", async () => {
@@ -3276,24 +3369,32 @@ describe("agent issue mutation checkout ownership", () => {
         reason: "ok",
         status: "active",
       });
-      mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision.mockResolvedValue({
-        outcome: "not_live",
-        workspace: null,
+      const getQueue = armCloseWithMarkerPublication("not_live");
+      const received: Array<Record<string, unknown>> = [];
+      const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
+        if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
       });
-      const res = await request(await createApp(ancestorActor()))
-        .patch(`/api/issues/${issueId}`)
-        .send({ parentId: null, executionWorkspacePreference: "isolated_workspace" });
+      try {
+        const res = await request(await createApp(ancestorActor()))
+          .patch(`/api/issues/${issueId}`)
+          .send({ parentId: null, executionWorkspacePreference: "isolated_workspace" });
 
-      expect(res.status, JSON.stringify(res.body)).toBe(409);
-      expect(res.body.code).toBe("issue_workspace_reprovision_close_lost_race");
-      expect(res.body.details.closeOutcome).toBe("not_live");
-      expect(res.body.details.pinnedExecutionWorkspaceId).toBe(pinnedWorkspaceId);
-      expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
-        pinnedWorkspaceId,
-        { companyId },
-        expect.anything(),
-      );
-      expect(mockIssueService.update).not.toHaveBeenCalled();
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.code).toBe("issue_workspace_reprovision_close_lost_race");
+        expect(res.body.details.closeOutcome).toBe("not_live");
+        expect(res.body.details.pinnedExecutionWorkspaceId).toBe(pinnedWorkspaceId);
+        expect(mockExecutionWorkspaceService.closePinnedWorkspaceForReprovision).toHaveBeenCalledWith(
+          pinnedWorkspaceId,
+          { ...reprovisionCloseScope, postCommitPublications: getQueue() },
+          expect.anything(),
+        );
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+        // The lost race aborts before the post-commit drain, so the queued
+        // marker never publishes.
+        expect(markerDetachEvents(received)).toEqual([]);
+      } finally {
+        unsubscribe();
+      }
     });
 
     it("refuses a re-provision when an in-flight reopen owns the vehicle's live fence (409, no update)", async () => {
