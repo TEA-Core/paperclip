@@ -23,6 +23,7 @@ import { logActivityInTransaction, type ActivityPublication } from "./activity-l
 import { createCostEventInTransaction } from "./costs.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
+import { hasCappedTokenCount, withCappedTokenProvenance } from "./capped-token-accounting.js";
 
 const token = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const price = z.number().finite().nonnegative().nullable().optional();
@@ -360,12 +361,15 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typ
       reconciled ? envelopeSchema.parse(reconciled.receiptJson).receipt : undefined) : null;
   if (growth && late) {
     const { event } = events[0];
-    const costStatus = growth.units === null && event.billingType !== "subscription_included" ? "unpriced" : growth.costStatus ?? event.costStatus;
+    const cappedReceipt = hasCappedTokenCount(receipt?.usage ?? {});
+    const growthCostStatus = growth.units === null && event.billingType !== "subscription_included" ? "unpriced" : growth.costStatus ?? event.costStatus;
+    const costStatus = cappedReceipt && growthCostStatus === "reported" ? "estimated" : growthCostStatus;
+    const baseProvenance = growth.pricingProvenance ?? event.pricingProvenance ?? {};
     await createCostEventInTransaction(tx, run.companyId, {
       idempotencyKey: `${automaticCorrectionPrefix}${late.id}`, agentId: run.agentId, heartbeatRunId: run.id,
       issueId: event.issueId, projectId: event.projectId, goalId: event.goalId, billingCode: event.billingCode,
       provider: event.provider, biller: event.biller, providerRequestId: receipt?.providerRequestId ?? null,
-      pricingProvenance: growth.pricingProvenance ?? event.pricingProvenance, model: event.model, billingType: event.billingType,
+      pricingProvenance: cappedReceipt ? withCappedTokenProvenance(baseProvenance as Record<string, unknown>) : baseProvenance, model: event.model, billingType: event.billingType,
       costStatus, inputTokens: growth.tokens.inputTokens, cachedInputTokens: growth.tokens.cachedInputTokens,
       outputTokens: growth.tokens.outputTokens, costCents: growth.units === null ? "0" : unitsToCents(growth.units),
       occurredAt: new Date(late.receivedAt),

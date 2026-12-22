@@ -51,6 +51,10 @@ Each agent run reports cost events with:
 - **Cost in cents** — the dollar cost of the invocation
 - **Cost status** — `reported`, `estimated`, or `unpriced`
 
+If a provider's token count reaches Paperclip's maximum safe value, Paperclip
+labels the cost as estimated because the actual usage may be higher. A missing
+price remains unpriced even when its token count reaches that limit.
+
 Cost reports use the current UTC calendar month unless you pick another period.
 
 Paperclip cost accounting is not a provider invoice. Check the provider's own billing page for the amount you owe.

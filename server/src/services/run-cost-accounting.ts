@@ -20,13 +20,14 @@ import { priceAnthropicReceipt } from "./anthropic-pricing.js";
 import { priceCodexReceipt } from "./codex-pricing.js";
 import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { replayUsageReceipts, indexPendingUsageReceipts, readPendingRunUsageReceipts, persistUsageReceiptInTransaction, reconcileLateRunUsageReceiptInTransaction, type UsageReceiptIndex } from "./usage-receipts.js";
+import { hasCappedTokenCount, withCappedTokenProvenance } from "./capped-token-accounting.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 
 const terminalStatuses = ["succeeded", "failed", "timed_out", "cancelled", "interrupted"];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 const amount = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-const count = (value: unknown) => Math.min(Math.floor(amount(value) ?? 0), Number.MAX_SAFE_INTEGER);
+const count = (value: unknown) => Math.min(amount(value) ?? 0, Number.MAX_SAFE_INTEGER);
 
 /** The source/closed-provider identity is captured before filesystem reads and
  * checked again after run arbitration. A newly closed/replaced source retries
@@ -388,16 +389,19 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     const hasBillableEvidence = agent?.adapterType !== "process" || costUsd !== null || usage.costStatus === "unpriced"
       || ["inputTokens", "cachedInputTokens", "outputTokens"].some(key => (amount(usage[key]) ?? 0) > 0)
       || (text(usage.provider) !== null && usage.provider !== "unknown");
+    const cappedReceipt = hasCappedTokenCount(usage);
+    const baseProvenance = withClosureTimeoutEvidence(lostReceiptEstimate?.pricingProvenance ?? lowerBoundProvenance ?? object(usage.pricingProvenance), closureTimedOut, captureFailed);
+    const baseCostStatus = lostReceiptEstimate || reportedLowerBound ? "estimated" : (costUsd === null || usage.costStatus === "unpriced" || receiptUnavailable) && billingType !== "subscription_included" && hasBillableEvidence ? "unpriced" : usage.costStatus === "estimated" ? "estimated" : "reported";
     const receipt = {
       idempotencyKey: `heartbeat:${run.id}:final`,
       agentId: run.agentId, heartbeatRunId: run.id,
       issueId: text(scope.issueId), projectId: text(scope.projectId), billingCode: text(scope.billingCode),
       provider: text(usage.provider) ?? "unknown", biller: text(usage.biller) ?? text(usage.provider) ?? "unknown",
       providerRequestId: text(usage.providerRequestId),
-      pricingProvenance: withClosureTimeoutEvidence(lostReceiptEstimate?.pricingProvenance ?? lowerBoundProvenance ?? object(usage.pricingProvenance), closureTimedOut, captureFailed),
+      pricingProvenance: cappedReceipt ? withCappedTokenProvenance(baseProvenance) : baseProvenance,
       model: text(usage.model) ?? "unknown", billingType,
-      costStatus: lostReceiptEstimate || reportedLowerBound ? "estimated" : (costUsd === null || usage.costStatus === "unpriced" || receiptUnavailable) && billingType !== "subscription_included" && hasBillableEvidence ? "unpriced" : usage.costStatus === "estimated" ? "estimated" : "reported",
-      inputTokens: amount(usage.inputTokens) ?? 0, cachedInputTokens: amount(usage.cachedInputTokens) ?? 0, outputTokens: amount(usage.outputTokens) ?? 0,
+      costStatus: cappedReceipt && baseCostStatus === "reported" ? "estimated" : baseCostStatus,
+      inputTokens: count(usage.inputTokens), cachedInputTokens: count(usage.cachedInputTokens), outputTokens: count(usage.outputTokens),
       costCents, occurredAt: run.finishedAt ?? run.createdAt,
     };
     const parts = Array.isArray(usage.usageByModel) ? usage.usageByModel.map(object) : [];
