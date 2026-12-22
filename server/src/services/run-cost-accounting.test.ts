@@ -595,6 +595,35 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, owner.runId)))[0].costAccountingPending).toBe(false);
   });
 
+  it("marks late usage capped at Number.MAX_SAFE_INTEGER as estimated", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0.02, Number.MAX_SAFE_INTEGER);
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const events = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    const growth = events.find(event => event.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
+    expect(growth).toMatchObject({ costStatus: "estimated" });
+    expect(growth?.pricingProvenance?.evidence).toContain("token count capped at Number.MAX_SAFE_INTEGER");
+  });
+
+  it("keeps unpriced late usage capped at Number.MAX_SAFE_INTEGER unpriced", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0, Number.MAX_SAFE_INTEGER);
+    late.receipt = { ...late.receipt, costUsd: null, costStatus: "unpriced" };
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const events = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    const growth = events.find(event => event.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
+    expect(growth).toMatchObject({ costStatus: "unpriced" });
+    expect(growth?.pricingProvenance?.evidence).toContain("token count capped at Number.MAX_SAFE_INTEGER");
+  });
+
   it.each(["cumulative first", "delta first"])("adds a later run's increment to a queued source total: %s", async order => {
     const sourceId = randomUUID();
     const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });

@@ -20,6 +20,7 @@ import { priceAnthropicReceipt } from "./anthropic-pricing.js";
 import { priceCodexReceipt } from "./codex-pricing.js";
 import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { replayUsageReceipts, indexPendingUsageReceipts, readPendingRunUsageReceipts, persistUsageReceiptInTransaction, reconcileLateRunUsageReceiptInTransaction, type UsageReceiptIndex } from "./usage-receipts.js";
+import { hasCappedTokenCount, withCappedTokenEvidence } from "./capped-token-accounting.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 
 const terminalStatuses = ["succeeded", "failed", "timed_out", "cancelled", "interrupted"];
@@ -27,13 +28,6 @@ const object = (value: unknown): Record<string, unknown> => value && typeof valu
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 const amount = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 const count = (value: unknown) => Math.min(Math.floor(amount(value) ?? 0), Number.MAX_SAFE_INTEGER);
-const hasCappedTokenCount = (usage: Record<string, unknown>) => ["inputTokens", "cachedInputTokens", "outputTokens"]
-  .some(key => (amount(usage[key]) ?? 0) >= Number.MAX_SAFE_INTEGER);
-const withCappedTokenEvidence = (provenance: Record<string, unknown>) => ({
-  ...provenance,
-  evidence: [text(provenance.evidence), "token count capped at Number.MAX_SAFE_INTEGER; actual usage may be higher"]
-    .filter(Boolean).join("; "),
-});
 
 /** The source/closed-provider identity is captured before filesystem reads and
  * checked again after run arbitration. A newly closed/replaced source retries
