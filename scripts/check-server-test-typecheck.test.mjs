@@ -89,13 +89,13 @@ test("runTsc checks the real tsconfig with --noEmit --singleThreaded", () => {
       },
     });
     assert.equal(seen.execPath, process.execPath);
-    assert.ok(seen.args[0].endsWith(TSC_RELATIVE_PATH));
-    assert.ok(seen.args.includes("--noEmit"));
-    for (const flag of TSC_FLAGS) assert.ok(seen.args.includes(flag));
-    assert.ok(seen.args.includes("--singleThreaded"));
-    const pIndex = seen.args.indexOf("-p");
-    assert.ok(pIndex !== -1);
-    assert.equal(seen.args[pIndex + 1], TSCONFIG_RELATIVE_PATH);
+    assert.deepEqual(seen.args, [
+      path.join(repoRoot, TSC_RELATIVE_PATH),
+      "--noEmit",
+      ...TSC_FLAGS,
+      "-p",
+      TSCONFIG_RELATIVE_PATH,
+    ]);
     assert.equal(seen.options.cwd, repoRoot);
   });
 });
@@ -143,6 +143,71 @@ test("runCheck fails when tsc is killed by a signal, even after baselined output
     });
     assert.equal(code, 1);
     assert.ok(errors.some((line) => line.includes("terminated by SIGKILL")));
+  });
+});
+
+test("runCheck keeps partial stdout AND stderr of a signal-killed tsc", () => {
+  withTempRepo((repoRoot) => {
+    writeBaseline(repoRoot, []);
+    const partialOut = "server/src/__tests__/a.test.ts(1,1): error TS2322: bad stdout";
+    const partialErr = "server/src/__tests__/b.test.ts(2,2): error TS2322: bad stderr";
+    const errors = [];
+    const code = runCheck({
+      repoRoot,
+      spawn: fakeSpawn({ status: null, signal: "SIGKILL", stdout: `${partialOut}\n`, stderr: `${partialErr}\n` }),
+      log: () => {},
+      error: (line) => errors.push(line),
+    });
+    assert.equal(code, 1);
+    assert.ok(errors.some((line) => line.includes("a.test.ts(1,1)") && line.includes("bad stdout")));
+    assert.ok(errors.some((line) => line.includes("b.test.ts(2,2)") && line.includes("bad stderr")));
+  });
+});
+
+test("runCheck still fails closed when tsc exits 0 but carries a kill signal", () => {
+  withTempRepo((repoRoot) => {
+    writeBaseline(repoRoot, []);
+    const errors = [];
+    const code = runCheck({
+      repoRoot,
+      spawn: fakeSpawn({ status: 0, signal: "SIGKILL", stdout: "", stderr: "" }),
+      log: () => {},
+      error: (line) => errors.push(line),
+    });
+    assert.equal(code, 1);
+    assert.ok(errors.some((line) => line.includes("terminated by SIGKILL")));
+  });
+});
+
+test("runCheck fails closed on a null tsc status with no signal", () => {
+  withTempRepo((repoRoot) => {
+    writeBaseline(repoRoot, []);
+    const errors = [];
+    const code = runCheck({
+      repoRoot,
+      spawn: fakeSpawn({ status: null, stdout: "", stderr: "" }),
+      log: () => {},
+      error: (line) => errors.push(line),
+    });
+    assert.equal(code, 1);
+    assert.ok(errors.some((line) => line.includes("terminated by an unknown signal")));
+  });
+});
+
+test("runCheck keeps the spawn error cause in the message", () => {
+  withTempRepo((repoRoot) => {
+    writeBaseline(repoRoot, []);
+    const errors = [];
+    const spawnError = new Error("spawn node_modules/typescript/bin/tsc ENOBUFS");
+    spawnError.code = "ENOBUFS";
+    const code = runCheck({
+      repoRoot,
+      spawn: () => ({ error: spawnError }),
+      log: () => {},
+      error: (line) => errors.push(line),
+    });
+    assert.equal(code, 1);
+    assert.ok(errors.some((line) => line.includes("ENOBUFS")));
   });
 });
 
@@ -245,6 +310,44 @@ test("F1: conflicting global declarations across files fail one program", () => 
       });
       assert.equal(code, 1);
       assert.ok(errors.some((line) => line.includes("b.test.ts") && line.includes("TS2717")));
+    },
+  );
+});
+
+test("F1b: a strict-null violation fails the gate", () => {
+  withRealCompilerFixture(
+    {
+      "a.test.ts": "export const a: number = null;",
+    },
+    (repoRoot) => {
+      writeBaseline(repoRoot, []);
+      const errors = [];
+      const code = runCheck({
+        repoRoot,
+        log: () => {},
+        error: (line) => errors.push(line),
+      });
+      assert.equal(code, 1);
+      assert.ok(errors.some((line) => line.includes("a.test.ts(1,14): TS2322")));
+    },
+  );
+});
+
+test("F1c: an implicit-any parameter fails the gate", () => {
+  withRealCompilerFixture(
+    {
+      "a.test.ts": "export function f(x) { return x; }",
+    },
+    (repoRoot) => {
+      writeBaseline(repoRoot, []);
+      const errors = [];
+      const code = runCheck({
+        repoRoot,
+        log: () => {},
+        error: (line) => errors.push(line),
+      });
+      assert.equal(code, 1);
+      assert.ok(errors.some((line) => line.includes("a.test.ts(1,19): TS7006")));
     },
   );
 });
