@@ -4,12 +4,14 @@ Public, reviewable evidence for the true merge through upstream `17da836589cf1cf
 
 | Area | Evidence | Contents |
 |---|---|---|
-| Complete seam accounting | [`seam-ledger.md`](seam-ledger.md) | All 122 conflict paths plus all 91 non-conflicted unmatched paths, with per-path class and reason. The nine production anchors called out by review are explained at their code lines. |
+| Complete seam accounting | [`seam-ledger.md`](seam-ledger.md) | The original 213-path ledger plus a ten-path current-head addendum, totaling 223 rows with per-path class and reason. The nine production anchors called out by review are explained at their code lines. |
 | Regression coverage | [`coverage-inventory.md`](coverage-inventory.md) | Before/after declaration counts, restored arbiter/run-control cases, and all 23 workspace labels restored with no exclusions. |
 | Verification rosters | [`verification-rosters.md`](verification-rosters.md) | Exact file lists behind the 1,302 fork-guard, 1,045 targeted-server, and 57 targeted-UI results. |
 | Server-test typecheck | [`typecheck-server-tests.md`](typecheck-server-tests.md) | Canonical hosted job and independent local static-check result. |
 
-Seam class counts: 102 `manual-both-parents`, 77 `repair`, 15 `restamp`, 11 `absent-at-head`, 5 `upstream-exact`, and 3 `fork-exact`, totaling 213. Clean automatic merges are outside this union; no `auto-clean` row is omitted from the ledger.
+Current seam class counts: 102 `manual-both-parents`, 87 `repair`, 15 `restamp`, 11 `absent-at-head`, 5 `upstream-exact`, and 3 `fork-exact`, totaling 223. Clean automatic merges are outside this union; no `auto-clean` row is omitted from the ledger.
+
+Review residuals remain explicit: some production anchors are not line-pinned, 166 original rows retain generic reasons, and the CI repair agents' model families are undisclosed. A semantic read of every parent diff is **not claimed**; this ledger is a path-level accounting with the verified exceptions documented in its rows.
 
 Restored coverage runs green with no skips:
 

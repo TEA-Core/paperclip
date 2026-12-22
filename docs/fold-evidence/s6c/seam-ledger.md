@@ -1,10 +1,12 @@
 # Slice 6c seam ledger
 
-This ledger covers the complete union of 122 original conflict paths and 91 present-head paths that differed from both parents and the automatic merge. Classification is pinned to original fold head `7863a4248c06dfde9567b69fbeae83d73b1fba9a`, fork parent `20c512713299eea9fe725f0ac5fbc437567b838b`, and upstream cutoff `17da836589cf1cf19073615a496debb12a0c90bb`. The later carrier merge and RA coverage repairs do not erase these original seam decisions.
+The **Original 213-path ledger** below covers the complete union of 122 original conflict paths and 91 then-present paths that differed from both parents and the automatic merge. That section is pinned to original fold head `7863a4248c06dfde9567b69fbeae83d73b1fba9a`, fork parent `20c512713299eea9fe725f0ac5fbc437567b838b`, and upstream cutoff `17da836589cf1cf19073615a496debb12a0c90bb`. The **Current-head addendum** is pinned to `c1fcb1d32487f12506df1e2749c53edc93af3041` and adds the ten later seam paths, for 223 rows total. The later carrier merge and RA coverage repairs do not erase these original seam decisions.
 
 `manual-both-parents` records a textual conflict resolution. `repair` records a non-conflicted resolution-only or post-merge adjustment. `restamp` records migration renumbering/regeneration. `upstream-exact`, `fork-exact`, and `absent-at-head` include mode/object identity, not just text similarity. No `auto-clean` path belongs to this 213-path union; clean automatic paths are outside it by definition.
 
-Class counts: absent-at-head 11, fork-exact 3, manual-both-parents 102, repair 77, restamp 15, upstream-exact 5.
+Original-section class counts: absent-at-head 11, fork-exact 3, manual-both-parents 102, repair 77, restamp 15, upstream-exact 5. The addendum adds ten `repair` rows, making current totals absent-at-head 11, fork-exact 3, manual-both-parents 102, repair 87, restamp 15, upstream-exact 5.
+
+## Original 213-path ledger (pinned to `7863a4248c06dfde9567b69fbeae83d73b1fba9a`)
 
 | Path | Class | Reason |
 |---|---|---|
@@ -38,19 +40,19 @@ Class counts: absent-at-head 11, fork-exact 3, manual-both-parents 102, repair 7
 | `packages/db/src/migrations/0584_abnormal_namor.sql` | restamp | Upstream SQL is byte-identical under the next fork migration number; the journal and latest snapshot are regenerated above fork 0573. |
 | `packages/db/src/migrations/0585_mature_corsair.sql` | restamp | Upstream SQL is byte-identical under the next fork migration number; the journal and latest snapshot are regenerated above fork 0573. |
 | `packages/db/src/migrations/0586_lovely_morgan_stark.sql` | restamp | Upstream SQL is byte-identical under the next fork migration number; the journal and latest snapshot are regenerated above fork 0573. |
-| `packages/db/src/migrations/meta/0533_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0534_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0536_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0537_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0546_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0547_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0548_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0549_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0555_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0567_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0568_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0569_snapshot.json` | manual-both-parents | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
-| `packages/db/src/migrations/meta/0571_snapshot.json` | manual-both-parents | Discard superseded upstream snapshot arrangement; generate merged `0584_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0533_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0534_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0536_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0537_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0546_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0547_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0548_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0549_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0555_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0567_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0568_snapshot.json` | absent-at-head | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0569_snapshot.json` | manual-both-parents | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
+| `packages/db/src/migrations/meta/0571_snapshot.json` | manual-both-parents | Discard superseded upstream snapshot arrangement; generate merged `0586_snapshot.json` from current schema, chained to 0573, with empty drift diff. |
 | `packages/db/src/migrations/meta/0586_snapshot.json` | restamp | Upstream SQL is byte-identical under the next fork migration number; the journal and latest snapshot are regenerated above fork 0573. |
 | `packages/db/src/migrations/meta/_journal.json` | restamp | Restamp 13 upstream entries to 0574–0586 above every fork `when`; 585 entries, idx 0–584. |
 | `packages/db/src/schema/environment_leases.ts` | manual-both-parents | Merge client options and tests across upstream drivers and fork migration/connection behavior. |
@@ -186,7 +188,7 @@ Class counts: absent-at-head 11, fork-exact 3, manual-both-parents 102, repair 7
 | `server/src/services/issue-thread-interactions.ts` | manual-both-parents | Preserve fork approval/interaction identity guards while carrying upstream interaction behavior; wiki and approval-id suites pass. |
 | `server/src/services/issues.ts` | manual-both-parents | Preserve fork checkout/status/adoption invariants and port upstream responsible-user checkout result. Remove duplicate fallback and add creator to read-access projections; issue-service and recovery suites pass. |
 | `server/src/services/legacy-execution-recovery.ts` | manual-both-parents | Three-way integration: keep fork-specific guards and behavior, port the upstream delta in the same owning module, and remove displaced duplicate blocks. |
-| `server/src/services/native-runtime/__tests__/external-chat-wait-harness.ts` | repair | The fork-only external-chat harness supplies the merged native execution dependencies required by its retained scenarios. |
+| `server/src/services/native-runtime/__tests__/external-chat-wait-harness.ts` | repair | The automatic-tree-to-head diff deletes only one blank line after `finishReviewResponse`; no dependency provisioning change is claimed. |
 | `server/src/services/native-runtime/external-chat-wait.integration.test.ts` | manual-both-parents | Merge fixtures and keep applicable fork and upstream cases; update only merged contract inputs, never delete a fork guard assertion. |
 | `server/src/services/native-runtime/native-run-finalizer.ts` | manual-both-parents | Carry durable execution-stage approval fact into final status arbitration. |
 | `server/src/services/native-runtime/status-arbiter.ts` | repair | server/src/services/native-runtime/status-arbiter.ts:598-611 restores the fork final-stage approval completion authority; the restored six-assertion arbiter regression now covers it. |
@@ -210,7 +212,7 @@ Class counts: absent-at-head 11, fork-exact 3, manual-both-parents 102, repair 7
 | `tests/runner-e2e/report-lock.json` | manual-both-parents | Regenerated Runner evidence metadata records the admitted lock bytes and fold scope. |
 | `tests/runner-e2e/report-lock.patch` | fork-exact | The generated Runner report-lock patch follows the admitted upstream contract. |
 | `tests/runner-e2e/source-sdk-public-inputs.json` | manual-both-parents | Generated SDK public-input provenance follows the merged Runner protocol contract. |
-| `ui/public/brands/apps/typebot.svg` | repair | The upstream SVG is retained with its required closing element repaired. |
+| `ui/public/brands/apps/typebot.svg` | repair | The automatic-tree-to-head diff removes only trailing spaces after the already-present closing `</svg>` element. |
 | `ui/src/components/CoordinatorSidebar.test.tsx` | repair | The original merge combined fork-only coverage with the upstream suite refactor and retained both parents' applicable assertions and fixtures. |
 | `ui/src/components/IssueRunLedger.test.tsx` | manual-both-parents | Combine isolated React harness with fork ledger assertions and upstream retry-fold diagnostics coverage. |
 | `ui/src/components/IssuesList.test.tsx` | repair | Post-merge CI repair adapted the merged fixtures/assertions to current contracts while retaining fork guards and upstream behavior coverage. |
@@ -221,3 +223,20 @@ Class counts: absent-at-head 11, fork-exact 3, manual-both-parents 102, repair 7
 | `ui/src/pages/IssueDetail.test.tsx` | repair | Fork-only Classic/chat fixtures account for upstream post-paint reads, compact mention pools, and AbortSignal request options. |
 | `ui/src/pages/ProjectDetail.performance.test.tsx` | repair | The original merge combined fork-only coverage with the upstream suite refactor and retained both parents' applicable assertions and fixtures. |
 | `ui/src/pages/Projects.test.tsx` | manual-both-parents | Keep fork project fixtures and append upstream execution-policy coverage. |
+
+## Current-head addendum (pinned to `c1fcb1d32487f12506df1e2749c53edc93af3041`)
+
+These ten paths were not present in the original 213-path union. Together with the original section they account for 223 seam paths.
+
+| Path | Class | Reason |
+|---|---|---|
+| `docs/fold-evidence/s6c/README.md` | repair | Documents the evidence scope, restored coverage, verification rosters, and explicit review residuals. |
+| `docs/fold-evidence/s6c/coverage-inventory.md` | repair | Records declaration counts and the disposition of every one of the 23 workspace test labels; all are restored. |
+| `docs/fold-evidence/s6c/seam-ledger.md` | repair | Records the original 213-path accounting plus this ten-path current-head addendum and verified reason corrections. |
+| `docs/fold-evidence/s6c/typecheck-server-tests.md` | repair | Binds the canonical hosted `typecheck:server-tests` result and independent local static check. |
+| `docs/fold-evidence/s6c/verification-rosters.md` | repair | Names the exact 16 fork-guard, 10 targeted-server, and 6 targeted-UI files behind the recorded test totals. |
+| `server/src/services/heartbeat/run-control.ts` | repair | Restores upstream cutoff-read parity: Slack settlement reads only company/status/native issue ID plus projected issue/task IDs instead of full `getRun`; RA verified the measured row shrink from 1,181,916 to 277 bytes. |
+| `server/src/services/heartbeat/run-control-reads.test.ts` | repair | Restores the six-case narrow-release matrix and adapts its seams to the fork release implementation, retaining the two-read, sub-2 KB, no-full-`getRun` contract. |
+| `server/src/services/heartbeat/workspace-preparation-summary.test.ts` | repair | Restores all 18 summary-workspace tests byte-for-byte from the fork parent; no test body required merged-source adaptation. |
+| `server/src/services/native-runtime/status-arbiter.test.ts` | repair | Restores the deleted final-stage approval case with its merged success reason `completion_contract_satisfied`. |
+| `server/src/__tests__/helpers/issue-queued-comments-harness.ts` | repair | Preserves cascading test cleanup, uses unique company/issue prefixes, and retries only PostgreSQL deadlock code `40P01` to avoid truncate/background-lock cycles. |
