@@ -1110,6 +1110,7 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
       const worktree = layout.addWorktree("SUP-71-purged-workspace");
       rmSync(worktree, { recursive: true, force: true });
       mkdirSync(worktree);
+      expect(existsSync(worktree)).toBe(true);
       expect(await probeNoRepositoryWorktree(layout.input)).toEqual({
         ok: false,
         reason: "branch SUP-71-purged-workspace belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch",
@@ -1207,6 +1208,75 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
       expect(await probeNoRepositoryWorktree({
         ...layout.input,
         projectBranches: new Set(["main", "release-one", "release-two"]),
+      })).toEqual({
+        ok: false,
+        reason: "the managed checkout's linked worktrees changed while they were being verified",
+      });
+      expect(switched).toBe(true);
+    });
+
+    it("refuses a locked worktree registration whose directory is missing", async () => {
+      const layout = managedLayout();
+      const worktree = layout.addWorktree("FOREIGN-91-work");
+      git(layout.repoRoot, "worktree", "lock", worktree);
+      rmSync(worktree, { recursive: true, force: true });
+      expect(git(layout.repoRoot, "worktree", "list", "--porcelain")).not.toContain("prunable");
+      expect(await probeNoRepositoryWorktree(layout.input)).toEqual({
+        ok: false,
+        reason: "branch FOREIGN-91-work belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch",
+      });
+    });
+
+    it("accepts an existing locked live foreign worktree", async () => {
+      const layout = managedLayout();
+      const worktree = layout.addWorktree("FOREIGN-91-work");
+      git(layout.repoRoot, "worktree", "lock", worktree);
+      expect(await probeNoRepositoryWorktree(layout.input)).toMatchObject({ ok: true });
+    });
+
+    it("accepts a foreign worktree path ending in a space", async () => {
+      const layout = managedLayout();
+      const worktree = `${path.join(layout.repoRoot, ".paperclip", "worktrees", "FOREIGN-91-work")} `;
+      git(layout.repoRoot, "worktree", "add", "-q", "-b", "FOREIGN-91-work", worktree, "origin/main");
+      expect(await probeNoRepositoryWorktree(layout.input)).toMatchObject({ ok: true });
+    });
+
+    it("refuses the main registration changing from bare to detached during stash verification", async () => {
+      const layout = managedLayout();
+      stashForeignWork(layout.addWorktree("FOREIGN-91-stash"));
+      git(layout.repoRoot, "config", "core.bare", "true");
+      let changed = false;
+      fsControl.observeOpen = (file) => {
+        if (file === path.join(layout.repoRoot, ".git", "logs", "refs", "stash")) {
+          fsControl.observeOpen = null;
+          git(layout.repoRoot, "config", "core.bare", "false");
+          git(layout.repoRoot, "checkout", "-q", "--detach", "main");
+          changed = true;
+        }
+      };
+      expect(await probeNoRepositoryWorktree(layout.input)).toEqual({
+        ok: false,
+        reason: "the managed checkout's linked worktrees changed while they were being verified",
+      });
+      expect(changed).toBe(true);
+    });
+
+    it("refuses a case-only attributed branch switch during stash verification", async () => {
+      const layout = managedLayout();
+      const worktree = layout.addWorktree("release-A");
+      git(layout.repoRoot, "branch", "release-a", "SUP-7-record-ruling");
+      stashForeignWork(worktree);
+      let switched = false;
+      fsControl.observeOpen = (file) => {
+        if (file === path.join(layout.repoRoot, ".git", "logs", "refs", "stash")) {
+          fsControl.observeOpen = null;
+          git(worktree, "switch", "-q", "release-a");
+          switched = true;
+        }
+      };
+      expect(await probeNoRepositoryWorktree({
+        ...layout.input,
+        projectBranches: new Set(["main", "release-A", "release-a"]),
       })).toEqual({
         ok: false,
         reason: "the managed checkout's linked worktrees changed while they were being verified",
