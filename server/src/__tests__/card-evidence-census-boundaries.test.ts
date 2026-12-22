@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { sql } from "drizzle-orm";
+import { SQL, StringChunk, sql } from "drizzle-orm";
 import { companies, createDb, issues, type Db } from "@paperclipai/db";
 import { scanCardEvidence } from "../services/card-evidence-census.js";
 import {
@@ -205,6 +205,124 @@ describe.skipIf(!support.supported)("card evidence census budget boundaries", ()
     expect(await scanCardEvidence(counting, card)).toBeNull();
     expect(transferred).toBe(5);
     expect(new Set(identities).size).toBe(identities.length);
+  });
+
+  function statementText(query: SQL, includeParams: boolean): string {
+    const parts: string[] = [];
+    const visit = (node: SQL | readonly unknown[]): void => {
+      const chunks: readonly unknown[] = node instanceof SQL ? node.queryChunks : node;
+      for (const chunk of chunks) {
+        if (chunk instanceof StringChunk) parts.push(...chunk.value);
+        else if (chunk instanceof SQL) visit(chunk);
+        else if (Array.isArray(chunk)) visit(chunk);
+        else if (includeParams && typeof (chunk as unknown) === "string") parts.push(chunk as unknown as string);
+      }
+    };
+    visit(query);
+    return parts.join("");
+  }
+
+  function censusIdentities(result: unknown, ordered: string[]): void {
+    if (Array.isArray(result)) {
+      for (const entry of result) {
+        if (typeof entry === "object" && entry !== null && "row_key" in entry) {
+          const candidate = entry as { tbl: unknown; row_key: unknown };
+          const identity = `${String(candidate.tbl)}:${String(candidate.row_key)}`;
+          if (!ordered.includes(identity)) ordered.push(identity);
+        }
+      }
+    }
+  }
+
+  it("projects no more than the card byte budget across rounds", async () => {
+    const card = await seedCard();
+    const firstRun = randomUUID();
+    const secondRun = randomUUID();
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, issue_id, run_id, next_run_id)
+      values (${card.companyId}::uuid, ${card.id}::uuid, ${firstRun}::uuid, ${secondRun}::uuid)`);
+    await insertRows(card, 32);
+    await sizeRows(card.companyId, 1_000_000);
+    const roundOne = await cardBytes(card);
+    const target = 33_554_432 - roundOne + 1000;
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, run_id)
+      values (${card.companyId}::uuid, ${secondRun}::uuid)`);
+    await db.execute(sql`
+      with sized as (
+        select id, ${target} - octet_length(to_jsonb(p)::text) + octet_length(note) as payload_bytes
+        from zz_census_budget_evidence p
+        where company_id = ${card.companyId}::uuid and issue_id is null
+      )
+      update zz_census_budget_evidence p
+      set note = repeat('n ', sized.payload_bytes / 2)
+        || case when sized.payload_bytes % 2 = 1 then 'n' else '' end
+      from sized where p.id = sized.id
+    `);
+    const projected: number[] = [];
+    const measuring: Db = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === "execute") {
+          return async (query: Parameters<Db["execute"]>[0]) => {
+            const result = await target.execute(query);
+            if (Array.isArray(result) && result.some((entry) => typeof entry === "object" && entry !== null && "row_key" in entry)) {
+              let bytes = 0;
+              for (const entry of result) {
+                if (typeof entry === "object" && entry !== null && "row" in entry) {
+                  const candidate = entry as { row_bytes: unknown; row: unknown };
+                  if (candidate.row !== null) bytes += Number(candidate.row_bytes);
+                }
+              }
+              projected.push(bytes);
+            }
+            return result;
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect(await scanCardEvidence(measuring, card)).not.toBeNull();
+    expect(projected).toHaveLength(2);
+    expect(projected[0]).toBe(roundOne);
+    expect(projected.reduce((total, bytes) => total + bytes, 0)).toBeLessThanOrEqual(33_554_432);
+  }, 60_000);
+
+  it("binds the seen identity set once per round for every table branch", async () => {
+    const card = await seedCard();
+    const firstRun = randomUUID();
+    const secondRun = randomUUID();
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, issue_id, run_id, next_run_id)
+      values (${card.companyId}::uuid, ${card.id}::uuid, ${firstRun}::uuid, ${secondRun}::uuid)`);
+    await db.execute(sql`insert into zz_census_budget_evidence (company_id, run_id)
+      select ${card.companyId}::uuid, ${secondRun}::uuid from generate_series(1, 3)`);
+    const shapes: string[] = [];
+    const payloads: string[] = [];
+    const rounds: string[][] = [];
+    const observing: Db = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === "execute") {
+          return async (query: Parameters<Db["execute"]>[0]) => {
+            const result = await target.execute(query);
+            if (Array.isArray(result) && result.some((entry) => typeof entry === "object" && entry !== null && "row_key" in entry)) {
+              shapes.push(statementText(query as SQL, false));
+              payloads.push(statementText(query as SQL, true));
+              const identities: string[] = [];
+              censusIdentities(result, identities);
+              rounds.push(identities);
+            }
+            return result;
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect(await scanCardEvidence(observing, card)).toBeNull();
+    expect(shapes).toHaveLength(2);
+    for (const shape of shapes) {
+      expect(shape.split("with seen(identity) as (").length - 1).toBe(1);
+      expect(shape.split("select identity from seen").length - 1).toBeGreaterThan(1);
+    }
+    expect(payloads[1]!.split(JSON.stringify(rounds[0])).length - 1).toBe(1);
   });
 
   it("allows convergence in exactly four rounds and refuses a fifth round", async () => {
