@@ -88,7 +88,7 @@ export function parseBaseline(text) {
 
 export function compareAgainstBaseline(actual, baseline) {
   const actualSet = new Set(actual);
-  const baselineSet = baseline instanceof Set ? new Set(baseline) : new Set(baseline);
+  const baselineSet = baseline instanceof Set ? baseline : new Set(baseline);
   return {
     newErrors: actual.filter((entry) => !baselineSet.has(entry)),
     staleEntries: [...baselineSet].filter((entry) => !actualSet.has(entry)),
