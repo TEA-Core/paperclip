@@ -59,6 +59,28 @@ async function dropAuditRejectTrigger(db: ReturnType<typeof createDb>) {
   await db.execute(sql.raw(`DROP FUNCTION IF EXISTS ${AUDIT_REJECT_FUNCTION}();`));
 }
 
+// A commit-time audit failure: the INSERT succeeds inline and the constraint
+// fires at COMMIT, so the whole transaction — archive, pointer clear, queued
+// publications — rolls back together. The deferred trigger reuses the same
+// reject function; the inline trigger is dropped so only the commit-time path
+// can fire.
+const DEFERRED_AUDIT_REJECT_TRIGGER = "ra_deferred_reject_detach_audit";
+
+async function installDeferredAuditRejectTrigger(db: ReturnType<typeof createDb>) {
+  await installAuditRejectTrigger(db);
+  await db.execute(sql.raw(`DROP TRIGGER ${AUDIT_REJECT_TRIGGER} ON activity_log;`));
+  await db.execute(sql.raw(`
+    CREATE CONSTRAINT TRIGGER ${DEFERRED_AUDIT_REJECT_TRIGGER} AFTER INSERT ON activity_log
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION ${AUDIT_REJECT_FUNCTION}();
+  `));
+}
+
+async function dropDeferredAuditRejectTrigger(db: ReturnType<typeof createDb>) {
+  await db.execute(sql.raw(`DROP TRIGGER IF EXISTS ${DEFERRED_AUDIT_REJECT_TRIGGER} ON activity_log;`));
+  await dropAuditRejectTrigger(db);
+}
+
 // A direct archive must commit the archive, the pointer clear, and the
 // per-card audit row in ONE transaction: an audit failure rolls the archive
 // itself back, so no card is left bound to an archived row with no trail,
@@ -73,7 +95,7 @@ describeEmbeddedPostgres("direct archive detaches atomically (SUP-26233 class ro
   }, 20_000);
 
   afterEach(async () => {
-    await dropAuditRejectTrigger(db).catch(() => undefined);
+    await dropDeferredAuditRejectTrigger(db).catch(() => undefined);
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
@@ -202,19 +224,98 @@ describeEmbeddedPostgres("direct archive detaches atomically (SUP-26233 class ro
     expect(result?.outcome).toBe("archived");
 
     const rows = await detachRows(seeded.companyId);
-    expect(rows).toHaveLength(2);
-    expect(new Set(rows.map((row) => row.entityId))).toEqual(new Set(seeded.cardIds));
+    expect(rows.map((row) => row.entityId).sort()).toEqual([...seeded.cardIds].sort());
     for (const row of rows) {
       expect(row).toMatchObject({
         actorType: "user",
         actorId: "board-user",
       });
       expect(row.createdAt.getTime()).toBe(seeded.closedAt.getTime());
-      expect(row.details).toMatchObject({
+      expect(row.details).toEqual({
         executionWorkspaceId: seeded.workspaceId,
         cleanupReason: "board_close",
         cause: "direct_archive",
+        reason: "closed_execution_workspace",
       });
+    }
+  });
+
+  it("rolls back a commit-time audit failure without publishing, and the retry emits one event per card", async () => {
+    const seeded = await seedShared();
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    const detachEvents = () => received.filter(
+      (payload) => payload.action === "issue.execution_workspace_detached",
+    );
+    try {
+      await installDeferredAuditRejectTrigger(db);
+      const failure = await executionWorkspaceService(db).archiveWorkspaceUnderLifecycleLock({
+        id: seeded.workspaceId,
+        patch: {},
+        closedAt: seeded.closedAt,
+        detach: {
+          companyId: seeded.companyId,
+          detachOpenIssues: true,
+          cleanupReason: "board_close",
+          cause: "direct_archive" as const,
+          archivedAt: seeded.closedAt,
+          actor: { actorType: "user" as const, actorId: "board-user" },
+        },
+      }).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await dropDeferredAuditRejectTrigger(db);
+      expect(String((failure as { cause?: unknown } | null)?.cause ?? failure)).toMatch(
+        /RA audit rejected/,
+      );
+      const [stillActive] = await db.select({ status: executionWorkspaces.status })
+        .from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.workspaceId));
+      expect(stillActive?.status).toBe("active");
+      expect(await detachRows(seeded.companyId)).toHaveLength(0);
+      expect(detachEvents()).toEqual([]);
+
+      const result = await executionWorkspaceService(db).archiveWorkspaceUnderLifecycleLock({
+        id: seeded.workspaceId,
+        patch: {},
+        closedAt: seeded.closedAt,
+        detach: {
+          companyId: seeded.companyId,
+          detachOpenIssues: true,
+          cleanupReason: "board_close",
+          cause: "direct_archive" as const,
+          archivedAt: seeded.closedAt,
+          actor: { actorType: "user" as const, actorId: "board-user" },
+        },
+      });
+      expect(result?.outcome).toBe("archived");
+
+      const rows = await detachRows(seeded.companyId);
+      expect(rows.map((row) => row.entityId).sort()).toEqual([...seeded.cardIds].sort());
+      const events = detachEvents();
+      expect(events.map((payload) => payload.entityId).sort()).toEqual([...seeded.cardIds].sort());
+      for (const cardId of seeded.cardIds) {
+        const row = rows.find((candidate) => candidate.entityId === cardId);
+        const payload = events.find((candidate) => candidate.entityId === cardId);
+        expect(row?.details).toEqual({
+          executionWorkspaceId: seeded.workspaceId,
+          cleanupReason: "board_close",
+          cause: "direct_archive",
+          reason: "closed_execution_workspace",
+        });
+        expect(payload).toMatchObject({
+          action: "issue.execution_workspace_detached",
+          entityType: "issue",
+          entityId: cardId,
+          actorType: "user",
+          actorId: "board-user",
+          details: row?.details,
+        });
+      }
+    } finally {
+      unsubscribe();
     }
   });
 
@@ -269,7 +370,7 @@ describeEmbeddedPostgres("recovery provisioning detaches atomically (SUP-26233 c
     for (const root of tempRoots.splice(0)) {
       await rm(root, { recursive: true, force: true }).catch(() => undefined);
     }
-    await dropAuditRejectTrigger(db).catch(() => undefined);
+    await dropDeferredAuditRejectTrigger(db).catch(() => undefined);
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
@@ -513,11 +614,67 @@ describeEmbeddedPostgres("recovery provisioning detaches atomically (SUP-26233 c
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ entityId: seeded.issueId });
     expect(rows[0]!.createdAt.getTime()).toBe(seeded.closedAt.getTime());
-    expect(rows[0]!.details).toMatchObject({
+    expect(rows[0]!.details).toEqual({
       executionWorkspaceId: seeded.archivedId,
       cleanupReason: "issue_terminal",
       cause: "recovery_detach",
+      reason: "closed_execution_workspace",
     });
+  });
+
+  it("rolls back a commit-time audit failure without publishing, and the retry emits the detach event", async () => {
+    const seeded = await seedUnrestorableBinding();
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    const detachEvents = () => received.filter(
+      (payload) => payload.action === "issue.execution_workspace_detached",
+    );
+    try {
+      await installDeferredAuditRejectTrigger(db);
+      const failure = await provisionIssueExecutionWorkspace(provisionInput(seeded) as never).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await dropDeferredAuditRejectTrigger(db);
+      expect(String((failure as { cause?: unknown } | null)?.cause ?? failure)).toMatch(
+        /RA audit rejected/,
+      );
+      const [stillBound] = await db.select({
+        executionWorkspaceId: issues.executionWorkspaceId,
+      }).from(issues).where(eq(issues.id, seeded.issueId));
+      expect(stillBound?.executionWorkspaceId).toBe(seeded.archivedId);
+      expect(await detachRows(seeded.companyId)).toHaveLength(0);
+      expect(detachEvents()).toEqual([]);
+
+      await provisionIssueExecutionWorkspace(provisionInput(seeded) as never);
+
+      const rows = await detachRows(seeded.companyId);
+      expect(rows.map((row) => ({
+        entityId: row.entityId,
+        details: row.details,
+        createdAt: row.createdAt.getTime(),
+      }))).toEqual([{
+        entityId: seeded.issueId,
+        details: {
+          executionWorkspaceId: seeded.archivedId,
+          cleanupReason: "issue_terminal",
+          cause: "recovery_detach",
+          reason: "closed_execution_workspace",
+        },
+        createdAt: seeded.closedAt.getTime(),
+      }]);
+      const events = detachEvents();
+      expect(events.map((payload) => payload.entityId)).toEqual([seeded.issueId]);
+      expect(events[0]).toMatchObject({
+        action: "issue.execution_workspace_detached",
+        entityType: "issue",
+        details: rows[0]!.details,
+      });
+    } finally {
+      unsubscribe();
+    }
   });
 });
 
@@ -535,7 +692,7 @@ describeEmbeddedPostgres("environment selection detaches atomically (SUP-26233 c
   }, 20_000);
 
   afterEach(async () => {
-    await dropAuditRejectTrigger(db).catch(() => undefined);
+    await dropDeferredAuditRejectTrigger(db).catch(() => undefined);
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
@@ -705,10 +862,283 @@ describeEmbeddedPostgres("environment selection detaches atomically (SUP-26233 c
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ entityId: seeded.issueId });
     expect(rows[0]!.createdAt.getTime()).toBe(seeded.closedAt.getTime());
-    expect(rows[0]!.details).toMatchObject({
+    expect(rows[0]!.details).toEqual({
       executionWorkspaceId: seeded.archivedId,
       cleanupReason: "issue_terminal",
       cause: "recovery_detach",
+      reason: "closed_execution_workspace",
     });
   });
+
+  it("rolls back a commit-time audit failure without publishing, and the retry emits the detach event", async () => {
+    const seeded = await seedUnrestorableBinding();
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    const detachEvents = () => received.filter(
+      (payload) => payload.action === "issue.execution_workspace_detached",
+    );
+    const readRows = () => db.select({
+      entityId: activityLog.entityId,
+      details: activityLog.details,
+      createdAt: activityLog.createdAt,
+    }).from(activityLog).where(and(
+      eq(activityLog.companyId, seeded.companyId),
+      eq(activityLog.action, "issue.execution_workspace_detached"),
+    ));
+    try {
+      await installDeferredAuditRejectTrigger(db);
+      const failure = await selectHeartbeatEnvironment(db, selectionInput(seeded)).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await dropDeferredAuditRejectTrigger(db);
+      expect(String((failure as { cause?: unknown } | null)?.cause ?? failure)).toMatch(
+        /RA audit rejected/,
+      );
+      const [stillBound] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId })
+        .from(issues).where(eq(issues.id, seeded.issueId));
+      expect(stillBound?.executionWorkspaceId).toBe(seeded.archivedId);
+      expect(await readRows()).toHaveLength(0);
+      expect(detachEvents()).toEqual([]);
+
+      await selectHeartbeatEnvironment(db, selectionInput(seeded));
+
+      const rows = await readRows();
+      expect(rows.map((row) => ({
+        entityId: row.entityId,
+        details: row.details,
+        createdAt: row.createdAt.getTime(),
+      }))).toEqual([{
+        entityId: seeded.issueId,
+        details: {
+          executionWorkspaceId: seeded.archivedId,
+          cleanupReason: "issue_terminal",
+          cause: "recovery_detach",
+          reason: "closed_execution_workspace",
+        },
+        createdAt: seeded.closedAt.getTime(),
+      }]);
+      const events = detachEvents();
+      expect(events.map((payload) => payload.entityId)).toEqual([seeded.issueId]);
+      expect(events[0]).toMatchObject({
+        action: "issue.execution_workspace_detached",
+        entityType: "issue",
+        details: rows[0]!.details,
+      });
+    } finally {
+      unsubscribe();
+    }
+  });
+});
+
+// The terminal sweep archives an open shared workspace record-only and still
+// detaches every bound card in the same transaction: a pointer at the freshly
+// archived row is the half-state dispatch refuses (SUP-17621), even when the
+// archive preserves files and branches.
+describeEmbeddedPostgres("terminal sweep detaches atomically (SUP-26233 class round)", () => {
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let tempRoots: string[] = [];
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-sweep-detach-");
+    db = createDb(tempDb.connectionString);
+  }, 20_000);
+
+  afterEach(async () => {
+    for (const root of tempRoots.splice(0)) {
+      await rm(root, { recursive: true, force: true }).catch(() => undefined);
+    }
+    await db.delete(activityLog);
+    await db.delete(heartbeatRuns);
+    await db.delete(issues);
+    await db.delete(agents);
+    await db.delete(executionWorkspaces);
+    await db.delete(projectWorkspaces);
+    await db.delete(projects);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  async function seedSharedTerminalTree() {
+    const companyId = randomUUID();
+    const projectId = randomUUID();
+    const projectWorkspaceId = randomUUID();
+    const issueId = randomUUID();
+    const workspaceId = randomUUID();
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "paperclip-sweep-detach-"));
+    tempRoots.push(repoRoot);
+    execSync("git init --initial-branch=main", { cwd: repoRoot, stdio: "pipe" });
+    execSync("git config user.email paperclip-test@example.com", { cwd: repoRoot, stdio: "pipe" });
+    execSync("git config user.name 'Paperclip Test'", { cwd: repoRoot, stdio: "pipe" });
+    execSync("git commit --allow-empty -m init", { cwd: repoRoot, stdio: "pipe" });
+    const branchName = "sweep-detach-worktree";
+    const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", branchName);
+    execSync(`git worktree add -b ${branchName} ${worktreePath} main`, { cwd: repoRoot, stdio: "pipe" });
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Sweep", status: "in_progress" });
+    await db.insert(projectWorkspaces).values({
+      id: projectWorkspaceId,
+      companyId,
+      projectId,
+      name: "Primary",
+      cwd: repoRoot,
+      isPrimary: true,
+    });
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      projectId,
+      projectWorkspaceId,
+      mode: "shared_workspace",
+      strategyType: "git_worktree",
+      name: "Shared vehicle",
+      status: "active",
+      cwd: worktreePath,
+      providerRef: worktreePath,
+      providerType: "git_worktree",
+      baseRef: "main",
+      branchName,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      projectId,
+      projectWorkspaceId,
+      title: "Finished card",
+      status: "done",
+      priority: "medium",
+      issueNumber: 1,
+      identifier: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}-1`,
+      completedAt: new Date("2026-11-04T10:00:00.000Z"),
+      executionWorkspaceId: workspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+    await db
+      .update(executionWorkspaces)
+      .set({ sourceIssueId: issueId })
+      .where(eq(executionWorkspaces.id, workspaceId));
+    return { companyId, issueId, workspaceId };
+  }
+
+  it("detaches the bound card with a terminal_cleanup row and event on the sweep archive", async () => {
+    const seeded = await seedSharedTerminalTree();
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    try {
+      const svc = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0,
+        workspaceCompactionDelayMs: 0,
+      });
+      await svc.sweepTerminalWorkspaces();
+
+      const [card] = await db.select({
+        executionWorkspaceId: issues.executionWorkspaceId,
+        executionWorkspacePreference: issues.executionWorkspacePreference,
+      }).from(issues).where(eq(issues.id, seeded.issueId));
+      expect(card).toEqual({ executionWorkspaceId: null, executionWorkspacePreference: null });
+
+      const [workspace] = await db.select({
+        status: executionWorkspaces.status,
+        closedAt: executionWorkspaces.closedAt,
+      }).from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.workspaceId));
+      expect(workspace?.status).toBe("archived");
+
+      const rows = await db.select({
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+        createdAt: activityLog.createdAt,
+      }).from(activityLog).where(and(
+        eq(activityLog.companyId, seeded.companyId),
+        eq(activityLog.action, "issue.execution_workspace_detached"),
+      ));
+      expect(rows.map((row) => ({
+        entityId: row.entityId,
+        details: row.details,
+        createdAt: row.createdAt.getTime(),
+      }))).toEqual([{
+        entityId: seeded.issueId,
+        details: {
+          executionWorkspaceId: seeded.workspaceId,
+          cleanupReason: "shared session record",
+          cause: "terminal_cleanup",
+          reason: "closed_execution_workspace",
+        },
+        createdAt: workspace?.closedAt?.getTime(),
+      }]);
+
+      const events = received.filter(
+        (payload) => payload.action === "issue.execution_workspace_detached",
+      );
+      expect(events.map((payload) => payload.entityId)).toEqual([seeded.issueId]);
+      expect(events[0]).toMatchObject({
+        entityType: "issue",
+        details: rows[0]!.details,
+      });
+    } finally {
+      unsubscribe();
+    }
+  }, 60_000);
+
+  it("rolls the sweep archive back when the detach audit fails, publishing nothing", async () => {
+    const seeded = await seedSharedTerminalTree();
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    try {
+      // A commit-time audit failure: the rows insert, the queued publications
+      // wait, and COMMIT fires the deferred constraint, so the sweep archive
+      // rolls back with nothing published. Dropping the sweep's queue would
+      // publish inline before the failed commit.
+      await installDeferredAuditRejectTrigger(db);
+      const svc = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0,
+        workspaceCompactionDelayMs: 0,
+      });
+      // The archive-phase detach failure propagates out of the sweep (only
+      // cleanup-phase errors are contained), so the whole archive rolls back.
+      const failure = await svc.sweepTerminalWorkspaces().then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await dropDeferredAuditRejectTrigger(db);
+      expect(String((failure as { cause?: unknown } | null)?.cause ?? failure)).toMatch(
+        /RA audit rejected/,
+      );
+
+      const [card] = await db.select({
+        executionWorkspaceId: issues.executionWorkspaceId,
+        executionWorkspacePreference: issues.executionWorkspacePreference,
+      }).from(issues).where(eq(issues.id, seeded.issueId));
+      expect(card).toEqual({
+        executionWorkspaceId: seeded.workspaceId,
+        executionWorkspacePreference: "reuse_existing",
+      });
+      const rows = await db.select({ entityId: activityLog.entityId })
+        .from(activityLog).where(and(
+          eq(activityLog.companyId, seeded.companyId),
+          eq(activityLog.action, "issue.execution_workspace_detached"),
+        ));
+      expect(rows).toHaveLength(0);
+      expect(received.filter(
+        (payload) => payload.action === "issue.execution_workspace_detached",
+      )).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
+  }, 60_000);
 });

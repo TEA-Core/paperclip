@@ -2075,20 +2075,25 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         eq(activityLog.action, "issue.execution_workspace_detached"),
         eq(activityLog.entityId, issueId),
       ));
-    expect(issueActivityRows).toHaveLength(1);
-    const [issueActivity] = issueActivityRows;
-    expect(issueActivity).toMatchObject({
-      action: "issue.execution_workspace_detached",
-      entityId: issueId,
-      details: expect.objectContaining({
-        executionWorkspaceId,
-        cleanupReason: "workspace_validation_failed",
-      }),
-    });
     const [archivedWorkspace] = await db.select({ closedAt: executionWorkspaces.closedAt })
       .from(executionWorkspaces)
       .where(eq(executionWorkspaces.id, executionWorkspaceId));
-    expect(issueActivity?.createdAt.getTime()).toBe(archivedWorkspace.closedAt?.getTime());
+    expect(issueActivityRows.map((row) => ({
+      action: row.action,
+      entityId: row.entityId,
+      details: row.details,
+      createdAt: row.createdAt.getTime(),
+    }))).toEqual([{
+      action: "issue.execution_workspace_detached",
+      entityId: issueId,
+      details: {
+        executionWorkspaceId,
+        cleanupReason: "workspace_validation_failed",
+        cause: "workspace_validation_quarantine",
+        reason: "closed_execution_workspace",
+      },
+      createdAt: archivedWorkspace.closedAt?.getTime(),
+    }]);
 
     const agent = await db
       .select({ id: agents.id })
@@ -2096,6 +2101,218 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       .where(eq(agents.id, agentId))
       .then((rows) => rows[0] ?? null);
     expect(agent?.id).toBe(agentId);
+  });
+
+  async function installQuarantineAuditRejectTrigger() {
+    await db.execute(sql.raw(`
+    CREATE OR REPLACE FUNCTION ra_reject_quarantine_detach_fn() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.action = 'issue.execution_workspace_detached' THEN
+        RAISE EXCEPTION 'RA audit rejected';
+      END IF;
+      RETURN NEW;
+    END $$;
+    DROP TRIGGER IF EXISTS ra_reject_quarantine_detach ON activity_log;
+    CREATE TRIGGER ra_reject_quarantine_detach BEFORE INSERT ON activity_log
+    FOR EACH ROW EXECUTE FUNCTION ra_reject_quarantine_detach_fn();
+  `));
+  }
+
+  async function dropQuarantineAuditRejectTrigger() {
+    await db.execute(sql.raw(`DROP TRIGGER IF EXISTS ra_reject_quarantine_detach ON activity_log;`));
+    await db.execute(sql.raw(`DROP TRIGGER IF EXISTS ra_deferred_reject_quarantine_detach ON activity_log;`));
+    await db.execute(sql.raw(`DROP FUNCTION IF EXISTS ra_reject_quarantine_detach_fn();`));
+  }
+
+  async function seedWorkspaceValidationQuarantine() {
+    const { companyId, agentId, issueId, runId, now } = await seedMaxTurnFixture({ issueStatus: "in_review" });
+    const projectId = randomUUID();
+    const executionWorkspaceId = randomUUID();
+    const validation = {
+      reason: "git_worktree_branch_incoherence",
+      fingerprint: "workspace_incoherence:v1:sha256:renamed",
+      executionWorkspaceId,
+      expectedBranch: "stale-plan-approval-workspace",
+      actualBranch: "feat/skill-studio-test-runs",
+      cleanliness: "clean",
+    };
+
+    await db.insert(projects).values({
+      id: projectId,
+      companyId,
+      name: "Paperclip App",
+      status: "in_progress",
+    });
+    await db.insert(executionWorkspaces).values({
+      id: executionWorkspaceId,
+      companyId,
+      projectId,
+      sourceIssueId: issueId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "stale-plan-approval-workspace",
+      status: "active",
+      cwd: "/workspace/stale-plan-approval-workspace",
+      baseRef: "origin/master",
+      branchName: "stale-plan-approval-workspace",
+      providerType: "git_worktree",
+      providerRef: "/workspace/stale-plan-approval-workspace",
+      metadata: { existing: true },
+    });
+    await db
+      .update(issues)
+      .set({
+        projectId,
+        executionWorkspaceId,
+        executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: { mode: "isolated_workspace" },
+      })
+      .where(eq(issues.id, issueId));
+
+    const interactionId = randomUUID();
+    await db
+      .update(heartbeatRuns)
+      .set({
+        error: "workspace validation failed before dispatch",
+        errorCode: "workspace_validation_failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, workspaceValidation: validation },
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          wakeReason: "issue_commented",
+          mutation: "interaction",
+          interactionId,
+          interactionKind: "request_confirmation",
+          interactionStatus: "accepted",
+        },
+      })
+      .where(eq(heartbeatRuns.id, runId));
+    return { companyId, agentId, issueId, runId, now, executionWorkspaceId, validation };
+  }
+
+  async function driveWorkspaceValidationRetry(runId: string, now: Date) {
+    return heartbeat.scheduleBoundedRetry(runId, {
+      now,
+      random: () => 0.5,
+      retryReason: INTERACTION_CONTINUATION_INFRA_RETRY_REASON,
+      wakeReason: INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
+      maxAttempts: 3,
+    });
+  }
+
+  async function readQuarantineDetachRows(companyId: string, issueId: string) {
+    return db.select({
+      entityId: activityLog.entityId,
+      details: activityLog.details,
+      createdAt: activityLog.createdAt,
+    }).from(activityLog).where(and(
+      eq(activityLog.companyId, companyId),
+      eq(activityLog.action, "issue.execution_workspace_detached"),
+      eq(activityLog.entityId, issueId),
+    ));
+  }
+
+  it("rolls the quarantine back when the detach audit insert fails, and the retry detaches cleanly", async () => {
+    const seeded = await seedWorkspaceValidationQuarantine();
+
+    await installQuarantineAuditRejectTrigger();
+    const failure = await driveWorkspaceValidationRetry(seeded.runId, seeded.now).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    await dropQuarantineAuditRejectTrigger();
+    expect(String((failure as { cause?: unknown } | null)?.cause ?? failure)).toMatch(
+      /RA audit rejected/,
+    );
+
+    const [workspace] = await db.select({ status: executionWorkspaces.status })
+      .from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+    expect(workspace?.status).toBe("active");
+    const [issue] = await db.select({
+      executionWorkspaceId: issues.executionWorkspaceId,
+      executionWorkspacePreference: issues.executionWorkspacePreference,
+    }).from(issues).where(eq(issues.id, seeded.issueId));
+    expect(issue).toMatchObject({
+      executionWorkspaceId: seeded.executionWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+    expect(await readQuarantineDetachRows(seeded.companyId, seeded.issueId)).toHaveLength(0);
+
+    const scheduled = await driveWorkspaceValidationRetry(seeded.runId, seeded.now);
+    expect(scheduled.outcome).toBe("scheduled");
+
+    const rows = await readQuarantineDetachRows(seeded.companyId, seeded.issueId);
+    expect(rows.map((row) => ({
+      entityId: row.entityId,
+      details: row.details,
+      createdAt: row.createdAt.getTime(),
+    }))).toEqual([{
+      entityId: seeded.issueId,
+      details: {
+        executionWorkspaceId: seeded.executionWorkspaceId,
+        cleanupReason: "workspace_validation_failed",
+        cause: "workspace_validation_quarantine",
+        reason: "closed_execution_workspace",
+      },
+      createdAt: seeded.now.getTime(),
+    }]);
+  });
+
+  it("rolls the quarantine back on a commit-time audit failure without publishing, and the retry emits the detach event", async () => {
+    const seeded = await seedWorkspaceValidationQuarantine();
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    const detachEvents = () => received.filter(
+      (payload) => payload.action === "issue.execution_workspace_detached",
+    );
+    try {
+      await installQuarantineAuditRejectTrigger();
+      await db.execute(sql.raw(`DROP TRIGGER ra_reject_quarantine_detach ON activity_log;`));
+      await db.execute(sql.raw(`
+      CREATE CONSTRAINT TRIGGER ra_deferred_reject_quarantine_detach AFTER INSERT ON activity_log
+      DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW EXECUTE FUNCTION ra_reject_quarantine_detach_fn();
+    `));
+      const failure = await driveWorkspaceValidationRetry(seeded.runId, seeded.now).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await dropQuarantineAuditRejectTrigger();
+      expect(String((failure as { cause?: unknown } | null)?.cause ?? failure)).toMatch(
+        /RA audit rejected/,
+      );
+      const [workspace] = await db.select({ status: executionWorkspaces.status })
+        .from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+      expect(workspace?.status).toBe("active");
+      expect(await readQuarantineDetachRows(seeded.companyId, seeded.issueId)).toHaveLength(0);
+      expect(detachEvents()).toEqual([]);
+
+      const scheduled = await driveWorkspaceValidationRetry(seeded.runId, seeded.now);
+      expect(scheduled.outcome).toBe("scheduled");
+
+      const rows = await readQuarantineDetachRows(seeded.companyId, seeded.issueId);
+      expect(rows).toHaveLength(1);
+      const events = detachEvents();
+      expect(events.map((payload) => payload.entityId)).toEqual([seeded.issueId]);
+      expect(events[0]).toMatchObject({
+        action: "issue.execution_workspace_detached",
+        entityType: "issue",
+        actorType: "system",
+        actorId: "heartbeat",
+        details: rows[0]!.details,
+      });
+      expect(rows[0]!.details).toEqual({
+        executionWorkspaceId: seeded.executionWorkspaceId,
+        cleanupReason: "workspace_validation_failed",
+        cause: "workspace_validation_quarantine",
+        reason: "closed_execution_workspace",
+      });
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("does not quarantine another issue's workspace when validation payload is stale", async () => {

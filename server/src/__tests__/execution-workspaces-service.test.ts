@@ -9,7 +9,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
   applyPendingMigrations,
@@ -28,13 +28,48 @@ import {
   projectWorkspaces,
   projects,
   subscribeDatabaseWork,
+  withDedicatedDbConnection,
   workspaceRuntimeServices,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { publishActivity } from "../services/activity-log.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import type { ActivityPublication } from "../types/activity-publication.js";
 import { environmentService } from "../services/environments.js";
+
+// Fail loudly when the close under test never reaches its fenced archive
+// write: the forced-race test gates the concurrent winner write on proof that
+// the loser is blocked on the row lock, so a lock that never arrives is a
+// broken test, never a pass through the ordinary branch.
+async function waitForBlockedTuple(
+  runner: { execute: (query: SQL) => Promise<unknown> },
+  relation: string,
+  timeoutMs = 10_000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    // A row-locked waiter surfaces as an ungranted tuple lock, while an
+    // updater blocked behind a SELECT FOR UPDATE holder waits on the
+    // holder's transaction id (observed via pg_stat_activity). Either
+    // proves the close is parked inside its fenced write.
+    const result = await runner.execute(sql`SELECT EXISTS (
+      SELECT 1 FROM pg_locks WHERE NOT granted AND pid <> pg_backend_pid()
+        AND (locktype = 'transactionid'
+          OR (locktype = 'tuple' AND relation = ${relation}::regclass))
+    ) AS blocked`);
+    const rows = (Array.isArray(result) ? result : (result as { rows: unknown }).rows) as Array<{
+      blocked: boolean;
+    }>;
+    if (rows[0]?.blocked) return;
+    if (Date.now() > deadline) {
+      throw new Error(`test hook: no backend blocked on the ${relation} row lock within ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
 import { selectHeartbeatEnvironment } from "../services/heartbeat/environment-selection.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { cleanupExecutionWorkspaceArtifacts, realizeExecutionWorkspace } from "../services/workspace-runtime.js";
@@ -9769,23 +9804,79 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
       eq(activityLog.companyId, seeded.companyId),
       eq(activityLog.action, "issue.execution_workspace_detached"),
     ));
-    expect(rows).toHaveLength(2);
-    expect(new Set(rows.map((row) => row.entityId))).toEqual(
-      new Set([triggeringIssueId, inheritedSiblingId]),
+    expect(rows.map((row) => row.entityId).sort()).toEqual(
+      [triggeringIssueId, inheritedSiblingId].sort(),
     );
+    const workspace = await readWorkspace(seeded.workspaceId);
     for (const row of rows) {
       expect(row).toMatchObject({
         actorType: "user",
         actorId: "reviewer-user",
-        createdAt: expect.any(Date),
       });
-      expect(row.details).toMatchObject({
+      expect(row.createdAt.getTime()).toBe(workspace.closedAt?.getTime());
+      expect(row.details).toEqual({
         executionWorkspaceId: seeded.workspaceId,
         cleanupReason: "re-provisioned_by_patch",
+        cause: "reprovision_close",
+        reason: "closed_execution_workspace",
       });
     }
-    const workspace = await readWorkspace(seeded.workspaceId);
-    expect(rows.every((row) => row.createdAt.getTime() === workspace.closedAt?.getTime())).toBe(true);
+  });
+
+  it("drains exactly the queued detach publications, unmodified", async () => {
+    const seeded = await seed();
+    const cardIds = [];
+    for (const issueNumber of [1, 2]) {
+      cardIds.push(await seedIssue(seeded, {
+        issueNumber,
+        executionWorkspaceId: seeded.workspaceId,
+        executionWorkspacePreference: "reuse_existing",
+      }));
+    }
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    try {
+      const svc = executionWorkspaceService(db);
+      const queue: ActivityPublication[] = [];
+      const result = await db.transaction(async (tx) => svc.closePinnedWorkspaceForReprovision(
+        seeded.workspaceId,
+        {
+          companyId: seeded.companyId,
+          actor: { actorType: "user", actorId: "marker-user" },
+          postCommitPublications: queue,
+        },
+        tx,
+      ));
+      expect(result.outcome).toBe("archived");
+      expect(queue).toHaveLength(2);
+      expect(queue.map((publication) => publication.companyId)).toEqual(
+        [seeded.companyId, seeded.companyId],
+      );
+      for (const publication of queue) {
+        expect(publication.payload).toMatchObject({
+          action: "issue.execution_workspace_detached",
+          entityType: "issue",
+          actorType: "user",
+          actorId: "marker-user",
+          details: {
+            executionWorkspaceId: seeded.workspaceId,
+            cleanupReason: "re-provisioned_by_patch",
+            cause: "reprovision_close",
+            reason: "closed_execution_workspace",
+          },
+        });
+      }
+      expect(
+        queue.map((publication) => (publication.payload as Record<string, unknown>).entityId).sort(),
+      ).toEqual([...cardIds].sort());
+
+      for (const publication of queue) publishActivity(publication);
+      expect(received).toEqual(queue.map((publication) => publication.payload));
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("archives the vehicle while a live-run card stays bound", async () => {
@@ -9859,10 +9950,86 @@ describeEmbeddedPostgres("closePinnedWorkspaceForReprovision detaches bound issu
       eq(activityLog.entityId, issueId),
       eq(activityLog.action, "issue.execution_workspace_detached"),
     ));
-    expect(activity).toMatchObject({
-      createdAt: archivedAt,
-      details: expect.objectContaining({ cleanupReason: "existing_archive_reason" }),
+    expect(activity?.createdAt).toEqual(archivedAt);
+    expect(activity?.details).toEqual({
+      executionWorkspaceId: seeded.workspaceId,
+      cleanupReason: "existing_archive_reason",
+      cause: "reprovision_close",
+      reason: "closed_execution_workspace",
     });
+  });
+
+  it("attributes the detach to the concurrent winner when the archive loses the race", async () => {
+    const seeded = await seed();
+    const issueId = await seedIssue(seeded, {
+      issueNumber: 1,
+      executionWorkspaceId: seeded.workspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+    const winnerClosedAt = new Date("2026-12-04T05:00:00.000Z");
+    const received: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(seeded.companyId, (event) => {
+      if (event.type === "activity.logged") received.push(event.payload as Record<string, unknown>);
+    });
+    try {
+      let pending: Promise<{ outcome: string }> | null = null;
+      await withDedicatedDbConnection(db, async (dedicated) => {
+        await dedicated.transaction(async (winnerTx) => {
+          const [locked] = await winnerTx.select({ id: executionWorkspaces.id })
+            .from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, seeded.workspaceId))
+            .for("update");
+          expect(locked?.id).toBe(seeded.workspaceId);
+          pending = executionWorkspaceService(db).closePinnedWorkspaceForReprovision(
+            seeded.workspaceId,
+            {
+              companyId: seeded.companyId,
+              actor: { actorType: "user", actorId: "race-user" },
+            },
+          );
+          await waitForBlockedTuple(winnerTx, "execution_workspaces");
+          await winnerTx.update(executionWorkspaces).set({
+            status: "archived",
+            closedAt: winnerClosedAt,
+            cleanupReason: "race_winner_reason",
+            updatedAt: winnerClosedAt,
+          }).where(eq(executionWorkspaces.id, seeded.workspaceId));
+        });
+        const result = await pending!;
+        expect(result.outcome).toBe("already_closed");
+      });
+
+      expect(await readIssue(issueId)).toEqual({
+        executionWorkspaceId: null,
+        executionWorkspacePreference: null,
+      });
+      const [activity] = await db.select({
+        createdAt: activityLog.createdAt,
+        details: activityLog.details,
+      }).from(activityLog).where(and(
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.execution_workspace_detached"),
+      ));
+      expect(activity?.createdAt).toEqual(winnerClosedAt);
+      expect(activity?.details).toEqual({
+        executionWorkspaceId: seeded.workspaceId,
+        cleanupReason: "race_winner_reason",
+        cause: "reprovision_close",
+        reason: "closed_execution_workspace",
+      });
+      const events = received.filter(
+        (payload) => payload.action === "issue.execution_workspace_detached",
+      );
+      expect(events.map((payload) => payload.entityId)).toEqual([issueId]);
+      expect(events[0]).toMatchObject({
+        entityType: "issue",
+        actorType: "user",
+        actorId: "race-user",
+        details: activity?.details,
+      });
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("folds the detach into the caller's transaction so it rolls back with the archive", async () => {
