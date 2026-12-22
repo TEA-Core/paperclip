@@ -264,8 +264,14 @@ describe("classifyOpenCodeCliVersionOutput", () => {
   });
 
   it("accepts the stable forms the CLI prints", () => {
-    for (const output of ["1.19.5\n", "opencode v2.2.4\n", "  2.2.4  \n", "Opencode 1.18.33\n"]) {
+    for (const output of ["1.19.5\n", "opencode v2.2.4\n", "  2.2.4  \n", "Opencode 1.18.33\n", "1.100.0\n", "2.10.0\n", "1.2.100\n"]) {
       expect(classifyOpenCodeCliVersionOutput(output).ok).toBe(true);
+    }
+  });
+
+  it("refuses a malformed separator next to a literal dot", () => {
+    for (const output of ["1.2a3\n", "1.234\n", "1e0.3\n", "1a2.3\n", "2e0.3\n"]) {
+      expect(classifyOpenCodeCliVersionOutput(output)).toMatchObject({ ok: false, reason: "unparseable_output" });
     }
   });
 
