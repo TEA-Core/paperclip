@@ -99,6 +99,21 @@ describe.skipIf(!support.supported)("card evidence census budget boundaries", ()
     expect(await scanCardEvidence(db, card)).not.toBeNull();
   });
 
+  it("enforces the row limit cumulatively across attribution rounds", async () => {
+    async function seedAcrossRounds(indirectRows: number) {
+      const card = await seedCard();
+      const runId = randomUUID();
+      await db.execute(sql`insert into zz_census_budget_evidence (company_id, issue_id, run_id)
+        select ${card.companyId}::uuid, ${card.id}::uuid, ${runId}::uuid from generate_series(1, 150)`);
+      await db.execute(sql`insert into zz_census_budget_evidence (company_id, run_id)
+        select ${card.companyId}::uuid, ${runId}::uuid from generate_series(1, ${indirectRows})`);
+      return card;
+    }
+
+    expect(await scanCardEvidence(db, await seedAcrossRounds(50))).toBeNull();
+    expect(await scanCardEvidence(db, await seedAcrossRounds(51))).not.toBeNull();
+  });
+
   it("allows exactly 1 MiB per serialized row and refuses one extra byte", async () => {
     const card = await seedCard();
     await insertRows(card, 1);
