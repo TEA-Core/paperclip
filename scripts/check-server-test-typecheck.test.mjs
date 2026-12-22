@@ -1,19 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import {
   BASELINE_RELATIVE_PATH,
-  SHARD_COUNT,
+  TSCONFIG_RELATIVE_PATH,
+  TSC_FLAGS,
+  TSC_RELATIVE_PATH,
   compareAgainstBaseline,
   extractTypeErrors,
   parseBaseline,
   renderBaseline,
   runCheck,
-  selectTestRoots,
-  splitIntoShards,
+  runTsc,
 } from "./check-server-test-typecheck.mjs";
 
 const TSC_OUTPUT = [
@@ -23,12 +24,6 @@ const TSC_OUTPUT = [
   "server/src/__tests__/beta.test.ts(2,11): error TS2741: Property 'envVars' is missing.",
   "",
   "Found 2 errors in 2 files.",
-].join("\n");
-
-const SHARD_B_OUTPUT = [
-  "server/src/__tests__/gamma.test.ts(4,2): error TS2322: Type 'number' is not assignable to type 'string'.",
-  "",
-  "Found 1 error in 1 file.",
 ].join("\n");
 
 function withTempRepo(fn) {
@@ -47,25 +42,8 @@ function writeBaseline(repoRoot, entries) {
   return file;
 }
 
-function testFile(repoRoot, name) {
-  return path.join(repoRoot, "server/src/__tests__", name);
-}
-
-/**
- * Route spawn calls the way runCheck makes them: `--listFilesOnly` lists the
- * program, every other call is a shard tsc run served from `outputs` in order.
- */
-function fakeShardSpawn(repoRoot, names, outputs) {
-  let shardCalls = 0;
-  return (execPath, args) => {
-    assert.ok(execPath === process.execPath);
-    if (args.includes("--listFilesOnly")) {
-      return { status: 0, stdout: `${names.map((name) => testFile(repoRoot, name)).join("\n")}\n`, stderr: "" };
-    }
-    const out = outputs[Math.min(shardCalls, outputs.length - 1)] ?? { status: 1, stdout: "", stderr: "" };
-    shardCalls += 1;
-    return out;
-  };
+function fakeSpawn({ status = 1, stdout = "", stderr = "", signal = undefined } = {}) {
+  return () => ({ status, stdout, stderr, signal });
 }
 
 test("extractTypeErrors keeps location and code, drops messages and duplicates", () => {
@@ -100,64 +78,35 @@ test("renderBaseline writes a comment header and every entry", () => {
   assert.ok(rendered.endsWith("a(1,1): TS1\n"));
 });
 
-test("selectTestRoots keeps only __tests__ files, sorted and deduplicated", () => {
+test("runTsc checks the real tsconfig with --noEmit --singleThreaded", () => {
   withTempRepo((repoRoot) => {
-    const files = [
-      testFile(repoRoot, "b.test.ts"),
-      path.join(repoRoot, "server/src/other.ts"),
-      path.join(repoRoot, "node_modules/pkg/index.d.ts"),
-      testFile(repoRoot, "a.test.ts"),
-      testFile(repoRoot, "a.test.ts"),
-    ];
-    assert.deepEqual(selectTestRoots(files, { repoRoot }), [
-      "server/src/__tests__/a.test.ts",
-      "server/src/__tests__/b.test.ts",
-    ]);
-  });
-});
-
-test("splitIntoShards covers every root exactly once in order", () => {
-  const roots = ["a", "b", "c", "d", "e"];
-  const shards = splitIntoShards(roots, 2);
-  assert.deepEqual(shards, [["a", "b", "c"], ["d", "e"]]);
-  assert.deepEqual(shards.flat(), roots);
-  assert.equal(new Set(shards.flat()).size, roots.length);
-  assert.equal(SHARD_COUNT, 2);
-});
-
-test("runCheck unions shard diagnostics and passes when all are baselined", () => {
-  withTempRepo((repoRoot) => {
-    writeBaseline(repoRoot, [...extractTypeErrors(TSC_OUTPUT), ...extractTypeErrors(SHARD_B_OUTPUT)]);
-    const logs = [];
-    const code = runCheck({
+    let seen = null;
+    runTsc({
       repoRoot,
-      spawn: fakeShardSpawn(
-        repoRoot,
-        ["alpha.test.ts", "beta.test.ts", "gamma.test.ts", "delta.test.ts"],
-        [{ status: 0, stdout: TSC_OUTPUT, stderr: "" }, { status: 0, stdout: SHARD_B_OUTPUT, stderr: "" }],
-      ),
-      log: (line) => logs.push(line),
-      error: () => {},
+      spawn: (execPath, args, options) => {
+        seen = { execPath, args, options };
+        return { status: 0, stdout: "", stderr: "" };
+      },
     });
-    assert.equal(code, 0);
-    assert.ok(logs.some((line) => line.includes("No new server-test type errors")));
+    assert.equal(seen.execPath, process.execPath);
+    assert.ok(seen.args[0].endsWith(TSC_RELATIVE_PATH));
+    assert.ok(seen.args.includes("--noEmit"));
+    for (const flag of TSC_FLAGS) assert.ok(seen.args.includes(flag));
+    assert.ok(seen.args.includes("--singleThreaded"));
+    const pIndex = seen.args.indexOf("-p");
+    assert.ok(pIndex !== -1);
+    assert.equal(seen.args[pIndex + 1], TSCONFIG_RELATIVE_PATH);
+    assert.equal(seen.options.cwd, repoRoot);
   });
 });
 
-test("runCheck deduplicates diagnostics reported by more than one shard", () => {
+test("runCheck passes on nonzero tsc status when every diagnostic is baselined", () => {
   withTempRepo((repoRoot) => {
     writeBaseline(repoRoot, extractTypeErrors(TSC_OUTPUT));
     const logs = [];
     const code = runCheck({
       repoRoot,
-      spawn: fakeShardSpawn(
-        repoRoot,
-        ["alpha.test.ts", "beta.test.ts"],
-        [
-          { status: 0, stdout: TSC_OUTPUT, stderr: "" },
-          { status: 0, stdout: TSC_OUTPUT, stderr: "" },
-        ],
-      ),
+      spawn: fakeSpawn({ status: 1, stdout: TSC_OUTPUT }),
       log: (line) => logs.push(line),
       error: () => {},
     });
@@ -166,63 +115,29 @@ test("runCheck deduplicates diagnostics reported by more than one shard", () => 
   });
 });
 
-test("runCheck fails and names an unbaselined diagnostic from any shard", () => {
+test("runCheck fails and names an unbaselined diagnostic", () => {
   withTempRepo((repoRoot) => {
     writeBaseline(repoRoot, ["server/src/__tests__/alpha.test.ts(10,5): TS2345"]);
     const errors = [];
     const code = runCheck({
       repoRoot,
-      spawn: fakeShardSpawn(
-        repoRoot,
-        ["alpha.test.ts", "beta.test.ts", "gamma.test.ts", "delta.test.ts"],
-        [{ status: 0, stdout: TSC_OUTPUT, stderr: "" }, { status: 0, stdout: SHARD_B_OUTPUT, stderr: "" }],
-      ),
+      spawn: fakeSpawn({ status: 1, stdout: TSC_OUTPUT }),
       log: () => {},
       error: (line) => errors.push(line),
     });
     assert.equal(code, 1);
-    assert.ok(errors.some((line) => line.includes("2 new server-test type error")));
+    assert.ok(errors.some((line) => line.includes("1 new server-test type error")));
     assert.ok(errors.some((line) => line.includes("beta.test.ts(2,11): TS2741")));
-    assert.ok(errors.some((line) => line.includes("gamma.test.ts(4,2): TS2322")));
   });
 });
 
-test("runCheck fails when a shard crashes without located errors", () => {
-  withTempRepo((repoRoot) => {
-    writeBaseline(repoRoot, []);
-    const errors = [];
-    const code = runCheck({
-      repoRoot,
-      spawn: fakeShardSpawn(
-        repoRoot,
-        ["alpha.test.ts", "beta.test.ts"],
-        [
-          { status: 0, stdout: "", stderr: "" },
-          { status: 1, stdout: "", stderr: "" },
-        ],
-      ),
-      log: () => {},
-      error: (line) => errors.push(line),
-    });
-    assert.equal(code, 1);
-    assert.ok(errors.some((line) => line.includes("without reporting a located type error")));
-  });
-});
-
-test("runCheck fails when a shard is killed after reporting a baselined error", () => {
+test("runCheck fails when tsc is killed by a signal, even after baselined output", () => {
   withTempRepo((repoRoot) => {
     writeBaseline(repoRoot, extractTypeErrors(TSC_OUTPUT));
     const errors = [];
     const code = runCheck({
       repoRoot,
-      spawn: fakeShardSpawn(
-        repoRoot,
-        ["alpha.test.ts", "beta.test.ts"],
-        [
-          { status: 0, stdout: "", stderr: "" },
-          { status: null, signal: "SIGKILL", stdout: TSC_OUTPUT, stderr: "" },
-        ],
-      ),
+      spawn: fakeSpawn({ status: null, signal: "SIGKILL", stdout: TSC_OUTPUT }),
       log: () => {},
       error: (line) => errors.push(line),
     });
@@ -231,42 +146,18 @@ test("runCheck fails when a shard is killed after reporting a baselined error", 
   });
 });
 
-test("runCheck pins shard typeRoots to the repo so @types resolve", () => {
-  withTempRepo((repoRoot) => {
-    writeBaseline(repoRoot, []);
-    const seen = [];
-    const code = runCheck({
-      repoRoot,
-      spawn: (execPath, args) => {
-        if (args.includes("--listFilesOnly")) {
-          return { status: 0, stdout: `${testFile(repoRoot, "a.test.ts")}\n`, stderr: "" };
-        }
-        const configPath = args[args.indexOf("-p") + 1];
-        const config = JSON.parse(readFileSync(configPath, "utf8"));
-        assert.deepEqual(config.compilerOptions.typeRoots, [path.join(repoRoot, "server", "node_modules", "@types")]);
-        seen.push(...config.include);
-        return { status: 0, stdout: "", stderr: "" };
-      },
-      log: () => {},
-      error: () => {},
-    });
-    assert.equal(code, 0);
-    assert.ok(seen.some((entry) => entry === testFile(repoRoot, "a.test.ts")));
-  });
-});
-
-test("runCheck fails when the program lists no test roots", () => {
+test("runCheck fails on a tsc configuration failure with no located errors", () => {
   withTempRepo((repoRoot) => {
     writeBaseline(repoRoot, []);
     const errors = [];
     const code = runCheck({
       repoRoot,
-      spawn: fakeShardSpawn(repoRoot, [], []),
+      spawn: fakeSpawn({ status: 2, stderr: "error TS5096: Option 'allowImportingTsExtensions' requires noEmit." }),
       log: () => {},
       error: (line) => errors.push(line),
     });
     assert.equal(code, 1);
-    assert.ok(errors.some((line) => line.includes("no test roots")));
+    assert.ok(errors.some((line) => line.includes("without reporting a located type error")));
   });
 });
 
@@ -275,7 +166,7 @@ test("runCheck fails when the baseline file is missing", () => {
     const errors = [];
     const code = runCheck({
       repoRoot,
-      spawn: fakeShardSpawn(repoRoot, ["alpha.test.ts"], [{ status: 0, stdout: "", stderr: "" }]),
+      spawn: fakeSpawn({ status: 1, stdout: TSC_OUTPUT }),
       log: () => {},
       error: (line) => errors.push(line),
     });
@@ -284,24 +175,97 @@ test("runCheck fails when the baseline file is missing", () => {
   });
 });
 
-test("runCheck --update records the unioned shard diagnostics", () => {
+test("runCheck --update records the current diagnostics", () => {
   withTempRepo((repoRoot) => {
     const code = runCheck({
       repoRoot,
       update: true,
-      spawn: fakeShardSpawn(
-        repoRoot,
-        ["alpha.test.ts", "beta.test.ts", "gamma.test.ts", "delta.test.ts"],
-        [{ status: 0, stdout: TSC_OUTPUT, stderr: "" }, { status: 0, stdout: SHARD_B_OUTPUT, stderr: "" }],
-      ),
+      spawn: fakeSpawn({ status: 1, stdout: TSC_OUTPUT }),
       log: () => {},
       error: () => {},
     });
     assert.equal(code, 0);
     const written = readFileSync(path.join(repoRoot, BASELINE_RELATIVE_PATH), "utf8");
-    assert.deepEqual(
-      parseBaseline(written),
-      new Set([...extractTypeErrors(TSC_OUTPUT), ...extractTypeErrors(SHARD_B_OUTPUT)]),
-    );
+    assert.deepEqual(parseBaseline(written), new Set(extractTypeErrors(TSC_OUTPUT)));
   });
+});
+
+/**
+ * F1/F2 real-compiler regressions: one compiler program must see both files
+ * at once. The fixture inherits nothing from the repository program except
+ * the real tsc binary (via a node_modules symlink); the tsconfig is minimal
+ * and self-contained so the two files decide the outcome alone.
+ */
+function withRealCompilerFixture(files, fn) {
+  withTempRepo((repoRoot) => {
+    const testsDir = path.join(repoRoot, "server", "src", "__tests__");
+    mkdirSync(testsDir, { recursive: true });
+    for (const [name, content] of Object.entries(files)) {
+      writeFileSync(path.join(testsDir, name), `${content}\n`, "utf8");
+    }
+    writeFileSync(
+      path.join(testsDir, "tsconfig.json"),
+      `${JSON.stringify(
+        {
+          compilerOptions: {
+            noEmit: true,
+            strict: true,
+            lib: ["ES2023", "DOM"],
+            types: [],
+            rootDir: ".",
+          },
+          include: ["."],
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    symlinkSync(
+      path.join(process.cwd(), "node_modules"),
+      path.join(repoRoot, "node_modules"),
+    );
+    return fn(repoRoot);
+  });
+}
+
+test("F1: conflicting global declarations across files fail one program", () => {
+  withRealCompilerFixture(
+    {
+      "a.test.ts": "export {}; declare global { interface RAReleaseContract { value: string; } }",
+      "b.test.ts": "export {}; declare global { interface RAReleaseContract { value: number; } }",
+    },
+    (repoRoot) => {
+      writeBaseline(repoRoot, []);
+      const errors = [];
+      const code = runCheck({
+        repoRoot,
+        log: () => {},
+        error: (line) => errors.push(line),
+      });
+      assert.equal(code, 1);
+      assert.ok(errors.some((line) => line.includes("b.test.ts") && line.includes("TS2717")));
+    },
+  );
+});
+
+test("F2: a global declared in one file and used in another passes", () => {
+  withRealCompilerFixture(
+    {
+      "a.test.ts": "export {}; declare global { const raShared: number; }",
+      "b.test.ts": "export const result: number = raShared;",
+    },
+    (repoRoot) => {
+      writeBaseline(repoRoot, []);
+      const errors = [];
+      const logs = [];
+      const code = runCheck({
+        repoRoot,
+        log: (line) => logs.push(line),
+        error: (line) => errors.push(line),
+      });
+      assert.equal(code, 0);
+      assert.ok(logs.some((line) => line.includes("No new server-test type errors")));
+    },
+  );
 });

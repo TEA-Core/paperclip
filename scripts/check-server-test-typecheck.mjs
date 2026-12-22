@@ -7,8 +7,9 @@
  * `server/tsconfig.json` excludes `src/__tests__`, and the root `pnpm
  * typecheck` chain stops at the runner cargo build before it reaches the
  * server workspace, so the server test files were never type-checked by CI.
- * This check type-checks the test program directly (TypeScript only, no
- * cargo) and compares the diagnostics against a recorded baseline.
+ * This check runs `tsc --noEmit -p server/src/__tests__/tsconfig.json`
+ * directly (TypeScript only, no cargo) and compares the diagnostics against a
+ * recorded baseline.
  *
  * The suite carries pre-existing upstream type errors (recorded in
  * `server/src/__tests__/typecheck-baseline.txt`, see SUP-16604). The gate
@@ -17,25 +18,22 @@
  * upstream debt. Diagnostics are compared as `file(line,column): TScode`
  * with the message text stripped, so a reworded message does not trip the gate.
  *
- * The test program is too large to check at once: a single tsc run peaks at
- * about 15 GB (native TypeScript 7 binary; Node heap flags do not apply, see
- * scripts/run-tsc.mjs). The check therefore splits the program's test roots
- * into sequential shards, one tsc process at a time so memory is freed
- * between shards. Every shard runs with `--singleThreaded`, the same flag
- * `PAPERCLIP_TYPECHECK_LOW_MEMORY=1` selects: multi-threaded checking
- * duplicates type data per checker and is the dominant peak driver here.
- * Measured in docker (--cpus=4): unsplit 17.6 GB, unsplit single-threaded
- * 11.4 GB, plain half-shards ~14 GB each, single-threaded half-shards
- * ~9 GB each, so the split alone does not fit and the flag alone is close
- * but over; the combination keeps every part under 10 GB.
+ * The check runs ONE compiler program on the real tsconfig: splitting the
+ * test files into separate programs silently loses cross-file diagnostics
+ * (conflicting global declarations pass) and invents false ones (a global
+ * declared in one file and used in another fails). The single program runs
+ * with `--singleThreaded`, the same low-memory mode
+ * `PAPERCLIP_TYPECHECK_LOW_MEMORY=1` selects in scripts/run-tsc.mjs:
+ * multi-threaded checking duplicates type data per checker and is the
+ * dominant peak driver here. TypeScript 7 is a native binary, so Node heap
+ * flags cannot limit it.
  *
  * Re-record the baseline after intentionally changing the error set:
  *   node scripts/check-server-test-typecheck.mjs --update
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -43,18 +41,13 @@ import { fileURLToPath } from "node:url";
 export const TSCONFIG_RELATIVE_PATH = "server/src/__tests__/tsconfig.json";
 export const BASELINE_RELATIVE_PATH = "server/src/__tests__/typecheck-baseline.txt";
 export const TSC_RELATIVE_PATH = "node_modules/typescript/bin/tsc";
-export const TESTS_RELATIVE_DIR = "server/src/__tests__";
-export const TYPES_GLOB_RELATIVE_PATH = "server/src/types/*.d.ts";
-
-/** Sequential shards: one tsc process at a time, memory freed between them. */
-export const SHARD_COUNT = 2;
 
 /**
- * Extra tsc flags for every shard run. `--singleThreaded` is the same low
- * memory mode scripts/run-tsc.mjs selects via PAPERCLIP_TYPECHECK_LOW_MEMORY;
- * it changes checking parallelism, not the reported diagnostics.
+ * Extra tsc flags for the check. `--singleThreaded` is the same low-memory
+ * mode scripts/run-tsc.mjs selects via PAPERCLIP_TYPECHECK_LOW_MEMORY; it
+ * changes checking parallelism, not the reported diagnostics.
  */
-export const SHARD_TSC_FLAGS = ["--singleThreaded"];
+export const TSC_FLAGS = ["--singleThreaded"];
 
 const ERROR_LINE_PATTERN = /^(.+?)\((\d+),(\d+)\): error (TS\d+):/;
 const MAX_LISTED = 40;
@@ -113,79 +106,10 @@ export function renderBaseline(entries) {
   return `${header}\n${entries.join("\n")}\n`;
 }
 
-/**
- * List every file in the test program exactly as the base tsconfig includes
- * it, via `tsc --listFilesOnly`. Returns absolute paths in tsc's order.
- */
-export function listProgramFiles({ repoRoot, spawn = spawnSync } = {}) {
-  const result = spawn(
-    process.execPath,
-    [path.join(repoRoot, TSC_RELATIVE_PATH), "-p", TSCONFIG_RELATIVE_PATH, "--listFilesOnly"],
-    { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-  );
-  if (result.error) {
-    throw new Error(`could not list program files: ${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    throw new Error(`could not list program files (exit ${result.status}):\n${result.stdout ?? ""}${result.stderr ?? ""}`);
-  }
-  return `${result.stdout ?? ""}`.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-}
-
-/**
- * Keep the program files that are test roots: everything tsc includes from
- * under the __tests__ directory, as POSIX paths relative to the repo root,
- * sorted for a deterministic split. Library, dependency, and server-source
- * files stay out: each shard pulls them back in through imports.
- */
-export function selectTestRoots(absoluteFiles, { repoRoot } = {}) {
-  const testsDir = path.join(repoRoot ?? process.cwd(), TESTS_RELATIVE_DIR) + path.sep;
-  const roots = [];
-  for (const file of absoluteFiles) {
-    if (file.startsWith(testsDir)) {
-      roots.push(path.relative(repoRoot ?? process.cwd(), file).split(path.sep).join("/"));
-    }
-  }
-  return [...new Set(roots)].sort();
-}
-
-/**
- * Split test roots into sequential shards (first half, second half, ...).
- * Every root lands in exactly one shard.
- */
-export function splitIntoShards(roots, shardCount = SHARD_COUNT) {
-  const shards = Array.from({ length: shardCount }, () => []);
-  const perShard = Math.ceil(roots.length / shardCount);
-  roots.forEach((root, index) => {
-    shards[Math.min(Math.floor(index / perShard), shardCount - 1)].push(root);
-  });
-  return shards;
-}
-
-function writeShardTsconfig({ repoRoot, dir, index, roots }) {
-  const configPath = path.join(dir, `tsconfig.shard-${index}.json`);
-  const include = [
-    ...roots.map((root) => path.join(repoRoot, root)),
-    path.join(repoRoot, TYPES_GLOB_RELATIVE_PATH),
-  ];
-  // The shard config lives in the OS temp dir, so tsc would resolve the
-  // default typeRoots by walking up from there and find nothing. Pin them to
-  // server/node_modules/@types: the same directory the base tsconfig resolves
-  // by walking up from server/src/__tests__ (pnpm keeps @types per workspace,
-  // so the repo root has none).
-  const compilerOptions = { typeRoots: [path.join(repoRoot, "server", "node_modules", "@types")] };
-  writeFileSync(
-    configPath,
-    `${JSON.stringify({ extends: path.join(repoRoot, TSCONFIG_RELATIVE_PATH), compilerOptions, include }, null, 2)}\n`,
-    "utf8",
-  );
-  return configPath;
-}
-
-export function runTscShard({ repoRoot, configPath, spawn = spawnSync } = {}) {
+export function runTsc({ repoRoot, spawn = spawnSync } = {}) {
   return spawn(
     process.execPath,
-    [path.join(repoRoot, TSC_RELATIVE_PATH), "--noEmit", ...SHARD_TSC_FLAGS, "-p", configPath],
+    [path.join(repoRoot, TSC_RELATIVE_PATH), "--noEmit", ...TSC_FLAGS, "-p", TSCONFIG_RELATIVE_PATH],
     { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
 }
@@ -198,88 +122,63 @@ export function runCheck({
   spawn = spawnSync,
 } = {}) {
   const baselinePath = path.join(repoRoot, BASELINE_RELATIVE_PATH);
-
-  let programFiles;
-  try {
-    programFiles = listProgramFiles({ repoRoot, spawn });
-  } catch (err) {
-    error(`ERROR: ${err.message}`);
+  const tscResult = runTsc({ repoRoot, spawn });
+  if (tscResult.error) {
+    error(`ERROR: could not run tsc: ${tscResult.error.message}`);
     return 1;
   }
-  const roots = selectTestRoots(programFiles, { repoRoot });
-  if (roots.length === 0) {
-    error("ERROR: the test program lists no test roots (configuration problem).");
+  if (tscResult.signal || tscResult.status === null) {
+    error(`ERROR: tsc was terminated by ${tscResult.signal ?? "an unknown signal"}; failing closed:\n`);
+    error(`${tscResult.stdout ?? ""}${tscResult.stderr ?? ""}`.trim() || "(no output)");
     return 1;
   }
-  const shards = splitIntoShards(roots);
 
-  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "server-test-typecheck-"));
-  try {
-    const actual = new Set();
-    for (let index = 0; index < shards.length; index += 1) {
-      log(`  checking shard ${index + 1}/${shards.length} (${shards[index].length} files)...`);
-      const configPath = writeShardTsconfig({ repoRoot, dir: tmpDir, index, roots: shards[index] });
-      const tscResult = runTscShard({ repoRoot, configPath, spawn });
-      if (tscResult.error) {
-        error(`ERROR: could not run tsc for shard ${index + 1}: ${tscResult.error.message}`);
-        return 1;
-      }
-      const output = `${tscResult.stdout ?? ""}${tscResult.stderr ?? ""}`;
-      if (tscResult.signal || tscResult.status === null) {
-        error(`ERROR: tsc for shard ${index + 1} was terminated by ${tscResult.signal ?? "an unknown signal"}:\n`);
-        error(output.trim() || "(no output)");
-        return 1;
-      }
-      const shardErrors = extractTypeErrors(output);
-      if (tscResult.status !== 0 && shardErrors.length === 0) {
-        error(`ERROR: tsc failed for shard ${index + 1} without reporting a located type error (configuration problem or crash):\n`);
-        error(output.trim() || "(no output)");
-        return 1;
-      }
-      for (const entry of shardErrors) actual.add(entry);
-    }
+  const output = `${tscResult.stdout ?? ""}${tscResult.stderr ?? ""}`;
+  const actual = extractTypeErrors(output);
 
-    const sorted = [...actual].sort();
-    if (update) {
-      mkdirSync(path.dirname(baselinePath), { recursive: true });
-      writeFileSync(baselinePath, renderBaseline(sorted), "utf8");
-      log(`  ✓  Recorded ${sorted.length} server-test type error(s) to ${BASELINE_RELATIVE_PATH}.`);
-      return 0;
-    }
-
-    let baseline;
-    try {
-      baseline = parseBaseline(readFileSync(baselinePath, "utf8"));
-    } catch {
-      error(`ERROR: baseline file not found: ${BASELINE_RELATIVE_PATH}`);
-      error("Record it from the repository root with: node scripts/check-server-test-typecheck.mjs --update");
-      return 1;
-    }
-
-    const { newErrors, staleEntries } = compareAgainstBaseline(sorted, baseline);
-
-    if (newErrors.length > 0) {
-      error(`ERROR: ${newErrors.length} new server-test type error(s) not in ${BASELINE_RELATIVE_PATH}:`);
-      for (const entry of newErrors.slice(0, MAX_LISTED)) error(`  ${entry}`);
-      if (newErrors.length > MAX_LISTED) error(`  ... and ${newErrors.length - MAX_LISTED} more.`);
-      error("");
-      error("Fix the new errors. If they are genuinely pre-existing upstream debt,");
-      error("re-record the baseline with: node scripts/check-server-test-typecheck.mjs --update");
-      return 1;
-    }
-
-    log(
-      `  ✓  No new server-test type errors (${sorted.length} known baseline error(s) recorded).`,
-    );
-    if (staleEntries.length > 0) {
-      log(
-        `  … ${staleEntries.length} baseline entr${staleEntries.length === 1 ? "y" : "ies"} no longer reported; refresh with --update when convenient.`,
-      );
-    }
+  if (update) {
+    mkdirSync(path.dirname(baselinePath), { recursive: true });
+    writeFileSync(baselinePath, renderBaseline(actual), "utf8");
+    log(`  ✓  Recorded ${actual.length} server-test type error(s) to ${BASELINE_RELATIVE_PATH}.`);
     return 0;
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
   }
+
+  if (tscResult.status !== 0 && actual.length === 0) {
+    error("ERROR: tsc failed without reporting a located type error (configuration problem or crash):\n");
+    error(output.trim() || "(no output)");
+    return 1;
+  }
+
+  let baseline;
+  try {
+    baseline = parseBaseline(readFileSync(baselinePath, "utf8"));
+  } catch {
+    error(`ERROR: baseline file not found: ${BASELINE_RELATIVE_PATH}`);
+    error("Record it from the repository root with: node scripts/check-server-test-typecheck.mjs --update");
+    return 1;
+  }
+
+  const { newErrors, staleEntries } = compareAgainstBaseline(actual, baseline);
+
+  if (newErrors.length > 0) {
+    error(`ERROR: ${newErrors.length} new server-test type error(s) not in ${BASELINE_RELATIVE_PATH}:`);
+    for (const entry of newErrors.slice(0, MAX_LISTED)) error(`  ${entry}`);
+    if (newErrors.length > MAX_LISTED) error(`  ... and ${newErrors.length - MAX_LISTED} more.`);
+    error("");
+    error("Fix the new errors. If they are genuinely pre-existing upstream debt,");
+    error("re-record the baseline with: node scripts/check-server-test-typecheck.mjs --update");
+    return 1;
+  }
+
+  log(
+    `  ✓  No new server-test type errors (${actual.length} known baseline error(s) recorded).`,
+  );
+  if (staleEntries.length > 0) {
+    log(
+      `  … ${staleEntries.length} baseline entr${staleEntries.length === 1 ? "y" : "ies"} no longer reported; refresh with --update when convenient.`,
+    );
+  }
+  return 0;
 }
 
 function isMainModule() {
