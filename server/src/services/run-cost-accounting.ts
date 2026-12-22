@@ -27,7 +27,7 @@ const terminalStatuses = ["succeeded", "failed", "timed_out", "cancelled", "inte
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 const amount = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-const count = (value: unknown) => Math.min(Math.floor(amount(value) ?? 0), Number.MAX_SAFE_INTEGER);
+const count = (value: unknown) => Math.min(amount(value) ?? 0, Number.MAX_SAFE_INTEGER);
 
 /** The source/closed-provider identity is captured before filesystem reads and
  * checked again after run arbitration. A newly closed/replaced source retries
