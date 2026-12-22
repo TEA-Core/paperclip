@@ -1004,8 +1004,14 @@ describe("resolveAppInstallationToken — App identity selection", () => {
         const firstAgain = await resolveAppInstallationToken(
           company, mockSecretService, "owner", "repo-a", undefined, DEFAULT_GITHUB_APP, permissions,
         );
-        if (isGitHubTokenResolution(firstAgain!)) {
+        const secondAgain = await resolveAppInstallationToken(
+          company, mockSecretService, "owner", "repo-b", undefined, DEFAULT_GITHUB_APP, permissions,
+        );
+        expect(isGitHubTokenResolution(firstAgain!)).toBe(true);
+        expect(isGitHubTokenResolution(secondAgain!)).toBe(true);
+        if (isGitHubTokenResolution(firstAgain!) && isGitHubTokenResolution(secondAgain!)) {
           expect(firstAgain.token).toBe("ghs_scope_token_mint_1");
+          expect(secondAgain.token).toBe("ghs_scope_token_mint_2");
         }
         expect(fetchMock.mintCount()).toBe(2);
       } finally {
