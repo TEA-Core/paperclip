@@ -181,8 +181,9 @@ export function runCheck({
     error(`ERROR: could not run tsc: ${tscResult.error.message}`);
     return finish(1);
   }
-  if (tscResult.signal || tscResult.status === null) {
-    error(`ERROR: tsc was terminated by ${tscResult.signal ?? "an unknown signal"}; failing closed:\n`);
+  const wrappedSignal = measured && tscResult.status >= 128 ? `signal ${tscResult.status - 128}` : undefined;
+  if (tscResult.signal || tscResult.status === null || wrappedSignal) {
+    error(`ERROR: tsc was terminated by ${tscResult.signal ?? wrappedSignal ?? "an unknown signal"}; failing closed:\n`);
     error(`${tscResult.stdout ?? ""}${tscResult.stderr ?? ""}`.trim() || "(no output)");
     return finish(1);
   }

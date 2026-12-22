@@ -264,6 +264,28 @@ test("runCheck keeps partial stdout AND stderr of a signal-killed tsc", () => {
   });
 });
 
+test("runCheck fails before update when time masks a compiler signal", () => {
+  withTempRepo((repoRoot) => {
+    const baselinePath = writeBaseline(repoRoot, ["existing.test.ts(1,1): TS2322"]);
+    const errors = [];
+    const code = runCheck({
+      repoRoot,
+      update: true,
+      spawn: fakeSpawn({
+        status: 137,
+        stdout: TSC_OUTPUT,
+        stderr: "Command terminated by signal 9\nMaximum resident set size (kbytes): 1234\n",
+      }),
+      timeExists: () => true,
+      log: () => {},
+      error: (line) => errors.push(line),
+    });
+    assert.equal(code, 1);
+    assert.ok(errors.some((line) => line.includes("terminated by signal 9")));
+    assert.deepEqual(parseBaseline(readFileSync(baselinePath, "utf8")), new Set(["existing.test.ts(1,1): TS2322"]));
+  });
+});
+
 test("runCheck still fails closed when tsc exits 0 but carries a kill signal", () => {
   withTempRepo((repoRoot) => {
     writeBaseline(repoRoot, []);
