@@ -242,6 +242,11 @@ export function runCheck({
         return 1;
       }
       const output = `${tscResult.stdout ?? ""}${tscResult.stderr ?? ""}`;
+      if (tscResult.signal || tscResult.status === null) {
+        error(`ERROR: tsc for shard ${index + 1} was terminated by ${tscResult.signal ?? "an unknown signal"}:\n`);
+        error(output.trim() || "(no output)");
+        return 1;
+      }
       const shardErrors = extractTypeErrors(output);
       if (tscResult.status !== 0 && shardErrors.length === 0) {
         error(`ERROR: tsc failed for shard ${index + 1} without reporting a located type error (configuration problem or crash):\n`);

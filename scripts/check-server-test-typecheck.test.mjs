@@ -213,6 +213,28 @@ test("runCheck fails when a shard crashes without located errors", () => {
   });
 });
 
+test("runCheck fails when a shard is killed after reporting a baselined error", () => {
+  withTempRepo((repoRoot) => {
+    writeBaseline(repoRoot, extractTypeErrors(TSC_OUTPUT));
+    const errors = [];
+    const code = runCheck({
+      repoRoot,
+      spawn: fakeShardSpawn(
+        repoRoot,
+        ["alpha.test.ts", "beta.test.ts"],
+        [
+          { status: 0, stdout: "", stderr: "" },
+          { status: null, signal: "SIGKILL", stdout: TSC_OUTPUT, stderr: "" },
+        ],
+      ),
+      log: () => {},
+      error: (line) => errors.push(line),
+    });
+    assert.equal(code, 1);
+    assert.ok(errors.some((line) => line.includes("terminated by SIGKILL")));
+  });
+});
+
 test("runCheck pins shard typeRoots to the repo so @types resolve", () => {
   withTempRepo((repoRoot) => {
     writeBaseline(repoRoot, []);
