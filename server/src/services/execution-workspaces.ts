@@ -110,7 +110,7 @@ import {
   WORKSPACE_PATH_HELD_REMEDIATION,
 } from "./execution-workspace-policy.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
-import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort } from "./activity-log.js";
+import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import {
   createPullRequestMergeDetailsResolver,
   extractGitHubPullRequestReferences,
@@ -1683,6 +1683,11 @@ export async function detachIssuesFromClosedExecutionWorkspace(
     executionWorkspaceId: string;
     detachOpenIssues?: boolean;
     recoveringIssueId?: string | null;
+    cleanupReason?: string | null;
+    cause?: string | null;
+    archivedAt?: Date | null;
+    actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "boardApiKeyId">;
+    postCommitPublications?: ActivityPublication[];
   },
 ) {
   const noLiveRun = notExists(
@@ -1721,19 +1726,26 @@ export async function detachIssuesFromClosedExecutionWorkspace(
     ))
     .returning({ id: issues.id });
   for (const issue of detached) {
-    await logActivityInTransactionBestEffort(db, {
+    await logActivityInTransaction(db, {
       companyId: input.companyId,
-      actorType: "system",
-      actorId: "execution_workspace_detach",
+      actorType: input.actor?.actorType ?? "system",
+      actorId: input.actor?.actorId ?? "execution_workspace_detach",
+      agentId: input.actor?.agentId,
+      runId: input.actor?.runId,
+      agentApiKeyId: input.actor?.agentApiKeyId,
+      boardApiKeyId: input.actor?.boardApiKeyId,
       action: "issue.execution_workspace_detached",
       entityType: "issue",
       entityId: issue.id,
       issueId: issue.id,
+      createdAt: input.archivedAt ?? undefined,
       details: {
         executionWorkspaceId: input.executionWorkspaceId,
+        cleanupReason: input.cleanupReason ?? null,
+        cause: input.cause ?? null,
         reason: "closed_execution_workspace",
       },
-    });
+    }, input.postCommitPublications);
   }
   return detached;
 }
@@ -3670,7 +3682,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // that a reopen already restored. All cleanup writes use this transaction,
     // including runtime-service and operation-log updates. A failed generation
     // guard skips cleanup rather than destroying a rebuilt worktree.
-    return fenceLifecycleGenerationWrite<{ cleaned: boolean; warnings: string[]; skippedReopened?: boolean }>({
+    const terminalCleanupPublications: ActivityPublication[] = [];
+    const result = await fenceLifecycleGenerationWrite<{ cleaned: boolean; warnings: string[]; skippedReopened?: boolean }>({
       workspaceId: workspace.id,
       expectedGeneration: capturedGeneration,
       sweepOwned: true,
@@ -3681,8 +3694,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       },
       onSkip: () => ({ cleaned: false, warnings: [], skippedReopened: true }),
       write: ({ tx }) => runTerminalWorkspaceCleanup(workspace, expectedHeadSha, mergedPullRequestHeadShas, tx, reclaimRecordOnly,
-        recoveryPullRequest, beforeRemove),
+        recoveryPullRequest, beforeRemove, terminalCleanupPublications),
     });
+    for (const publication of terminalCleanupPublications) publishActivity(publication);
+    return result;
   }
 
   async function reclaimArchivedSummaryWorkspace(
@@ -3734,6 +3749,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     reclaimRecordOnly: boolean,
     recoveryPullRequest?: { number: number; headSha: string },
     beforeRemove?: () => Promise<void>,
+    terminalCleanupPublications: ActivityPublication[] = [],
   ) {
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
       if (await workspaceHasActiveRun(workspace)) throw conflict("Workspace still has active execution");
@@ -3828,6 +3844,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           companyId: workspace.companyId,
           executionWorkspaceId: workspace.id,
           detachOpenIssues: true,
+          cleanupReason: ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON,
+          cause: "terminal_cleanup",
+          archivedAt: workspace.closedAt,
+          postCommitPublications: terminalCleanupPublications,
         });
       }
       if (cleanup.cleaned) {
@@ -6119,6 +6139,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // checks and the archive write. The archive statement re-checks the
         // status, the terminal predicates, and the reopen-pending flag under the
         // lock, so it never archives a workspace that a reopen just restored.
+        const archivePublications: ActivityPublication[] = [];
         const archived = await withExecutionWorkspaceLifecycleLock(db, workspace.id, async (tx) => {
           if (cleanupRecordOnly) {
             await acquireWorkspacePathPublicationLock(tx, true);
@@ -6220,6 +6241,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             await detachIssuesFromClosedExecutionWorkspace(tx as unknown as Db, {
               companyId: row.companyId,
               executionWorkspaceId: row.id,
+              cleanupReason: recordOnlyReason,
+              cause: "terminal_cleanup",
+              archivedAt: row.closedAt,
+              postCommitPublications: archivePublications,
             });
           }
           return row;
@@ -6235,6 +6260,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedRace += 1;
           continue;
         }
+        for (const publication of archivePublications) publishActivity(publication);
         terminalWorkspaceDeadlines.delete(workspace.id);
 
         await logActivity(db, {
@@ -6542,13 +6568,17 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // together.
     closePinnedWorkspaceForReprovision: async (
       workspaceId: string,
-      scope: { companyId: string },
+      scope: {
+        companyId: string;
+        actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "boardApiKeyId">;
+        postCommitPublications?: ActivityPublication[];
+      },
       tx?: unknown,
     ): Promise<{
       outcome: "archived" | "already_closed" | "reopening" | "not_live" | "missing";
       workspace: ExecutionWorkspace | null;
     }> => {
-      const apply = async (dbOrTx: DbTransaction) => {
+      const apply = async (dbOrTx: DbTransaction, postCommitPublications: ActivityPublication[]) => {
         await acquireExecutionWorkspaceLifecycleLock(dbOrTx, workspaceId);
         const fresh = await dbOrTx
           .select()
@@ -6568,6 +6598,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             companyId: scope.companyId,
             executionWorkspaceId: workspaceId,
             detachOpenIssues: true,
+            cleanupReason: fresh.cleanupReason,
+            cause: "reprovision_close",
+            archivedAt: fresh.closedAt,
+            actor: scope.actor,
+            postCommitPublications,
           });
           return { outcome: "already_closed" as const, workspace: toExecutionWorkspace(fresh) };
         }
@@ -6613,6 +6648,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               companyId: scope.companyId,
               executionWorkspaceId: workspaceId,
               detachOpenIssues: true,
+              cleanupReason: reread?.cleanupReason,
+              cause: "reprovision_close",
+              archivedAt: reread?.closedAt,
+              actor: scope.actor,
+              postCommitPublications,
             });
             return {
               outcome: "already_closed" as const,
@@ -6633,11 +6673,19 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           companyId: scope.companyId,
           executionWorkspaceId: workspaceId,
           detachOpenIssues: true,
+          cleanupReason: "re-provisioned_by_patch",
+          cause: "reprovision_close",
+          archivedAt: row.closedAt,
+          actor: scope.actor,
+          postCommitPublications,
         });
         return { outcome: "archived" as const, workspace: toExecutionWorkspace(row) };
       };
-      if (tx) return apply(tx as unknown as DbTransaction);
-      return db.transaction((innerTx) => apply(innerTx));
+      if (tx) return apply(tx as unknown as DbTransaction, scope.postCommitPublications ?? []);
+      const postCommitPublications: ActivityPublication[] = [];
+      const result = await db.transaction((innerTx) => apply(innerTx, postCommitPublications));
+      for (const publication of postCommitPublications) publishActivity(publication);
+      return result;
     },
 
     // Reopen one closed isolated execution workspace so an authorized issue can
@@ -7419,6 +7467,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       id: string;
       patch: Partial<typeof executionWorkspaces.$inferInsert>;
       closedAt: Date;
+      detach?: {
+        companyId: string;
+        detachOpenIssues: boolean;
+        recoveringIssueId?: string | null;
+        cleanupReason?: string | null;
+        cause?: string | null;
+        archivedAt?: Date | null;
+        actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "boardApiKeyId">;
+      };
     }): Promise<
       | { outcome: "archived"; workspace: ExecutionWorkspace; capturedGeneration: number }
       | { outcome: "reopen_pending" }
@@ -7427,7 +7484,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const [identity] = await db.select({ companyId: executionWorkspaces.companyId }).from(executionWorkspaces)
         .where(eq(executionWorkspaces.id, input.id));
       if (!identity) return null;
-      return withExecutionWorkspaceLifecycleLock(db, input.id, async (tx) => {
+      const postCommitPublications: ActivityPublication[] = [];
+      const result = await withExecutionWorkspaceLifecycleLock(db, input.id, async (tx) => {
         const fresh = await measureRunPhase("workspace.row_lock", () => tx
           .select()
           .from(executionWorkspaces)
@@ -7444,7 +7502,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           // terminal. A caller will consume the rebuilt worktree. Refuse the
           // archive and keep the flag, so the destructive path never removes the
           // rebuilt worktree. The route maps this to HTTP 409.
-          return { outcome: "reopen_pending" };
+          return { outcome: "reopen_pending" as const };
         }
         const nextPatch = preserveWorkspaceMetadataForPatch(fresh, input.patch);
         const baseMetadata =
@@ -7476,12 +7534,28 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           .returning()
           .then((rows) => rows[0] ?? null);
         if (!archived) return null;
+        if (input.detach) {
+          await notifyStatusCardIssueChange(tx, input.detach.companyId);
+          await detachIssuesFromClosedExecutionWorkspace(tx as unknown as Db, {
+            companyId: input.detach.companyId,
+            executionWorkspaceId: input.id,
+            detachOpenIssues: input.detach.detachOpenIssues,
+            recoveringIssueId: input.detach.recoveringIssueId ?? null,
+            cleanupReason: input.detach.cleanupReason ?? null,
+            cause: input.detach.cause ?? null,
+            archivedAt: input.detach.archivedAt ?? input.closedAt,
+            actor: input.detach.actor,
+            postCommitPublications,
+          });
+        }
         return {
-          outcome: "archived",
+          outcome: "archived" as const,
           workspace: toExecutionWorkspace(archived),
           capturedGeneration: readExecutionWorkspaceLifecycleGeneration(archiveMetadata),
         };
       });
+      for (const publication of postCommitPublications) publishActivity(publication);
+      return result;
     },
 
     // Apply the terminal cleanup outcome to a workspace row through the lifecycle

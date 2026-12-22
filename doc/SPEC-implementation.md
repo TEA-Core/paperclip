@@ -664,6 +664,10 @@ call the delivery guard or alter the review ladder. Existing required human
 quality-review checks still apply. The board UI action is a separate follow-up;
 this feature is API-only.
 
+The automatic disposition and close-audit transaction rules for approved
+`record_only` review decisions are documented in
+[`docs/guides/execution-policy.md`](../docs/guides/execution-policy.md).
+
 ### Conditional first review entry for recorded deliverables
 
 `PATCH /api/issues/{id}` accepts an entry-only `reviewEntryPrecondition` with

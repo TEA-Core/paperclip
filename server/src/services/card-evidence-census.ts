@@ -130,6 +130,7 @@ interface ScanState {
   documents: Set<string>;
   seen: Set<string>;
   checkedUuids: Set<string>;
+  rowCounts: Map<string, number>;
   bytes: number;
 }
 
@@ -150,8 +151,7 @@ function scanRecord(table: EvidenceTable, row: Row, state: ScanState, uuids: Set
     if (column.structural) return { table: table.name, column: column.name, label: "a project or workspace reference" };
     const encoded = typeof value === "string" ? value : JSON.stringify(value);
     const bytes = Buffer.byteLength(encoded);
-    state.bytes += bytes;
-    if (bytes > VALUE_BYTES || state.bytes > CARD_BYTES) return { table: table.name, column: column.name, label: "evidence exceeds the scan size budget" };
+    if (bytes > VALUE_BYTES) return { table: table.name, column: column.name, label: "evidence exceeds the scan size budget" };
     strings(value, (text) => {
       for (const match of text.matchAll(UUID)) {
         const id = match[0].toLowerCase();
@@ -277,7 +277,10 @@ export async function scanCardEvidence(
 ): Promise<CensusHit | null> {
   const tables = await loadCatalog(db);
   const byName = new Map(tables.map((table) => [table.name, table]));
-  const state: ScanState = { runs: new Set(seedRunIds), agents: new Set(), documents: new Set(), seen: new Set(), checkedUuids: new Set(), bytes: 0 };
+  const state: ScanState = {
+    runs: new Set(seedRunIds), agents: new Set(), documents: new Set(), seen: new Set(), checkedUuids: new Set(),
+    rowCounts: new Map(), bytes: 0,
+  };
   for (let round = 0; round < MAX_ROUNDS; round += 1) {
     const size = state.runs.size + state.agents.size + state.documents.size;
     const runs = [...state.runs];
@@ -290,29 +293,33 @@ export async function scanCardEvidence(
       queries.push(sql`(select ${table.name}::text as tbl,
         x.tableoid::text || ':' || x.ctid::text as row_key, to_jsonb(x) as row,
         octet_length(to_jsonb(x)::text) as row_bytes
-        from public.${sql.raw(ident(table.name))} x where ${predicate} limit ${ROW_LIMIT + 1})`);
+        from public.${sql.raw(ident(table.name))} x where ${predicate}
+          and not ((${table.name}::text || ':' || x.tableoid::text || ':' || x.ctid::text)
+            in (select identity from seen))
+        limit ${ROW_LIMIT + 1})`);
     }
     const remaining = Math.max(0, CARD_BYTES - state.bytes);
     const selected = await db.execute(sql`
-      select tbl, row_key,
+      with seen(identity) as (
+        select jsonb_array_elements_text(${JSON.stringify([...state.seen])}::jsonb)
+      )
+      select tbl, row_key, row_bytes,
         case when row_bytes > ${VALUE_BYTES}
-          or sum(case when fresh then row_bytes else 0 end) over (order by tbl, row_key rows unbounded preceding) > ${remaining}
+          or sum(row_bytes) over (order by tbl, row_key rows unbounded preceding) > ${remaining}
           then null else row end as row
-      from (
-        select u.*, not ((u.tbl || ':' || u.row_key) in (select jsonb_array_elements_text(${JSON.stringify([...state.seen])}::jsonb))) as fresh
-        from (${sql.join(queries, sql` union all `)}) u
-      ) w
-    `) as unknown as Array<{ tbl: string; row_key: string; row: Row | null }>;
-    const counts = new Map<string, number>();
+      from (${sql.join(queries, sql` union all `)}) w
+    `) as unknown as Array<{ tbl: string; row_key: string; row_bytes: number | string; row: Row | null }>;
     const uuids = new Set<string>();
     for (const selectedRow of selected) {
-      const count = (counts.get(selectedRow.tbl) ?? 0) + 1;
-      counts.set(selectedRow.tbl, count);
+      const count = (state.rowCounts.get(selectedRow.tbl) ?? 0) + 1;
+      state.rowCounts.set(selectedRow.tbl, count);
       if (count > ROW_LIMIT) return { table: selectedRow.tbl, column: "", label: "too many attributed rows to scan" };
       const identity = `${selectedRow.tbl}:${selectedRow.row_key}`;
       if (state.seen.has(identity)) continue;
       state.seen.add(identity);
       if (selectedRow.row === null) return { table: selectedRow.tbl, column: "", label: "evidence exceeds the scan size budget" };
+      state.bytes += Number(selectedRow.row_bytes);
+      if (state.bytes > CARD_BYTES) return { table: selectedRow.tbl, column: "", label: "evidence exceeds the scan size budget" };
       const table = byName.get(selectedRow.tbl)!;
       const hit = scanRecord(table, selectedRow.row, state, uuids);
       if (hit) return hit;
