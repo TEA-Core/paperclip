@@ -431,11 +431,8 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
         const partUnits = billingType === "subscription_included" ? 0n : index === parts.length - 1 ? remainder : reported < remainder ? reported : remainder;
         allocated += partUnits;
         const partCents = unitsToCents(partUnits);
-        const capped = hasCappedTokenCount(partUsage);
         await createCostEventInTransaction(tx, run.companyId, {
           ...receipt, idempotencyKey: `heartbeat:${run.id}:model:${index}`, model: text(part.model)!,
-          ...(capped && !cappedReceipt && receipt.costStatus === "reported" ? { costStatus: "estimated" as const,
-            pricingProvenance: withCappedTokenEvidence(object(receipt.pricingProvenance)) } : {}),
           inputTokens: count(partUsage.inputTokens), cachedInputTokens: count(partUsage.cachedInputTokens),
           outputTokens: count(partUsage.outputTokens), costCents: partCents,
         }, publications, undefined, { deferBudgetEvaluation: true });
