@@ -242,7 +242,7 @@ async function enumerateChildCarrierCommits(input: {
       let headSha = headRef.toLowerCase();
       if (!SHA_RE.test(headSha)) {
         const response = await ghFetch(`${root}/commits/${encodeURIComponent(headRef)}`, { headers, signal: AbortSignal.timeout(8_000) });
-        if (!response.ok) return { ok: false, reason: `child carrier comparison failed: HTTP ${response.status}` };
+        if (!response.ok) return { ok: false, reason: `child carrier commit enumeration could not resolve child branch ${headRef}: HTTP ${response.status}` };
         const body = await response.json().catch(() => null);
         if (typeof body?.sha !== "string" || !SHA_RE.test(body.sha)) return { ok: false, reason: "child carrier comparison has no immutable head" };
         headSha = body.sha.toLowerCase();

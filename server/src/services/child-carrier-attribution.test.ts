@@ -420,6 +420,28 @@ describePg("child carrier attribution", () => {
     expect((await realEnumerate(input)).ok).toBe(false);
   });
 
+  it("names the child branch when its commit ref cannot be resolved", async () => {
+    const { childId } = await seedPair();
+    childCarrierCommits.enumerate = realEnumerate;
+    mockCommitSources();
+    const transport = github.getMockImplementation()!;
+    github.mockImplementation(async (url: unknown) => {
+      const target = new URL(String(url));
+      if (target.pathname === `/repos/${OWNER}/${REPO}/commits/${encodeURIComponent(CHILD_BRANCH)}`) {
+        return { ok: false, status: 422, json: async () => ({ message: "No commit found for ref" }) };
+      }
+      return transport(url);
+    });
+
+    const result = await resolveChildCarrierDecisionHead(db, companyId, childId);
+
+    expect(result).toEqual({
+      kind: "unresolvable",
+      reason: `delivery_identity_unresolved: child carrier commit enumeration could not resolve child branch ${CHILD_BRANCH}: HTTP 422`,
+    });
+    expect(await db.select().from(issueChildCarrierAttributions)).toEqual([]);
+  });
+
   it("refuses a compare page that names a next link even when the visible commits are on the pull request", async () => {
     const controls = mockCommitSources();
     controls.childFault = "next";
