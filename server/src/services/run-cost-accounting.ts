@@ -27,6 +27,13 @@ const object = (value: unknown): Record<string, unknown> => value && typeof valu
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 const amount = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 const count = (value: unknown) => Math.min(Math.floor(amount(value) ?? 0), Number.MAX_SAFE_INTEGER);
+const hasCappedTokenCount = (usage: Record<string, unknown>) => ["inputTokens", "cachedInputTokens", "outputTokens"]
+  .some(key => (amount(usage[key]) ?? 0) >= Number.MAX_SAFE_INTEGER);
+const withCappedTokenEvidence = (provenance: Record<string, unknown>) => ({
+  ...provenance,
+  evidence: [text(provenance.evidence), "token count capped at Number.MAX_SAFE_INTEGER; actual usage may be higher"]
+    .filter(Boolean).join("; "),
+});
 
 /** The source/closed-provider identity is captured before filesystem reads and
  * checked again after run arbitration. A newly closed/replaced source retries
@@ -388,16 +395,20 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     const hasBillableEvidence = agent?.adapterType !== "process" || costUsd !== null || usage.costStatus === "unpriced"
       || ["inputTokens", "cachedInputTokens", "outputTokens"].some(key => (amount(usage[key]) ?? 0) > 0)
       || (text(usage.provider) !== null && usage.provider !== "unknown");
+    const cappedReceipt = hasCappedTokenCount(usage);
+    const receiptProvenance = withClosureTimeoutEvidence(
+      lostReceiptEstimate?.pricingProvenance ?? lowerBoundProvenance ?? object(usage.pricingProvenance),
+      closureTimedOut, captureFailed);
     const receipt = {
       idempotencyKey: `heartbeat:${run.id}:final`,
       agentId: run.agentId, heartbeatRunId: run.id,
       issueId: text(scope.issueId), projectId: text(scope.projectId), billingCode: text(scope.billingCode),
       provider: text(usage.provider) ?? "unknown", biller: text(usage.biller) ?? text(usage.provider) ?? "unknown",
       providerRequestId: text(usage.providerRequestId),
-      pricingProvenance: withClosureTimeoutEvidence(lostReceiptEstimate?.pricingProvenance ?? lowerBoundProvenance ?? object(usage.pricingProvenance), closureTimedOut, captureFailed),
+      pricingProvenance: cappedReceipt ? withCappedTokenEvidence(receiptProvenance) : receiptProvenance,
       model: text(usage.model) ?? "unknown", billingType,
-      costStatus: lostReceiptEstimate || reportedLowerBound ? "estimated" : (costUsd === null || usage.costStatus === "unpriced" || receiptUnavailable) && billingType !== "subscription_included" && hasBillableEvidence ? "unpriced" : usage.costStatus === "estimated" ? "estimated" : "reported",
-      inputTokens: amount(usage.inputTokens) ?? 0, cachedInputTokens: amount(usage.cachedInputTokens) ?? 0, outputTokens: amount(usage.outputTokens) ?? 0,
+      costStatus: cappedReceipt || lostReceiptEstimate || reportedLowerBound ? "estimated" : (costUsd === null || usage.costStatus === "unpriced" || receiptUnavailable) && billingType !== "subscription_included" && hasBillableEvidence ? "unpriced" : usage.costStatus === "estimated" ? "estimated" : "reported",
+      inputTokens: count(usage.inputTokens), cachedInputTokens: count(usage.cachedInputTokens), outputTokens: count(usage.outputTokens),
       costCents, occurredAt: run.finishedAt ?? run.createdAt,
     };
     const parts = Array.isArray(usage.usageByModel) ? usage.usageByModel.map(object) : [];
@@ -416,15 +427,11 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
         const partUnits = billingType === "subscription_included" ? 0n : index === parts.length - 1 ? remainder : reported < remainder ? reported : remainder;
         allocated += partUnits;
         const partCents = unitsToCents(partUnits);
-        const capped = ["inputTokens", "cachedInputTokens", "outputTokens"]
-          .some(key => (amount(partUsage[key]) ?? 0) > Number.MAX_SAFE_INTEGER);
+        const capped = hasCappedTokenCount(partUsage);
         await createCostEventInTransaction(tx, run.companyId, {
           ...receipt, idempotencyKey: `heartbeat:${run.id}:model:${index}`, model: text(part.model)!,
-          ...(capped ? { costStatus: "estimated" as const, pricingProvenance: {
-            ...object(receipt.pricingProvenance),
-            evidence: [text(object(receipt.pricingProvenance).evidence),
-              "token count capped at Number.MAX_SAFE_INTEGER; actual usage may be higher"].filter(Boolean).join("; "),
-          } } : {}),
+          ...(capped && !cappedReceipt ? { costStatus: "estimated" as const,
+            pricingProvenance: withCappedTokenEvidence(object(receipt.pricingProvenance)) } : {}),
           inputTokens: count(partUsage.inputTokens), cachedInputTokens: count(partUsage.cachedInputTokens),
           outputTokens: count(partUsage.outputTokens), costCents: partCents,
         }, publications, undefined, { deferBudgetEvaluation: true });

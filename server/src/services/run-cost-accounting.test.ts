@@ -353,13 +353,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: null });
   });
 
-  it("marks a capped per-model token count as estimated", async () => {
-    const reportedInputTokens = Number.MAX_SAFE_INTEGER + 1;
+  it("marks an aggregate token count at the cap as estimated", async () => {
+    const reportedInputTokens = Number.MAX_SAFE_INTEGER;
     const owner = await seed({ usageJson: {
       accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
       inputTokens: reportedInputTokens, cachedInputTokens: 0, outputTokens: 0,
-      usageByModel: [{ model: "test", costUsd: 0.01,
-        usage: { inputTokens: reportedInputTokens, cachedInputTokens: 0, outputTokens: 0 } }],
     } });
     expect(await accountRunCost(db, owner.runId)).toBe(true);
     const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
