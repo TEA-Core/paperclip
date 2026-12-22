@@ -1155,6 +1155,7 @@ describeEmbeddedPostgres("activity service", () => {
       const rows = await db.$client.begin(async (sql) => {
         await sql.unsafe("set local enable_seqscan = off");
         await sql.unsafe("set local enable_hashjoin = off");
+        await sql.unsafe("set local enable_mergejoin = off");
         return sql.unsafe(`explain ${query}`, params as never[]);
       });
       return rows.map((row) => String(row["QUERY PLAN"]));
