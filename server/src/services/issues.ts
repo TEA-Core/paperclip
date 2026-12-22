@@ -180,6 +180,7 @@ import type {
   IssueCommentDerivedAuthorSource,
   IssueCommentMetadata,
   IssueCommentPresentation,
+  IssueExecutionPolicy,
   IssueBlockerAttention,
   IssueReviewAttention,
   IssueBlockedInboxAttention,
@@ -13878,6 +13879,7 @@ export function issueService(
          * never from a request body.
          */
         wikiHandoffMonitorWriteReason?: string;
+        preserveMonitorMaintenancePolicy?: boolean;
         companyGuard?: string;
         /**
          * Internal only. Optimistic concurrency token for PATCH /api/issues/:id.
@@ -14013,6 +14015,7 @@ export function issueService(
         workflowControlledAssignment,
         boardStageDecision,
         wikiHandoffMonitorWriteReason,
+        preserveMonitorMaintenancePolicy,
         workspaceSelectionActor,
         expectedExecutionPolicy,
         expectedExecutionStageId,
@@ -14323,10 +14326,12 @@ export function issueService(
           storedPolicyRaw !== null &&
           Array.isArray(storedPolicyRaw.stages) &&
           storedPolicyRaw.stages.length === 0;
-        const normalizedPolicy = normalizeIssueExecutionPolicy(incomingPolicyRaw, {
-          preserveMonitorExternalRef: true,
-          preserveEmptyPolicy: preserveExplicitEmptyPolicy,
-        });
+        const normalizedPolicy = preserveMonitorMaintenancePolicy
+          ? incomingPolicyRaw as unknown as IssueExecutionPolicy | null
+          : normalizeIssueExecutionPolicy(incomingPolicyRaw, {
+              preserveMonitorExternalRef: true,
+              preserveEmptyPolicy: preserveExplicitEmptyPolicy,
+            });
         const normalizedPolicyRecord = (normalizedPolicy as Record<string, unknown> | null) ?? null;
         issueData.executionPolicy = normalizedPolicyRecord;
         patch.executionPolicy = normalizedPolicyRecord;

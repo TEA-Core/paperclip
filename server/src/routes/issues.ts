@@ -24033,6 +24033,9 @@ export function issueRoutes(
       const policy = (req.body as { executionPolicy?: unknown } | undefined)?.executionPolicy;
       const policyIsObject =
         policy !== null && typeof policy === "object" && !Array.isArray(policy);
+      (req as unknown as Record<string, unknown>).issuePatchClientKeys = Object.keys(req.body ?? {});
+      (req as unknown as Record<string, unknown>).executionPolicyClientKeys =
+        policyIsObject ? Object.keys(policy) : null;
       (req as unknown as Record<string, unknown>).executionPolicyStagesExplicitlyEmpty =
         policyIsObject &&
         Array.isArray((policy as { stages?: unknown }).stages) &&
@@ -25019,6 +25022,10 @@ export function issueRoutes(
     const previousExecutionPolicy = normalizeIssueExecutionPolicy(storedExecutionPolicyRaw, {
       preserveEmptyPolicy: storedExecutionPolicyStagesExplicitEmpty,
     });
+    const requestedPatchKeys =
+      (req as unknown as Record<string, unknown>).issuePatchClientKeys as string[];
+    const executionPolicyClientKeys =
+      (req as unknown as Record<string, unknown>).executionPolicyClientKeys as string[] | null;
     const monitorAliasTranslation = monitorAliasRaw !== undefined && req.body.executionPolicy === undefined;
     // Use the canonical nested monitor payload and preserve the existing ladder.
     // This does not grant release-assurance authority: those stored policies
@@ -25044,6 +25051,27 @@ export function issueRoutes(
     // INV-LADDER-1 is re-asserted against the locked pointer (see the
     // re-check before `updateIssue`).
     const executionPolicyWriteRequested = req.body.executionPolicy !== undefined;
+    const monitorPolicyFragmentOnly =
+      monitorAliasTranslation || (
+        executionPolicyClientKeys?.length === 1
+        && executionPolicyClientKeys[0] === "monitor"
+      );
+    const monitorPatchKey = monitorAliasTranslation ? "monitor" : "executionPolicy";
+    const monitorOnlyExecutionPolicyWrite =
+      monitorPolicyFragmentOnly
+      && requestedPatchKeys.length === 1
+      && requestedPatchKeys[0] === monitorPatchKey;
+    const blockedParkExecutionPolicyWrite =
+      monitorPolicyFragmentOnly
+      && req.body.status === "blocked"
+      && typeof req.body.comment === "string"
+      && req.body.unblockDescriptor !== undefined
+      && requestedPatchKeys.length === 4
+      && requestedPatchKeys.every((key) =>
+        key === monitorPatchKey || key === "status" || key === "comment" || key === "unblockDescriptor"
+      );
+    const selfGateMaintenanceWrite = monitorOnlyExecutionPolicyWrite || blockedParkExecutionPolicyWrite;
+    const preserveMonitorMaintenancePolicy = selfGateMaintenanceWrite && (previousExecutionPolicy?.stages.length ?? 0) > 0;
     let executionPolicyNeedsLockedRevalidation = false;
     if (executionPolicyWriteRequested) {
       // SUP-13634: a PATCH must not strip the close ladder. An explicitly
@@ -25060,7 +25088,7 @@ export function issueRoutes(
         (req as unknown as Record<string, unknown>).executionPolicyStagesKeyAbsent,
       );
       const parsedExecutionState = parseIssueExecutionState(existing.executionState);
-      const normalizedExecutionPolicy = resolvePatchExecutionPolicy({
+      const resolvedExecutionPolicy = resolvePatchExecutionPolicy({
         raw: req.body.executionPolicy,
         currentPolicy: previousExecutionPolicy,
         stagesKeyAbsent,
@@ -25068,6 +25096,15 @@ export function issueRoutes(
         executionState: parsedExecutionState,
         rearmPointer: rearmExecutionPolicyRequested,
       });
+      let normalizedExecutionPolicy = resolvedExecutionPolicy;
+      if (preserveMonitorMaintenancePolicy && previousExecutionPolicy) {
+        const { monitor: _previousMonitor, ...previousPolicyWithoutMonitor } = previousExecutionPolicy;
+        normalizedExecutionPolicy = {
+          ...previousPolicyWithoutMonitor,
+          ...(storedExecutionPolicyRaw?.commentRequired === false ? { commentRequired: false } : {}),
+          ...(resolvedExecutionPolicy?.monitor ? { monitor: resolvedExecutionPolicy.monitor } : {}),
+        };
+      }
       if (
         req.actor.type !== "board" &&
         previousExecutionPolicy?.stages.some(
@@ -25097,18 +25134,20 @@ export function issueRoutes(
       }
       // requestedAssigneeAgentId is the assignee AFTER this PATCH, so a PATCH that
       // moves the assignee off the collision in the same body is accepted.
-      assertIssueExecutionPolicySatisfiable({
-        companyId: existing.companyId,
-        executionPolicy: normalizedExecutionPolicy,
-        assigneeAgentId: requestedAssigneeAgentId ?? null,
-        // A board caller keeps the payload-fix remedy on a ladder that has run:
-        // its rearmExecutionPolicy is the board's own close-ladder lever.
-        refusalContext: {
-          caller: refusalCaller,
-          issue: existing as unknown as RefusalIssue,
-          boardActor: req.actor.type === "board",
-        },
-      });
+      if (!selfGateMaintenanceWrite) {
+        assertIssueExecutionPolicySatisfiable({
+          companyId: existing.companyId,
+          executionPolicy: normalizedExecutionPolicy,
+          assigneeAgentId: requestedAssigneeAgentId ?? null,
+          // A board caller keeps the payload-fix remedy on a ladder that has run:
+          // its rearmExecutionPolicy is the board's own close-ladder lever.
+          refusalContext: {
+            caller: refusalCaller,
+            issue: existing as unknown as RefusalIssue,
+            boardActor: req.actor.type === "board",
+          },
+        });
+      }
       await assertExecutionPolicyAgentReferencesResolve({
         companyId: existing.companyId,
         executionPolicy: normalizedExecutionPolicy,
@@ -27302,6 +27341,7 @@ export function issueRoutes(
     });
     const issueUpdateData = {
       ...updateFields,
+      ...(preserveMonitorMaintenancePolicy ? { preserveMonitorMaintenancePolicy: true } : {}),
       ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
       ...(req.actor.type === "agent" && (updateFields.resultSchemaRef !== undefined || effectiveStatus === "done")
         || validatedDescriptionOnlyFenceBlocks.length > 0

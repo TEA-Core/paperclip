@@ -2512,6 +2512,15 @@ nested policy. `scheduledBy` is derived from the authenticated actor, and
 
 `PATCH /api/issues/{id}` also accepts a top-level `monitor` alias for `executionPolicy.monitor`. The route normalizes it into a partial `executionPolicy` write that preserves the other stored policy fields, and it passes the same authorization gates as the nested spelling. A body that sends both `monitor` and `executionPolicy` (even `null`) is rejected with a validation error. The alias is update-only; issue creation uses `executionPolicy.monitor`.
 
+When a pending review is self-gated because its sole participant is also its
+implicit return assignee, that seated assignee may still send either a
+monitor-only PATCH or the ADR-072 blocked-park shape with a monitor, comment,
+and unblock descriptor. Both spellings replace only the monitor and preserve
+every other stored policy field. These maintenance writes preserve the pending
+stage and record no decision. Adding any other execution-policy field or
+assignee change, or making any other status transition, remains subject to the
+self-gate refusal.
+
 The alias does not grant access to release-assurance policies: those cards reject
 monitor PATCHes with `422`, including nested `{ executionPolicy: { monitor: null } }`.
 Monitor changes compare the stored policy and agent assignee again under the issue
