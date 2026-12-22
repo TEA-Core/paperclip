@@ -37,7 +37,7 @@ const files = [["XDG_CONFIG_HOME", "opencode/opencode.json"], ["PI_CODING_AGENT_
   .map(([key, file]) => path.join(process.env[key] ?? "/nonexistent", file)).filter((file) => fs.existsSync(file)).map((file) => fs.readFileSync(file, "utf8"));
 fs.appendFileSync(STUB_RECORD, JSON.stringify({ source: version ? "version" : acp ? "acp" : "cli", name, args, env: process.env, files }) + "\\n");
 if (version) {
-  console.log(name === "codex" ? "codex-cli 0.177.4" : "99.0.0");
+  console.log(name === "codex" ? "codex-cli 0.177.4" : name === "opencode" ? "1.1.48" : "99.0.0");
 } else if (args.includes("--list-models")) {
   console.log("provider  model\\nopenai  example");
 } else if (args[0] === "models") {
