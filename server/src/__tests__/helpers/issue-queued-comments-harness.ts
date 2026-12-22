@@ -25,6 +25,12 @@ import { seedReachableUser } from "./reachable-user.js";
 
 export type QueuedCommentsDb = ReturnType<typeof createDb>;
 
+function postgresErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  if ("code" in error && typeof error.code === "string") return error.code;
+  return "cause" in error ? postgresErrorCode(error.cause) : undefined;
+}
+
 export function createIssueQueuedCommentsHarness(prefix = "paperclip-queued-comments-") {
   let db!: QueuedCommentsDb;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -41,9 +47,19 @@ export function createIssueQueuedCommentsHarness(prefix = "paperclip-queued-comm
       child.kill();
     }
     testProcesses.clear();
-    // Each case owns the entire disposable database. Clear the full company
-    // graph, including attribution rows and constraints added by migrations.
-    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+    // Each case owns the full disposable graph. A finishing background task
+    // can briefly hold locks that deadlock TRUNCATE; retry only that specific
+    // PostgreSQL outcome while preserving complete cleanup between cases.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try {
+        await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+        break;
+      } catch (error) {
+        const code = postgresErrorCode(error);
+        if (code !== "40P01" || attempt === 9) throw error;
+        await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
+      }
+    }
   });
 
   afterAll(async () => {
@@ -83,10 +99,11 @@ export function createIssueQueuedCommentsHarness(prefix = "paperclip-queued-comm
     const runId = randomUUID();
     const wakeId = randomUUID();
     const commentIds = [randomUUID(), randomUUID()];
+    const issuePrefix = `Q${randomUUID().replaceAll("-", "").slice(0, 8).toUpperCase()}`;
     await db.insert(companies).values({
       id: companyId,
       name: "Queue Test Company",
-      issuePrefix: "QUE",
+      issuePrefix,
       requireBoardApprovalForNewAgents: false,
     });
     await db.insert(agents).values({
@@ -151,7 +168,7 @@ export function createIssueQueuedCommentsHarness(prefix = "paperclip-queued-comm
     await db.insert(issues).values({
       id: issueId,
       companyId,
-      identifier: "QUE-1",
+      identifier: `${issuePrefix}-1`,
       title: "Queued steering",
       status: "in_progress",
       priority: "medium",
