@@ -399,6 +399,10 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     const receiptProvenance = withClosureTimeoutEvidence(
       lostReceiptEstimate?.pricingProvenance ?? lowerBoundProvenance ?? object(usage.pricingProvenance),
       closureTimedOut, captureFailed);
+    const receiptCostStatus = lostReceiptEstimate || reportedLowerBound ? "estimated"
+      : (costUsd === null || usage.costStatus === "unpriced" || receiptUnavailable)
+        && billingType !== "subscription_included" && hasBillableEvidence ? "unpriced"
+      : usage.costStatus === "estimated" ? "estimated" : "reported";
     const receipt = {
       idempotencyKey: `heartbeat:${run.id}:final`,
       agentId: run.agentId, heartbeatRunId: run.id,
@@ -407,7 +411,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
       providerRequestId: text(usage.providerRequestId),
       pricingProvenance: cappedReceipt ? withCappedTokenEvidence(receiptProvenance) : receiptProvenance,
       model: text(usage.model) ?? "unknown", billingType,
-      costStatus: cappedReceipt || lostReceiptEstimate || reportedLowerBound ? "estimated" : (costUsd === null || usage.costStatus === "unpriced" || receiptUnavailable) && billingType !== "subscription_included" && hasBillableEvidence ? "unpriced" : usage.costStatus === "estimated" ? "estimated" : "reported",
+      costStatus: cappedReceipt && receiptCostStatus === "reported" ? "estimated" : receiptCostStatus,
       inputTokens: count(usage.inputTokens), cachedInputTokens: count(usage.cachedInputTokens), outputTokens: count(usage.outputTokens),
       costCents, occurredAt: run.finishedAt ?? run.createdAt,
     };
@@ -430,7 +434,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
         const capped = hasCappedTokenCount(partUsage);
         await createCostEventInTransaction(tx, run.companyId, {
           ...receipt, idempotencyKey: `heartbeat:${run.id}:model:${index}`, model: text(part.model)!,
-          ...(capped && !cappedReceipt ? { costStatus: "estimated" as const,
+          ...(capped && !cappedReceipt && receipt.costStatus === "reported" ? { costStatus: "estimated" as const,
             pricingProvenance: withCappedTokenEvidence(object(receipt.pricingProvenance)) } : {}),
           inputTokens: count(partUsage.inputTokens), cachedInputTokens: count(partUsage.cachedInputTokens),
           outputTokens: count(partUsage.outputTokens), costCents: partCents,

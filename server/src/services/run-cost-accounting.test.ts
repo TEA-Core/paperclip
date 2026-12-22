@@ -365,6 +365,17 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(charge.pricingProvenance?.evidence).toContain("token count capped at Number.MAX_SAFE_INTEGER");
   });
 
+  it("keeps an unpriced capped token count unpriced", async () => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api",
+      costStatus: "unpriced", inputTokens: Number.MAX_SAFE_INTEGER, cachedInputTokens: 0, outputTokens: 0,
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ inputTokens: Number.MAX_SAFE_INTEGER, costStatus: "unpriced" });
+    expect(charge.pricingProvenance?.evidence).toContain("token count capped at Number.MAX_SAFE_INTEGER");
+  });
+
   it("settles while company and agent accounting rows are held by unrelated writers", async () => {
     const owner = await seed();
     const [policy] = await db.insert(budgetPolicies).values({ companyId: owner.companyId, scopeType: "company",
