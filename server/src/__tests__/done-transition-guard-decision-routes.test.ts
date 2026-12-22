@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -32,6 +32,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { activityService } from "../services/activity.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createAuthorityGuard, ladderIsTerminallyApproved } from "../services/merge-arming.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
@@ -159,6 +160,12 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     mockResolveSecretValue.mockReset();
   });
 
+  afterEach(async () => {
+    await db.execute(sql.raw(
+      "alter table activity_log drop constraint if exists activity_log_reject_record_only_disposition",
+    ));
+  });
+
   function createApp() {
     const app = express();
     app.use(express.json());
@@ -241,7 +248,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     }
   }
 
-  async function seedIssueAwaitingReview(issuePrefix: string, opts: { stageCount?: 1 | 2; deliveryRequirement?: "repository_delivery" | "record_only" } = {}) {
+  async function seedIssueAwaitingReview(issuePrefix: string, opts: { stageCount?: 1 | 2; deliveryRequirement?: "repository_delivery" | "record_only"; userParticipantId?: string } = {}) {
     const stageCount = opts.stageCount ?? 1;
     const companyId = randomUUID();
     const reviewerAgentId = randomUUID();
@@ -330,12 +337,15 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       updatedAt: now,
     });
 
+    const firstParticipant = opts.userParticipantId
+      ? { type: "user" as const, agentId: null, userId: opts.userParticipantId }
+      : { type: "agent" as const, agentId: reviewerAgentId, userId: null };
     const stages = [
       {
         id: firstStageId,
         type: "review" as const,
         approvalsNeeded: 1 as const,
-        participants: [{ type: "agent" as const, agentId: reviewerAgentId, userId: null }],
+        participants: [firstParticipant],
       },
       ...(stageCount === 2
         ? [
@@ -372,7 +382,9 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         currentStageId: firstStageId,
         currentStageIndex: 0,
         currentStageType: "review",
-        currentParticipant: { type: "agent", agentId: reviewerAgentId, userId: null },
+        currentParticipant: opts.userParticipantId
+          ? { type: "user", agentId: null, userId: opts.userParticipantId }
+          : { type: "agent", agentId: reviewerAgentId, userId: null },
         returnAssignee: { type: "agent", agentId: implementerAgentId, userId: null },
         reviewRequest: null,
         completedStageIds: [],
@@ -727,6 +739,32 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId), eq(activityLog.action, action)));
   }
 
+  const RECORD_ONLY_REVIEW_REASON =
+    "Record-only participant review decision carried the close without consumer probe evidence";
+  const RECORD_ONLY_DELIVERY_REASON =
+    "Record-only delivery requirement: repository/PR delivery is not required; transition allowed";
+
+  async function fullAuditRows(companyId: string, issueId: string) {
+    return db
+      .select({
+        companyId: activityLog.companyId,
+        actorType: activityLog.actorType,
+        actorId: activityLog.actorId,
+        action: activityLog.action,
+        entityType: activityLog.entityType,
+        entityId: activityLog.entityId,
+        agentId: activityLog.agentId,
+        runId: activityLog.runId,
+        boardApiKeyId: activityLog.boardApiKeyId,
+        responsibleUserId: activityLog.responsibleUserId,
+        details: activityLog.details,
+        createdAt: activityLog.createdAt,
+      })
+      .from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId)))
+      .orderBy(activityLog.createdAt, activityLog.action);
+  }
+
   /** Branch is ahead of the default ref with no merged PR: nothing landed. */
   function mockUnmergedBranch() {
     mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
@@ -1069,6 +1107,765 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(rows).toHaveLength(1);
     expect((rows[0]?.details as Record<string, unknown>).skipReason).toBe("record_only_review_decision");
     expect((rows[0]?.details as Record<string, unknown>).decisionCarried).toBe(true);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(1);
+  });
+
+  async function expectRecordOnlyReviewCloseEvidence(companyId: string, issueId: string, identifier: string) {
+    const [stored] = await db
+      .select({ executionWorkspaceId: issues.executionWorkspaceId })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    const dispositionDetails = {
+      disposition: "close_record_only",
+      reason: RECORD_ONLY_REVIEW_REASON,
+      actorUserId: null,
+      executionWorkspaceId: stored?.executionWorkspaceId,
+      beforeStatus: "in_review",
+      afterStatus: "done",
+      beforeStatusVersion: 0,
+      afterStatusVersion: 1,
+      commentId: null,
+    };
+    const closeRows = await fullAuditRows(companyId, issueId);
+    const closeByAction = (action: string) =>
+      closeRows.filter((row) => row.action === action).map(({ createdAt: _createdAt, ...rest }) => rest);
+    expect(closeByAction("issue.record_only_disposition")).toEqual([{
+      companyId,
+      actorType: "system",
+      actorId: "done-transition-guard",
+      action: "issue.record_only_disposition",
+      entityType: "issue",
+      entityId: issueId,
+      agentId: null,
+      runId: null,
+      boardApiKeyId: null,
+      responsibleUserId: "cloud-user-1",
+      details: dispositionDetails,
+    }]);
+    expect(closeByAction("issue.done_tier_declaration_skipped")).toEqual([{
+      companyId,
+      actorType: "system",
+      actorId: "done-transition-guard",
+      action: "issue.done_tier_declaration_skipped",
+      entityType: "issue",
+      entityId: issueId,
+      agentId: null,
+      runId: null,
+      boardApiKeyId: null,
+      responsibleUserId: "cloud-user-1",
+      details: {
+        identifier,
+        reason: RECORD_ONLY_REVIEW_REASON,
+        skipReason: "record_only_review_decision",
+        decisionCarried: true,
+      },
+    }]);
+    const guardSkips = closeByAction("issue.done_transition_guard_skipped");
+    expect(guardSkips).toHaveLength(1);
+    expect(guardSkips[0]).toEqual({
+      companyId,
+      actorType: "system",
+      actorId: "done-transition-guard",
+      action: "issue.done_transition_guard_skipped",
+      entityType: "issue",
+      entityId: issueId,
+      agentId: null,
+      runId: null,
+      boardApiKeyId: null,
+      responsibleUserId: "cloud-user-1",
+      details: {
+        identifier,
+        reason: RECORD_ONLY_DELIVERY_REASON,
+        skipReason: "record_only_delivery_skipped",
+        branch: null,
+        defaultRef: null,
+        owner: null,
+        repo: null,
+        decisionCarried: true,
+        source: "done_transition_guard",
+      },
+    });
+    expect(closeRows
+      .filter((row) => [
+        "issue.done_tier_declaration_skipped",
+        "issue.record_only_disposition",
+        "issue.done_transition_guard_skipped",
+      ].includes(row.action))
+      .map((row) => row.action)).toEqual([
+      "issue.done_tier_declaration_skipped",
+      "issue.record_only_disposition",
+      "issue.done_transition_guard_skipped",
+    ]);
+    const rowTs = (action: string) => closeRows.find((row) => row.action === action)?.createdAt;
+    expect(new Date(String(rowTs("issue.done_transition_guard_skipped"))).getTime())
+      .toBeGreaterThanOrEqual(new Date(String(rowTs("issue.done_tier_declaration_skipped"))).getTime());
+    const feed = await activityService(db).forIssue(issueId, undefined, companyId);
+    const feedDispositions = feed.filter((row) => row.action === "issue.record_only_disposition");
+    expect(feedDispositions).toHaveLength(1);
+    expect(feedDispositions[0]?.entityType).toBe("issue");
+    expect(feedDispositions[0]?.details).toEqual(dispositionDetails);
+  }
+
+  it("PATCH: record_only review-decision close emits a record_only_disposition row with afterStatus done (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723A", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    await expectRecordOnlyReviewCloseEvidence(companyId, issueId, identifier);
+  });
+
+  it("PATCH: record_only disposition failure rolls back the review-decision close (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723D", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    const commentsBefore = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    await db.execute(sql.raw(
+      "alter table activity_log add constraint activity_log_reject_record_only_disposition check (action <> 'issue.record_only_disposition') not valid",
+    ));
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(res.status).toBe(500);
+    expect(await statusOf(issueId)).toBe("in_review");
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toEqual(commentsBefore);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+    const checkFeed = await activityService(db).forIssue(issueId, undefined, companyId);
+    expect(checkFeed.map((row) => row.action)).toEqual(["issue.patch_unhandled_error"]);
+    expect(checkFeed[0]?.details).toEqual({
+      identifier,
+      errorClass: "Error",
+      method: "PATCH",
+      path: `/api/issues/${identifier}`,
+    });
+  });
+
+  it("POST comment: record_only disposition failure rolls back the approval-comment close (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723E", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    await db.execute(sql.raw(
+      "alter table activity_log add constraint activity_log_reject_record_only_disposition check (action <> 'issue.record_only_disposition') not valid",
+    ));
+
+    const res = await request(app)
+      .post(`/api/issues/${identifier}/comments`)
+      .send({ body: "## Review: APPROVED\n\nReviewed the host repair and its verification record; no consumer probe exists." });
+
+    expect(res.status).toBe(500);
+    expect(await statusOf(issueId)).toBe("in_review");
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+    expect(await activityService(db).forIssue(issueId, undefined, companyId)).toEqual([]);
+  });
+
+  it("POST recovery resolve: record_only disposition failure rolls back the recovery close (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D27723F", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    const now = new Date();
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(),
+      companyId,
+      sourceIssueId: issueId,
+      recoveryIssueId: null,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: reviewerAgentId,
+      ownerUserId: null,
+      previousOwnerAgentId: null,
+      returnOwnerAgentId: null,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: `missing-disposition:${issueId}`,
+      evidence: { runId },
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      attemptCount: 1,
+      maxAttempts: null,
+      timeoutAt: null,
+      lastAttemptAt: now,
+      outcome: null,
+      resolutionNote: null,
+      resolvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    currentActor = agentActor(companyId, reviewerAgentId, runId);
+    await db.execute(sql.raw(
+      "alter table activity_log add constraint activity_log_reject_record_only_disposition check (action <> 'issue.record_only_disposition') not valid",
+    ));
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+      .send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(res.status).toBe(500);
+    expect(await statusOf(issueId)).toBe("in_review");
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+    expect(await activityService(db).forIssue(issueId, undefined, companyId)).toEqual([]);
+  });
+
+  it("POST recovery resolve: record_only review-decision close emits disposition and skip rows (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723H", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    const now = new Date();
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(),
+      companyId,
+      sourceIssueId: issueId,
+      recoveryIssueId: null,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: reviewerAgentId,
+      ownerUserId: null,
+      previousOwnerAgentId: null,
+      returnOwnerAgentId: null,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: `missing-disposition:${issueId}`,
+      evidence: { runId },
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      attemptCount: 1,
+      maxAttempts: null,
+      timeoutAt: null,
+      lastAttemptAt: now,
+      outcome: null,
+      resolutionNote: null,
+      resolvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    currentActor = agentActor(companyId, reviewerAgentId, runId);
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+      .send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    await expectRecordOnlyReviewCloseEvidence(companyId, issueId, identifier);
+  });
+
+  it("PATCH: board-declared record_only close writes exactly one guard-skip row (SUP-27723)", async () => {
+    const { companyId, issueId, identifier } = await seedIssueAwaitingReview("D27723I", { deliveryRequirement: "record_only", userParticipantId: "cloud-user-1" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: "Board verified the sweep evidence; closing on the live probe record.\n\nkind: review\ndecision: approved",
+        doneTier: {
+          tier: "tier2",
+          probeEvidence: "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records",
+        },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(1);
+    const guardSkips = await auditRows(companyId, issueId, "issue.done_transition_guard_skipped");
+    expect(guardSkips).toHaveLength(1);
+    expect(guardSkips[0]?.details).toMatchObject({ decisionCarried: true });
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  it("POST comment: record_only review-decision close emits disposition and skip rows (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723R", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+
+    const res = await request(app)
+      .post(`/api/issues/${identifier}/comments`)
+      .send({ body: "## Review: APPROVED\n\nReviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(await statusOf(issueId)).toBe("done");
+    await expectRecordOnlyReviewCloseEvidence(companyId, issueId, identifier);
+  });
+
+  it("POST comment: board-declared record_only close writes exactly one guard-skip row (SUP-27723)", async () => {
+    const { companyId, issueId, identifier } = await seedIssueAwaitingReview("D27723J", { deliveryRequirement: "record_only", userParticipantId: "cloud-user-1" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+
+    const res = await request(app)
+      .post(`/api/issues/${identifier}/comments`)
+      .send({
+        body: "## Review: APPROVED\n\nBoard verified the sweep evidence.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  it("POST recovery resolve: board-declared record_only close writes exactly one guard-skip row (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D27723K", { deliveryRequirement: "record_only", userParticipantId: "cloud-user-1" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    const now = new Date();
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(),
+      companyId,
+      sourceIssueId: issueId,
+      recoveryIssueId: null,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: reviewerAgentId,
+      ownerUserId: null,
+      previousOwnerAgentId: null,
+      returnOwnerAgentId: null,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: `missing-disposition:${issueId}`,
+      evidence: { runId },
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      attemptCount: 1,
+      maxAttempts: null,
+      timeoutAt: null,
+      lastAttemptAt: now,
+      outcome: null,
+      resolutionNote: null,
+      resolvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+      .send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Board verified the sweep evidence; closing on the live probe record.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  it("PATCH: ordinary board close writes exactly one guard-skip row and one bypass tier-skip row (SUP-27723)", async () => {
+    const { companyId, issueId, identifier } = await seedIssueAwaitingReview("D27723L", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "done", comment: "Board closing; no declaration recorded." });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    const guardSkips = await auditRows(companyId, issueId, "issue.done_transition_guard_skipped");
+    expect(guardSkips).toHaveLength(1);
+    expect(guardSkips[0]?.details).toMatchObject({ decisionCarried: false, source: "done_transition_guard" });
+    const tierSkips = await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped");
+    expect(tierSkips).toHaveLength(1);
+    expect(tierSkips[0]?.details).toMatchObject({ skipReason: "board_actor_bypass" });
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  it("POST comment: board seat approval without declaration writes exactly one guard-skip row (SUP-27723)", async () => {
+    const { companyId, issueId, identifier } = await seedIssueAwaitingReview("D27723M", { deliveryRequirement: "record_only", userParticipantId: "cloud-user-1" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+
+    const res = await request(app)
+      .post(`/api/issues/${identifier}/comments`)
+      .send({ body: "## Review: APPROVED\n\nBoard approves its own final review stage; no tier declaration recorded.\n\nkind: review\ndecision: approved" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(await statusOf(issueId)).toBe("done");
+    const guardSkips = await auditRows(companyId, issueId, "issue.done_transition_guard_skipped");
+    expect(guardSkips).toHaveLength(1);
+    expect(guardSkips[0]?.details).toMatchObject({ decisionCarried: true });
+    const tierSkips = await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped");
+    expect(tierSkips).toHaveLength(1);
+    expect(tierSkips[0]?.details).toMatchObject({ skipReason: "board_actor_bypass" });
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  it("POST recovery resolve: ordinary board close writes exactly one guard-skip row (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D27723N", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    const now = new Date();
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(),
+      companyId,
+      sourceIssueId: issueId,
+      recoveryIssueId: null,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: reviewerAgentId,
+      ownerUserId: null,
+      previousOwnerAgentId: null,
+      returnOwnerAgentId: null,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: `missing-disposition:${issueId}`,
+      evidence: { runId },
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      attemptCount: 1,
+      maxAttempts: null,
+      timeoutAt: null,
+      lastAttemptAt: now,
+      outcome: null,
+      resolutionNote: null,
+      resolvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+      .send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Board closing; no declaration recorded.",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(1);
+    const recoveryBypassTierSkips = await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped");
+    expect(recoveryBypassTierSkips).toHaveLength(1);
+    expect(recoveryBypassTierSkips[0]?.details).toMatchObject({ skipReason: "board_actor_bypass" });
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  async function rejectIssueUpdateAtCommit() {
+    await db.execute(sql.raw(
+      "create or replace function reject_issue_update_for_test() returns trigger as $$ begin raise exception 'forced commit failure for test'; end; $$ language plpgsql",
+    ));
+    await db.execute(sql.raw(
+      "create constraint trigger issue_update_reject_for_test after update on issues deferrable initially deferred for each row execute function reject_issue_update_for_test()",
+    ));
+  }
+
+  async function dropRejectIssueUpdate() {
+    await db.execute(sql.raw("drop trigger if exists issue_update_reject_for_test on issues"));
+    await db.execute(sql.raw("drop function if exists reject_issue_update_for_test()"));
+  }
+
+  async function issueStateOf(issueId: string) {
+    const [row] = await db
+      .select({ status: issues.status, statusVersion: issues.statusVersion, completedAt: issues.completedAt })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    return row;
+  }
+
+  it("PATCH: commit failure after disposition insert rolls back the whole close (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723O", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    await rejectIssueUpdateAtCommit();
+    try {
+      const res = await request(app)
+        .patch(`/api/issues/${identifier}`)
+        .send({
+          status: "done",
+          comment: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+        });
+
+      expect(res.status).toBe(500);
+      expect(await issueStateOf(issueId)).toMatchObject({ status: "in_review", statusVersion: 0, completedAt: null });
+      expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+      const patchFeed = await activityService(db).forIssue(issueId, undefined, companyId);
+      expect(patchFeed.map((row) => row.action)).toEqual(["issue.patch_unhandled_error"]);
+      expect(patchFeed[0]).toMatchObject({
+        companyId,
+        actorType: "system",
+        actorId: "issue-patch-error-recorder",
+        entityType: "issue",
+        entityId: issueId,
+      });
+      expect(patchFeed[0]?.details).toEqual({
+        identifier,
+        errorClass: "PostgresError",
+        method: "PATCH",
+        path: `/api/issues/${identifier}`,
+      });
+    } finally {
+      await dropRejectIssueUpdate();
+    }
+  });
+
+  it("POST comment: commit failure after disposition insert rolls back the approval-comment close (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723P", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    await rejectIssueUpdateAtCommit();
+    try {
+      const res = await request(app)
+        .post(`/api/issues/${identifier}/comments`)
+        .send({ body: "## Review: APPROVED\n\nReviewed the host repair and its verification record; no consumer probe exists." });
+
+      expect(res.status).toBe(500);
+      expect(await issueStateOf(issueId)).toMatchObject({ status: "in_review", statusVersion: 0, completedAt: null });
+      expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+      expect(await activityService(db).forIssue(issueId, undefined, companyId)).toEqual([]);
+    } finally {
+      await dropRejectIssueUpdate();
+    }
+  });
+
+  it("POST recovery resolve: commit failure after disposition insert rolls back the recovery close (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D27723Q", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    const now = new Date();
+    const actionId = randomUUID();
+    await db.insert(issueRecoveryActions).values({
+      id: actionId,
+      companyId,
+      sourceIssueId: issueId,
+      recoveryIssueId: null,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: reviewerAgentId,
+      ownerUserId: null,
+      previousOwnerAgentId: null,
+      returnOwnerAgentId: null,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: `missing-disposition:${issueId}`,
+      evidence: { runId },
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      attemptCount: 1,
+      maxAttempts: null,
+      timeoutAt: null,
+      lastAttemptAt: now,
+      outcome: null,
+      resolutionNote: null,
+      resolvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    currentActor = agentActor(companyId, reviewerAgentId, runId);
+    await rejectIssueUpdateAtCommit();
+    try {
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send({
+          outcome: "restored",
+          sourceIssueStatus: "done",
+          resolutionNote: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+        });
+
+      expect(res.status).toBe(500);
+      expect(await issueStateOf(issueId)).toMatchObject({ status: "in_review", statusVersion: 0, completedAt: null });
+      expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+      expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toHaveLength(0);
+      expect(await activityService(db).forIssue(issueId, undefined, companyId)).toEqual([]);
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId));
+      expect(action?.status).toBe("active");
+    } finally {
+      await dropRejectIssueUpdate();
+    }
+  });
+
+  it("POST create: a deduplicated board done-create replay writes no additional close rows (SUP-27723)", async () => {
+    const companyId = randomUUID();
+    const now = new Date();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "D27723S" });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "cloud-user-1",
+      status: "active",
+      membershipRole: "owner",
+      updatedAt: now,
+    });
+    const [project] = await db.insert(projects).values({
+      id: randomUUID(),
+      companyId,
+      name: "Dedup",
+      status: "active",
+      createdAt: now,
+      updatedAt: now,
+    }).returning({ id: projects.id });
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+    };
+    const key = randomUUID();
+    const first = await request(app)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Dedup close", status: "done", projectId: project!.id, deliveryRequirement: "record_only", idempotencyKey: key });
+
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    const createdId = (first.body as { id: string }).id;
+    const replay = await request(app)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Dedup retry", status: "done", projectId: project!.id, deliveryRequirement: "record_only", idempotencyKey: key });
+
+    expect(replay.status, JSON.stringify(replay.body)).toBe(200);
+    expect(replay.body).toMatchObject({ id: createdId, deduplicated: true, deduplicationReason: "idempotency_key" });
+    const tierSkips = await auditRows(companyId, createdId, "issue.done_tier_declaration_skipped");
+    expect(tierSkips).toHaveLength(1);
+    expect(tierSkips[0]?.details).toMatchObject({ skipReason: "board_actor_bypass" });
+    expect(await auditRows(companyId, createdId, "issue.done_transition_guard_skipped")).toHaveLength(1);
+    expect(await auditRows(companyId, createdId, "issue.record_only_disposition")).toHaveLength(0);
+  });
+
+  it("PATCH: repeating the close on an already done record_only card writes no extra disposition row (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723C", { deliveryRequirement: "record_only" });
+    await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+
+    const first = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: "Reviewed the host repair and its verification record; no consumer probe exists.\n\nkind: review\ndecision: approved",
+      });
+
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(1);
+
+    const second = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "done", comment: "Close the already-done card again." });
+
+    expect(second.status, JSON.stringify(second.body)).toBe(409);
+    expect(second.body.code).toBe("done_transition_already_done");
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(1);
+  });
+
+  it("PATCH: repository_delivery decision close writes no record_only_disposition row (SUP-27723)", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D27723B");
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment:
+          "Looks good.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: reviewer probe re-hit the changed endpoint and it no longer regresses.",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await auditRows(companyId, issueId, "issue.record_only_disposition")).toHaveLength(0);
   });
 
   it("PATCH: record_only participant close without any comment still refuses (SUP-23347)", async () => {

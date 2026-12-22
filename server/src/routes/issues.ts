@@ -6320,6 +6320,18 @@ export function issueRoutes(
       }
     | { ok: false; status: number; body: Record<string, unknown> };
 
+  async function persistCloseRowAudit(
+    tx: Db,
+    audit: Parameters<typeof logActivity>[1],
+    postCommitPublications: ActivityPublication[],
+  ) {
+    if (audit.action === "issue.record_only_disposition") {
+      await logActivityInTransaction(tx, audit, postCommitPublications);
+      return;
+    }
+    await logActivityInTransactionBestEffort(tx, audit, postCommitPublications);
+  }
+
   // SUP-25336: every door that accepts a structured doneTier resolves the comment
   // and structured sources here, BEFORE any rendering, status write or comment
   // write. A dual-source conflict leaves one refusal row and throws a typed 422
@@ -6367,7 +6379,7 @@ export function issueRoutes(
   // rejects with 422 (the delivery guard stays 409). Board actors remain exempt from
   // the tier-evidence requirement; verified board declarations still count as evidence.
   async function evaluateDoneTransitionGuards(input: {
-    issue: Parameters<typeof evaluateDoneTransitionGuard>[1] & { id: string; identifier: string | null };
+    issue: Parameters<typeof evaluateDoneTransitionGuard>[1] & { id: string; identifier: string | null; status?: string };
     override: DoneTransitionOverride | null;
     commentBody: string | null;
     runId: string | null;
@@ -6472,11 +6484,10 @@ export function issueRoutes(
     const overrideAccepted =
       !!override && guardResult.allowed && guardResult.reason === `Override accepted: ${override.disposition}`;
     // SUP-24298: `issue.done_transition_guard_skipped` is the guard's "transition
-    // allowed" disposition, so it is written only once this function has decided
-    // to allow the close (see recordGuardSkipDisposition below). A later tier or
-    // cited-SHA refusal must not leave an allowed disposition on the thread.
-    // The guard's own refusal (409) is not an allowed disposition either, but a
-    // skipped result is allowed by construction, so that branch needs no extra row.
+    // allowed" disposition. It is returned for post-commit invocation by every
+    // door, so a later tier or cited-SHA refusal, a lost race, or a rolled-back
+    // close leaves no allowed disposition on the thread. The board-bypass
+    // branch invokes its own variant immediately, as before.
     const recordGuardSkipDisposition = () => {
       if (!guardResult.skipped) return;
       void writeGuardSkippedAuditLog(db, issue, {
@@ -6637,13 +6648,6 @@ export function issueRoutes(
       recordBoardBypass();
       return { ok: true, overrideAccepted, closeRowAudits: [], ...landing };
     }
-    if (tierResult.skipped) {
-      void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
-        reason: tierResult.reason,
-        skipReason: tierResult.skipReason,
-        decisionCarried,
-      });
-    }
     if (!tierResult.allowed) {
       if (tierResult.refusalKind === "unowned_landing") await input.beforeUnownedLandingRefusal?.();
       // Enforced on every door, including decision-carrying ones (SUP-14367): the
@@ -6731,6 +6735,73 @@ export function issueRoutes(
     // terminal write; the one-per-transition verification row written inside
     // the close transaction is unaffected.
     const closeRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+    // SUP-27723 class A: the allowed-close tier-skip row the evaluator used to
+    // write immediately now rides the close transaction with the tier close
+    // rows (SUP-23925), so a close that is refused or rolled back afterwards
+    // leaves no orphan allowed-close evidence on a still-open card. Doors
+    // persist these only after the terminal write lands; the create door
+    // keeps its post-commit timing. The delivery-guard skip row keeps its
+    // repeat-capped writer and is returned for post-commit invocation below,
+    // so it is likewise written only after the close commits.
+    const closeRowAttribution = {
+      companyId: issue.companyId,
+      actorType: "system" as const,
+      actorId: issue.doneTransitionAuditProvenance?.actorId ?? "done-transition-guard",
+      agentId: null,
+      runId: null,
+      agentApiKeyId: null,
+      entityType: "issue" as const,
+      entityId: issue.id,
+    };
+    if (tierResult.skipped) {
+      closeRowAudits.push({
+        ...closeRowAttribution,
+        action: "issue.done_tier_declaration_skipped",
+        details: {
+          identifier: issue.identifier ?? null,
+          reason: tierResult.reason,
+          skipReason: tierResult.skipReason,
+          decisionCarried,
+        },
+      });
+    }
+    // SUP-27723: a record_only close carried by an approved review decision
+    // leaves no close-timed declaration by design, so the census counts it as
+    // unevidenced unless a same-issue record_only_disposition row carries
+    // afterStatus done. Emit that evidence row here so every door persists it
+    // on the same transaction as status→done (SUP-23925), mirroring the shape
+    // the record-only disposition route writes. Board closes keep their own
+    // bypass row and never reach this skip, so they are unaffected.
+    if (
+      tierResult.skipped &&
+      tierResult.skipReason === "record_only_review_decision" &&
+      typeof issue.status === "string"
+    ) {
+      closeRowAudits.push({
+        companyId: issue.companyId,
+        actorType: "system",
+        actorId: "done-transition-guard",
+        agentId: null,
+        runId: null,
+        agentApiKeyId: null,
+        action: "issue.record_only_disposition",
+        entityType: "issue",
+        entityId: issue.id,
+        issueId: issue.id,
+        details: {
+          disposition: "close_record_only",
+          reason: tierResult.reason,
+          actorUserId: null,
+          executionWorkspaceId: issue.executionWorkspaceId ?? null,
+          beforeStatus: issue.status,
+          afterStatus: "done",
+          ...(issue.statusVersion !== undefined
+            ? { beforeStatusVersion: issue.statusVersion, afterStatusVersion: issue.statusVersion + 1 }
+            : {}),
+          commentId: null,
+        },
+      });
+    }
     if (tierResult.tier === "tier1") {
       closeRowAudits.push({
         companyId: issue.companyId,
@@ -6863,8 +6934,7 @@ export function issueRoutes(
     if (tierResult.zeroDeltaMeasurement) {
       return { ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, ...landing };
     }
-    recordGuardSkipDisposition();
-    return { ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, ...landing };
+    return { ok: true, overrideAccepted, noRepositoryLanding: false, recordGuardSkipDisposition, closeRowAudits, ...landing };
   }
 
   // SUP-24788: the done-transition preflight for a close-on-accept confirmation
@@ -18089,6 +18159,7 @@ export function issueRoutes(
       let recoveryCloseDecisionCarried = false;
       let recoveryOverrideAccepted = false;
       let pendingRecoveryCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+      let recordRecoveryGuardSkipDisposition: (() => void) | undefined;
       let finalizeRecoveryLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
       // SUP-24233: how a close on recorded approvals was admitted (a proven
       // delivered head). It is read and checked here, before the guard and its
@@ -18194,7 +18265,11 @@ export function issueRoutes(
         recoveryOverrideAccepted = recoveryDoneOutcome.overrideAccepted === true;
         // SUP-23925: close rows deferred by the guard evaluator; persisted on
         // the resolution's transaction below, only after the terminal write.
+        // The guard-skip row is written only after the resolution commits.
+        // The early board-bypass branch returns no callback, so this cannot
+        // write bypass rows twice.
         pendingRecoveryCloseRowAudits = recoveryDoneOutcome.closeRowAudits;
+        recordRecoveryGuardSkipDisposition = recoveryDoneOutcome.recordGuardSkipDisposition;
         finalizeRecoveryLandingDebt = recoveryDoneOutcome.finalizeLandingDebt;
       }
       const result = await db.transaction(async (tx) => {
@@ -18840,7 +18915,7 @@ export function issueRoutes(
           // raced close cannot leave an orphan close row behind.
           if (pendingRecoveryCloseRowAudits.length > 0 && issue.status === "done") {
             for (const audit of pendingRecoveryCloseRowAudits) {
-              await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
+              await persistCloseRowAudit(tx as unknown as Db, audit, postCommitActivityPublications);
             }
           }
           // SUP-21910: persist a structured done-tier declaration as an issue
@@ -18925,6 +19000,11 @@ export function issueRoutes(
       for (const publication of postCommitActivityPublications)
         publishActivity(publication);
       await flushIssuePostCommitActions(postCommitIssueActions);
+      // The guard-skip row is written only after the resolution commits, and
+      // only when the resolution actually closed the card.
+      if (result.issue.status === "done") {
+        recordRecoveryGuardSkipDisposition?.();
+      }
 
       if (result.reviewEscalation) {
         try {
@@ -21925,6 +22005,7 @@ export function issueRoutes(
       );
       const issueId = randomUUID();
       let pendingCreateCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+      let recordCreateGuardSkipDisposition: (() => void) | undefined;
       if (createBody.status === "done") {
         const outcome = await evaluateDoneTransitionGuards({
           issue: {
@@ -21957,8 +22038,11 @@ export function issueRoutes(
         // SUP-23925: close rows deferred by the guard evaluator; the create door
         // has no transaction handle to join, so the rows are written only AFTER
         // the terminal create commits — a refused or failed create can never
-        // leave an orphan close row behind.
+        // leave an orphan close row behind. The guard-skip row follows the
+        // same post-commit timing. The early board-bypass branch returns no
+        // callback, so this cannot write bypass rows twice.
         pendingCreateCloseRowAudits = outcome.closeRowAudits;
+        recordCreateGuardSkipDisposition = outcome.recordGuardSkipDisposition;
       }
       const sourceTrust = await sourceTrustForActorWrite(
         {
@@ -22042,11 +22126,14 @@ export function issueRoutes(
       }
       // SUP-23925: the deferred tier close rows are written only after the
       // terminal create committed, and never on a deduplicated replay (which
-      // can return a pre-existing non-done issue).
-      if (pendingCreateCloseRowAudits.length > 0 && issue.status === "done" && !deduplicationReason) {
+      // can return a pre-existing non-done issue). The guard-skip row follows
+      // the same post-commit timing. Board creates already recorded their
+      // bypass rows immediately.
+      if (issue.status === "done" && !deduplicationReason) {
         for (const audit of pendingCreateCloseRowAudits) {
           await logActivity(db, audit);
         }
+        recordCreateGuardSkipDisposition?.();
       }
       if (deduplicationReason) {
       const referenceSummary = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
@@ -26801,13 +26888,17 @@ export function issueRoutes(
       pendingCloseRowAudits = outcome.closeRowAudits;
       finalizePatchLandingDebt = outcome.finalizeLandingDebt;
       patchApprovalStampHeadSha = outcome.approvalStampHeadSha;
+      // The guard-skip row is written only after this close commits, on every
+      // path. The early board-bypass branch already recorded its rows
+      // immediately and returns no callback, so invoking the returned callback
+      // here cannot write them twice — including for a board actor whose
+      // declared close takes the normal path.
+      recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
       if (outcome.noRepositoryLanding === true) {
         noRepositoryLandingCloser = closingActor;
-        recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
       }
       if (outcome.zeroDeltaMeasurement) {
         zeroDeltaCloseMeasurement = outcome.zeroDeltaMeasurement;
-        recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
       }
       if (terminalApprovalNeedsClassificationCheck) {
         finalDeliveryPrefetch = await prefetchFinalDelivery(finalDeliveryIssue);
@@ -27835,9 +27926,9 @@ export function issueRoutes(
           ) return null;
           // Re-check the snapshot on this write transaction after any runner
           // stop authorized by the earlier compare. A refused decision writes
-          // no decision row, comment, state change or wake; the done-guard
-          // preflight audit rows (issue.done_transition_guard_skipped and
-          // issue.done_tier_declaration_skipped) may remain. It does not
+          // no decision row, comment, state change, wake, or close audit row:
+          // the done-guard preflight rows ride the close transaction, so they
+          // commit only with a close that lands. It does not
           // cancel a run when the snapshot was already stale at the pre-stop
           // compare. The lock read uses `tx`; do not call a service on the
           // outer pool from inside this transaction.
@@ -28145,7 +28236,7 @@ export function issueRoutes(
           // cannot leave an orphan close row behind.
           if (pendingCloseRowAudits.length > 0 && updated.status === "done") {
             for (const audit of pendingCloseRowAudits) {
-              await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
+              await persistCloseRowAudit(tx as unknown as Db, audit, postCommitActivityPublications);
             }
           }
           if (commentAttachmentIds?.length) {
@@ -31219,6 +31310,7 @@ export function issueRoutes(
         actor.actorType === "user" ? actor.actorId : null,
       );
       let pendingInteractionCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+      let recordEscalationGuardSkipDisposition: (() => void) | undefined;
       let finalizeInteractionLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
       let escalationApproval: {
         prefetch: FinalDeliveryPrefetch | null;
@@ -31257,8 +31349,11 @@ export function issueRoutes(
         }
         // SUP-23925: close rows deferred by the guard evaluator; persisted on
         // the escalation decision's transaction below, only after the terminal
-        // write.
+        // write. The guard-skip row is written only after the accept commits.
+        // The early board-bypass branch returns no callback, so this cannot
+        // write bypass rows twice.
         pendingInteractionCloseRowAudits = closeOutcome.closeRowAudits;
+        recordEscalationGuardSkipDisposition = closeOutcome.recordGuardSkipDisposition;
         finalizeInteractionLandingDebt = closeOutcome.finalizeLandingDebt;
         const projected = applyIssueExecutionPolicyTransition({
           issue, policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
@@ -31413,7 +31508,7 @@ export function issueRoutes(
                 acceptedEscalationDecision.value?.issue.status === "done"
               ) {
                 for (const audit of pendingInteractionCloseRowAudits) {
-                  await logActivityInTransactionBestEffort(tx as unknown as Db, audit, deferredPostCommit.activityPublications);
+                  await persistCloseRowAudit(tx as unknown as Db, audit, deferredPostCommit.activityPublications);
                 }
               }
               if (acceptedEscalationDecision.value && escalationCertifiedDelivery) {
@@ -31456,6 +31551,11 @@ export function issueRoutes(
               closeOnAcceptFinalizeLandingDebt,
             })
           : await interactionSvc.acceptInteraction(...acceptArgs, ...(finalizeLandingProof ? [{ finalizeLandingProof }] as const : []));
+      // The guard-skip row is written only after the escalation accept commits,
+      // and only when the accept actually closed the card.
+      if (acceptedEscalationDecision.value?.issue.status === "done") {
+        recordEscalationGuardSkipDisposition?.();
+      }
       for (const publication of deferredPostCommit.activityPublications) publishActivity(publication);
       await flushIssuePostCommitActions(deferredPostCommit.postCommitActions);
       if (closeOnAccept) recordCloseOnAcceptGuardDisposition?.();
@@ -33446,6 +33546,7 @@ export function issueRoutes(
     const currentExecutionState = parseIssueExecutionState(currentIssue.executionState);
     const currentExecutionPolicy = normalizeIssueExecutionPolicy(currentIssue.executionPolicy ?? null);
     let pendingAutoApproveCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+    let recordAutoApproveGuardSkipDisposition: (() => void) | undefined;
     let approvalCommentBoardCloseEvidence: BoardCloseGuardEvidence | undefined;
     let finalizeAutoApproveLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
     let autoApproveApprovalStampHeadSha: string | undefined;
@@ -33551,7 +33652,11 @@ export function issueRoutes(
         }
         // SUP-23925: close rows deferred by the guard evaluator; persisted on
         // the auto-approval transaction below, only after the terminal write.
+        // The guard-skip row is written only after the comment close commits.
+        // The early board-bypass branch returns no callback, so this cannot
+        // write bypass rows twice.
         pendingAutoApproveCloseRowAudits = outcome.closeRowAudits;
+        recordAutoApproveGuardSkipDisposition = outcome.recordGuardSkipDisposition;
         finalizeAutoApproveLandingDebt = outcome.finalizeLandingDebt;
         autoApproveApprovalStampHeadSha = outcome.approvalStampHeadSha;
       }
@@ -33694,7 +33799,7 @@ export function issueRoutes(
           // transaction, only after the terminal write landed.
           if (pendingAutoApproveCloseRowAudits.length > 0 && updated.status === "done") {
             for (const audit of pendingAutoApproveCloseRowAudits) {
-              await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
+              await persistCloseRowAudit(tx as unknown as Db, audit, postCommitActivityPublications);
             }
           }
 
@@ -33750,6 +33855,11 @@ export function issueRoutes(
       }
       comment = txResult.comment;
       currentIssue = txResult.issue;
+      // The guard-skip row is written only after the comment close commits,
+      // and only when the comment actually closed the card.
+      if (currentIssue.status === "done") {
+        recordAutoApproveGuardSkipDisposition?.();
+      }
       // Mirror the normal status-change audit trail: every other in_review -> done path
       // emits an `issue.updated` activity, so emit one here too for the auto-approval path.
       if (issueBeforeCommentDecision.status !== currentIssue.status) {
