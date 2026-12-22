@@ -2244,6 +2244,7 @@ describe("parseRepoUrlRef / canonicalGitHubRepoRef — host-aware repo identity 
   // would not contact.
   it.each([
     // The review thread's exact string: WHATWG reads host attacker.example (`\` is `/`).
+    "https://a b\\@github.com/TEA-Core/paperclip",
     "https://attacker.example\\@github.com/TEA-Core/paperclip",
     "https://evil.example#@github.com/TEA-Core/paperclip",
     "https://evil.example?@github.com/TEA-Core/paperclip",
