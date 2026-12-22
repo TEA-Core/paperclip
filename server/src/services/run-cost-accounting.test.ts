@@ -72,7 +72,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     { name: "evidence of exactly 1000 code points ending past 1000 units", evidence: "p".repeat(998) + "\u{1F600}" + "x", count: Number.MAX_SAFE_INTEGER },
     { name: "plain evidence of exactly 1000 characters", evidence: "x".repeat(1000), count: Number.MAX_SAFE_INTEGER },
   ];
-  const capEvidenceCases = (["inputTokens", "cachedInputTokens", "outputTokens"] as const)
+  const capEvidenceCases = (["inputTokens", "cachedInputTokens", "cacheWriteTokens", "outputTokens"] as const)
     .flatMap(field => capEvidences.map(({name, evidence, count}) => ({ field, name, evidence, count })));
   const lateCapEvidenceCases = capEvidenceCases.filter(({ name }) => !name.includes("plain"));
 
@@ -397,7 +397,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await accountRunCost(db, owner.runId)).toBe(true);
     const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
     expect(charge).toMatchObject({ costStatus: "estimated" });
-    expect(charge[field]).toBe(Number.MAX_SAFE_INTEGER);
+    if (field !== "cacheWriteTokens") expect(charge[field]).toBe(Number.MAX_SAFE_INTEGER);
     expect(charge.pricingProvenance).toMatchObject({ source: "provider_reported", version: "ra", tokenCountCapped: true });
     expect(charge.pricingProvenance?.evidence).toBe(evidence);
   });
@@ -426,16 +426,17 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(run.costAccountingPending).toBe(true);
   });
 
-  it("propagates an aggregate capped status to per-model events", async () => {
+  it.each(["inputTokens", "cachedInputTokens", "cacheWriteTokens", "outputTokens"] as const)("propagates a capped aggregate %s count to per-model events", async field => {
     const owner = await seed({ usageJson: {
       accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
-      inputTokens: Number.MAX_SAFE_INTEGER, cachedInputTokens: 0, outputTokens: 0,
+      inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, [field]: Number.MAX_SAFE_INTEGER,
       usageByModel: [{ model: "test", costUsd: 0.01,
-        usage: { inputTokens: Number.MAX_SAFE_INTEGER, cachedInputTokens: 0, outputTokens: 0 } }],
+        usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, [field]: Number.MAX_SAFE_INTEGER } }],
     } });
     expect(await accountRunCost(db, owner.runId)).toBe(true);
     const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
-    expect(charge).toMatchObject({ model: "test", inputTokens: Number.MAX_SAFE_INTEGER, costStatus: "estimated" });
+    expect(charge).toMatchObject({ model: "test", costStatus: "estimated" });
+    if (field !== "cacheWriteTokens") expect(charge[field]).toBe(Number.MAX_SAFE_INTEGER);
     expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
   });
 
@@ -711,7 +712,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await accountRunCost(db, owner.runId);
     const late = receipt(owner, sourceId, 2, 0.02);
     late.receipt = { ...late.receipt,
-      usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, [field]: Number.MAX_SAFE_INTEGER },
+      usage: { inputTokens: field === "cacheWriteTokens" ? 11 : 10, cachedInputTokens: 0, outputTokens: 2, [field]: Number.MAX_SAFE_INTEGER },
       pricingProvenance: { source: "provider_reported", version: "test", evidence } };
     await persistUsageReceipt(db, late);
     expect(await accountRunCost(db, owner.runId)).toBe(true);
