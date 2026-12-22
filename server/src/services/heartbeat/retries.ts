@@ -77,7 +77,7 @@ import {
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
-import { logActivity, logActivityInTransaction } from "../activity-log.js";
+import { logActivity, logActivityInTransaction, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
@@ -952,6 +952,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           details: Record<string, unknown>;
         };
 
+    const postCommitPublications: ActivityPublication[] = [];
     const scheduleResult = await db.transaction(
       async (tx): Promise<ScheduledRetryTransactionResult> => {
         if (nestedIssueLockId) {
@@ -1463,6 +1464,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .where(eq(agentWakeupRequests.id, wakeupRequest.id));
 
         let detachWorkspaceFromIssue = false;
+        let quarantinedExecutionWorkspaceId: string | null = null;
         if (issueId && shouldQuarantineWorkspaceForRetry) {
           const issueWorkspace = await tx
             .select({
@@ -1480,6 +1482,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             readNonEmptyString(
               workspaceValidationRetryPayload?.executionWorkspaceId,
             ) ?? readNonEmptyString(issueWorkspace?.executionWorkspaceId);
+          quarantinedExecutionWorkspaceId = failedExecutionWorkspaceId;
 
           if (issueWorkspace && failedExecutionWorkspaceId) {
             const failedWorkspace = await tx
@@ -1550,7 +1553,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                 entityType: "execution_workspace",
                 entityId: failedWorkspace.id,
                 details: quarantine,
-              });
+              }, postCommitPublications);
               detachWorkspaceFromIssue =
                 issueWorkspace.executionWorkspaceId ===
                 failedExecutionWorkspaceId;
@@ -1560,7 +1563,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
         if (issueId) {
           await notifyStatusCardIssueChange(tx, run.companyId);
-          await tx
+          const [detachedIssue] = await tx
             .update(issues)
             .set({
               // Keep the claim for a continuing wake. Ordinary retries claim on promotion.
@@ -1590,7 +1593,28 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                 eq(issues.companyId, run.companyId),
                 eq(issues.executionRunId, run.id),
               ),
-            );
+            )
+            .returning({ id: issues.id });
+          if (detachWorkspaceFromIssue && detachedIssue) {
+            await logActivityInTransaction(tx as unknown as Db, {
+              companyId: run.companyId,
+              actorType: "system",
+              actorId: "heartbeat",
+              agentId: run.agentId,
+              runId: run.id,
+              issueId,
+              createdAt: now,
+              action: "issue.execution_workspace_detached",
+              entityType: "issue",
+              entityId: issueId,
+              details: {
+                executionWorkspaceId: quarantinedExecutionWorkspaceId,
+                cleanupReason: WORKSPACE_VALIDATION_FAILURE_CODE,
+                cause: "workspace_validation_quarantine",
+                reason: "closed_execution_workspace",
+              },
+            }, postCommitPublications);
+          }
         }
 
         return {
@@ -1600,6 +1624,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         };
       },
     );
+    for (const publication of postCommitPublications) publishActivity(publication);
 
     if (scheduleResult.outcome === "task_cap_spent") return reportRetryExhausted();
     if (scheduleResult.outcome === "not_scheduled") {

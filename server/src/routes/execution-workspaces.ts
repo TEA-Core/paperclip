@@ -1,4 +1,3 @@
-import { notifyStatusCardIssueChange } from "../services/status-card-notifications.js";
 import { removePluginWorkspace } from "../services/plugin-workspaces.js";
 import { canActorReadWorkspaceOperation } from "../services/heartbeat-run-privacy.js";
 import { canActorReadExecutionWorkspace, executionWorkspaceReadSqlCondition } from "../services/authorization.js";
@@ -28,9 +27,6 @@ import {
 } from "@paperclipai/shared/worktree-seed-source";
 import { resolvePaperclipConfigPath } from "../paths.js";
 import { validate } from "../middleware/validate.js";
-import {
-  detachIssuesFromClosedExecutionWorkspace,
-} from "../services/execution-workspaces.js";
 import {
   accessService,
   executionWorkspaceService,
@@ -1386,15 +1382,37 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       }
 
       const closedAt = new Date();
+      const archiveActor = getActorInfo(req);
       // Archive under the per-workspace lifecycle lock. The service takes the same
       // lock as a reopen, raises the lifecycle generation, and clears the
       // reopen-pending flag. The lock stops a concurrent reopen from publishing an
       // active row between the status re-check and this archive write, so the
       // destruction fence below never deletes a worktree that a reopen rebuilt.
+      // The detach rides in the same lock transaction, so the archive, the
+      // pointer clear, and the per-card audit commit or roll back together.
       const archiveResult = await svc.archiveWorkspaceUnderLifecycleLock({
         id,
         patch,
         closedAt,
+        ...(existing.mode === "shared_workspace"
+          ? {
+              detach: {
+                companyId: existing.companyId,
+                detachOpenIssues: true,
+                cleanupReason: typeof patch.cleanupReason === "string" ? patch.cleanupReason : null,
+                cause: "direct_archive" as const,
+                archivedAt: closedAt,
+                actor: {
+                  actorType: archiveActor.actorType,
+                  actorId: archiveActor.actorId,
+                  agentId: archiveActor.agentId ?? null,
+                  runId: archiveActor.runId ?? null,
+                  agentApiKeyId: null,
+                  boardApiKeyId: null,
+                },
+              },
+            }
+          : {}),
       });
       if (!archiveResult) {
         res.status(404).json({ error: "Execution workspace not found" });
@@ -1417,17 +1435,6 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       // Closing the workspace ends the lane, so the runtime-control lease is released
       // outright rather than waiting for owner-eligibility or TTL recovery.
       await runtimeLeases.release({ executionWorkspaceId: existing.id, force: true });
-
-      if (existing.mode === "shared_workspace") {
-        await db.transaction(async tx => {
-          await notifyStatusCardIssueChange(tx, existing.companyId);
-          await detachIssuesFromClosedExecutionWorkspace(tx as unknown as Db, {
-            companyId: existing.companyId,
-            executionWorkspaceId: existing.id,
-            detachOpenIssues: true,
-          });
-        });
-      }
 
       try {
         const projectWorkspace = existing.projectWorkspaceId
