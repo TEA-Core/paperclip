@@ -2,7 +2,7 @@ import express from "express";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import request from "supertest";
 import { sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, issues, projects, projectWorkspaces } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
 import { agentGitHubTokenRoutes } from "../routes/agent-github-tokens.js";
@@ -1120,21 +1120,32 @@ describe("resolveAppInstallationToken — wire encoding, name limits, response s
   });
 });
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport({ localOnly: true });
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
-
-describeEmbeddedPostgres("POST /api/agents/me/github/installation-tokens database scopes", () => {
+describe("POST /api/agents/me/github/installation-tokens database scopes", () => {
+  const previousAdminUrl = process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
   let tempDb: EmbeddedPostgresTestDatabase | null = null;
   let db!: Db;
+  let setup: Promise<boolean> | null = null;
 
-  beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-github-token-scope-", { localOnly: true });
-    db = createDb(tempDb.connectionString);
+  beforeEach(async (context) => {
+    process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = "postgresql://paperclip:paperclip@127.0.0.1:1/paperclip";
+    setup ??= (async () => {
+      const support = await getEmbeddedPostgresTestSupport({ localOnly: true });
+      if (!support.supported) return false;
+      tempDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-github-token-scope-", { localOnly: true });
+      db = createDb(tempDb.connectionString);
+      return true;
+    })();
+    if (!await setup) context.skip();
   }, 30_000);
 
   afterAll(async () => {
-    await db?.$client.end({ timeout: 5 });
-    await tempDb?.cleanup();
+    try {
+      await db?.$client.end({ timeout: 5 });
+      await tempDb?.cleanup();
+    } finally {
+      if (previousAdminUrl === undefined) delete process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
+      else process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = previousAdminUrl;
+    }
   }, 60_000);
 
   async function fixtureWrite<T>(write: () => Promise<T>): Promise<T> {
