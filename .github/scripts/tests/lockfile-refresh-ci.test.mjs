@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { retryEligiblePolicy } from '../lockfile-refresh-ci.mjs';
 
 const repository = 'paperclipai/paperclip';
@@ -142,4 +147,50 @@ test('a fold-base refresh PR can authorize a retry, a master-base one cannot und
   const g = fixture({ currentPr: foldPr });
   assert.equal(g.execute().rerun, false);
   assert.equal(g.writes.length, 0);
+});
+
+// Drive the real CLI entry point with a stub `gh`, so the
+// GITHUB_REF_NAME -> baseRef handoff (not just the function argument) is pinned.
+test('CLI retries an eligible fold-base refresh using GITHUB_REF_NAME', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'refresh-retry-cli-'));
+  try {
+    const bin = path.join(root, 'bin');
+    mkdirSync(bin);
+    const log = path.join(root, 'calls.jsonl');
+    const ghStub = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(['gh', ...args]) + String.fromCharCode(10));
+const repo = 'TEA-Core/paperclip';
+const sha = 'a'.repeat(40);
+const run = { id: 101, run_attempt: 2, path: '.github/workflows/pr.yml', event: 'pull_request',
+  repository: { full_name: repo }, head_repository: { full_name: repo },
+  head_sha: sha, head_branch: 'chore/refresh-lockfile', status: 'completed', conclusion: 'failure' };
+const job = { id: 202, run_id: 101, run_attempt: 2, head_sha: sha, name: 'ci / policy',
+  status: 'completed', conclusion: 'failure', steps: [{ name: 'Recheck refresh package ages', conclusion: 'failure' }] };
+const pr = { state: 'open', user: { login: 'paperclip-lockfile-bot[bot]' },
+  head: { sha, ref: 'chore/refresh-lockfile', repo: { full_name: repo } },
+  base: { ref: 'fold/tea-patches-v2026.722.0', repo: { full_name: repo } } };
+const endpoint = args.find((arg) => arg.startsWith('repos/')) ?? '';
+if (endpoint.includes('/workflows/pr.yml/runs?')) process.stdout.write(JSON.stringify([{ workflow_runs: [] }, { workflow_runs: [run] }]));
+else if (endpoint.includes('/jobs?filter=all')) process.stdout.write(JSON.stringify([{ jobs: [] }, { jobs: [job] }]));
+else if (endpoint.endsWith('/runs/101')) process.stdout.write(JSON.stringify(run));
+else if (endpoint.endsWith('/pulls/123')) process.stdout.write(JSON.stringify(pr));
+`;
+    writeFileSync(path.join(bin, 'gh'), ghStub);
+    chmodSync(path.join(bin, 'gh'), 0o755);
+    const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lockfile-refresh-ci.mjs');
+    const result = spawnSync(process.execPath, [script], { encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log,
+        GITHUB_REPOSITORY: 'TEA-Core/paperclip', GITHUB_REF_NAME: 'fold/tea-patches-v2026.722.0',
+        HEAD_SHA: 'a'.repeat(40), PR_URL: 'https://github.com/TEA-Core/paperclip/pull/123',
+        AGE_ELIGIBLE: 'true', REUSED_HEAD: 'true' } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Retried age-policy job 202/);
+    const calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    assert.ok(calls.some((args) => args.includes('--method') && args.includes('POST')
+      && args.some((arg) => arg.endsWith('/actions/jobs/202/rerun'))), 'the CLI must rerun the failed age-policy job');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   classifyPullRequest,
   findDependabotLockCommit,
@@ -379,6 +381,58 @@ test('the policy step fails when the loaded policy exits without reporting a wri
     const result = runPolicyStep({ root, staleBase: baseSha, githubSha: git('rev-parse', 'HEAD'), headSha: head, author: 'someuser', headRef: 'feature' });
     assert.equal(result.status, 1, result.stdout);
     assert.match(result.stdout, /did not report a lockfile writer/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Drive the real `merged` CLI with stub `gh`/`git`, so the GITHUB_REF_NAME
+// fallback (when DEFAULT_BRANCH is unset) is pinned end to end.
+test('merged CLI falls back to GITHUB_REF_NAME when DEFAULT_BRANCH is unset', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'lockfile-trust-merged-cli-'));
+  try {
+    const bin = path.join(root, 'bin');
+    mkdirSync(bin);
+    const log = path.join(root, 'calls.jsonl');
+    const lockCommit = 'd'.repeat(40);
+    const ghStub = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(['gh', ...args]) + String.fromCharCode(10));
+const lockCommit = 'd'.repeat(40);
+const endpoint = args.find((arg) => arg.startsWith('repos/')) ?? '';
+if (endpoint.includes('/pulls/') && endpoint.includes('/commits?')) {
+  process.stdout.write(JSON.stringify({ sha: 'a'.repeat(40), login: 'dependabot[bot]', committer: 'web-flow', verified: true }) + String.fromCharCode(10));
+} else if (endpoint.endsWith('/commits/' + lockCommit + '/pulls')) {
+  process.stdout.write(JSON.stringify([{ number: 7, user: { login: 'dependabot[bot]' }, merged_at: '2026-01-01T00:00:00Z',
+    merge_commit_sha: lockCommit, base: { ref: 'fold/tea-patches-v2026.722.0' }, head: { sha: 'e'.repeat(40) } }]));
+} else if (endpoint.includes('/git/trees/')) {
+  process.stdout.write('f'.repeat(40));
+} else if (endpoint.endsWith('/commits/' + lockCommit)) {
+  process.stdout.write(JSON.stringify({ committer: { login: 'web-flow' }, commit: { verification: { verified: true } } }));
+} else if (endpoint.includes('/commits?sha=')) {
+  process.stdout.write(lockCommit);
+}
+`;
+    const gitStub = `#!/usr/bin/env node
+if (process.argv[2] === 'show') process.stdout.write('lock-bytes');
+`;
+    writeFileSync(path.join(bin, 'gh'), ghStub);
+    writeFileSync(path.join(bin, 'git'), gitStub);
+    chmodSync(path.join(bin, 'gh'), 0o755);
+    chmodSync(path.join(bin, 'git'), 0o755);
+    const output = path.join(root, 'github-output.txt');
+    writeFileSync(output, '');
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log,
+      GITHUB_REPOSITORY: 'TEA-Core/paperclip', GITHUB_SHA: 'e'.repeat(40),
+      GITHUB_REF_NAME: 'fold/tea-patches-v2026.722.0', GITHUB_OUTPUT: output };
+    delete env.DEFAULT_BRANCH;
+    const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lockfile-trust.mjs');
+    const result = spawnSync(process.execPath, [script, 'merged'], { encoding: 'utf8', env });
+    assert.equal(result.status, 0, result.stderr);
+    const expected = createHash('sha256').update('lock-bytes').digest('hex');
+    assert.match(readFileSync(output, 'utf8'), new RegExp(`^trusted_lock_sha256=${expected}$`, 'm'),
+      'a verified fold-base Dependabot merge must emit its trusted lock hash via the GITHUB_REF_NAME fallback');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

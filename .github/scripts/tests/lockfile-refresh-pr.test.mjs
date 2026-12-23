@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { publishRefresh } from '../lockfile-refresh-pr.mjs';
 
 const repository = 'paperclipai/paperclip';
@@ -185,4 +186,71 @@ test('targets the literal fold base branch the workflow ran on', () => {
 test('rejects an invalid refresh base branch', () => {
   const f = fixture();
   assert.throws(() => f.run({ baseRef: '--bad' }), /Invalid refresh base branch/);
+});
+
+// Drive the real CLI entry point with stub `gh`/`git` executables, so the
+// GITHUB_REF_NAME -> baseRef handoff (not just the function argument) is pinned.
+function runPublisherCli({ existing }) {
+  const root = mkdtempSync(path.join(tmpdir(), 'refresh-publish-cli-'));
+  try {
+    const bin = path.join(root, 'bin');
+    mkdirSync(bin);
+    const log = path.join(root, 'calls.jsonl');
+    const ghStub = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(['gh', ...args]) + String.fromCharCode(10));
+const repo = process.env.GITHUB_REPOSITORY;
+const prev = 'b'.repeat(40);
+const pr = { html_url: 'https://github.com/TEA-Core/paperclip/pull/123', user: { login: 'paperclip-lockfile-bot[bot]' }, auto_merge: null,
+  head: { ref: 'chore/refresh-lockfile', sha: prev, repo: { full_name: repo } },
+  base: { ref: 'fold/tea-patches-v2026.722.0', repo: { full_name: repo } } };
+if (args[0] === 'api') process.stdout.write(JSON.stringify([process.env.STUB_EXISTING === '1' ? [pr] : []]));
+else if (args[0] === 'pr' && args[1] === 'view') process.stdout.write(JSON.stringify({ headRefOid: prev, changedFiles: 1, files: [{ path: 'pnpm-lock.yaml' }] }));
+else if (args[0] === 'pr' && args[1] === 'create') process.stdout.write('https://github.com/TEA-Core/paperclip/pull/124');
+`;
+    const gitStub = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+while (args[0] === '-c') args.splice(0, 2);
+fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(['git', ...args]) + String.fromCharCode(10));
+if (args[0] === 'rev-parse') process.stdout.write('a'.repeat(40));
+else if (args[0] === 'ls-remote' && process.env.STUB_EXISTING === '1') process.stdout.write('b'.repeat(40) + '\trefs/heads/chore/refresh-lockfile');
+`;
+    writeFileSync(path.join(bin, 'gh'), ghStub);
+    writeFileSync(path.join(bin, 'git'), gitStub);
+    chmodSync(path.join(bin, 'gh'), 0o755);
+    chmodSync(path.join(bin, 'git'), 0o755);
+    const output = path.join(root, 'github-output.txt');
+    writeFileSync(output, '');
+    const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lockfile-refresh-pr.mjs');
+    const result = spawnSync(process.execPath, [script], { encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log, STUB_EXISTING: existing ? '1' : '0',
+        GITHUB_REPOSITORY: 'TEA-Core/paperclip', GITHUB_REF_NAME: 'fold/tea-patches-v2026.722.0',
+        PREPARED_HEAD_SHA: 'a'.repeat(40), RUNNER_TEMP: root, GITHUB_OUTPUT: output } });
+    const calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    return { result, output: readFileSync(output, 'utf8'), calls };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('CLI reuses an existing fold-base refresh request without pushing', () => {
+  const { result, output, calls } = runPublisherCli({ existing: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(output, /^pr_url=https:\/\/github\.com\/TEA-Core\/paperclip\/pull\/123$/m);
+  assert.match(output, /^reused=true$/m);
+  assert.ok(calls.some((args) => args.includes('base=fold/tea-patches-v2026.722.0')), 'lookup must use the fold base from GITHUB_REF_NAME');
+  assert.equal(calls.some((args) => args[0] === 'git' && args[1] === 'push'), false, 'reuse must not push a new head');
+  assert.equal(calls.some((args) => args[0] === 'gh' && args[2] === 'create'), false, 'reuse must not create another request');
+});
+
+test('CLI creates a new refresh request against the fold base from GITHUB_REF_NAME', () => {
+  const { result, output, calls } = runPublisherCli({ existing: false });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(output, /^pr_url=https:\/\/github\.com\/TEA-Core\/paperclip\/pull\/124$/m);
+  assert.ok(calls.some((args) => args.includes('base=fold/tea-patches-v2026.722.0')), 'lookup must use the fold base from GITHUB_REF_NAME');
+  const create = calls.find((args) => args[0] === 'gh' && args[2] === 'create');
+  assert.ok(create, 'a new refresh request must be created');
+  assert.equal(create[create.indexOf('--base') + 1], 'fold/tea-patches-v2026.722.0');
 });
