@@ -129,7 +129,7 @@ type TransitionInput = {
    */
   decisionApprovedStageIds?: readonly string[];
   /**
-   * SUP-28073: the route proved this card carries no open or unmerged
+   * SUP-28073: the route proved this repository_delivery card carries no
    * pull_request work product of its own and no published merge stamp, so a
    * stage participant's `cancelled` write may record the superseded terminal
    * encoding (decision outcome `cancelled`) instead of the changes_requested
@@ -2305,8 +2305,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       // approved, not changes_requested — so no approval consumer (merge
       // stamp, ladder, durable-approval close, blocker release as landed)
       // can read it as an approval, and the return assignee is not woken.
-      // Eligibility (no own open/unmerged PR work product, no published
-      // merge stamp) is proved by the route; ineligible cards keep the
+      // Eligibility (repository_delivery, no own PR work product, no
+      // published merge stamp) is proved by the route; ineligible cards keep the
       // changes_requested coercion below. Later stages are never marked
       // passed: completedStageIds is carried over untouched.
       if (

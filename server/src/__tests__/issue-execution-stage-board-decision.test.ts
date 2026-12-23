@@ -14,6 +14,7 @@ import {
   heartbeatRuns,
   issueComments,
   issueExecutionDecisions,
+  issueWorkProducts,
   issues,
   projectWorkspaces,
   projects,
@@ -117,6 +118,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
+    await db.delete(issueWorkProducts);
     await db.delete(issues);
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
@@ -203,6 +205,9 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     noEligibleParticipant?: boolean;
     /** Back the card with a GitHub repo so the final delivery preflight runs. */
     repoBacked?: boolean;
+    deliveryRequirement?: "repository_delivery" | "record_only";
+    pullRequestStatus?: "open" | "merged";
+    publishedHeadSha?: string;
   }
 
   async function seedIssue(opts: SeedOptions = {}) {
@@ -340,6 +345,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
             lastDecisionId: null,
             lastDecisionOutcome: null,
             changesRequestedCount: 0,
+            ...(opts.publishedHeadSha ? { approvalStatus: { publishedHeadSha: opts.publishedHeadSha } } : {}),
             ...(opts.binding ? { deliveredHeadSha: opts.binding.headSha, pendingSince: opts.binding.round } : {}),
           };
 
@@ -383,6 +389,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       ...(executionWorkspaceId ? { executionWorkspaceId } : {}),
       status: opts.issueStatus ?? "in_review",
       priority: "medium",
+      deliveryRequirement: opts.deliveryRequirement ?? "repository_delivery",
       assigneeAgentId: opts.reviewerUserId ? null : reviewerAgentId,
       assigneeUserId: opts.reviewerUserId ?? null,
       createdByUserId: USER_ID,
@@ -398,6 +405,18 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       executionState,
     });
 
+    if (opts.pullRequestStatus) {
+      await db.insert(issueWorkProducts).values({
+        companyId,
+        issueId,
+        type: "pull_request",
+        provider: "github",
+        externalId: "TEA-Core/paperclip#42",
+        title: "Candidate delivery",
+        status: opts.pullRequestStatus,
+      });
+    }
+
     return { companyId, issueId, reviewerAgentId, returnAssigneeAgentId };
   }
 
@@ -406,6 +425,46 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     return `00000000-0000-4000-8000-${(seedCounter++).toString().padStart(12, "0")}`;
   }
   let seedCounter = 0;
+
+  describe("PATCH superseded close eligibility", () => {
+    async function closeAndReadDecision(opts: SeedOptions = {}) {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue(opts);
+      currentActor = {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId,
+        source: "agent_key",
+      } as Express.Request["actor"];
+
+      const response = await request(app)
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "cancelled", comment: "Superseded by delivery on the default branch." });
+      const [decision] = await db
+        .select()
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, issueId));
+      return { response, decision };
+    }
+
+    it("accepts a repository_delivery card with no pull request or published stamp", async () => {
+      const { response, decision } = await closeAndReadDecision();
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(decision?.outcome).toBe("cancelled");
+    });
+
+    it.each([
+      ["record_only", { deliveryRequirement: "record_only" as const }],
+      ["open pull request", { pullRequestStatus: "open" as const }],
+      ["merged pull request", { pullRequestStatus: "merged" as const }],
+      ["published stamp", { publishedHeadSha: HEAD_A }],
+    ])("refuses the superseded encoding for %s", async (_label, options) => {
+      const { response, decision } = await closeAndReadDecision(options);
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(decision?.outcome).toBe("changes_requested");
+    });
+  });
 
   it("404s when the override flag is off, before any read", async () => {
     const { companyId, issueId } = await seedIssue();

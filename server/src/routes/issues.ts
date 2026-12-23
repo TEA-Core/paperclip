@@ -26017,24 +26017,24 @@ export function issueRoutes(
     const nextStatus = updateFields.status ?? existing.status;
     // SUP-28073: superseded-close eligibility, proved here (the transition
     // engine is pure). Only a non-board `cancelled` write is considered; the
-    // card must carry no open or unmerged pull_request work product of its
-    // own and no already-published merge stamp (approvalStatus anchor).
+    // card must require repository delivery, carry no pull_request work
+    // product of its own, and have no already-published merge stamp.
     const supersededCloseEligible = requestedTransitionStatus === "cancelled" && req.actor.type !== "board"
       ? await (async () => {
+          if (existing.deliveryRequirement !== "repository_delivery") return false;
           const rawState = existing.executionState as { approvalStatus?: { publishedHeadSha?: unknown } } | null;
           if (typeof rawState?.approvalStatus?.publishedHeadSha === "string" && rawState.approvalStatus.publishedHeadSha) return false;
-          const ownUnmergedPr = await db
+          const ownPr = await db
             .select({ id: issueWorkProducts.id })
             .from(issueWorkProducts)
             .where(
               and(
                 eq(issueWorkProducts.issueId, existing.id),
                 eq(issueWorkProducts.type, "pull_request"),
-                ne(issueWorkProducts.status, "merged"),
               ),
             )
             .then((rows) => rows[0] ?? null);
-          return ownUnmergedPr === null;
+          return ownPr === null;
         })()
       : false;
     const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
