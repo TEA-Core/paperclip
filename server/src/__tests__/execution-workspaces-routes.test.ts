@@ -837,7 +837,8 @@ describe("execution workspace routes", () => {
 
   it("forwards agent and key ids from an agent-key actor into the archive detach", async () => {
     // An agent-key archive must carry the agent and key ids into the detach
-    // so the card-side row attributes the close to the key that caused it.
+    // so the service can resolve the responsible user to the key owner.
+    // The key id itself is not stored on the row; only the board key id is.
     const agentId = "22222222-2222-4222-8222-222222222222";
     const agentKeyId = "33333333-3333-4333-8333-333333333333";
     mockExecutionWorkspaceService.getById.mockResolvedValue({
@@ -888,6 +889,139 @@ describe("execution workspace routes", () => {
       agentApiKeyId: agentKeyId,
       boardApiKeyId: null,
     });
+  });
+
+  it("forwards an agent key id alongside a run id into the archive detach", async () => {
+    // A13 guard: when the request carries both a run id and an agent key,
+    // the archive detach must still carry the key. Dropping it whenever a
+    // run id is present loses key attribution and misroutes responsibility.
+    const agentId = "44444444-4444-4222-8222-222222222222";
+    const runId = "55555555-5555-4333-8333-333333333333";
+    const agentKeyId = "66666666-6666-4444-8444-444444444444";
+    mockExecutionWorkspaceService.getById.mockResolvedValue({
+      id: "workspace-agent-run-1",
+      companyId: "company-1",
+      sourceIssueId: "issue-1",
+      status: "active",
+      mode: "shared_workspace",
+      providerType: "git_worktree",
+      branchName: "feature-branch",
+      projectWorkspaceId: null,
+      projectId: null,
+      cwd: "/tmp/worktree",
+    });
+    mockExecutionWorkspaceService.getCloseReadiness.mockResolvedValue({
+      state: "ready",
+      blockingReasons: [],
+    });
+    mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock.mockResolvedValue({
+      outcome: "archived",
+      workspace: { id: "workspace-agent-run-1", companyId: "company-1", status: "archived" },
+      capturedGeneration: 3,
+    });
+    mockExecutionWorkspaceService.fenceClosedWorkspaceDestruction.mockResolvedValue({
+      skippedReopened: false,
+      result: { cleaned: true, warnings: [] },
+    });
+
+    const res = await request(createApp({
+      type: "agent",
+      agentId,
+      runId,
+      source: "agent_key",
+      keyId: agentKeyId,
+      companyId: "company-1",
+      companyIds: ["company-1"],
+      isInstanceAdmin: false,
+    }))
+      .patch("/api/execution-workspaces/workspace-agent-run-1")
+      .send({ status: "archived", cleanupReason: "agent_run_close" });
+
+    expect(res.status).toBe(200);
+    const archiveCalls = mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock.mock.calls;
+    expect(archiveCalls).toHaveLength(1);
+    const [call] = archiveCalls;
+    expect(call[0].detach).toMatchObject({
+      companyId: "company-1",
+      detachOpenIssues: true,
+      cleanupReason: "agent_run_close",
+      cause: "direct_archive",
+      actor: {
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        runId,
+        agentApiKeyId: agentKeyId,
+        boardApiKeyId: null,
+      },
+    });
+    expect(call[0].detach.archivedAt).toBe(call[0].closedAt);
+  });
+
+  it("forwards a board key id alongside a run id into the archive detach", async () => {
+    // B13 guard: when the request carries both a run id and a board key,
+    // the archive detach must still carry the key so the card-side row
+    // names it. Dropping it whenever a run id is present loses the row's
+    // key correlation.
+    const boardKeyId = "77777777-7777-4111-8111-111111111111";
+    const runId = "88888888-8888-4333-8333-333333333333";
+    mockExecutionWorkspaceService.getById.mockResolvedValue({
+      id: "workspace-board-run-1",
+      companyId: "company-1",
+      sourceIssueId: "issue-1",
+      status: "active",
+      mode: "shared_workspace",
+      providerType: "git_worktree",
+      branchName: "feature-branch",
+      projectWorkspaceId: null,
+      projectId: null,
+      cwd: "/tmp/worktree",
+    });
+    mockExecutionWorkspaceService.getCloseReadiness.mockResolvedValue({
+      state: "ready",
+      blockingReasons: [],
+    });
+    mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock.mockResolvedValue({
+      outcome: "archived",
+      workspace: { id: "workspace-board-run-1", companyId: "company-1", status: "archived" },
+      capturedGeneration: 3,
+    });
+    mockExecutionWorkspaceService.fenceClosedWorkspaceDestruction.mockResolvedValue({
+      skippedReopened: false,
+      result: { cleaned: true, warnings: [] },
+    });
+
+    const res = await request(createApp({
+      type: "board",
+      userId: "board-user",
+      runId,
+      source: "board_key",
+      keyId: boardKeyId,
+      companyIds: ["company-1"],
+      isInstanceAdmin: false,
+    }))
+      .patch("/api/execution-workspaces/workspace-board-run-1")
+      .send({ status: "archived", cleanupReason: "board_run_close" });
+
+    expect(res.status).toBe(200);
+    const archiveCalls = mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock.mock.calls;
+    expect(archiveCalls).toHaveLength(1);
+    const [call] = archiveCalls;
+    expect(call[0].detach).toMatchObject({
+      companyId: "company-1",
+      detachOpenIssues: true,
+      cleanupReason: "board_run_close",
+      cause: "direct_archive",
+      actor: {
+        actorType: "user",
+        actorId: "board-user",
+        agentId: null,
+        runId,
+        agentApiKeyId: null,
+        boardApiKeyId: boardKeyId,
+      },
+    });
+    expect(call[0].detach.archivedAt).toBe(call[0].closedAt);
   });
 
   it("archives without a detach spec for non-shared modes", async () => {
