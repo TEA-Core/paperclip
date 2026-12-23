@@ -473,6 +473,31 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(charges.find(charge => charge.model === "exact")?.pricingProvenance).not.toHaveProperty("tokenCountCapped");
   });
 
+  it.each(["inputTokens", "cachedInputTokens", "cacheWriteTokens", "outputTokens"] as const)("marks every model part when an aggregate %s cap is unassignable", async field => {
+    const lower = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+    const upper = Number.MAX_SAFE_INTEGER - lower;
+    const aggregateUsage = { inputTokens: 30, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 3,
+      [field]: Number.MAX_SAFE_INTEGER };
+    const firstUsage = { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1, [field]: lower };
+    const secondUsage = { inputTokens: 20, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 2, [field]: upper };
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "aggregate", billingType: "metered_api", costUsd: 0.03,
+      ...aggregateUsage,
+      usageByModel: [
+        { model: "first", costUsd: 0.01, usage: firstUsage },
+        { model: "second", costUsd: 0.02, usage: secondUsage },
+      ],
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const charges = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charges).toHaveLength(2);
+    expect(charges).toEqual(expect.arrayContaining([
+      expect.objectContaining({ model: "first", costStatus: "estimated" }),
+      expect.objectContaining({ model: "second", costStatus: "estimated" }),
+    ]));
+    for (const charge of charges) expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
   it("preserves per-model evidence byte-for-byte when a supplementary character crosses the former cut", async () => {
     const evidence = "p".repeat(924) + "\u{1F600}";
     const owner = await seed({ usageJson: {

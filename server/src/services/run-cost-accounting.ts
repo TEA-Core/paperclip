@@ -414,10 +414,12 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     if (validParts) {
       const partBaseProvenance = { ...baseProvenance };
       delete partBaseProvenance.tokenCountCapped;
+      const unassignedAggregateCap = cappedReceipt
+        && !parts.some(part => hasCappedTokenCount(object(part.usage)));
       let allocated = 0n;
       for (const [index, part] of parts.entries()) {
         const partUsage = object(part.usage);
-        const cappedPart = hasCappedTokenCount(partUsage);
+        const cappedPart = unassignedAggregateCap || hasCappedTokenCount(partUsage);
         const remainder = costUnits - allocated;
         const reported = usdToUnits(amount(part.costUsd) ?? 0);
         const partUnits = billingType === "subscription_included" ? 0n : index === parts.length - 1 ? remainder : reported < remainder ? reported : remainder;
