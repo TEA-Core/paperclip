@@ -38,7 +38,7 @@ function fixture({ prs = [], remoteHead = prs[0]?.headRefOid ?? '', changed = fa
     if (args[0] === 'push' && pushError) throw pushError;
     return '';
   };
-  return { calls, run: (overrides = {}) => publishRefresh({ repository, headSha: prepared,
+  return { calls, run: (overrides = {}) => publishRefresh({ repository, headSha: prepared, baseRef: 'master',
     bodyFile: '/body.md', gh, git, ...overrides }) };
 }
 
@@ -160,7 +160,7 @@ test('real git reuses identical files across different base commits and pushes c
     commit('master advance');
     writeFileSync(path.join(checkout, 'pnpm-lock.yaml'), 'new\n');
     const newHead = commit('same refresh');
-    const execute = (headSha) => publishRefresh({ repository, headSha, bodyFile: '/body.md', gh: (args) => {
+    const execute = (headSha) => publishRefresh({ repository, headSha, bodyFile: '/body.md', baseRef: 'master', gh: (args) => {
       if (args[1] === 'view') return JSON.stringify({ headRefOid: oldHead, changedFiles: 1, files: [{ path: 'pnpm-lock.yaml' }] });
       return args[0] === 'api' ? JSON.stringify([[apiPull(pull({ headRefOid: oldHead }))]]) : '';
     }, git: (args) => git(...args) });
@@ -190,7 +190,7 @@ test('rejects an invalid refresh base branch', () => {
 
 // Drive the real CLI entry point with stub `gh`/`git` executables, so the
 // GITHUB_REF_NAME -> baseRef handoff (not just the function argument) is pinned.
-function runPublisherCli({ existing }) {
+function runPublisherCli({ existing, ref }) {
   const root = mkdtempSync(path.join(tmpdir(), 'refresh-publish-cli-'));
   try {
     const bin = path.join(root, 'bin');
@@ -204,7 +204,7 @@ const repo = process.env.GITHUB_REPOSITORY;
 const prev = 'b'.repeat(40);
 const pr = { html_url: 'https://github.com/TEA-Core/paperclip/pull/123', user: { login: 'paperclip-lockfile-bot[bot]' }, auto_merge: null,
   head: { ref: 'chore/refresh-lockfile', sha: prev, repo: { full_name: repo } },
-  base: { ref: 'fold/tea-patches-v2026.722.0', repo: { full_name: repo } } };
+  base: { ref: process.env.GITHUB_REF_NAME, repo: { full_name: repo } } };
 if (args[0] === 'api') process.stdout.write(JSON.stringify([process.env.STUB_EXISTING === '1' ? [pr] : []]));
 else if (args[0] === 'pr' && args[1] === 'view') process.stdout.write(JSON.stringify({ headRefOid: prev, changedFiles: 1, files: [{ path: 'pnpm-lock.yaml' }] }));
 else if (args[0] === 'pr' && args[1] === 'create') process.stdout.write('https://github.com/TEA-Core/paperclip/pull/124');
@@ -224,33 +224,53 @@ else if (args[0] === 'ls-remote' && process.env.STUB_EXISTING === '1') process.s
     const output = path.join(root, 'github-output.txt');
     writeFileSync(output, '');
     const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lockfile-refresh-pr.mjs');
-    const result = spawnSync(process.execPath, [script], { encoding: 'utf8',
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log, STUB_EXISTING: existing ? '1' : '0',
-        GITHUB_REPOSITORY: 'TEA-Core/paperclip', GITHUB_REF_NAME: 'fold/tea-patches-v2026.722.0',
-        PREPARED_HEAD_SHA: 'a'.repeat(40), RUNNER_TEMP: root, GITHUB_OUTPUT: output } });
-    const calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log, STUB_EXISTING: existing ? '1' : '0',
+      GITHUB_REPOSITORY: 'TEA-Core/paperclip',
+      PREPARED_HEAD_SHA: 'a'.repeat(40), RUNNER_TEMP: root, GITHUB_OUTPUT: output };
+    if (ref) env.GITHUB_REF_NAME = ref; else delete env.GITHUB_REF_NAME;
+    const result = spawnSync(process.execPath, [script], { encoding: 'utf8', env });
+    let calls = [];
+    try {
+      calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    } catch { /* a missing-branch failure happens before any stub runs */ }
     return { result, output: readFileSync(output, 'utf8'), calls };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }
 
-test('CLI reuses an existing fold-base refresh request without pushing', () => {
-  const { result, output, calls } = runPublisherCli({ existing: true });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(output, /^pr_url=https:\/\/github\.com\/TEA-Core\/paperclip\/pull\/123$/m);
-  assert.match(output, /^reused=true$/m);
-  assert.ok(calls.some((args) => args.includes('base=fold/tea-patches-v2026.722.0')), 'lookup must use the fold base from GITHUB_REF_NAME');
-  assert.equal(calls.some((args) => args[0] === 'git' && args[1] === 'push'), false, 'reuse must not push a new head');
-  assert.equal(calls.some((args) => args[0] === 'gh' && args[2] === 'create'), false, 'reuse must not create another request');
-});
+// One table for every branch shape the CLI must handle, including a
+// plus-bearing name and the missing-branch failure.
+const CLI_BASE_CASES = [
+  { ref: 'master' },
+  { ref: 'fold/tea-patches-v2026.722.0' },
+  { ref: 'fold/release+stable' },
+  { ref: '--bad' },
+  { ref: null },
+];
 
-test('CLI creates a new refresh request against the fold base from GITHUB_REF_NAME', () => {
-  const { result, output, calls } = runPublisherCli({ existing: false });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(output, /^pr_url=https:\/\/github\.com\/TEA-Core\/paperclip\/pull\/124$/m);
-  assert.ok(calls.some((args) => args.includes('base=fold/tea-patches-v2026.722.0')), 'lookup must use the fold base from GITHUB_REF_NAME');
-  const create = calls.find((args) => args[0] === 'gh' && args[2] === 'create');
-  assert.ok(create, 'a new refresh request must be created');
-  assert.equal(create[create.indexOf('--base') + 1], 'fold/tea-patches-v2026.722.0');
+test('CLI publisher uses the base branch from GITHUB_REF_NAME', () => {
+  for (const { ref } of CLI_BASE_CASES) {
+    if (!ref || ref.startsWith('-')) {
+      const { result, calls } = runPublisherCli({ existing: true, ref });
+      assert.notEqual(result.status, 0, 'a missing base branch must fail');
+      assert.match(result.stderr, /GITHUB_REF_NAME must name the refresh base branch/);
+      assert.equal(calls.length, 0, 'a missing base branch must fail before any gh or git call');
+      continue;
+    }
+    const reused = runPublisherCli({ existing: true, ref });
+    assert.equal(reused.result.status, 0, reused.result.stderr);
+    assert.match(reused.output, /^pr_url=https:\/\/github\.com\/TEA-Core\/paperclip\/pull\/123$/m);
+    assert.match(reused.output, /^reused=true$/m);
+    assert.ok(reused.calls.some((args) => args.includes(`base=${ref}`)), `lookup must use base ${ref}`);
+    assert.equal(reused.calls.some((args) => args[0] === 'git' && args[1] === 'push'), false, 'reuse must not push a new head');
+    assert.equal(reused.calls.some((args) => args[0] === 'gh' && args[2] === 'create'), false, 'reuse must not create another request');
+
+    const created = runPublisherCli({ existing: false, ref });
+    assert.equal(created.result.status, 0, created.result.stderr);
+    assert.match(created.output, /^pr_url=https:\/\/github\.com\/TEA-Core\/paperclip\/pull\/124$/m);
+    const create = created.calls.find((args) => args[0] === 'gh' && args[2] === 'create');
+    assert.ok(create, 'a new refresh request must be created');
+    assert.equal(create[create.indexOf('--base') + 1], ref, `creation must use base ${ref}`);
+  }
 });

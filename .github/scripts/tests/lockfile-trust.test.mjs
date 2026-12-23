@@ -386,15 +386,22 @@ test('the policy step fails when the loaded policy exits without reporting a wri
   }
 });
 
-// Drive the real `merged` CLI with stub `gh`/`git`, so the GITHUB_REF_NAME
-// fallback (when DEFAULT_BRANCH is unset) is pinned end to end.
-test('merged CLI falls back to GITHUB_REF_NAME when DEFAULT_BRANCH is unset', () => {
+// Drive the real `merged` CLI with stub `gh`/`git`, over one table of branch
+// shapes, so the GITHUB_REF_NAME fallback is pinned end to end.
+const CLI_BASE_CASES = [
+  { ref: 'master' },
+  { ref: 'fold/tea-patches-v2026.722.0' },
+  { ref: 'fold/release+stable' },
+  { ref: '--bad' },
+  { ref: null },
+];
+
+function runMergedCli(ref) {
   const root = mkdtempSync(path.join(tmpdir(), 'lockfile-trust-merged-cli-'));
   try {
     const bin = path.join(root, 'bin');
     mkdirSync(bin);
     const log = path.join(root, 'calls.jsonl');
-    const lockCommit = 'd'.repeat(40);
     const ghStub = `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
@@ -405,7 +412,7 @@ if (endpoint.includes('/pulls/') && endpoint.includes('/commits?')) {
   process.stdout.write(JSON.stringify({ sha: 'a'.repeat(40), login: 'dependabot[bot]', committer: 'web-flow', verified: true }) + String.fromCharCode(10));
 } else if (endpoint.endsWith('/commits/' + lockCommit + '/pulls')) {
   process.stdout.write(JSON.stringify([{ number: 7, user: { login: 'dependabot[bot]' }, merged_at: '2026-01-01T00:00:00Z',
-    merge_commit_sha: lockCommit, base: { ref: 'fold/tea-patches-v2026.722.0' }, head: { sha: 'e'.repeat(40) } }]));
+    merge_commit_sha: lockCommit, base: { ref: process.env.GITHUB_REF_NAME }, head: { sha: 'e'.repeat(40) } }]));
 } else if (endpoint.includes('/git/trees/')) {
   process.stdout.write('f'.repeat(40));
 } else if (endpoint.endsWith('/commits/' + lockCommit)) {
@@ -424,16 +431,29 @@ if (process.argv[2] === 'show') process.stdout.write('lock-bytes');
     const output = path.join(root, 'github-output.txt');
     writeFileSync(output, '');
     const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log,
-      GITHUB_REPOSITORY: 'TEA-Core/paperclip', GITHUB_SHA: 'e'.repeat(40),
-      GITHUB_REF_NAME: 'fold/tea-patches-v2026.722.0', GITHUB_OUTPUT: output };
+      GITHUB_REPOSITORY: 'TEA-Core/paperclip', GITHUB_SHA: 'e'.repeat(40), GITHUB_OUTPUT: output };
     delete env.DEFAULT_BRANCH;
+    if (ref) env.GITHUB_REF_NAME = ref; else delete env.GITHUB_REF_NAME;
     const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lockfile-trust.mjs');
     const result = spawnSync(process.execPath, [script, 'merged'], { encoding: 'utf8', env });
-    assert.equal(result.status, 0, result.stderr);
-    const expected = createHash('sha256').update('lock-bytes').digest('hex');
-    assert.match(readFileSync(output, 'utf8'), new RegExp(`^trusted_lock_sha256=${expected}$`, 'm'),
-      'a verified fold-base Dependabot merge must emit its trusted lock hash via the GITHUB_REF_NAME fallback');
+    return { result, output: readFileSync(output, 'utf8') };
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('merged CLI uses the base branch from GITHUB_REF_NAME', () => {
+  const expected = createHash('sha256').update('lock-bytes').digest('hex');
+  for (const { ref } of CLI_BASE_CASES) {
+    const { result, output } = runMergedCli(ref);
+    if (!ref || ref.startsWith('-')) {
+      assert.notEqual(result.status, 0, 'a missing base branch must fail');
+      assert.match(result.stderr, /GITHUB_REF_NAME must name the refresh base branch/);
+      assert.doesNotMatch(output, /trusted_lock_sha256=[0-9a-f]{64}/, 'a missing base branch must not emit a trusted hash');
+      continue;
+    }
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(output, new RegExp(`^trusted_lock_sha256=${expected}$`, 'm'),
+      `a verified ${ref} Dependabot merge must emit its trusted lock hash`);
   }
 });

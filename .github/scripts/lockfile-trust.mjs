@@ -36,6 +36,14 @@ export const REFRESH_BRANCH = 'chore/refresh-lockfile';
 export const REFRESH_PR_AUTHOR = 'github-actions[bot]';
 export const REFRESH_APP_PR_AUTHOR = 'paperclip-lockfile-bot[bot]';
 export const isRefreshPrAuthor = (author) => author === REFRESH_PR_AUTHOR || author === REFRESH_APP_PR_AUTHOR;
+// The one place the refresh commands read their base branch from the environment.
+// No workflow sets DEFAULT_BRANCH for these commands, and a missing branch must
+// fail loudly instead of silently falling back to a branch this fork may not have.
+export function refreshBaseBranch(env = process.env) {
+  const baseRef = env.GITHUB_REF_NAME;
+  if (!baseRef || baseRef.startsWith('-')) throw new Error('GITHUB_REF_NAME must name the refresh base branch');
+  return baseRef;
+}
 // GitHub commits and signs Dependabot commits as web-flow. A verified signature proves only who
 // committed, and anyone can set the author field, so require GitHub as the committer as well.
 export const GITHUB_COMMITTER_LOGIN = 'web-flow';
@@ -192,7 +200,7 @@ function checkPullRequest() {
 function checkMerged() {
   const repository = required('GITHUB_REPOSITORY');
   const head = required('GITHUB_SHA');
-  const defaultBranch = process.env.DEFAULT_BRANCH || process.env.GITHUB_REF_NAME || 'master';
+  const defaultBranch = refreshBaseBranch();
   const lockCommit = run('gh', ['api', `repos/${repository}/commits?sha=${head}&path=${LOCKFILE}&per_page=1`, '--jq', '.[0].sha // empty']);
   const pull = lockCommit
     ? findMergedDependabotPull(JSON.parse(run('gh', ['api', `repos/${repository}/commits/${lockCommit}/pulls`])), lockCommit, defaultBranch)

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { isRefreshPrAuthor, LOCKFILES, REFRESH_BRANCH, REFRESH_PR_AUTHOR, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
+import { isRefreshPrAuthor, LOCKFILES, refreshBaseBranch, REFRESH_BRANCH, REFRESH_PR_AUTHOR, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
 
 export const REFRESH_FILES = [...LOCKFILES, ...REPORT_LOCK_FILES, 'tests/runner-e2e/source-sdk-public-inputs.json'];
 
@@ -10,10 +10,10 @@ const gitCommand = (args) => execFileSync('git', [
   '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', ...args,
 ], { encoding: 'utf8' }).trim();
 
-export function publishRefresh({ repository, headSha, bodyFile, baseRef = 'master', gh = ghCommand, git = gitCommand }) {
+export function publishRefresh({ repository, headSha, bodyFile, baseRef, gh = ghCommand, git = gitCommand }) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error('Invalid refresh repository');
   if (headSha && !/^[a-f0-9]{40}$/.test(headSha)) throw new Error('Invalid prepared commit');
-  if (!/^[A-Za-z0-9][\w./-]*$/.test(baseRef) || baseRef.includes('..')) throw new Error('Invalid refresh base branch');
+  if (!baseRef || baseRef.startsWith('-')) throw new Error('Invalid refresh base branch');
   const owner = repository.split('/')[0];
   const candidates = JSON.parse(gh(['api', '--method', 'GET', `repos/${repository}/pulls`,
     '-f', 'state=open', '-f', `base=${baseRef}`, '-f', `head=${owner}:${REFRESH_BRANCH}`, '--paginate', '--slurp'])).flat();
@@ -66,7 +66,7 @@ export function publishRefresh({ repository, headSha, bodyFile, baseRef = 'maste
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const result = publishRefresh({ repository: process.env.GITHUB_REPOSITORY, headSha: process.env.PREPARED_HEAD_SHA,
-    baseRef: process.env.GITHUB_REF_NAME,
+    baseRef: refreshBaseBranch(),
     bodyFile: `${process.env.RUNNER_TEMP}/lockfile-pr-body.md` });
   appendFileSync(process.env.GITHUB_OUTPUT, `pr_url=${result.prUrl}\nhead_sha=${result.headSha}\nreused=${result.reused}\n`);
   console.log(result.prUrl ? `${result.reused ? 'Reused' : 'Published'} refresh ${result.headSha}: ${result.prUrl}` : 'No refresh is needed.');

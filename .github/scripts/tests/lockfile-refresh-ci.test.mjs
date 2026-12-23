@@ -33,7 +33,7 @@ function fixture({ runs = [run], jobs = [job], currentRun = run, currentPr = pr,
     if (endpoint.endsWith('/pulls/123')) return currentPr;
     throw new Error(`Unexpected endpoint ${endpoint}`);
   };
-  return { reads, writes, execute: (options = {}) => retryEligiblePolicy({ repository, headSha, prUrl,
+  return { reads, writes, execute: (options = {}) => retryEligiblePolicy({ repository, headSha, prUrl, baseRef: 'master',
     eligible: true, reused: true, read, rerun: (endpoint) => writes.push(endpoint), ...options }) };
 }
 
@@ -149,9 +149,17 @@ test('a fold-base refresh PR can authorize a retry, a master-base one cannot und
   assert.equal(g.writes.length, 0);
 });
 
-// Drive the real CLI entry point with a stub `gh`, so the
-// GITHUB_REF_NAME -> baseRef handoff (not just the function argument) is pinned.
-test('CLI retries an eligible fold-base refresh using GITHUB_REF_NAME', () => {
+// Drive the real CLI entry point with a stub `gh`, over one table of branch
+// shapes, so the GITHUB_REF_NAME -> baseRef handoff is pinned end to end.
+const CLI_BASE_CASES = [
+  { ref: 'master' },
+  { ref: 'fold/tea-patches-v2026.722.0' },
+  { ref: 'fold/release+stable' },
+  { ref: '--bad' },
+  { ref: null },
+];
+
+function runRetryCli(ref) {
   const root = mkdtempSync(path.join(tmpdir(), 'refresh-retry-cli-'));
   try {
     const bin = path.join(root, 'bin');
@@ -170,7 +178,7 @@ const job = { id: 202, run_id: 101, run_attempt: 2, head_sha: sha, name: 'ci / p
   status: 'completed', conclusion: 'failure', steps: [{ name: 'Recheck refresh package ages', conclusion: 'failure' }] };
 const pr = { state: 'open', user: { login: 'paperclip-lockfile-bot[bot]' },
   head: { sha, ref: 'chore/refresh-lockfile', repo: { full_name: repo } },
-  base: { ref: 'fold/tea-patches-v2026.722.0', repo: { full_name: repo } } };
+  base: { ref: process.env.GITHUB_REF_NAME, repo: { full_name: repo } } };
 const endpoint = args.find((arg) => arg.startsWith('repos/')) ?? '';
 if (endpoint.includes('/workflows/pr.yml/runs?')) process.stdout.write(JSON.stringify([{ workflow_runs: [] }, { workflow_runs: [run] }]));
 else if (endpoint.includes('/jobs?filter=all')) process.stdout.write(JSON.stringify([{ jobs: [] }, { jobs: [job] }]));
@@ -180,17 +188,34 @@ else if (endpoint.endsWith('/pulls/123')) process.stdout.write(JSON.stringify(pr
     writeFileSync(path.join(bin, 'gh'), ghStub);
     chmodSync(path.join(bin, 'gh'), 0o755);
     const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lockfile-refresh-ci.mjs');
-    const result = spawnSync(process.execPath, [script], { encoding: 'utf8',
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log,
-        GITHUB_REPOSITORY: 'TEA-Core/paperclip', GITHUB_REF_NAME: 'fold/tea-patches-v2026.722.0',
-        HEAD_SHA: 'a'.repeat(40), PR_URL: 'https://github.com/TEA-Core/paperclip/pull/123',
-        AGE_ELIGIBLE: 'true', REUSED_HEAD: 'true' } });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /Retried age-policy job 202/);
-    const calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
-    assert.ok(calls.some((args) => args.includes('--method') && args.includes('POST')
-      && args.some((arg) => arg.endsWith('/actions/jobs/202/rerun'))), 'the CLI must rerun the failed age-policy job');
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log,
+      GITHUB_REPOSITORY: 'TEA-Core/paperclip',
+      HEAD_SHA: 'a'.repeat(40), PR_URL: 'https://github.com/TEA-Core/paperclip/pull/123',
+      AGE_ELIGIBLE: 'true', REUSED_HEAD: 'true' };
+    if (ref) env.GITHUB_REF_NAME = ref; else delete env.GITHUB_REF_NAME;
+    const result = spawnSync(process.execPath, [script], { encoding: 'utf8', env });
+    let calls = [];
+    try {
+      calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    } catch { /* a missing-branch failure happens before any stub runs */ }
+    return { result, calls };
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('CLI retry uses the base branch from GITHUB_REF_NAME', () => {
+  for (const { ref } of CLI_BASE_CASES) {
+    const { result, calls } = runRetryCli(ref);
+    if (!ref || ref.startsWith('-')) {
+      assert.notEqual(result.status, 0, 'a missing base branch must fail');
+      assert.match(result.stderr, /GITHUB_REF_NAME must name the refresh base branch/);
+      assert.equal(calls.some((args) => args.includes('POST')), false, 'a missing base branch must not rerun a job');
+      continue;
+    }
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Retried age-policy job 202/);
+    assert.ok(calls.some((args) => args.includes('POST')
+      && args.some((arg) => arg.endsWith('/actions/jobs/202/rerun'))), `the CLI must rerun the failed age-policy job for base ${ref}`);
   }
 });
