@@ -17,6 +17,7 @@ import { createRunUsageRecorder, persistUsageReceipt, type UsageReceiptEnvelope 
 import * as usageReceipts from "./usage-receipts.js";
 import * as budgetTracing from "./budget-tracing.js";
 import { billingReconciliationService } from "./billing-reconciliation.js";
+import { createCostEventInTransaction } from "./costs.js";
 import { accountingIntegrityService } from "./accounting-integrity.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { recordLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
@@ -465,6 +466,36 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
     expect(charge).toMatchObject({ inputTokens: Number.MAX_SAFE_INTEGER, costStatus: "unpriced" });
     expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
+  it.each([
+    { name: "omitted", provenance: { source: "provider_reported", version: "test" } },
+    { name: "true", provenance: { source: "provider_reported", version: "test", tokenCountCapped: true } },
+    { name: "false", provenance: { source: "provider_reported", version: "test", tokenCountCapped: false } },
+  ])("accepts a $name tokenCountCapped marker through cost event creation", async ({ provenance }) => {
+    const owner = await seed();
+    const event = await createCostEventInTransaction(db, owner.companyId, {
+      agentId: owner.agentId, heartbeatRunId: owner.runId, provider: "test", biller: "test", model: "test",
+      billingType: "metered_api", costStatus: "reported", inputTokens: 10, cachedInputTokens: 0, outputTokens: 2,
+      pricingProvenance: provenance, costCents: 2, occurredAt: new Date(),
+    }, [], undefined, { deferBudgetEvaluation: true });
+    expect(event.pricingProvenance).toEqual(provenance);
+    expect(await db.select().from(costEvents).where(eq(costEvents.companyId, owner.companyId))).toHaveLength(1);
+  });
+
+  it.each([
+    { name: "null", tokenCountCapped: null },
+    { name: "string", tokenCountCapped: "true" },
+    { name: "number", tokenCountCapped: 1 },
+    { name: "object", tokenCountCapped: {} },
+  ])("rejects a $name tokenCountCapped marker through cost event creation and writes no event", async ({ tokenCountCapped }) => {
+    const owner = await seed();
+    await expect(createCostEventInTransaction(db, owner.companyId, {
+      agentId: owner.agentId, heartbeatRunId: owner.runId, provider: "test", biller: "test", model: "test",
+      billingType: "metered_api", costStatus: "reported", inputTokens: 10, cachedInputTokens: 0, outputTokens: 2,
+      pricingProvenance: { source: "provider_reported", version: "test", tokenCountCapped } as never, costCents: 2, occurredAt: new Date(),
+    })).rejects.toThrow("Invalid cost receipt");
+    expect(await db.select().from(costEvents).where(eq(costEvents.companyId, owner.companyId))).toHaveLength(0);
   });
 
   it("settles while company and agent accounting rows are held by unrelated writers", async () => {
