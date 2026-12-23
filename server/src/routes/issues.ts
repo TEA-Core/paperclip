@@ -26015,6 +26015,28 @@ export function issueRoutes(
         ? await prepareForgeReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor)
         : await prepareReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor);
     const nextStatus = updateFields.status ?? existing.status;
+    // SUP-28073: superseded-close eligibility, proved here (the transition
+    // engine is pure). Only a non-board `cancelled` write is considered; the
+    // card must carry no open or unmerged pull_request work product of its
+    // own and no already-published merge stamp (approvalStatus anchor).
+    const supersededCloseEligible = requestedTransitionStatus === "cancelled" && req.actor.type !== "board"
+      ? await (async () => {
+          const rawState = existing.executionState as { approvalStatus?: { publishedHeadSha?: unknown } } | null;
+          if (typeof rawState?.approvalStatus?.publishedHeadSha === "string" && rawState.approvalStatus.publishedHeadSha) return false;
+          const ownUnmergedPr = await db
+            .select({ id: issueWorkProducts.id })
+            .from(issueWorkProducts)
+            .where(
+              and(
+                eq(issueWorkProducts.issueId, existing.id),
+                eq(issueWorkProducts.type, "pull_request"),
+                ne(issueWorkProducts.status, "merged"),
+              ),
+            )
+            .then((rows) => rows[0] ?? null);
+          return ownUnmergedPr === null;
+        })()
+      : false;
     const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
       ? { patch: {} }
       : applyIssueExecutionPolicyTransition({
@@ -26047,6 +26069,7 @@ export function issueRoutes(
         executionState: existing.executionState,
         requestedStatus: requestedTransitionStatus,
       }),
+      supersededCloseEligible,
       decidedStageIds: durableApprovals?.stageIds,
       decisionApprovedStageIds: durableApprovals?.decisionApprovedStageIds,
       decidedStagesHeadSha: durableApprovalBinding && "proof" in durableApprovalBinding ? durableApprovalBinding.proof.headSha : undefined,
