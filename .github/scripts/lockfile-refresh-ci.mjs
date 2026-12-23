@@ -8,7 +8,7 @@ const readJson = (endpoint, pages = false) => JSON.parse(execFileSync('gh',
 const rerunJob = (endpoint) => execFileSync('gh', ['api', '--method', 'POST', endpoint], { encoding: 'utf8' });
 const positiveId = (value) => Number.isSafeInteger(value) && value > 0;
 
-export function retryEligiblePolicy({ repository, headSha, prUrl, eligible, reused, read = readJson, rerun = rerunJob }) {
+export function retryEligiblePolicy({ repository, headSha, prUrl, eligible, reused, baseRef = 'master', read = readJson, rerun = rerunJob }) {
   if (!eligible || !reused) return { rerun: false, reason: 'No eligible reused refresh' };
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[a-f0-9]{40}$/.test(headSha)) throw new Error('Invalid refresh identity');
   const prefix = `https://github.com/${repository}/pull/`;
@@ -42,7 +42,7 @@ export function retryEligiblePolicy({ repository, headSha, prUrl, eligible, reus
   }
   if (pr.state !== 'open' || pr.user?.login !== REFRESH_APP_PR_AUTHOR || pr.head?.sha !== headSha
     || pr.head.ref !== REFRESH_BRANCH || pr.head.repo?.full_name !== repository
-    || pr.base?.ref !== 'master' || pr.base.repo?.full_name !== repository) {
+    || pr.base?.ref !== baseRef || pr.base.repo?.full_name !== repository) {
     return { rerun: false, reason: 'The refresh identity changed' };
   }
   rerun(`repos/${repository}/actions/jobs/${job.id}/rerun`);
@@ -51,6 +51,7 @@ export function retryEligiblePolicy({ repository, headSha, prUrl, eligible, reus
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const result = retryEligiblePolicy({ repository: process.env.GITHUB_REPOSITORY, headSha: process.env.HEAD_SHA,
+    baseRef: process.env.GITHUB_REF_NAME,
     prUrl: process.env.PR_URL, eligible: process.env.AGE_ELIGIBLE === 'true', reused: process.env.REUSED_HEAD === 'true' });
   console.log(result.rerun ? `Retried age-policy job ${result.jobId} and its dependents.` : result.reason);
 }

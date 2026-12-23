@@ -134,3 +134,12 @@ test('invalid identities and API faults cannot issue a write', () => {
   assert.throws(() => f.execute(), /API unavailable/);
   assert.equal(f.writes.length, 0);
 });
+
+test('a fold-base refresh PR can authorize a retry, a master-base one cannot under that base', () => {
+  const foldPr = { ...pr, base: { ref: 'fold/tea-patches-v2026.722.0', repo: { full_name: repository } } };
+  const f = fixture({ currentPr: foldPr });
+  assert.deepEqual(f.execute({ baseRef: 'fold/tea-patches-v2026.722.0' }), { rerun: true, jobId: job.id });
+  const g = fixture({ currentPr: foldPr });
+  assert.equal(g.execute().rerun, false);
+  assert.equal(g.writes.length, 0);
+});

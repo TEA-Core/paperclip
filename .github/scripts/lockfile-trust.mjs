@@ -12,7 +12,7 @@
  *
  * Usage:
  *   node .github/scripts/lockfile-trust.mjs pr      # PR policy job
- *   node .github/scripts/lockfile-trust.mjs merged  # refresh workflow on master
+ *   node .github/scripts/lockfile-trust.mjs merged  # refresh workflow on its base branch
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -183,16 +183,16 @@ function checkPullRequest() {
 }
 
 /**
- * On master: report the committed lockfile's SHA-256 when its last change is a GitHub-signed merge
+ * On the base branch: report the committed lockfile's SHA-256 when its last change is a GitHub-signed merge
  * of a Dependabot pull request whose head lockfile bytes come from a verified Dependabot commit.
- * When master's lockfile moved after Dependabot's commit, GitHub's merge combines the two trusted
+ * When the base branch's lockfile moved after Dependabot's commit, GitHub's merge combines the two trusted
  * lockfiles, so the merged bytes can differ from Dependabot's. The refresh then records the
  * resolution of that merged lock as the reviewed correction. Otherwise report nothing.
  */
 function checkMerged() {
   const repository = required('GITHUB_REPOSITORY');
   const head = required('GITHUB_SHA');
-  const defaultBranch = process.env.DEFAULT_BRANCH || 'master';
+  const defaultBranch = process.env.DEFAULT_BRANCH || process.env.GITHUB_REF_NAME || 'master';
   const lockCommit = run('gh', ['api', `repos/${repository}/commits?sha=${head}&path=${LOCKFILE}&per_page=1`, '--jq', '.[0].sha // empty']);
   const pull = lockCommit
     ? findMergedDependabotPull(JSON.parse(run('gh', ['api', `repos/${repository}/commits/${lockCommit}/pulls`])), lockCommit, defaultBranch)

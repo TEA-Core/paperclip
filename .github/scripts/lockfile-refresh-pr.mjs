@@ -10,14 +10,15 @@ const gitCommand = (args) => execFileSync('git', [
   '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', ...args,
 ], { encoding: 'utf8' }).trim();
 
-export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, git = gitCommand }) {
+export function publishRefresh({ repository, headSha, bodyFile, baseRef = 'master', gh = ghCommand, git = gitCommand }) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error('Invalid refresh repository');
   if (headSha && !/^[a-f0-9]{40}$/.test(headSha)) throw new Error('Invalid prepared commit');
+  if (!/^[A-Za-z0-9][\w./-]*$/.test(baseRef) || baseRef.includes('..')) throw new Error('Invalid refresh base branch');
   const owner = repository.split('/')[0];
   const candidates = JSON.parse(gh(['api', '--method', 'GET', `repos/${repository}/pulls`,
-    '-f', 'state=open', '-f', 'base=master', '-f', `head=${owner}:${REFRESH_BRANCH}`, '--paginate', '--slurp'])).flat();
+    '-f', 'state=open', '-f', `base=${baseRef}`, '-f', `head=${owner}:${REFRESH_BRANCH}`, '--paginate', '--slurp'])).flat();
   const owned = candidates.filter((pr) => pr.head?.repo?.full_name === repository && pr.head.ref === REFRESH_BRANCH
-    && pr.base?.repo?.full_name === repository && pr.base.ref === 'master').map((pr) => ({
+    && pr.base?.repo?.full_name === repository && pr.base.ref === baseRef).map((pr) => ({
     url: pr.html_url, author: pr.user, headRefOid: pr.head.sha, autoMergeRequest: pr.auto_merge,
   }));
   if (owned.length > 1) throw new Error('More than one refresh pull request is open');
@@ -57,7 +58,7 @@ export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, 
     git(['push', `--force-with-lease=${branchRef}:${remoteHead}`, 'origin', `${headSha}:${branchRef}`]);
   }
   const currentPr = migrating ? undefined : pr;
-  const prUrl = currentPr?.url ?? gh(['pr', 'create', '--repo', repository, '--base', 'master', '--head', REFRESH_BRANCH,
+  const prUrl = currentPr?.url ?? gh(['pr', 'create', '--repo', repository, '--base', baseRef, '--head', REFRESH_BRANCH,
     '--title', 'chore(lockfile): refresh pnpm lockfiles', '--body-file', bodyFile]);
   if (currentPr) gh(['pr', 'edit', prUrl, '--repo', repository, '--body-file', bodyFile]);
   return { prUrl, headSha, reused };
@@ -65,6 +66,7 @@ export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, 
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const result = publishRefresh({ repository: process.env.GITHUB_REPOSITORY, headSha: process.env.PREPARED_HEAD_SHA,
+    baseRef: process.env.GITHUB_REF_NAME,
     bodyFile: `${process.env.RUNNER_TEMP}/lockfile-pr-body.md` });
   appendFileSync(process.env.GITHUB_OUTPUT, `pr_url=${result.prUrl}\nhead_sha=${result.headSha}\nreused=${result.reused}\n`);
   console.log(result.prUrl ? `${result.reused ? 'Reused' : 'Published'} refresh ${result.headSha}: ${result.prUrl}` : 'No refresh is needed.');

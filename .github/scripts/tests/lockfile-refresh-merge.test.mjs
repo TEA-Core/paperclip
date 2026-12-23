@@ -43,15 +43,15 @@ test("the gate runs only for an open PR, and the bot acts only when the gate pas
   assert.match(step("Enable auto-merge for lockfile PR"), /if \[ "\$RELEASE_AGE_ELIGIBLE" != "true" \]; then/);
 });
 
-test("a held refresh keeps its versions through the next master run's artifact", () => {
+test("a held refresh keeps its versions through the next base-branch run's artifact", () => {
   assert.ok(stepNames.indexOf("Reuse versions from a held refresh") < stepNames.indexOf("Refresh pnpm lockfile"));
   const reuse = step("Reuse versions from a held refresh");
-  assert.match(reuse, /gh run list --workflow refresh-lockfile\.yml --branch master --status success/);
+  assert.match(reuse, /gh run list --workflow refresh-lockfile\.yml --branch "\$GITHUB_REF_NAME" --status success/);
   assert.match(reuse, /gh run download "\$run_id" --name held-pnpm-lock/);
   assert.match(
     reuse,
     /if ! sha256sum --check --status "\$held\/source-locks\.sha256"; then[\s\S]*?exit 0\n          fi\n          for lock in \$LOCKFILES; do\n            cp "\$held\/\$lock" "\$lock"/,
-    "held locks must only be reused while master still has every lock they were resolved from",
+    "held locks must only be reused while the base branch still has every lock they were resolved from",
   );
   assert.match(reuse, /if \[ ! -f "\$held\/source-locks\.sha256" \]; then[\s\S]*?exit 0/, "an older held artifact must not be reused");
   assert.doesNotMatch(reuse, /chore\/refresh-lockfile/, "the PR branch is writable by others and must not seed resolution");

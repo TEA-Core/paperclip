@@ -173,3 +173,16 @@ test('real git reuses identical files across different base commits and pushes c
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('targets the literal fold base branch the workflow ran on', () => {
+  const f = fixture();
+  assert.deepEqual(f.run({ baseRef: 'fold/tea-patches-v2026.722.0' }), { prUrl: url, headSha: prepared, reused: false });
+  assert.ok(f.calls.some((args) => args.includes('base=fold/tea-patches-v2026.722.0')));
+  const create = f.calls.find((args) => args[0] === 'gh' && args[2] === 'create');
+  assert.equal(create[create.indexOf('--base') + 1], 'fold/tea-patches-v2026.722.0');
+});
+
+test('rejects an invalid refresh base branch', () => {
+  const f = fixture();
+  assert.throws(() => f.run({ baseRef: '--bad' }), /Invalid refresh base branch/);
+});

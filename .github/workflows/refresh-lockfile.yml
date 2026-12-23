@@ -58,26 +58,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           run_id="$(
-            gh run list --workflow refresh-lockfile.yml --branch master --status success --limit 20 \
+            gh run list --workflow refresh-lockfile.yml --branch "$GITHUB_REF_NAME" --status success --limit 20 \
               --json databaseId,event \
               --jq '[.[] | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")][0].databaseId // empty'
           )"
           held="$RUNNER_TEMP/held-lock"
           if [ -z "$run_id" ] || ! gh run download "$run_id" --name held-pnpm-lock --dir "$held" 2>/dev/null; then
-            echo "The previous refresh held nothing. Resolving from master."
+            echo "The previous refresh held nothing. Resolving from $GITHUB_REF_NAME."
             exit 0
           fi
           # An artifact saved before the provider lockfiles has no
-          # source-locks.sha256. Resolve from master instead.
+          # source-locks.sha256. Resolve from the base branch instead.
           if [ ! -f "$held/source-locks.sha256" ]; then
-            echo "Run $run_id held its refresh in an older format. Resolving from master."
+            echo "Run $run_id held its refresh in an older format. Resolving from $GITHUB_REF_NAME."
             exit 0
           fi
-          # Reuse the held locks only while master still has every lock they
-          # were resolved from. A lock change on master, such as a maintainer's
+          # Reuse the held locks only while the base branch still has every lock they
+          # were resolved from. A lock change on the base branch, such as a maintainer's
           # correction, supersedes them.
           if ! sha256sum --check --status "$held/source-locks.sha256"; then
-            echo "A lockfile on master changed after run $run_id held its refresh. Resolving from master."
+            echo "A lockfile on $GITHUB_REF_NAME changed after run $run_id held its refresh. Resolving from $GITHUB_REF_NAME."
             exit 0
           fi
           for lock in $LOCKFILES; do
@@ -95,9 +95,9 @@ jobs:
           pnpm --dir scripts/typecheck-sandbox-providers install --resolution-only --ignore-scripts --no-frozen-lockfile
           pnpm --dir packages/plugins/sandbox-providers/daytona install --ignore-workspace --resolution-only --ignore-scripts --no-frozen-lockfile
 
-      # A verified Dependabot lockfile merged to master is trusted lock content.
+      # A verified Dependabot lockfile merged to the base branch is trusted lock content.
       # Report its hash so the proof refresh can admit it.
-      - name: Identify a verified Dependabot lockfile on master
+      - name: Identify a verified Dependabot lockfile on the base branch
         id: trusted_lock
         env:
           GH_TOKEN: ${{ github.token }}
@@ -159,7 +159,7 @@ jobs:
           ## Thinking Path
 
           > - Paperclip uses a dependency lock for reproducible builds.
-          > - Dependency changes on master need matching lock entries.
+          > - Dependency changes on the base branch need matching lock entries.
           > - Paid eval reports also pin a reviewed offline correction.
           > - Reports must install before paid model work starts.
           > - This automated PR keeps the lock and report proof together.
@@ -168,7 +168,7 @@ jobs:
 
           **What happened?**
 
-          Dependency manifests on master changed after the last committed lock refresh.
+          Dependency manifests on the base branch changed after the last committed lock refresh.
 
           **Expected behavior**
 
@@ -180,8 +180,8 @@ jobs:
 
           ## What Changed
 
-          - Refresh the dependency lock from the manifests on master.
-          - Refresh the sandbox provider lockfiles from their manifests on master.
+          - Refresh the dependency lock from the manifests on the base branch.
+          - Refresh the sandbox provider lockfiles from their manifests on the base branch.
           - Include the matching offline report correction and hashes.
           - Resync the SDK public source proof's lock pins from the refreshed lock.
 
@@ -244,7 +244,7 @@ jobs:
           pairs=()
           for lock in $LOCKFILES; do
             mkdir -p "$base/$(dirname "$lock")"
-            # A lockfile that master does not have yet has no base, so all of its entries count as added.
+            # A lockfile that the base branch does not have yet has no base, so all of its entries count as added.
             git show "$GITHUB_SHA:$lock" > "$base/$lock" 2>/dev/null || : > "$base/$lock"
             pairs+=(--base "$base/$lock" --head "$lock")
           done
@@ -283,7 +283,7 @@ jobs:
             mkdir -p "$held/$(dirname "$lock")"
             cp "$lock" "$held/$lock"
           done
-          # Hash the master lockfiles this refresh started from, by repository
+          # Hash the base-branch lockfiles this refresh started from, by repository
           # path, so the next run can check them with sha256sum --check.
           (cd "$RUNNER_TEMP/base-locks" && sha256sum $LOCKFILES) > "$held/source-locks.sha256"
 
