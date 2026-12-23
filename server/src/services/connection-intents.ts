@@ -792,7 +792,9 @@ export function connectionIntentService(db: Db) {
     const exact = candidates.filter(({ item, nameScore }) => ((nameScore >= 200 && Math.floor(nameScore / 100) >= bestExternalTier) || item.service === publicService?.slug)
       && (!isRemoteMcpConnectorId(item.service) || (!publicService && !indexedMatches.length)));
     const ranked = () => [...candidates, ...yieldedRoutes].sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name))
-      .slice(0, 40).map(({ item }) => item);
+      // The fork's expanded app catalog needs a wider capability window than
+      // upstream's 40 rows so complementary matches are not crowded out.
+      .slice(0, 50).map(({ item }) => item);
     // Aggregator routes need a recorded provider choice before connection_request.
     const rankedResult = async (suggestions = false) => {
       const results = ranked();

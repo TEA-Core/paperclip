@@ -217,7 +217,7 @@ describe("Projects", () => {
     expect(content.indexOf("Alpha")).toBeLessThan(content.indexOf("Charlie"));
     expect(content.indexOf("Charlie")).toBeLessThan(content.indexOf("Other Projects"));
     expect(content.indexOf("Other Projects")).toBeLessThan(content.indexOf("Bravo"));
-    expect(content).toContain("in progress");
+    expect(content).not.toContain("in progress");
   });
 
   it("searches projects and clears back to the grouped list", async () => {
@@ -256,5 +256,25 @@ describe("Projects", () => {
 
     expect(hiddenDescriptionLine).not.toBeNull();
     expect(hiddenDescriptionLine?.className).toContain("min-h-4");
+  });
+
+  it("renders project rows without the project status badge", async () => {
+    mockProjectsApi.list.mockResolvedValue([
+      makeProject({ id: "p1", name: "Paperclip", urlKey: "paperclip", status: "planned", taskCount: 217 }),
+      makeProject({ id: "p2", name: "My private tasks", urlKey: "my-private-tasks", status: "in_progress", visibility: "private", taskCount: 1 }),
+      makeProject({ id: "p3", name: "Backlog project", urlKey: "backlog-project", status: "backlog", taskCount: 3 }),
+    ]);
+    await renderProjects();
+
+    const text = container.textContent ?? "";
+    expect(text).toContain("Paperclip");
+    expect(text).toContain("217 tasks");
+    expect(text).toContain("My private tasks");
+    expect(text).toContain("1 task");
+    expect(text).toContain("Backlog project");
+    expect(text).toContain("3 tasks");
+    expect(text).not.toContain("planned");
+    expect(text).not.toContain("in progress");
+    expect(text).not.toMatch(/\bbacklog\b/);
   });
 });

@@ -1838,7 +1838,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .from(environmentLeases)
       .leftJoin(heartbeatRuns, eq(environmentLeases.heartbeatRunId, heartbeatRuns.id))
       .where(and(
-        eq(environmentLeases.status, "active"),
+        sql`${environmentLeases.status} = 'active'`,
         opts.companyId ? eq(environmentLeases.companyId, opts.companyId) : undefined,
         opts.leaseId ? eq(environmentLeases.id, opts.leaseId) : undefined,
         after ? gt(environmentLeases.id, after) : undefined,
@@ -1885,7 +1885,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .select({ lease: environmentLeases })
       .from(environmentLeases)
       .where(and(
-        eq(environmentLeases.status, "active"),
+        sql`${environmentLeases.status} = 'active'`,
         opts.companyId ? eq(environmentLeases.companyId, opts.companyId) : undefined,
         opts.leaseId ? eq(environmentLeases.id, opts.leaseId) : undefined,
         isNull(environmentLeases.heartbeatRunId),
@@ -2004,7 +2004,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .from(environmentLeases)
       .where(
         and(
-          eq(environmentLeases.status, "pending_cleanup"),
+          sql`${environmentLeases.status} = 'pending_cleanup'`,
           opts?.explicitRetry ? eq(environmentLeases.companyId, opts.explicitRetry.companyId) : undefined,
           opts?.explicitRetry ? eq(environmentLeases.heartbeatRunId, opts.explicitRetry.runId) : undefined,
           opts?.environmentRetry ? eq(environmentLeases.environmentId, opts.environmentRetry.environmentId) : undefined,
@@ -2215,7 +2215,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         await (async () => {
           await acknowledgeRemoteStop(lease.heartbeatRunId!, lease.companyId);
           const run = await getRun(lease.heartbeatRunId!);
-          if (run) await resumeRemoteStopComments(run);
+          if (run) {
+            await resumeRemoteStopComments(run);
+            await startNextQueuedRunForAgent(run.agentId);
+          }
         })().catch(() => logger.warn({ leaseId: lease.id }, "could not reconsider messages after cleanup retry"));
       }
     }

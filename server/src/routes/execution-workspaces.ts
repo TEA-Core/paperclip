@@ -1,4 +1,7 @@
+import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
+import { notifyStatusCardIssueChange } from "../services/status-card-notifications.js";
 import { removePluginWorkspace } from "../services/plugin-workspaces.js";
+import { assertSupportSessionMayMintCredentials, withoutGoogleOperationsForSupportSession } from "../services/cloud-support-session.js";
 import { canActorReadWorkspaceOperation } from "../services/heartbeat-run-privacy.js";
 import { canActorReadExecutionWorkspace, executionWorkspaceReadSqlCondition } from "../services/authorization.js";
 import { spawn } from "node:child_process";
@@ -41,6 +44,11 @@ import { mergeExecutionWorkspaceConfig, readExecutionWorkspaceConfig } from "../
 import { isProtectedDeliveryBranch, parseProjectExecutionWorkspacePolicy } from "../services/execution-workspace-policy.js";
 import { summaryNonGitReclaimAllowed } from "../services/summary-non-git-path.js";
 import { createGitRemoteAuthProvider } from "../services/git-credentials.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import {
+  assertManagedSandboxAllowsHostWorkspaceCommand,
+  assertManagedSandboxAllowsHostWorkspaceFolder,
+} from "../services/managed-sandbox-host-floor.js";
 import { readProjectWorkspaceRuntimeConfig } from "../services/project-workspace-runtime-config.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -104,6 +112,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
   const svc = executionWorkspaceService(db, { pluginWorkerManager: opts.pluginWorkerManager,
     destroyRemoteWorkspaceLease: input => environmentRuntime.destroyRemoteWorkspaceLease(input) });
   const access = accessService(db);
+  const instanceSettings = instanceSettingsService(db);
   const workspaceOperationsSvc = workspaceOperationService(db);
   const runtimeLeases = workspaceRuntimeLeaseService(db);
   const heartbeat = heartbeatService(db, {
@@ -228,6 +237,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
   router.post("/execution-workspaces/:id/login-handoff", async (req, res) => {
     const id = req.params.id as string;
     assertBoard(req);
+    assertSupportSessionMayMintCredentials(req.actor);
     const workspace = await getAccessibleResource(req, res, svc.getById(id), "Execution workspace not found");
     if (!workspace) return;
     if (!(await assertWorkspacePrivacy(req, res, workspace.id))) return;
@@ -311,7 +321,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     for (const operation of operations) {
       if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);
     }
-    res.json(visibleOperations);
+    res.json(await withoutGoogleOperationsForSupportSession(db, req.actor, workspace.companyId, visibleOperations));
   });
 
   async function handleExecutionWorkspaceRuntimeCommand(req: Request, res: Response) {
@@ -336,6 +346,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       throw unprocessable("Workspace commands are not supported for remote workspaces yet. Run the command through an agent task.",
         { code: "remote_workspace_runtime_commands_unsupported" });
     }
+    await assertManagedSandboxAllowsHostWorkspaceCommand(instanceSettings, action);
 
     const workspaceCwd = existing.cwd;
     if (!workspaceCwd) {
@@ -787,7 +798,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             ], {
               cwd: baseWorkspaceCwd,
               env: {
-                ...process.env,
+                ...withoutServerEnvironmentMarker(process.env),
                 PAPERCLIP_SEED_EXPECTED_COMPANY_ID: existing.companyId,
                 PAPERCLIP_WORKSPACE_BASE_CWD: baseWorkspaceCwd,
                 PAPERCLIP_PROJECT_WORKSPACE_ID: existing.projectWorkspaceId ?? "",
@@ -1253,6 +1264,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         );
       }
     }
+    await assertManagedSandboxAllowsHostWorkspaceFolder(instanceSettings, req.body);
     const patch: Record<string, unknown> = {
       ...(req.body.name === undefined ? {} : { name: req.body.name }),
       ...(req.body.cwd === undefined ? {} : { cwd: req.body.cwd }),

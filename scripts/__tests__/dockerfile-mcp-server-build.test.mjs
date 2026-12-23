@@ -122,8 +122,8 @@ test("Dockerfile production stage copies /opt/paperclip-mcp from build stage", (
   assert.ok(productionStage, "Dockerfile must have a production stage");
   assert.match(
     productionStage,
-    /COPY --chown=node:node --from=build \/opt\/paperclip-mcp \/opt\/paperclip-mcp/,
-    "Production stage must COPY --from=build /opt/paperclip-mcp /opt/paperclip-mcp",
+    /COPY --chown=0:0 --chmod=go-w --from=build \/opt\/paperclip-mcp \/opt\/paperclip-mcp/,
+    "Production stage must COPY the MCP tree from build as root-owned and non-writable by group/other",
   );
 });
 

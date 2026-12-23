@@ -161,7 +161,7 @@ describe("fold decision D1 call-site guard", () => {
       // `if (!useHostGitHub)`); the native session supervisor stages managed access only for
       // input.managedGitHub, which is host-gated at the same decision.
       prepareHeartbeatGitHubLaunchers: { "services/heartbeat.ts": 1 },
-      prepareGitHubOperationLaunchers: { "services/native-runtime/native-github-access.ts": 1 },
+      prepareGitHubOperationLaunchers: {},
       forkForcesHostGitHub: {
         "services/git-credentials.ts": 1,
         "services/heartbeat/execution-configuration.ts": 1,
@@ -170,6 +170,10 @@ describe("fold decision D1 call-site guard", () => {
     for (const [name, counts] of Object.entries(expected)) {
       expect(callCounts(sources, name), `${name}: ${CLASSIFY}`).toEqual(counts);
     }
+    expect(literalCounts(sources, "prepareLaunchers({"), "Native GitHub access stages the injected operation launchers").toEqual({
+      "services/heartbeat-github-launchers.ts": 1,
+      "services/native-runtime/native-github-access.ts": 1,
+    });
     // The github_credentials runtime token is minted only inside executeRun's managed branch.
     expect(literalCounts(sources, 'scope: "github_credentials"'), CLASSIFY).toEqual({
       "services/heartbeat.ts": 1,

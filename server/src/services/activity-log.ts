@@ -3,10 +3,11 @@ import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isTransactionHandle } from "./db-handle.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, is } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 
@@ -342,6 +343,25 @@ function buildActivityLogRow(
   };
 }
 
+// An activity insert takes foreign-key share locks on the referenced company,
+// agent and run rows. A concurrent writer that holds one of those rows and then
+// asks for another that this insert already share-locked makes Postgres abort
+// one side with a deadlock (40P01). When this module owns the write, the
+// rollback leaves nothing behind, so the write can safely run again. A
+// caller-owned transaction is aborted as a whole, so only its owner can retry.
+async function writeOwnedActivity<T>(
+  db: ActivityDb,
+  needsTransaction: boolean,
+  write: (runner: Db) => Promise<T>,
+): Promise<T> {
+  if (is(db, PgTransaction)) return write(db as unknown as Db);
+  return retryTransientLockContention(() =>
+    needsTransaction
+      ? db.transaction(async (tx) => write(tx as unknown as Db))
+      : write(db as unknown as Db),
+  );
+}
+
 export async function persistActivity(
   db: ActivityDb,
   input: LogActivityInput,
@@ -364,10 +384,8 @@ export async function persistActivity(
   };
   const [activity] =
     input.entityType === "issue"
-      ? isTransactionHandle(db)
-        ? await insertIssueActivity(db)
-        : await db.transaction(async (tx) => insertIssueActivity(tx as unknown as Db))
-      : await insert(db);
+      ? await writeOwnedActivity(db, true, insertIssueActivity)
+      : await writeOwnedActivity(db, false, insert);
 
   return {
     activity,
@@ -517,9 +535,7 @@ export async function logActivitiesBatch(
       .returning({ id: activityLog.id });
   };
   const hasIssueEntity = preparedRows.some(({ input }) => input.entityType === "issue");
-  const insertedActivities = hasIssueEntity && !isTransactionHandle(db)
-    ? await db.transaction(async (tx) => insertBatch(tx as unknown as Db))
-    : await insertBatch(db);
+  const insertedActivities = await writeOwnedActivity(db, hasIssueEntity, insertBatch);
 
   for (const prepared of preparedRows) {
     const publication = buildActivityPublication(

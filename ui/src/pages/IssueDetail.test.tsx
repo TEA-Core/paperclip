@@ -63,6 +63,10 @@ const coordinatorPreference = vi.hoisted(() => ({ enabled: false, loaded: true }
 const inlineEditorFixture = vi.hoisted(() => ({ real: false }));
 // Reads deferred until the page settles start at once in these tests.
 vi.mock("@/hooks/usePageSettled", () => ({ usePageSettled: () => true, PAGE_SETTLED_MAX_WAIT_MS: 0 }));
+vi.mock("../lib/issue-detail-performance", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/issue-detail-performance")>(),
+  useIssueDetailContentPaintedAt: () => Number.MAX_SAFE_INTEGER,
+}));
 vi.mock("../hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => coordinatorPreference,
 }));
@@ -76,6 +80,7 @@ const mockIssuesApi = vi.hoisted(() => ({
   getComment: vi.fn(),
   recentComments: vi.fn(),
   list: vi.fn(),
+  listCompact: vi.fn(),
   listAll: vi.fn(),
   listAcceptedPlanDecompositions: vi.fn(),
   listComments: vi.fn(),
@@ -1400,6 +1405,7 @@ describe("IssueDetail", () => {
     } as Response);
 
     mockIssuesApi.list.mockResolvedValue([]);
+    mockIssuesApi.listCompact.mockImplementation((...args) => mockIssuesApi.list(...args));
     mockIssuesApi.listAll.mockImplementation((...args) => mockIssuesApi.list(...args));
     mockIssuesApi.listComments.mockResolvedValue([]);
     mockIssuesApi.listAttachments.mockResolvedValue([]);
@@ -2014,7 +2020,11 @@ describe("IssueDetail", () => {
     await act(async () => renderIssueView());
     await waitForAssertion(() => expect(mockIssueChatThreadRender.mock.calls.at(-1)?.[0]?.createdTasks).toEqual([followup]));
     expect(container.querySelector('[data-testid="task-chat-thread"]')).not.toBeNull();
-    expect(mockIssuesApi.listAll).toHaveBeenCalledWith(issue.companyId, { createdFromIssueId: issue.id, includeRoutineExecutions: true });
+    expect(mockIssuesApi.listAll).toHaveBeenCalledWith(
+      issue.companyId,
+      { createdFromIssueId: issue.id, includeRoutineExecutions: true },
+      { signal: expect.any(AbortSignal) },
+    );
   });
 
   it("uses Coordinator task presentation and panel scope without changing the Classic preference", async () => {
@@ -7056,7 +7066,7 @@ describe("IssueDetail", () => {
       identifier: "PAP-9",
       title: "Mentionable task",
     };
-    mockIssuesApi.list.mockImplementation(
+    mockIssuesApi.listCompact.mockImplementation(
       (_companyId: string, filters?: { sortField?: string }) =>
         Promise.resolve(
           filters?.sortField === "updated" ? [mentionPoolIssue] : [],
@@ -7077,7 +7087,7 @@ describe("IssueDetail", () => {
         ]),
       );
     });
-    expect(mockIssuesApi.list).toHaveBeenCalledWith(
+    expect(mockIssuesApi.listCompact).toHaveBeenCalledWith(
       "company-1",
       expect.objectContaining({ sortField: "updated" }),
     );

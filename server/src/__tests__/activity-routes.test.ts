@@ -285,6 +285,7 @@ describe("activity routes", () => {
       entityId: undefined,
       limit: 100,
       readCondition: expect.anything(),
+      skillCondition: expect.anything(),
     });
   });
 
@@ -330,6 +331,7 @@ describe("activity routes", () => {
       entityId: undefined,
       limit: 500,
       readCondition: expect.anything(),
+      skillCondition: expect.anything(),
     });
   });
 
@@ -356,6 +358,7 @@ describe("activity routes", () => {
       from: new Date("2026-04-21T10:00:00.000Z"),
       to: new Date("2026-04-21T12:00:00.000Z"),
       readCondition: expect.anything(),
+      skillCondition: expect.anything(),
     });
   });
 
@@ -394,6 +397,7 @@ describe("activity routes", () => {
       from: undefined,
       to: undefined,
       readCondition: expect.anything(),
+      skillCondition: expect.anything(),
     });
   });
 
@@ -500,6 +504,26 @@ describe("activity routes", () => {
         to: new Date("2026-04-21T12:00:00.000Z"),
       }),
     );
+  });
+
+  it("denies unauthorized company_scope:read before computing issueReadSqlCondition or listing activity", async () => {
+    mockAccessService.decide.mockResolvedValue({
+      allowed: false,
+      action: "company_scope:read",
+      reason: "deny_test",
+      explanation: "Denied by test mock.",
+    });
+    const app = await createApp();
+    const { issueReadSqlCondition } = await import("../services/authorization.js");
+    vi.mocked(issueReadSqlCondition).mockClear();
+
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).get("/api/companies/company-1/activity?limit=10"),
+    );
+
+    expect(res.status).toBe(403);
+    expect(issueReadSqlCondition).not.toHaveBeenCalled();
+    expect(mockActivityService.list).not.toHaveBeenCalled();
   });
 
   it("resolves alphanumeric issue identifiers before loading runs", async () => {

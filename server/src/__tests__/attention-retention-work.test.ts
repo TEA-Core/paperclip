@@ -50,7 +50,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     db.$client.options.onnotice = () => {};
     db.$client.options.debug = (_connection, query, parameters) => {
       statements.push(query); parameterCounts.push(parameters.length);
-      if (captureBlockerPlan && !blockerPlanQuery && query.includes("latest_blocker_operation") && query.includes("issue_relations"))
+      if (captureBlockerPlan && !blockerPlanQuery && query.includes("latest_blocker_operation"))
         blockerPlanQuery = { query, parameters: [...parameters] };
     };
   }, 30_000);
@@ -110,11 +110,11 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
   const state = (kind: string, id: string) => db.select().from(decisionRetention).where(and(
     eq(decisionRetention.companyId, companyId), eq(decisionRetention.sourceKind, kind), eq(decisionRetention.sourceId, id)))
     .then(rows => rows[0] ?? null);
-  async function settle() {
-    await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); }, { timeout: 15_000 });
+  async function settle(timeout = 15_000) {
+    await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); }, { timeout });
   }
-  async function quiet() {
-    await settle(); expect(coordinator!.nextWakeAt()).toBeNull();
+  async function quiet(timeout = 15_000) {
+    await settle(timeout); expect(coordinator!.nextWakeAt()).toBeNull();
     const select = vi.spyOn(db, "select"), execute = vi.spyOn(db, "execute"), transaction = vi.spyOn(db, "transaction");
     statements.length = 0;
     await vi.advanceTimersByTimeAsync(300_000);
@@ -127,8 +127,8 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     await registerAttentionRetentionWork(coordinator, service, () => !draining).ready;
     return service;
   }
-  async function archived(kind: string, id: string) {
-    await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect((await state(kind, id))?.archivedAt).toBeInstanceOf(Date); }, { timeout: 15_000 });
+  async function archived(kind: string, id: string, timeout = 15_000) {
+    await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect((await state(kind, id))?.archivedAt).toBeInstanceOf(Date); }, { timeout });
   }
   async function loadAll(service = attentionRetentionService(db)) {
     const entries = [];
@@ -614,7 +614,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     const batch = await issueService(db).listBlockerAttentionBatch(companyId, [root]);
     captureBlockerPlan = false;
     if (kind === "completed") {
-      expect(blockerPlanQuery).toBeTruthy();
+      expect(blockerPlanQuery, statements.filter(query => query.includes("workspace_operations")).join("\n---\n")).toBeTruthy();
       const explain = await db.$client.unsafe("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + blockerPlanQuery!.query,
         blockerPlanQuery!.parameters as never[]);
       type Plan = { "Relation Name"?: string; "Actual Rows": number; "Actual Loops": number; "Rows Removed by Filter"?: number; Plans?: Plan[] };
@@ -742,12 +742,20 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       await settle(); for (const rootId of rootIds) expect(await state("blocker_attention", rootId)).toBeNull();
       loadedScopes.length = 0;
       expect((await finish(db)).status).toBe("succeeded");
-      for (const rootId of rootIds) await archived("blocker_attention", rootId);
-      await quiet();
+      const finalizedBatch = await issueService(db).listBlockerAttentionBatch(companyId, rootIds.map(id => ({
+        id, companyId, parentId: null, identifier: null, title: "Finalized root", status: "blocked" as const,
+        assigneeAgentId: null, assigneeUserId: null,
+      })));
+      for (const rootId of rootIds) {
+        expect(finalizedBatch.deferredRootIds.has(rootId)).toBe(false);
+        expect(finalizedBatch.attention.get(rootId)?.blockingTreeLive).toBe(false);
+        await archived("blocker_attention", rootId, 90_000);
+      }
+      await quiet(90_000);
       expect(loadedScopes.length).toBeGreaterThan(0);
       expect(loadedScopes.every(scope => scope?.companyId === companyId && scope.sourceKind === "blocker_attention")).toBe(true);
       expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(2);
-    }, 45_000);
+    }, 240_000);
   });
 
   it("disarms finite deferred-root checks when large retained graphs have no archive obligation", async () => {

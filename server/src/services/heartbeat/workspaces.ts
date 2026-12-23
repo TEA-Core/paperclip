@@ -1,3 +1,4 @@
+import { hostCommandsRestricted, permittedHostFolder } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
 import { isGitMountBoundaryMessage } from "../git-mount-boundary-message.js";
 import { localWorkspaceSourcePaths } from "../execution-workspace-source-roots.js";
@@ -109,7 +110,6 @@ import { findReleasedSilentAuthorRunId } from "../issue-execution-lease.js";
 const execFile = promisify(execFileCallback);
 
 const REPO_ONLY_CWD_SENTINEL = "/__paperclip_repo_only__";
-
 
 export const WORKSPACE_VALIDATION_FAILURE_CODE = "workspace_validation_failed";
 
@@ -699,7 +699,8 @@ export async function prepareProjectRepositoryWorkspaces(input: {
       throw new Error("Invalid project repository checkout path");
     }) : null;
     if (linked && !await isVerifiedNestedRepositoryBase(linked.base, baseCandidates!, repoUrl)) throw new Error("Invalid project repository checkout path");
-    const configuredLocalSource = workspace.cwd && workspace.cwd !== REPO_ONLY_CWD_SENTINEL ? workspace.cwd : null;
+    const configuredLocalSource = workspace.cwd && workspace.cwd !== REPO_ONLY_CWD_SENTINEL
+      && !await hostCommandsRestricted() ? workspace.cwd : null;
     const localSource = configuredLocalSource
       && await fs.stat(configuredLocalSource).then((entry) => entry.isDirectory()).catch(() => false)
       ? configuredLocalSource : null;
@@ -752,8 +753,10 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
   resolveGitAuth?: GitRemoteAuthProvider | null;
   prepareLocalSource?: PrepareManagedLocalSource;
 }): Promise<{ cwd: string; warning: string | null }> {
-  const configuredCwd = readNonEmptyString(input.cwd);
-  if (configuredCwd && configuredCwd !== REPO_ONLY_CWD_SENTINEL) {
+  const savedCwd = readNonEmptyString(input.cwd);
+  const configuredCwd = savedCwd === REPO_ONLY_CWD_SENTINEL ? null
+    : await permittedHostFolder(savedCwd, { companyId: input.companyId });
+  if (configuredCwd) {
     await retainCurrentWorkspaceSource(configuredCwd);
     return { cwd: configuredCwd, warning: null };
   }
@@ -1238,6 +1241,7 @@ export async function assertProjectPrimaryBaseWorkspaceReady(input: {
   base: ExecutionWorkspaceInput;
 }) {
   if (!input.issue) return;
+  if (isFailedSourceWorkspaceRecoveryCardIssue(input.issue)) return;
 
   const strategyType = resolveEffectiveWorkspaceStrategyType(
     input.requestedExecutionWorkspaceMode,
@@ -1348,7 +1352,6 @@ export function isFailedSourceWorkspaceRecoveryCardIssue(issue: {
     issue &&
       issue.deliveryRequirement === "record_only" &&
       issue.executionWorkspaceId == null &&
-      issue.projectWorkspaceId == null &&
       issue.executionWorkspacePreference === "agent_default" &&
       isStrandedIssueRecoveryOriginKind(issue.originKind),
   );
@@ -4006,6 +4009,10 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           .select({
             projectId: issues.projectId,
             projectWorkspaceId: issues.projectWorkspaceId,
+            executionWorkspaceId: issues.executionWorkspaceId,
+            executionWorkspacePreference: issues.executionWorkspacePreference,
+            deliveryRequirement: issues.deliveryRequirement,
+            originKind: issues.originKind,
             workspaceSelection: issues.workspaceSelection,
           })
           .from(issues)
@@ -4015,12 +4022,13 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           .then((rows) => rows[0] ?? null)
       : null;
     const issueProjectId = issueProjectRef?.projectId ?? null;
-    const workspaceSelection = opts?.ignoreIssueWorkspaceSelection
+    const failedSourceRecoveryCard = isFailedSourceWorkspaceRecoveryCardIssue(issueProjectRef);
+    const workspaceSelection = failedSourceRecoveryCard || opts?.ignoreIssueWorkspaceSelection
       ? undefined
       : issueProjectRef?.workspaceSelection?.selection;
     const configuredSourceId = workspaceSelection?.kind === "configured_source"
       ? workspaceSelection.projectWorkspaceId : null;
-    const preferredProjectWorkspaceId = opts?.ignoreIssueWorkspaceSelection
+    const preferredProjectWorkspaceId = failedSourceRecoveryCard || opts?.ignoreIssueWorkspaceSelection
       ? null
       : configuredSourceId ?? issueProjectRef?.projectWorkspaceId ?? contextProjectWorkspaceId ?? null;
     const [selectedSource] = preferredProjectWorkspaceId ? await db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
@@ -4028,7 +4036,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const resolvedProjectId = selectedSource?.projectId ?? issueProjectId ?? contextProjectId;
     const forceTaskDirectory = workspaceSelection?.kind === "task_directory";
     const useProjectWorkspace = opts?.useProjectWorkspace !== false;
-    const workspaceProjectId = useProjectWorkspace && !forceTaskDirectory ? resolvedProjectId : null;
+    const workspaceProjectId = failedSourceRecoveryCard ? null : useProjectWorkspace && !forceTaskDirectory ? resolvedProjectId : null;
 
     const unorderedProjectWorkspaceRows = workspaceProjectId
       ? await db
@@ -4187,7 +4195,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       );
     }
 
-    const sessionCwd = readNonEmptyString(previousSessionParams?.cwd);
+    const folderOwner = { companyId: agent.companyId, agentId: agent.id };
+    const sessionCwd = await permittedHostFolder(readNonEmptyString(previousSessionParams?.cwd), folderOwner);
     const sessionCwdLooksUnsafe = isUnsafeSessionWorkspaceCwd(sessionCwd);
     if (!forceTaskDirectory && sessionCwd && !sessionCwdLooksUnsafe) {
       const sessionCwdExists = await fs
@@ -4211,9 +4220,9 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       }
     }
 
-    const configuredCwd = forceTaskDirectory ? null
-      : opts?.configuredCwd !== undefined ? opts.configuredCwd
-      : readNonEmptyString(parseObject(agent.adapterConfig).cwd);
+    const configuredCwd = forceTaskDirectory ? null : await permittedHostFolder(
+      opts?.configuredCwd !== undefined ? opts.configuredCwd : readNonEmptyString(parseObject(agent.adapterConfig).cwd),
+      folderOwner);
     const sharedHome = configuredCwd ? path.resolve(configuredCwd)
       : issueId ? await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId })
       : resolveDefaultAgentWorkspaceDir(agent.id);

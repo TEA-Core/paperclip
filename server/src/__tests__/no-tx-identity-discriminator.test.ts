@@ -47,6 +47,10 @@ const TX_IDENTITY_CHECK = /(?:===|!==)[ \t]*db\b/g;
 /** The agents.ts memoization idiom, exempted by content rather than line. */
 const AGENTS_MEMOIZATION_EXCEPTION = /dbClient === db \? secretsSvc : secretService\(dbClient\)/;
 
+/** AsyncLocalStorage scope frames compare their own captured pool handle to
+ * deduplicate cache work. They never ask whether the handle is a transaction. */
+const SCOPE_MEMOIZATION_EXCEPTION = /(?:active|scope|lock)\.db\s*(?:===|!==)\s*db\b/;
+
 /**
  * 1-based line numbers of every live tx-identity check in `source`.
  *
@@ -125,6 +129,17 @@ describe("no service module discriminates a transaction by `=== db`", () => {
     ).toBe(true);
   });
 
+  it("treats captured AsyncLocalStorage scope identity as memoization", () => {
+    for (const text of [
+      "if (active.db === db) return action();",
+      "if (scope.db !== db) return null;",
+      "const existing = held.find(lock => lock.db === db);",
+    ]) {
+      expect(findTxIdentityChecks(text)).toEqual([1]);
+      expect(SCOPE_MEMOIZATION_EXCEPTION.test(text)).toBe(true);
+    }
+  });
+
   it("has no service module discriminating a transaction by identity", () => {
     const offenders: string[] = [];
     for (const full of listServiceFiles(servicesDir)) {
@@ -132,7 +147,7 @@ describe("no service module discriminates a transaction by `=== db`", () => {
       const source = readFileSync(full, "utf-8");
       for (const line of findTxIdentityChecks(source)) {
         const text = source.split("\n")[line - 1] ?? "";
-        if (AGENTS_MEMOIZATION_EXCEPTION.test(text)) continue;
+        if (AGENTS_MEMOIZATION_EXCEPTION.test(text) || SCOPE_MEMOIZATION_EXCEPTION.test(text)) continue;
         offenders.push(`${repoPath}:${line}`);
       }
     }

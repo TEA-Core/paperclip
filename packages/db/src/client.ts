@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { connectPostgres as postgres } from "./postgres-connection.js";
+import { resolveProcessDatabasePoolMax } from "./pool-budget.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
@@ -248,7 +249,7 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   const options: DatabaseClientOptions = {};
   const prepare = envBoolean(env, "DATABASE_PREPARED_STATEMENTS");
   if (prepare !== undefined) options.prepare = prepare;
-  const maxConnections = envPositiveInteger(env, "DATABASE_POOL_MAX");
+  const maxConnections = resolveProcessDatabasePoolMax(env);
   if (maxConnections !== undefined) options.maxConnections = maxConnections;
   // `0` is allowed here: it disables idle reaping (the driver default).
   const idleTimeoutSeconds = envNonNegativeInteger(env, "DATABASE_IDLE_TIMEOUT_SECONDS");
@@ -1209,6 +1210,15 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0571_real_adam_warlock.sql",
   "0572_lumpy_warhawk.sql",
   "0573_native_retention_covering_indexes.sql",
+  "0574_yielding_havok.sql",
+  "0576_even_stature.sql",
+  "0577_equal_hitman.sql",
+  "0578_lovely_omega_flight.sql",
+  "0579_flowery_nekra.sql",
+  "0580_mean_inertia.sql",
+  "0584_abnormal_namor.sql",
+  "0585_mature_corsair.sql",
+  "0586_lovely_morgan_stark.sql",
 ]);
 
 async function applyPendingMigrationsManually(

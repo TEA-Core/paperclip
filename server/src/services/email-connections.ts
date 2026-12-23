@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "./cloud-support-session.js";
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, ne, sql, notInArray } from "drizzle-orm";
@@ -20,7 +21,7 @@ import { agentmailApi } from "./agentmail-api.js";
 // back instead of committing it unaudited; upstream's single `logActivity` already propagates.
 // Sites are marked "Fold 2c / SUP-9856". Revisit if the fork drops the two-variant split.
 import { logActivityInTransaction } from "./activity-log.js";
-import type { EmailActor } from "./email-channels.js";
+import type { EmailActor, EmailCredentialActor } from "./email-channels.js";
 import { connectionManagementService } from "./connection-management.js";
 
 export function emailConnectionService(
@@ -188,8 +189,9 @@ export function emailConnectionService(
   async function connect(
     companyId: string,
     input: EmailConnectionInput,
-    actor: EmailActor,
+    actor: EmailCredentialActor,
   ) {
+    assertSupportSessionMayMintCredentials(actor.requester);
     await actor.managementContext?.reauthorize();
     const identity = await agentmailApi(input.apiKey, fetchImpl).whoami();
     await actor.managementContext?.reauthorize();

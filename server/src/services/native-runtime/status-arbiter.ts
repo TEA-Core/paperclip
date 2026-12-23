@@ -263,6 +263,12 @@ export function arbitrateNativeStatus(input: {
   nativeReviewOutcome?: "resolved" | "pending" | "stale";
   toolCallLoopContinuation?: boolean;
   /**
+   * This run, as the configured participant, recorded the approval that
+   * completed the task's final execution-policy stage. That durable decision is
+   * the completion authority for its done report, as the policy intends.
+   */
+  executionStageApprovedByRun?: boolean;
+  /**
    * Done would start the task's configured review stage. That reviewer, not
    * the worker's evidence references, accepts the work, as on the issue route.
    */
@@ -589,6 +595,12 @@ export function arbitrateNativeStatus(input: {
     !input.assessment.hasFailedVerification &&
     input.assessment.attentionRequests.length === 0 &&
     !input.assessment.hasBlockingRemainingWork;
+  const stageApprovalComplete =
+    input.executionStageApprovedByRun === true &&
+    input.assessment.reportedDisposition === "done" &&
+    !input.assessment.hasFailedVerification &&
+    input.assessment.attentionRequests.length === 0 &&
+    !input.assessment.hasBlockingRemainingWork;
   const reviewStageClaim =
     input.executionReviewStageStarts === true &&
     input.assessment.reportedDisposition === "done" &&
@@ -596,7 +608,7 @@ export function arbitrateNativeStatus(input: {
     !input.assessment.hasFailedVerification &&
     input.assessment.attentionRequests.length === 0 &&
     !input.assessment.hasBlockingRemainingWork;
-  const complete = evidenceComplete || policyClaimComplete || reviewStageClaim;
+  const complete = evidenceComplete || policyClaimComplete || stageApprovalComplete || reviewStageClaim;
   if (complete && input.hasPendingChildCompletion) {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,

@@ -8965,13 +8965,18 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       ownerAgentId: agentId,
       recoveryIssueId: null,
     });
-    expect(recoveryAction?.nextAction).toContain("Bind the missing secret");
+    expect(recoveryAction?.nextAction).toContain(
+      "UNBOUND_API_KEY (agent environment variables)",
+    );
+    expect(recoveryAction?.nextAction).toContain("replace its secret");
 
     const configurationComment = await waitForValue(async () => {
       const rows = await selectRecoveryCommentsForIssue(issueId);
       return (
-        rows.find((comment) =>
-          comment.body.includes("secret/env bindings are missing"),
+        rows.find(
+          (comment) =>
+            comment.body.includes("unavailable secret") &&
+            comment.body.includes("UNBOUND_API_KEY (agent environment variables)"),
         ) ?? null
       );
     });
@@ -14638,13 +14643,30 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const failureSummary = commentMetadataRows(comments[0]).find((row) =>
       row.type === "key_value" && row.label === "Failure summary"
     );
-    expect(failureSummary).toMatchObject({ type: "key_value", label: "Failure summary" });
-    expect(failureSummary?.type === "key_value" ? failureSummary.value : "").toContain("Authorization");
-    expect(comments[0]?.presentation).toMatchObject({ kind: "system_notice", tone: "danger" });
-    expect(noticeMetadataReferencesRecoveryAction(comments[0]?.metadata, recoveryAction.id)).toBe(true);
-    expect(commentMetadataRows(comments[0]).some((row) =>
-      row.type === "agent_link" && row.label === "Recovery owner" && row.name === longRecoveryOwnerName.slice(0, 160),
-    )).toBe(true);
+    expect(failureSummary).toMatchObject({
+      type: "key_value",
+      label: "Failure summary",
+      value: "The failure details are kept with the run.",
+    });
+    expect(JSON.stringify(comments[0]?.metadata)).not.toContain("Authorization");
+    expect(comments[0]?.presentation).toMatchObject({
+      kind: "system_notice",
+      tone: "danger",
+    });
+    expect(
+      noticeMetadataReferencesRecoveryAction(
+        comments[0]?.metadata,
+        recoveryAction.id,
+      ),
+    ).toBe(true);
+    expect(
+      commentMetadataRows(comments[0]).some(
+        (row) =>
+          row.type === "key_value" &&
+          row.label === "Recovery owner" &&
+          row.value === "Waiting for you",
+      ),
+    ).toBe(true);
   });
 
   it("blocks an already stranded recovery issue without creating a recovery child", async () => {

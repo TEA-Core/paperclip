@@ -1,3 +1,5 @@
+import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
+import { logger } from "../middleware/logger.js";
 import { formatCommandForDisplay } from "./workspace-command-display.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
@@ -7,6 +9,7 @@ import { applyGitRestorePointToWorktree, ensureGitRestorePointCommit } from "./g
 import { getStorageService } from "../storage/index.js";
 import type { StorageService } from "../storage/types.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
+import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
 import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
@@ -125,7 +128,6 @@ import {
   withBaseRepoResetLease,
   type BaseRepoResetLease,
 } from "./base-repo-reset-lease.js";
-import { logger } from "../middleware/logger.js";
 import { readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
 import {
   WORKSPACE_GIT_SCAN_ERROR_CODES,
@@ -777,7 +779,6 @@ export async function ensureServerWorkspaceLinksCurrent(
     `Workspace relink did not repair all server package links: ${remainingMismatches.map((item) => item.packageName).join(", ")}`,
   );
 }
-
 
 function stableRuntimeServiceId(input: {
   adapterType: string;
@@ -3553,7 +3554,6 @@ async function refreshUnstartedWorktreeToBase(input: {
   return { refreshed: true, baseRefSha: input.currentBaseRefSha };
 }
 
-
 type GitWorktreeListEntry = {
   worktree: string;
   branch: string | null;
@@ -4237,7 +4237,7 @@ function buildWorkspaceCommandEnv(input: {
   agent: ExecutionWorkspaceAgentRef;
   created: boolean;
 }) {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = withoutServerEnvironmentMarker(process.env);
   env.PAPERCLIP_WORKSPACE_CWD = input.worktreePath;
   env.PAPERCLIP_WORKSPACE_PATH = input.worktreePath;
   env.PAPERCLIP_WORKSPACE_WORKTREE_PATH = input.worktreePath;
@@ -4486,8 +4486,26 @@ async function recordWorkspaceCommandOperation(
     metadata?: Record<string, unknown> | null;
     successMessage?: string | null;
     onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+    whenRestricted?: "skip";
   },
 ) {
+  if (await hostCommandsRestricted()) {
+    if (input.whenRestricted !== "skip") throw hostWorkspaceCommandUnavailable();
+    logger.info({ phase: input.phase }, "Left out a host workspace command; this instance runs them in the managed sandbox");
+    if (recorder) {
+      return recorder.recordOperation({
+        phase: input.phase,
+        command: input.command,
+        cwd: input.cwd,
+        metadata: { ...(input.metadata ?? {}), hostWorkspaceCommandSkipped: true },
+        run: async () => ({
+          status: "skipped",
+          system: "Skipped on this instance: workspace commands run inside the managed sandbox, not on the server host.",
+        }),
+      });
+    }
+    return null;
+  }
   if (!recorder) {
     await runWorkspaceCommand(input);
     return null;
@@ -4804,6 +4822,7 @@ async function provisionExecutionWorktree(input: {
       const resolvedCommand = resolveRepoManagedWorkspaceCommand(command, input.repoRoot);
       await recordWorkspaceCommandOperation(input.recorder, {
         phase: "workspace_provision",
+        whenRestricted: "skip",
         command,
         resolvedCommand,
         cwd: input.worktreePath,
@@ -5932,7 +5951,7 @@ function buildExecutionWorkspaceCleanupEnv(input: {
   };
   projectWorkspaceCwd?: string | null;
 }) {
-  const env: NodeJS.ProcessEnv = sanitizeRuntimeServiceBaseEnv(process.env);
+  const env: NodeJS.ProcessEnv = sanitizeRuntimeServiceBaseEnv(withoutServerEnvironmentMarker(process.env));
   env.PAPERCLIP_WORKSPACE_CWD = input.workspace.cwd ?? "";
   env.PAPERCLIP_WORKSPACE_PATH = input.workspace.cwd ?? "";
   env.PAPERCLIP_WORKSPACE_WORKTREE_PATH =
@@ -6562,6 +6581,7 @@ export async function realizeExecutionWorkspace(input: {
     input.base.repoRef,
     typeof rawStrategy.baseRef === "string" ? rawStrategy.baseRef : null,
   ];
+  assertGitRefNames(requestedExistingBranch, asString(rawStrategy.baseRef, "").trim(), input.base.repoRef);
   let branchName: string;
   if (requestedExistingBranch) {
     // Exact-branch mode: attach the requested pre-existing branch verbatim.
@@ -6628,9 +6648,10 @@ export async function realizeExecutionWorkspace(input: {
     }
   }
   const configuredParentDir = asString(rawStrategy.worktreeParentDir, "");
-  const worktreeParentDir = configuredParentDir
-    ? resolveConfiguredPath(configuredParentDir, repoRoot)
-    : path.join(repoRoot, ".paperclip", "worktrees");
+  const worktreeParentDir = await permittedHostFolder(
+    configuredParentDir ? resolveConfiguredPath(configuredParentDir, repoRoot) : null,
+    { companyId: input.agent.companyId, agentId: input.agent.id },
+  ) ?? path.join(repoRoot, ".paperclip", "worktrees");
   const worktreePath = path.join(worktreeParentDir, branchName);
   if (path.relative(worktreeParentDir, worktreePath).startsWith("..")) {
     throw new WorkspaceRuntimeValidationFailure(
@@ -7319,6 +7340,15 @@ function isPersistedTaskDirectory(workspace: {
     && workspace.projectId === null && workspace.projectWorkspaceId === null && workspace.repoUrl === null;
 }
 
+function assertGitRefNames(...refs: Array<string | null | undefined>) {
+  const invalid = refs.find((ref) => ref?.trim().startsWith("-"));
+  if (invalid === undefined) return;
+  throw new WorkspaceRuntimeValidationFailure(
+    `Git ref "${invalid}" must not start with "-". Correct the workspace's branch or base ref.`,
+    { workspaceValidation: { reason: "invalid_git_ref", ref: invalid } },
+  );
+}
+
 export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   prepareRestoredLocalSource?: (sourceCwd: string) => Promise<() => Promise<void>>;
   persistContentsRestoredAt?: (at: string | null) => Promise<void>;
@@ -7357,6 +7387,8 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
 }): Promise<RealizedExecutionWorkspace | null> {
   const cwd = asString(input.workspace.cwd ?? input.workspace.providerRef, "").trim();
   if (!cwd) return null;
+  if (!await permittedHostFolder(cwd, { companyId: input.agent.companyId, agentId: input.agent.id })) return null;
+  assertGitRefNames(input.workspace.branchName, input.workspace.baseRef);
 
   const strategy = input.workspace.strategyType === "git_worktree" ? "git_worktree" : "project_primary";
   const taskDirectory = isPersistedTaskDirectory(input.workspace);
@@ -8387,6 +8419,23 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   const warnings: string[] = [];
   let summaryKept = false;
   const workspacePath = input.workspace.providerRef ?? input.workspace.cwd;
+  if (workspacePath
+    && (input.workspace.providerType === "git_worktree" || input.workspace.providerType === "local_fs")
+    && (await permittedHostFolder(workspacePath, { companyId: input.workspace.companyId })) === null) {
+    if (input.recorder) {
+      await input.recorder.recordOperation({
+        phase: "workspace_teardown",
+        cwd: process.cwd(),
+        metadata: { workspaceId: input.workspace.id, workspacePath, cleanupAction: "skip_unmanaged_folder", hostWorkspaceCommandSkipped: true },
+        run: async () => ({ status: "skipped", system: "Skipped on this instance: workspace commands run inside the managed sandbox, not on the server host." }),
+      });
+    }
+    return {
+      cleanedPath: workspacePath,
+      cleaned: true,
+      warnings: [`Skipped cleanup for "${workspacePath}" because Paperclip does not manage it.`],
+    };
+  }
   const isolatedSource = await verifiedRecordedIsolatedRemoteSource(input.workspace);
   const repoRoot = input.workspace.providerType === "git_worktree" && workspacePath
     ? await resolveGitRepoRootForWorkspaceCleanup(
@@ -8439,6 +8488,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
         : command;
       await recordWorkspaceCommandOperation(input.recorder, {
         phase: "workspace_teardown",
+        whenRestricted: "skip",
         command,
         resolvedCommand,
         cwd: workspacePath ?? input.projectWorkspace?.cwd ?? process.cwd(),
@@ -9239,7 +9289,6 @@ async function allocateIsolatedWorkspacePort(input: {
   });
 }
 
-
 /**
  * Allocate a loopback port that no other in-flight managed start already holds and that no
  * live process owns. Callers must {@link releasePortReservation} once the service either
@@ -9413,7 +9462,7 @@ function resolveWorkspaceCommandExecution(input: {
     input.workspace.cwd,
   );
   const env = {
-    ...sanitizeRuntimeServiceBaseEnv(process.env),
+    ...sanitizeRuntimeServiceBaseEnv(withoutServerEnvironmentMarker(process.env)),
     ...input.adapterEnv,
     ...renderRuntimeServiceEnv({
       envConfig: parseObject(input.command.env),
@@ -10504,6 +10553,7 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
   const lifecycle = identity.lifecycle;
   const declaredCommand = identity.command;
   if (!declaredCommand) throw new Error(`Runtime service "${serviceName}" is missing command`);
+  if (await hostCommandsRestricted()) throw hostWorkspaceCommandUnavailable();
   const portConfig = parseObject(input.service.port);
   const envConfig = identity.envConfig;
   const envFingerprint = identity.envFingerprint;
@@ -10708,7 +10758,7 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
     runtimeEnvOverrides[key] = value;
   }
   const env: Record<string, string> = {
-    ...sanitizeRuntimeServiceBaseEnv(process.env),
+    ...sanitizeRuntimeServiceBaseEnv(withoutServerEnvironmentMarker(process.env)),
     ...runtimeEnvOverrides,
   } as Record<string, string>;
   // Managed Paperclip worktrees are development environments, so their UI
@@ -12198,6 +12248,7 @@ async function withRuntimeServiceSourceLocks<T>(input: {
 export async function ensureRuntimeServicesForRun(
   input: EnsureRuntimeServicesForRunInput,
 ): Promise<RuntimeServiceRef[]> {
+  if (await hostCommandsRestricted()) return [];
   const services = selectRuntimeServiceEntries({
     config: input.config,
     respectDesiredStates: true,
@@ -12652,6 +12703,7 @@ async function startRuntimeServicesForWorkspaceControlInvocation(
 export async function startRuntimeServicesForWorkspaceControl(
   input: StartRuntimeServicesForWorkspaceControlInput,
 ): Promise<RuntimeServiceRef[]> {
+  if (await hostCommandsRestricted()) return [];
   const services = selectRuntimeServiceEntries({
     config: input.config,
     serviceIndex: input.serviceIndex,

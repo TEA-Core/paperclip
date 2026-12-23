@@ -45,6 +45,27 @@ import type { LiveEvent } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 
 vi.setConfig({ testTimeout: 90_000 });
+import {
+  advance,
+  coordinator,
+  db,
+  deadlines,
+  errors,
+  extraStops,
+  fixture,
+  getLease,
+  getRun,
+  heartbeat,
+  passes,
+  quiet,
+  setDraining,
+  setHeartbeat,
+  setStandby,
+  start,
+  timeline,
+  useLiveRecoveryWorkHarness,
+} from "./helpers/live-recovery-work-harness.js";
+
 describe("residual recovery production matrix", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: ReturnType<typeof createDb>;
@@ -254,7 +275,7 @@ describe("residual recovery production matrix", () => {
     }))).returning();
     await db.insert(nativeRunFinalizations).values(history.map(row => ({ companyId: f.companyId, issueId: f.issue.id,
       runId: row.id, phase: "terminal_failure", failureCode: "native_retry_cancelled", recoveryState: "blocked" })));
-    draining = true; await start();
+    setDraining(true); await start();
     expect(await db.transaction(tx => requestNativeQuestionRunCancellation(tx, { companyId: f.companyId,
       issueId: f.issue.id, sourceRunId: run.id, idempotencyKey: `paperclip-runner-question:${run.id}:raced-question`,
       payload: { questionSet: {}, runtimeRequestId: "raced-question" },
@@ -267,7 +288,7 @@ describe("residual recovery production matrix", () => {
       await tx.update(nativeRunFinalizations).set({ phase: "retryable_failure", recoveryState: "resuming_session",
         nextAttemptAt: new Date(), leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, run.id));
     });
-    draining = false; await advance(1_000);
+    setDraining(false); await advance(1_000);
     if (partialStopFault) {
       await vi.waitFor(() => expect(errors).toHaveLength(1));
       expect(errors.shift()).toBeInstanceOf(AggregateError);

@@ -1,4 +1,5 @@
 import { registerPhotonRemovalOwner, createPhotonRemovalDelegate } from "./chat-channels/imessage-photon/company-retirement.js";
+import { preparedStatement } from "./prepared-statements.js";
 import { createPhotonConnectorAccess, createPhotonExternalRuntimeOwner, stagePhotonExternalConfiguration } from "./chat-channels/imessage-photon/external-runtime.js";
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
@@ -541,6 +542,35 @@ export function matchesExpectedRuntimeContext(
   return true;
 }
 
+const endpointRecordStatement = preparedStatement((db) =>
+  db
+    .select({
+      endpoint: chatEndpoints,
+      assignedAgentName: agents.name,
+      connectionName: toolConnections.name,
+      connectionHealthStatus: toolConnections.healthStatus,
+      applicationId: toolConnections.applicationId,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    })
+    .from(chatEndpoints)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, chatEndpoints.assignedAgentId),
+        eq(agents.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .innerJoin(
+      toolConnections,
+      and(
+        eq(toolConnections.id, chatEndpoints.connectionId),
+        eq(toolConnections.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .prepare("chat_endpoint_record_by_id"),
+);
+
 export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const runtime = options.runtime ?? createChatRuntime();
   const githubManualMessages = new WeakMap<object, { policy: GitHubReviewPolicy; revision: number; event: "mention" | "comment" }>();
@@ -733,31 +763,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   async function endpointRecord(endpointId: string) {
-    return db
-      .select({
-        endpoint: chatEndpoints,
-        assignedAgentName: agents.name,
-        connectionName: toolConnections.name,
-        connectionHealthStatus: toolConnections.healthStatus,
-        applicationId: toolConnections.applicationId,
-        credentialSecretRefs: toolConnections.credentialSecretRefs,
-      })
-      .from(chatEndpoints)
-      .innerJoin(
-        agents,
-        and(
-          eq(agents.id, chatEndpoints.assignedAgentId),
-          eq(agents.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .innerJoin(
-        toolConnections,
-        and(
-          eq(toolConnections.id, chatEndpoints.connectionId),
-          eq(toolConnections.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .where(eq(chatEndpoints.id, endpointId))
+    return endpointRecordStatement(db)
+      .execute({ endpointId })
       .then((rows) => rows[0] ?? null);
   }
 
@@ -3404,27 +3411,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 
   async function processPendingDeliveries(limit = 25, onlyDeliveryId?: string, maintenance = true) {
     await settleRejectedInboundWakeups(onlyDeliveryId);
-    // Provider-visible effects that are not backed by a task publication use
-    // chat_actions as their outbox. Reconcile them before inbound deliveries
-    // so a crashed processing claim is quarantined before the delivery worker
-    // could otherwise replay it.
-    const actionRecovery = onlyDeliveryId || !maintenance ? null : Promise.allSettled([
-      processPendingChatMaintenance(limit), processFailedChatRunRetries(limit),
-      processPendingGitHubWebhookIngress(limit),
-      processPendingProviderEffects(limit), processPendingSlackBoardMessages(limit),
-      processPendingSlackTaskStarts(limit), processPendingReceiptReactions(limit),
-      processPendingSlackSessionStops(limit), slackRegistration.processPendingVerificationMessages(limit),
-    ]);
-    const reactionRecovery = processPendingReactionDeliveries(
-      limit,
-      onlyDeliveryId,
-    ).catch((error) => {
-      logger.warn(
-        { error: redactError(error) },
-        "chat reaction-link recovery selection failed",
-      );
-      return 0;
-    });
     let ordinaryFailed = false;
     let ordinaryError: unknown = null;
     let rows: DeliveryRow[] = [];
@@ -3538,6 +3524,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     // Provider recovery runs independently so a slow Slack Web API request
     // cannot hold unrelated verified inbound messages behind it. Callers that
     // explicitly replay one delivery skip these global sweeps entirely.
+    const actionRecovery = onlyDeliveryId || !maintenance ? null : Promise.allSettled([
+      processPendingChatMaintenance(limit), processFailedChatRunRetries(limit),
+      processPendingGitHubWebhookIngress(limit),
+      processPendingProviderEffects(limit), processPendingSlackBoardMessages(limit),
+      processPendingSlackTaskStarts(limit), processPendingReceiptReactions(limit),
+      processPendingSlackSessionStops(limit), slackRegistration.processPendingVerificationMessages(limit),
+    ]);
+    const reactionRecovery = processPendingReactionDeliveries(
+      limit,
+      onlyDeliveryId,
+    ).catch((error) => {
+      logger.warn(
+        { error: redactError(error) },
+        "chat reaction-link recovery selection failed",
+      );
+      return 0;
+    });
     if (actionRecovery) await actionRecovery;
     const reactionCount = await reactionRecovery;
     if (ordinaryFailed) throw ordinaryError;
