@@ -136,7 +136,7 @@ GitHub Actions owns every managed pnpm lockfile:
   and verified Dependabot commits may change them.
 - Pull request CI validates dependency resolution when manifests change. A stale
   lockfile is resolved in place for that run.
-- Pushes to `master` run `.github/workflows/refresh-lockfile.yml`. It regenerates
+- Pushes to the repository's default branch run `.github/workflows/refresh-lockfile.yml`. It regenerates
   each lockfile with `pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile`
   and opens one `chore/refresh-lockfile` pull request for all of them. See
   `doc/RELEASE-AUTOMATION-SETUP.md` for when the bot merges it.
