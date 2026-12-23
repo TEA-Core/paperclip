@@ -427,19 +427,35 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
   let seedCounter = 0;
 
   describe("PATCH superseded close eligibility", () => {
-    function closeRequest(issueId: string) {
+    const reviewerRunId = "77777777-7777-4777-8777-777777777777";
+
+    function closeRequest(issueId: string, comment = "Superseded by delivery on the default branch.") {
       return request(app)
         .patch(`/api/issues/${issueId}`)
-        .send({ status: "cancelled", comment: "Superseded by delivery on the default branch." });
+        .send({ status: "cancelled", comment });
     }
 
     async function closeAndReadDecision(opts: SeedOptions = {}) {
-      const { companyId, issueId, reviewerAgentId } = await seedIssue(opts);
+      // These assertions concern the decision encoding, not agent wake
+      // delivery. A board-user return seat keeps the ineligible
+      // changes_requested cases valid without launching asynchronous agent
+      // wake work past the request/test boundary.
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({
+        ...opts,
+        returnAssigneeUserId: USER_ID,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: reviewerRunId,
+        companyId,
+        agentId: reviewerAgentId,
+        status: "running",
+      });
       currentActor = {
         type: "agent",
         agentId: reviewerAgentId,
         companyId,
         source: "agent_key",
+        runId: reviewerRunId,
       } as Express.Request["actor"];
 
       const response = await closeRequest(issueId);
@@ -454,7 +470,35 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       const { response, decision } = await closeAndReadDecision();
 
       expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body.status).toBe("cancelled");
       expect(decision?.outcome).toBe("cancelled");
+    });
+
+    it("requires the stage holder to explain the superseding delivery", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue();
+      await db.insert(heartbeatRuns).values({
+        id: reviewerRunId,
+        companyId,
+        agentId: reviewerAgentId,
+        status: "running",
+      });
+      currentActor = {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId,
+        source: "agent_key",
+        runId: reviewerRunId,
+      } as Express.Request["actor"];
+
+      const response = await closeRequest(issueId, "   ");
+
+      expect(response.status, JSON.stringify(response.body)).toBe(422);
+      expect(response.body.error).toContain("requires a comment naming the superseding delivery");
+      const decisions = await db
+        .select()
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, issueId));
+      expect(decisions).toHaveLength(0);
     });
 
     it.each([
@@ -486,11 +530,18 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       }],
     ])("refuses a concurrent %s change after preflight", async (_label, mutate) => {
       const { companyId, issueId, reviewerAgentId } = await seedIssue();
+      await db.insert(heartbeatRuns).values({
+        id: reviewerRunId,
+        companyId,
+        agentId: reviewerAgentId,
+        status: "running",
+      });
       currentActor = {
         type: "agent",
         agentId: reviewerAgentId,
         companyId,
         source: "agent_key",
+        runId: reviewerRunId,
       } as Express.Request["actor"];
       let responsePromise: Promise<{ status: number; body: Record<string, unknown> }> | null = null;
 

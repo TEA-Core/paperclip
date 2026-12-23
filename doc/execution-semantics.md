@@ -2470,6 +2470,19 @@ executor work.
 
 When an execution-policy review stage has a pending agent participant, the participant's run is part of the review path only while it is live or queued. If that participant run reaches a terminal state while `executionState.status` remains `pending`, no decision has been recorded. After a successful run with no review decision, Paperclip should queue one bounded normal-model recovery wake for the same participant when the agent is invokable and no other review path exists. A failed participant instead follows the provider-continuity rules below: local conversational adapters can start a bounded continuation turn, while native sessions use validated resume/replacement. Other adapters retain their action-recovery gates. The original assignee stays unchanged. If that recovery run also finishes while the stage remains pending, or the participant cannot be invoked, Paperclip must move the source issue to an explicit blocked/recovery path instead of leaving `in_review` to drift silently.
 
+A non-board stage participant may close a superseded
+`repository_delivery` card with `PATCH { status: "cancelled", comment }` when
+the card has no `pull_request` work product of its own and no published merge
+stamp. The comment must name the superseding delivery. Paperclip records a
+`cancelled` stage-decision outcome, preserves the completed-stage set, and does
+not wake the return assignee or expose the decision as an approval. This
+eligibility deliberately does not prove a sibling landing. A `record_only`
+card, any own pull-request work product (open or merged), or a published merge
+stamp keeps the ordinary `changes_requested` decision behavior. The route
+rechecks all three eligibility facts under the issue-row write lock; if one
+changed after preflight, it refuses the close with
+`superseded_close_eligibility_conflict`.
+
 ### Issue monitors
 
 An issue monitor is a one-shot deferred action path for agent-owned issues in `in_progress`, `in_review`, or `blocked`.
