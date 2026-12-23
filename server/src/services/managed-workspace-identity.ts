@@ -28,6 +28,7 @@ import {
   WORKSPACE_READINESS_USER_ID_HEADER,
 } from "../auth/workspace-login-handoff.js";
 import { logger } from "../middleware/logger.js";
+import { resolveWorktreeStateDir } from "../dev-runner-worktree.js";
 import {
   deriveWorktreeInstanceId,
   readWorktreeInstanceId,
@@ -86,7 +87,11 @@ export function resolveManagedWorkspaceIdentity(input: {
   const root = resolveWorkspaceHandoffRootSecret(input.env ?? process.env);
   if (!root) return null;
 
-  const instanceId = resolveManagedWorkspaceInstanceId(path.resolve(workspaceCwd));
+  const resolvedWorkspaceCwd = path.resolve(workspaceCwd);
+  const instanceId = resolveManagedWorkspaceInstanceId(
+    resolvedWorkspaceCwd,
+    resolveWorktreeStateDir(resolvedWorkspaceCwd),
+  );
   if (!instanceId) return null;
 
   return {

@@ -754,16 +754,21 @@ describe("execution workspace runtime control conflict and failure reconciliatio
       targetInstanceId: scopedInstanceId,
     });
     try {
-      const { resolveManagedWorkspaceInstanceId } = await import("../services/managed-workspace-identity.js");
-      // The canonical pointer names another instance, so only the scoped state
-      // directory can supply the identity this repair must verify.
+      const {
+        resolveManagedWorkspaceIdentity,
+        resolveManagedWorkspaceInstanceId,
+      } = await import("../services/managed-workspace-identity.js");
       expect(resolveManagedWorkspaceInstanceId(fixture.workspaceCwd)).toBe("canonical-target");
       mockEnsurePersistedExecutionWorkspaceAvailable.mockResolvedValue({ cwd: fixture.workspaceCwd });
-      mockStartRuntimeServices.mockResolvedValue([{
-        id: "service-1",
-        status: "running",
-        healthStatus: "healthy",
-      }]);
+      mockStartRuntimeServices.mockImplementation(async (input: { workspace: { cwd: string } }) => {
+        expect(resolveManagedWorkspaceIdentity({
+          workspaceCwd: input.workspace.cwd,
+          executionWorkspaceId,
+          companyId: "company-1",
+          env: { PAPERCLIP_WORKSPACE_HANDOFF_SECRET: "root" },
+        })?.instanceId).toBe(scopedInstanceId);
+        return [{ id: "service-1", status: "running", healthStatus: "healthy" }];
+      });
       mockVerifiedReseed(fixture);
 
       const res = await request(await createApp())
