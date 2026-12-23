@@ -99,5 +99,10 @@ it.each([false, true])("drains SSH export before fetching with progress=%s", asy
     restoreGitHistory: true,
     ...(withProgress ? { onProgress: async () => {} } : {}),
   })).rejects.toThrow("stop after fetch");
-  expect(fetched).toEqual(Buffer.concat(chunks));
+  // Byte-exact comparison via Buffer.equals: vitest's deep equality over a
+  // 1 MiB buffer walks every byte as an object entry and alone took ~2.1 s
+  // locally, which crossed the 5 s test limit under CI load.
+  const expected = Buffer.concat(chunks);
+  expect(fetched?.length).toBe(expected.length);
+  expect(fetched?.equals(expected)).toBe(true);
 });

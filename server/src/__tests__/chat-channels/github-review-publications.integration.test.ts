@@ -145,8 +145,18 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
           repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
           sender: { id: 42, login: "octocat" }, pull_request: pull } });
       expect((await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
-      const readWake = async () => (await db.select().from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
+      // The wake row becomes visible as deferred before its inbound chat
+      // action settles to "processed", and the review service only counts a
+      // wake whose action is processed. Poll for that settled state, not
+      // just the wake row, or the execute below can race the settlement.
+      const readWake = async () => {
+        const wake = (await db.select().from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
+        if (!wake) return undefined;
+        const [action] = await db.select({ status: chatActions.status }).from(chatActions)
+          .where(eq(chatActions.id, wake.id));
+        return action?.status === "processed" ? wake : undefined;
+      };
       await expect.poll(readWake, { timeout: 10_000 }).toMatchObject({ status: "deferred_issue_execution", runId: null });
       const wake = (await readWake())!;
       for (const stop of [
