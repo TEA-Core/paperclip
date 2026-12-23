@@ -3,12 +3,11 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import YAML from "yaml";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const workflow = readFileSync(path.join(repoRoot, ".github/workflows/refresh-lockfile.yml"), "utf8");
-const refreshPrScript = readFileSync(path.join(repoRoot, ".github/scripts/lockfile-refresh-pr.mjs"), "utf8");
-const refreshCiScript = readFileSync(path.join(repoRoot, ".github/scripts/lockfile-refresh-ci.mjs"), "utf8");
-const trustScript = readFileSync(path.join(repoRoot, ".github/scripts/lockfile-trust.mjs"), "utf8");
+const workflowModel = YAML.parse(workflow);
 
 // `Refresh Lockfile` authenticates both its branch push and its PR creation with the
 // generated commitperclip app installation token (from TEA_CORE_APP_PRIVATE_KEY),
@@ -84,16 +83,6 @@ test("the refresh PR base is the branch the workflow ran on", async () => {
   }
 });
 
-test("the refresh scripts read their base from GITHUB_REF_NAME and never hardcode master as the PR base", () => {
-  assert.match(refreshPrScript, /baseRef:\s*process\.env\.GITHUB_REF_NAME/, "publisher entrypoint must pass GITHUB_REF_NAME as the base");
-  assert.doesNotMatch(refreshPrScript, /base=master/, "lookup must not hardcode base=master");
-  assert.doesNotMatch(refreshPrScript, /'--base', 'master'/, "creation must not hardcode --base master");
-  assert.match(refreshCiScript, /baseRef:\s*process\.env\.GITHUB_REF_NAME/, "retry entrypoint must pass GITHUB_REF_NAME as the base");
-  assert.match(trustScript, /process\.env\.GITHUB_REF_NAME/, "merged-lock check must use the branch the workflow ran on");
-});
-
-test("the workflow looks up held refresh runs on the branch it ran on", () => {
-  const body = stepBody("Reuse versions from a held refresh").join("\n");
-  assert.match(body, /gh run list --workflow refresh-lockfile\.yml --branch "\$GITHUB_REF_NAME"/, "held-run lookup must use GITHUB_REF_NAME");
-  assert.doesNotMatch(body, /--branch master/, "held-run lookup must not hardcode master");
+test("the refresh job runs only on the repository default branch", () => {
+  assert.equal(workflowModel.jobs.refresh.if, "github.ref_name == github.event.repository.default_branch");
 });
