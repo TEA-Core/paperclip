@@ -84,7 +84,7 @@ test("a file that never finishes loading is named from the moment it is queued",
 // a test timeout longer than the CI job, holds Vitest until the job is
 // cancelled and never prints the file's name.
 for (const [label, body, steps] of [
-  ["a test that never settles", 'import { test } from "vitest";\nimport { writeFileSync } from "node:fs";\ntest("waits forever", () => { writeFileSync(process.env.PAPERCLIP_WATCHDOG_TEST_STARTED, "started"); return new Promise(() => {}); }, 600_000);\n', ['test "waits forever"', "loading the file"]],
+  ["a test that never settles", 'import { test } from "vitest";\nimport { writeFileSync } from "node:fs";\ntest("waits forever", () => { writeFileSync(process.env.PAPERCLIP_WATCHDOG_TEST_STARTED, "started"); return new Promise(() => {}); }, 600_000);\n', ['test "waits forever"']],
   ["a top-level await that never settles", 'import { test } from "vitest";\nawait new Promise(() => {});\ntest("never collected", () => {});\n', ["loading the file"]],
 ]) test(`a real Vitest run with ${label} fails fast and names the file`, () => {
   const directory = realpathSync(mkdtempSync(path.join(tmpdir(), "stalled-file-reporter-")));
@@ -101,8 +101,19 @@ test("passes", () => {});
 import Base from ${JSON.stringify(pathToFileURL(reporterPath).href)};
 import { existsSync } from "node:fs";
 export default class extends Base {
+  ready = false;
+  onTestCaseReady(testCase) {
+    if (testCase.module.moduleId !== ${JSON.stringify(path.join(directory, "stuck.test.mjs"))}) {
+      super.onTestCaseReady(testCase);
+      return;
+    }
+    setTimeout(() => {
+      super.onTestCaseReady(testCase);
+      this.ready = true;
+    }, this.limitMs + 500);
+  }
   check() {
-    if (!existsSync(${JSON.stringify(startedMarker)})) return;
+    if (!this.ready || !existsSync(${JSON.stringify(startedMarker)})) return;
     super.check();
   }
 }
