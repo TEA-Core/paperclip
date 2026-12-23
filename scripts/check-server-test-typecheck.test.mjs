@@ -11,6 +11,7 @@ import {
   parseBaseline,
   renderBaseline,
   runCheck,
+  runTsc,
 } from "./check-server-test-typecheck.mjs";
 
 const TSC_OUTPUT = [
@@ -72,6 +73,28 @@ test("renderBaseline writes a comment header and every entry", () => {
   const rendered = renderBaseline(["a(1,1): TS1"]);
   assert.match(rendered, /^# Recorded type errors/);
   assert.ok(rendered.endsWith("a(1,1): TS1\n"));
+});
+
+test("runTsc checks the real tsconfig with --noEmit --singleThreaded", () => {
+  withTempRepo((repoRoot) => {
+    let seen = null;
+    runTsc({
+      repoRoot,
+      spawn: (execPath, args, options) => {
+        seen = { execPath, args, options };
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+    assert.equal(seen.execPath, process.execPath);
+    assert.deepEqual(seen.args, [
+      path.join(repoRoot, "node_modules/typescript/bin/tsc"),
+      "--noEmit",
+      "--singleThreaded",
+      "-p",
+      "server/src/__tests__/tsconfig.json",
+    ]);
+    assert.equal(seen.options.cwd, repoRoot);
+  });
 });
 
 test("runCheck passes when every diagnostic is in the baseline", () => {
