@@ -1,5 +1,6 @@
 import express from "express";
 import { generateKeyPairSync } from "node:crypto";
+import { getEventListeners } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   normalizeRepoUrl,
@@ -249,6 +250,36 @@ describe("resolveGitHubToken", () => {
     await expect(pending).rejects.toThrow();
   });
 
+  it("aborts a slow PAT secret-name lookup instead of waiting for it", async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled the PAT name lookup");
+    const lookedUp: string[] = [];
+    mockSecretService.getByName.mockImplementation((_companyId, name) => {
+      lookedUp.push(name);
+      if (name === "GITHUB_TOKEN") return new Promise(() => {});
+      return null;
+    });
+    mockSecretService.resolveSecretValue.mockResolvedValue(FIXTURE_TOKEN);
+
+    const pending = resolveGitHubToken(mockDb, "company-1", controller.signal);
+    await vi.waitFor(() => expect(lookedUp).toContain("GITHUB_TOKEN"));
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+  });
+
+  it("leaves no abort listeners on the signal after a successful lookup", async () => {
+    const controller = new AbortController();
+    mockSecretService.getByName.mockImplementation((_companyId, name) => {
+      if (name === "GITHUB_TOKEN") return { id: "secret-1", name: "GITHUB_TOKEN" };
+      return null;
+    });
+    mockSecretService.resolveSecretValue.mockResolvedValue(FIXTURE_TOKEN);
+
+    const result = await resolveGitHubToken(mockDb, "company-1", controller.signal);
+    expect(isGitHubTokenResolution(result)).toBe(true);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
   it("returns unresolved when no company-scope secret exists", async () => {
     mockSecretService.getByName.mockResolvedValue(null);
 
@@ -274,6 +305,167 @@ describe("resolveGitHubToken", () => {
     if (isGitHubTokenResolution(result)) {
       expect(result.secretName).toBe("GH_TOKEN");
     }
+  });
+});
+
+describe("resolveAppInstallationToken — abort handling", () => {
+  beforeEach(() => {
+    appTokenCache.clear();
+  });
+
+  async function flushEventLoop(): Promise<void> {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  async function collectUnhandled(run: () => Promise<void>): Promise<unknown[]> {
+    const seen: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      seen.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await run();
+      await flushEventLoop();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    return seen;
+  }
+
+  it("rejects with the caller reason and contains the provider rejection when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled before the App lookup");
+    const providerError = new Error("provider name lookup failed");
+    controller.abort(reason);
+    const secrets = {
+      getByName: async () => {
+        throw providerError;
+      },
+      resolveSecretValue: vi.fn(async () => FIXTURE_PRIVATE_KEY),
+    };
+
+    const unhandled = await collectUnhandled(async () => {
+      await expect(
+        resolveAppInstallationToken(
+          "company-1", secrets, undefined, undefined, undefined, undefined, undefined, controller.signal,
+        ),
+      ).rejects.toBe(reason);
+    });
+    expect(unhandled).toEqual([]);
+    expect(secrets.resolveSecretValue).not.toHaveBeenCalled();
+  });
+
+  it("rejects with the caller reason and contains the provider rejection when abort fires inside the name lookup", async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled inside the App lookup");
+    const providerError = new Error("provider name lookup failed after abort");
+    const secrets = {
+      getByName: async () => {
+        controller.abort(reason);
+        throw providerError;
+      },
+      resolveSecretValue: vi.fn(async () => FIXTURE_PRIVATE_KEY),
+    };
+
+    const unhandled = await collectUnhandled(async () => {
+      await expect(
+        resolveAppInstallationToken(
+          "company-1", secrets, undefined, undefined, undefined, undefined, undefined, controller.signal,
+        ),
+      ).rejects.toBe(reason);
+    });
+    expect(unhandled).toEqual([]);
+  });
+
+  it("contains a provider rejection that lands after the caller abort", async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled the App lookup");
+    const providerError = new Error("late provider failure");
+    let rejectLookup: ((error: Error) => void) | undefined;
+    const secrets = {
+      getByName: vi.fn(
+        () =>
+          new Promise<{ id: string }>(() => {}),
+      ),
+      resolveSecretValue: vi.fn(async () => FIXTURE_PRIVATE_KEY),
+    };
+    secrets.getByName.mockImplementation(
+      () =>
+        new Promise<{ id: string }>((_resolve, reject) => {
+          rejectLookup = reject;
+        }),
+    );
+
+    const pending = resolveAppInstallationToken(
+      "company-1", secrets, undefined, undefined, undefined, undefined, undefined, controller.signal,
+    );
+    await vi.waitFor(() => expect(secrets.getByName).toHaveBeenCalled());
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    const unhandled = await collectUnhandled(async () => {
+      rejectLookup!(providerError);
+    });
+    expect(unhandled).toEqual([]);
+  });
+
+  it("rejects with the caller reason instead of starting a mint when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled before minting");
+    controller.abort(reason);
+    const secrets = {
+      getByName: async () => ({ id: "app-key-1" }),
+      resolveSecretValue: vi.fn(async () => FIXTURE_PRIVATE_KEY),
+    };
+    const fetchSpy = vi.fn(async () => new Response(null, { status: 404 }));
+    const originalFetch = global.fetch;
+    global.fetch = fetchSpy as typeof global.fetch;
+    try {
+      await expect(
+        resolveAppInstallationToken(
+          "company-1", secrets, undefined, undefined, undefined, undefined, undefined, controller.signal,
+        ),
+      ).rejects.toBe(reason);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("settles as null instead of waiting when abort fires during the App private-key value lookup", async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled the App value lookup");
+    const secrets = {
+      getByName: async () => ({ id: "app-key-1" }),
+      resolveSecretValue: vi.fn(
+        () => new Promise<string>(() => {}),
+      ),
+    };
+
+    const pending = resolveAppInstallationToken(
+      "company-1", secrets, undefined, undefined, undefined, undefined, undefined, controller.signal,
+    );
+    await vi.waitFor(() => expect(secrets.resolveSecretValue).toHaveBeenCalled());
+    controller.abort(reason);
+    await expect(pending).resolves.toBeNull();
+  });
+
+  it("rejects with the provider error itself when the App name lookup fails without an abort", async () => {
+    const controller = new AbortController();
+    const providerError = new Error("provider name lookup failed");
+    const secrets = {
+      getByName: async () => {
+        throw providerError;
+      },
+      resolveSecretValue: vi.fn(async () => FIXTURE_PRIVATE_KEY),
+    };
+
+    await expect(
+      resolveAppInstallationToken(
+        "company-1", secrets, undefined, undefined, undefined, undefined, undefined, controller.signal,
+      ),
+    ).rejects.toBe(providerError);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   });
 });
 

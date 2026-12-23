@@ -216,10 +216,11 @@ async function ghAppFetch(
 async function withAbort<T>(input: Promise<T>, signal?: AbortSignal): Promise<T> {
   const promise = Promise.resolve(input);
   if (!signal) return promise;
-  signal.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
+    // Attach the input handlers first: a promise that was created before an
+    // already-aborted signal must never lose its rejection handler to the
+    // early exit below, or the provider rejection escapes unhandled.
     promise.then(
       (value) => {
         signal.removeEventListener("abort", onAbort);
@@ -230,6 +231,11 @@ async function withAbort<T>(input: Promise<T>, signal?: AbortSignal): Promise<T>
         reject(error);
       },
     );
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
