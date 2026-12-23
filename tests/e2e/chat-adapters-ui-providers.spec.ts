@@ -177,7 +177,23 @@ test.describe("native chat adapter UI", () => {
     const retryButton = page.getByRole("button", { name: "Retry", exact: true });
     await expect(retryButton).toBeEnabled();
     available = true;
+    // Wait on the setup-options response the Retry click refetches, so the
+    // workspace assertions below start only once the browser has received
+    // the now-available options instead of racing that refetch.
+    const setupOptionsResponsePromise = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        response.request().method() === "GET" &&
+        url.pathname === `/api/companies/${seed.companyId}/chat-slack/setup-options`
+      );
+    });
     await retryButton.click();
+    const setupOptionsResponse = await setupOptionsResponsePromise;
+    expect(setupOptionsResponse.ok()).toBe(true);
+    expect(await setupOptionsResponse.json()).toMatchObject({
+      managedAvailable: true,
+      workspaces: [{ workspaceName: "Paperclip" }],
+    });
     await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
