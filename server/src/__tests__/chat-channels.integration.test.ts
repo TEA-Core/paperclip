@@ -35544,6 +35544,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   async function waitForProcessedReceiptRemoval(
     endpointId: string,
     receipt: { threadId: string; messageId: string; emoji: string },
+    drive?: () => Promise<unknown>,
   ) {
     // Publication settlement only schedules this non-critical provider I/O.
     // A sweep skips an action already owned by a fresh processing worker.
@@ -35570,19 +35571,33 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     expect(removal.providerActionId).toBe(
       `receipt_reaction_remove:${removal.deliveryId}`,
     );
-    await waitFor(async () => {
-      await expect(
-        db
-          .select({ status: chatActions.status })
-          .from(chatActions)
-          .where(
-            and(
-              eq(chatActions.endpointId, endpointId),
-              eq(chatActions.id, removal.id),
-            ),
+    const removalStatus = () =>
+      db
+        .select({ status: chatActions.status })
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.endpointId, endpointId),
+            eq(chatActions.id, removal.id),
           ),
-      ).resolves.toEqual([{ status: "processed" }]);
-    });
+        );
+    if (drive) {
+      // Drive the scheduled removal and the receipt sweep until the row
+      // settles. The outcome then depends on the work itself, not on a
+      // deferred task winning a race against a wall-clock polling budget.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const [row] = await removalStatus();
+        if (row?.status === "processed") return removal.id;
+        await drive();
+      }
+    } else {
+      await waitFor(async () => {
+        await expect(removalStatus()).resolves.toEqual([
+          { status: "processed" },
+        ]);
+      });
+    }
+    await expect(removalStatus()).resolves.toEqual([{ status: "processed" }]);
     return removal.id;
   }
 
@@ -55458,11 +55473,21 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
               messageId: progressMessageId,
               text: close.payload.text,
             });
-            await waitForProcessedReceiptRemoval(f.endpoint.id, {
-              threadId: f.conversation.externalThreadId,
-              messageId: sourceMessageId,
-              emoji: "eyes",
-            });
+            await waitForProcessedReceiptRemoval(
+              f.endpoint.id,
+              {
+                threadId: f.conversation.externalThreadId,
+                messageId: sourceMessageId,
+                emoji: "eyes",
+              },
+              async () => {
+                // Sweep first; the removal is also dispatched as held
+                // deferred work on publication settlement, so drain that
+                // queue for any sweep that could not claim it.
+                await f.service.processPendingReceiptReactions();
+                while (f.queued.length > 0) await f.queued.shift()!();
+              },
+            );
             expect(runtime.removedReactions).toContainEqual({
               threadId: f.conversation.externalThreadId,
               messageId: sourceMessageId,

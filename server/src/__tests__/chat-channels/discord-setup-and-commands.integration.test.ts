@@ -1228,11 +1228,21 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
               messageId: progressMessageId,
               text: close.payload.text,
             });
-            await waitForProcessedReceiptRemoval(f.endpoint.id, {
-              threadId: f.conversation.externalThreadId,
-              messageId: sourceMessageId,
-              emoji: "eyes",
-            });
+            await waitForProcessedReceiptRemoval(
+              f.endpoint.id,
+              {
+                threadId: f.conversation.externalThreadId,
+                messageId: sourceMessageId,
+                emoji: "eyes",
+              },
+              async () => {
+                // Sweep first; the removal is also dispatched as held
+                // deferred work on publication settlement, so drain that
+                // queue for any sweep that could not claim it.
+                await f.service.processPendingReceiptReactions();
+                while (f.queued.length > 0) await f.queued.shift()!();
+              },
+            );
             expect(runtime.removedReactions).toContainEqual({
               threadId: f.conversation.externalThreadId,
               messageId: sourceMessageId,
