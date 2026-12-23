@@ -171,7 +171,7 @@ test("a held refresh round-trips every managed lockfile", () => {
     const held = path.join(temp, "held-upload");
     for (const file of LOCKFILES) assert.equal(readFileSync(path.join(held, file), "utf8"), `held ${file}\n`);
 
-    // The next run checks the hashes against master's lockfiles, then copies the held ones in.
+    // The next run checks the hashes against the base branch's lockfiles, then copies the held ones in.
     for (const file of LOCKFILES) writeFileSync(path.join(root, file), `master ${file}\n`);
     const check = `sha256sum --check --status "${held}/source-locks.sha256"`;
     assert.equal(spawnSync("bash", ["-c", check], { cwd: root }).status, 0, "unchanged master locks must match the held source hashes");
