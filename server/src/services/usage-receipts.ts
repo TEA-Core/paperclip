@@ -433,10 +433,10 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typ
       JSON.stringify({ companyId: run.companyId, agentId: run.agentId }));
     return true;
   }
-  if (compareCents(events[0].exact, corrected) !== 0 || events[0].event.costStatus !== "reported"
+  const cappedCorrection = events[0].event.pricingProvenance?.tokenCountCapped === true
+    || hasCappedTokenCount(receipt.usage ?? {});
+  if (compareCents(events[0].exact, corrected) !== 0 || events[0].event.costStatus !== "reported" || cappedCorrection
     || receiptFingerprint(events[0].event.pricingProvenance) !== receiptFingerprint(receipt.pricingProvenance)) {
-    const cappedCorrection = events[0].event.pricingProvenance?.tokenCountCapped === true
-      || hasCappedTokenCount(receipt.usage ?? {});
     await applyCostCorrectionInTransaction(tx, publications, { companyId: run.companyId, eventId: events[0].event.id,
       idempotencyKey: `heartbeat:${run.id}:late:${late.id}`, expectedCents: events[0].exact, correctedCents: corrected,
       reason: "Authoritative late run usage receipt",

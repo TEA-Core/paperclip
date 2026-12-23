@@ -412,6 +412,8 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
       && parts.every((part) => text(part.model) && amount(part.costUsd) !== null)
       && new Set(parts.map((part) => part.model)).size === parts.length;
     if (validParts) {
+      const partBaseProvenance = { ...baseProvenance };
+      delete partBaseProvenance.tokenCountCapped;
       let allocated = 0n;
       for (const [index, part] of parts.entries()) {
         const partUsage = object(part.usage);
@@ -423,8 +425,8 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
         const partCents = unitsToCents(partUnits);
         await createCostEventInTransaction(tx, run.companyId, {
           ...receipt, idempotencyKey: `heartbeat:${run.id}:model:${index}`, model: text(part.model)!,
-          pricingProvenance: cappedPart ? withCappedTokenProvenance(receipt.pricingProvenance) : receipt.pricingProvenance,
-          costStatus: cappedPart && receipt.costStatus === "reported" ? "estimated" : receipt.costStatus,
+          pricingProvenance: cappedPart ? withCappedTokenProvenance(partBaseProvenance) : partBaseProvenance,
+          costStatus: cappedPart && baseCostStatus === "reported" ? "estimated" : baseCostStatus,
           inputTokens: count(partUsage.inputTokens), cachedInputTokens: count(partUsage.cachedInputTokens),
           outputTokens: count(partUsage.outputTokens), costCents: partCents,
         }, publications, undefined, { deferBudgetEvaluation: true });
