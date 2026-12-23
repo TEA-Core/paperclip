@@ -205,6 +205,34 @@ async function ghAppFetch(
   }
 }
 
+/**
+ * Await `promise`, but reject with the signal's reason as soon as `signal`
+ * aborts. Some secret providers honour the signal they are handed and some
+ * do not; a slow lookup that ignores it must not outlive the caller's shared
+ * deadline. The underlying work is abandoned, not cancelled, when it lost
+ * the race — its handlers stay attached so a late rejection is never
+ * unhandled.
+ */
+async function withAbort<T>(input: Promise<T>, signal?: AbortSignal): Promise<T> {
+  const promise = Promise.resolve(input);
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 function isExpired(cached: CachedAppToken, now: number): boolean {
   return now >= cached.expiresAt - CACHE_SAFETY_MARGIN_MS;
 }
@@ -288,17 +316,17 @@ export async function resolveAppInstallationToken(
     };
   }
 
-  const secret = await secrets.getByName(companyId, app.privateKeySecretName);
+  const secret = await withAbort(secrets.getByName(companyId, app.privateKeySecretName), signal);
   if (!secret) return null;
 
   let privateKey: string;
   try {
-    privateKey = await secrets.resolveSecretValue(
+    privateKey = await withAbort(secrets.resolveSecretValue(
       companyId,
       secret.id,
       "latest",
       accessContext || signal ? { ...(accessContext ? { accessContext } : {}), ...(signal ? { signal } : {}) } : undefined,
-    );
+    ), signal);
   } catch {
     logger.warn(
       { companyId, secretName: app.privateKeySecretName },
@@ -453,7 +481,10 @@ async function resolveTokenSecretFailSoft(
   signal?: AbortSignal,
 ): Promise<string | null> {
   try {
-    return await secrets.resolveSecretValue(companyId, secretId, version, signal ? { signal } : undefined);
+    return await withAbort(
+      secrets.resolveSecretValue(companyId, secretId, version, signal ? { signal } : undefined),
+      signal,
+    );
   } catch (err) {
     logger.warn(
       { companyId, ...arm, error: err instanceof Error ? err.message : "unknown" },
@@ -478,7 +509,7 @@ export async function resolveGitHubToken(
   if (appResult) return appResult;
 
   for (const secretName of GITHUB_TOKEN_SECRET_NAMES) {
-    const secret = await secrets.getByName(companyId, secretName);
+    const secret = await withAbort(secrets.getByName(companyId, secretName), signal);
     signal?.throwIfAborted();
     if (!secret) continue;
     const token = await resolveTokenSecretFailSoft(secrets, companyId, secret.id, "latest", {

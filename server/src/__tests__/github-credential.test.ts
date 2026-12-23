@@ -215,6 +215,40 @@ describe("resolveGitHubToken", () => {
     }
   });
 
+  it("aborts a slow secret-provider value lookup instead of waiting for it", async () => {
+    const controller = new AbortController();
+    mockSecretService.getByName.mockImplementation((_companyId, name) => {
+      if (name === "GITHUB_TOKEN") return { id: "secret-1", name: "GITHUB_TOKEN" };
+      return null;
+    });
+    // A slow provider that ignores the signal it is handed: the shared
+    // abort must still end the wait rather than ride out the lookup.
+    mockSecretService.resolveSecretValue.mockImplementation(
+      () => new Promise<string>(() => {}),
+    );
+
+    const pending = resolveGitHubToken(mockDb, "company-1", controller.signal);
+    await vi.waitFor(() =>
+      expect(mockSecretService.resolveSecretValue).toHaveBeenCalled(),
+    );
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+  });
+
+  it("aborts a slow secret-name lookup instead of waiting for it", async () => {
+    const controller = new AbortController();
+    mockSecretService.getByName.mockImplementation(
+      () => new Promise(() => {}),
+    );
+
+    const pending = resolveGitHubToken(mockDb, "company-1", controller.signal);
+    await vi.waitFor(() =>
+      expect(mockSecretService.getByName).toHaveBeenCalled(),
+    );
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+  });
+
   it("returns unresolved when no company-scope secret exists", async () => {
     mockSecretService.getByName.mockResolvedValue(null);
 
