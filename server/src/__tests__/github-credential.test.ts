@@ -409,6 +409,40 @@ describe("resolveAppInstallationToken — abort handling", () => {
     expect(unhandled).toEqual([]);
   });
 
+  it("leaves zero abort listeners when the signal was aborted before a held name lookup", async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled before the held lookup");
+    controller.abort(reason);
+    const secrets = {
+      getByName: vi.fn(() => new Promise<{ id: string }>(() => {})),
+      resolveSecretValue: vi.fn(async () => FIXTURE_PRIVATE_KEY),
+    };
+
+    await expect(
+      resolveAppInstallationToken(
+        "company-1", secrets, undefined, undefined, undefined, undefined, undefined, controller.signal,
+      ),
+    ).rejects.toBe(reason);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
+  it("leaves zero abort listeners when abort fires after a held name lookup starts", async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled during the held lookup");
+    const secrets = {
+      getByName: vi.fn(() => new Promise<{ id: string }>(() => {})),
+      resolveSecretValue: vi.fn(async () => FIXTURE_PRIVATE_KEY),
+    };
+
+    const pending = resolveAppInstallationToken(
+      "company-1", secrets, undefined, undefined, undefined, undefined, undefined, controller.signal,
+    );
+    await vi.waitFor(() => expect(secrets.getByName).toHaveBeenCalled());
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
   it("rejects with the caller reason instead of starting a mint when the signal is already aborted", async () => {
     const controller = new AbortController();
     const reason = new Error("caller cancelled before minting");
