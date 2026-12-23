@@ -57,9 +57,16 @@ export type ManagedWorkspaceIdentity = {
  * the guest process itself loads. The path-derived id is only a fallback for a
  * worktree provisioned before the pointer existed, and the two agree by
  * construction for anything Paperclip provisioned.
+ *
+ * `stateDir` is the state directory holding that pointer. It defaults to the
+ * canonical `.paperclip`; a caller that targets the uid-scoped state a running
+ * uid resolves passes that directory (`resolveWorktreeStateDir`).
  */
-export function resolveManagedWorkspaceInstanceId(workspaceCwd: string): string | null {
-  const recorded = readWorktreeInstanceId(workspaceCwd);
+export function resolveManagedWorkspaceInstanceId(
+  workspaceCwd: string,
+  stateDir: string = path.join(path.resolve(workspaceCwd), ".paperclip"),
+): string | null {
+  const recorded = readWorktreeInstanceId(workspaceCwd, stateDir);
   if (recorded) return recorded;
   const derived = deriveWorktreeInstanceId(workspaceCwd);
   return derived || null;

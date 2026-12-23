@@ -38,12 +38,19 @@ export function deriveWorktreeInstanceId(workspacePath: string): string {
  * The instance id a seeded worktree actually runs as, read from the pointer the
  * guest process itself loads.
  *
+ * `stateDir` is the worktree state directory holding that pointer: the canonical
+ * `.paperclip`, or the uid-scoped `.paperclip/uid-<uid>` a worktree provisioned
+ * under another uid runs from.
+ *
  * Synchronous and null-on-anything-unexpected by design: callers use it to
  * decide whether they can prove workspace identity at all, and an unsafe or
  * unreadable pointer must fail closed rather than fall back to a guess.
  */
-export function readWorktreeInstanceId(workspacePath: string): string | null {
-  const envPath = path.join(path.resolve(workspacePath), ".paperclip", ".env");
+export function readWorktreeInstanceId(
+  workspacePath: string,
+  stateDir: string = path.join(path.resolve(workspacePath), ".paperclip"),
+): string | null {
+  const envPath = path.join(path.resolve(stateDir), ".env");
   let contents: string;
   try {
     contents = readFileSync(envPath, "utf8");

@@ -45,7 +45,9 @@ import {
   requiresWorktreeSeedCredentialAccount,
   resolveSourceConfigPath,
   resolveWorktreeReseedSource,
+  resolveWorktreeReseedTargetConfig,
   resolveWorktreeReseedTargetPaths,
+  resolveWorktreeStateConfigRoot,
   resolveGitWorktreeAddArgs,
   resolvePnpmInstallInvocation,
   resolveCurrentWorktreeEndpoint,
@@ -725,6 +727,60 @@ describe("worktree helpers", () => {
         migrationRevision: "0142_test.sql",
         targetInstanceId: "ensure-seeded-test",
       });
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("ensure-seeded seeds the state beside a uid-scoped config under its worktree root", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-ensure-seeded-uid-scoped-"));
+    const sourceConfigPath = path.join(tempRoot, "source", "config.json");
+    const targetRoot = path.join(tempRoot, "worktree");
+    const scopedConfigPath = path.join(targetRoot, ".paperclip", "uid-1001", "config.json");
+    const scopedEnvPath = path.join(path.dirname(scopedConfigPath), ".env");
+    const targetPaths = resolveWorktreeLocalPaths({
+      cwd: targetRoot,
+      homeDir: path.join(tempRoot, "worktree-home"),
+      instanceId: "scoped-ensure-seeded",
+    });
+    const sourceConfig = buildSourceConfig();
+    const targetConfig = buildWorktreeConfig({
+      sourceConfig,
+      paths: targetPaths,
+      serverPort: 3199,
+      databasePort: 54999,
+    });
+    try {
+      fs.mkdirSync(path.dirname(sourceConfigPath), { recursive: true });
+      fs.mkdirSync(path.dirname(scopedConfigPath), { recursive: true });
+      fs.writeFileSync(sourceConfigPath, `${JSON.stringify(sourceConfig)}\n`);
+      fs.writeFileSync(path.join(path.dirname(sourceConfigPath), ".env"), "PAPERCLIP_INSTANCE_ID=source\n");
+      fs.writeFileSync(scopedConfigPath, `${JSON.stringify(targetConfig)}\n`);
+      fs.writeFileSync(
+        scopedEnvPath,
+        `PAPERCLIP_HOME=${targetPaths.homeDir}\nPAPERCLIP_INSTANCE_ID=${targetPaths.instanceId}\n`,
+      );
+      markWorktreeSeedPending({ configPath: scopedConfigPath, sourceConfigPath });
+
+      const seedDatabase = vi.fn().mockResolvedValue(mockVerifiedSeedResult());
+
+      await expect(
+        ensureWorktreeSeeded({ config: scopedConfigPath, fromConfig: sourceConfigPath }, { seedDatabase }),
+      ).resolves.toMatchObject({ seeded: true, reason: "seeded" });
+
+      expect(seedDatabase).toHaveBeenCalledWith(expect.objectContaining({
+        targetPaths: expect.objectContaining({
+          cwd: targetRoot,
+          repoConfigDir: path.dirname(scopedConfigPath),
+          configPath: scopedConfigPath,
+          envPath: scopedEnvPath,
+        }),
+      }));
+      expect(readWorktreeSeedManifest(scopedConfigPath)).toMatchObject({
+        state: "verified",
+        targetInstanceId: targetPaths.instanceId,
+      });
+      expect(fs.existsSync(path.join(targetRoot, ".paperclip", "seed-manifest.json"))).toBe(false);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -2397,6 +2453,183 @@ describe("worktree helpers", () => {
           configPath,
           rootPath: worktreeRoot,
         })).toThrow("does not look like a worktree-local Paperclip instance");
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves a uid-scoped reseed target config to the worktree that holds it", () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-config-"));
+    const worktreeRoot = path.join(tempRoot, "repo");
+    const scopedConfigPath = path.join(worktreeRoot, ".paperclip", "uid-1001", "config.json");
+
+    try {
+      fs.mkdirSync(path.dirname(scopedConfigPath), { recursive: true });
+      fs.writeFileSync(scopedConfigPath, "{}\n");
+
+      expect(resolveWorktreeReseedTargetConfig(scopedConfigPath)).toEqual({
+        rootPath: worktreeRoot,
+        configPath: scopedConfigPath,
+        label: "repo",
+        isCurrent: false,
+      });
+      expect(resolveWorktreeStateConfigRoot(path.join(worktreeRoot, ".paperclip", "config.json"))).toBe(worktreeRoot);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["uid directory", "config"] as const)(
+    "rejects a reseed target config whose %s is a symlink to state outside the worktree",
+    (variant) => {
+      const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-link-"));
+      const outsideDir = path.join(tempRoot, "outside");
+      const outsideConfigPath = path.join(outsideDir, "config.json");
+      const scopedDir = path.join(tempRoot, "repo", ".paperclip", "uid-1001");
+      const scopedConfigPath = path.join(scopedDir, "config.json");
+
+      try {
+        fs.mkdirSync(outsideDir, { recursive: true });
+        fs.writeFileSync(outsideConfigPath, "{}\n");
+        if (variant === "uid directory") {
+          fs.mkdirSync(path.dirname(scopedDir), { recursive: true });
+          fs.symlinkSync(outsideDir, scopedDir);
+        } else {
+          fs.mkdirSync(scopedDir, { recursive: true });
+          fs.symlinkSync(outsideConfigPath, scopedConfigPath);
+        }
+
+        expect(() => resolveWorktreeReseedTargetConfig(scopedConfigPath)).toThrow(
+          `Reseed target config must be a canonical path and cannot use a symlink alias: ${scopedConfigPath}.`,
+        );
+      } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([
+    { variant: "missing", message: /^Reseed target config not found at / },
+    { variant: "directory", message: /^Reseed target config is not a regular file at / },
+  ] as const)("rejects a $variant reseed target config", ({ variant, message }) => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-invalid-"));
+    const scopedConfigPath = path.join(tempRoot, ".paperclip", "uid-1001", "config.json");
+
+    try {
+      fs.mkdirSync(path.dirname(scopedConfigPath), { recursive: true });
+      if (variant === "directory") fs.mkdirSync(scopedConfigPath);
+
+      expect(() => resolveWorktreeReseedTargetConfig(scopedConfigPath)).toThrow(message);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects mixed reseed target selectors", async () => {
+    await expect(worktreeReseedCommand({
+      fromConfig: "source-config.json",
+      to: "current",
+      toConfig: "target-config.json",
+      yes: true,
+    })).rejects.toThrow("Use either --to <worktree> or --to-config, not both.");
+  });
+
+  it("keeps the same-config guard for an explicit reseed target config", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-same-"));
+    const configPath = path.join(tempRoot, ".paperclip", "uid-1001", "config.json");
+
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, "{}\n");
+
+      await expect(worktreeReseedCommand({ fromConfig: configPath, toConfig: configPath, yes: true }))
+        .rejects.toThrow("Source and target Paperclip configs are the same.");
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reseeds a uid-scoped target beside its config and leaves the canonical state alone", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-uid-scoped-"));
+    const repoRoot = path.join(tempRoot, "repo");
+    const sourceRoot = path.join(tempRoot, "source");
+    const homeDir = path.join(tempRoot, ".paperclip-worktrees");
+    const canonicalDir = path.join(repoRoot, ".paperclip");
+    const scopedDir = path.join(canonicalDir, "uid-1001");
+    const scopedConfigPath = path.join(scopedDir, "config.json");
+    const scopedEnvPath = path.join(scopedDir, ".env");
+    const scopedInstanceId = "uid-scoped-worktree";
+    const currentPaths = resolveWorktreeLocalPaths({
+      cwd: repoRoot,
+      homeDir,
+      instanceId: scopedInstanceId,
+    });
+    const sourcePaths = resolveWorktreeLocalPaths({
+      cwd: sourceRoot,
+      homeDir: path.join(tempRoot, ".paperclip-source"),
+      instanceId: "default",
+    });
+    const staleCanonicalLock = `${JSON.stringify({
+      version: 1,
+      pid: 2_147_483_647,
+      token: "stale-owner",
+      createdAt: new Date(0).toISOString(),
+    })}\n`;
+    const canonicalEnv = "PAPERCLIP_INSTANCE_ID=canonical-worktree\n";
+
+    try {
+      fs.mkdirSync(scopedDir, { recursive: true });
+      fs.mkdirSync(path.dirname(sourcePaths.configPath), { recursive: true });
+      fs.mkdirSync(path.dirname(sourcePaths.secretsKeyFilePath), { recursive: true });
+      // The canonical state belongs to another uid and keeps a stale seed lock of its own.
+      fs.writeFileSync(path.join(canonicalDir, "config.json"), "{}\n");
+      fs.writeFileSync(path.join(canonicalDir, ".env"), canonicalEnv);
+      fs.writeFileSync(path.join(canonicalDir, "seed.lock"), staleCanonicalLock);
+      fs.writeFileSync(scopedConfigPath, JSON.stringify(buildWorktreeConfig({
+        sourceConfig: buildSourceConfig(),
+        paths: currentPaths,
+        serverPort: 3114,
+        databasePort: 54341,
+      }), null, 2), "utf8");
+      fs.writeFileSync(
+        scopedEnvPath,
+        `PAPERCLIP_HOME=${homeDir}\nPAPERCLIP_INSTANCE_ID=${scopedInstanceId}\n`,
+        "utf8",
+      );
+      fs.writeFileSync(sourcePaths.configPath, JSON.stringify({
+        ...buildSourceConfig(),
+        database: {
+          mode: "postgres",
+          connectionString: "",
+        },
+        secrets: {
+          provider: "local_encrypted",
+          strictMode: false,
+          localEncrypted: {
+            keyFilePath: sourcePaths.secretsKeyFilePath,
+          },
+        },
+      } as PaperclipConfig, null, 2), "utf8");
+      fs.writeFileSync(sourcePaths.secretsKeyFilePath, "source-secret", "utf8");
+
+      // The source fails inside the seed, after the lock, the manifest and the
+      // master key were written beside the selected target config.
+      await expect(worktreeReseedCommand({
+        fromConfig: sourcePaths.configPath,
+        toConfig: scopedConfigPath,
+        yes: true,
+      })).rejects.toThrow("Source instance uses postgres mode but has no connection string");
+
+      expect(readWorktreeSeedManifest(scopedConfigPath)).toMatchObject({
+        state: "failed",
+        targetInstanceId: scopedInstanceId,
+        source: { configPath: sourcePaths.configPath },
+      });
+      expect(fs.existsSync(path.join(scopedDir, "seed.lock"))).toBe(false);
+      expect(fs.readFileSync(scopedEnvPath, "utf8")).toContain("PAPERCLIP_SECRETS_MASTER_KEY=source-secret");
+      expect(fs.existsSync(path.join(canonicalDir, "seed-manifest.json"))).toBe(false);
+      expect(fs.readFileSync(path.join(canonicalDir, "seed.lock"), "utf8")).toBe(staleCanonicalLock);
+      expect(fs.readFileSync(path.join(canonicalDir, ".env"), "utf8")).toBe(canonicalEnv);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }

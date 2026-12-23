@@ -76,6 +76,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { runExclusiveWorkspaceRuntimeControl } from "../services/workspace-operations.js";
 import { withExecutionWorkspaceLifecycleLock } from "../services/execution-workspace-lifecycle-lock.js";
 import { resolveManagedWorkspaceInstanceId } from "../services/managed-workspace-identity.js";
+import { resolveWorktreeStateDir } from "../dev-runner-worktree.js";
 import { readLegacySeedManifestObject } from "../worktree-seed-manifest.js";
 import { isVerifiedWorktreeSeedManifest } from "@paperclipai/shared/worktree-initialization-manifest";
 import {
@@ -446,8 +447,16 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     let repairSeedSource: CanonicalWorktreeSeedSource | null = null;
     let repairPreviousAttemptId: string | null = null;
     let repairCliArgs: string[] | null = null;
+    let repairStateDir: string | null = null;
+    let repairTargetInstanceId: string | null = null;
+    let repairTargetArgs: string[] | null = null;
     if (action === "repair") {
-      const manifestPath = path.join(workspaceCwd, ".paperclip", "seed-manifest.json");
+      // SUP-14087: the repair targets the state directory the running uid resolves
+      // (`.paperclip/uid-<uid>/` when it holds an `.env`, else `.paperclip/`), the
+      // same rule the runtime provisioner applies. The other layout may belong to
+      // another uid and never supplies this repair's manifest, config or identity.
+      repairStateDir = resolveWorktreeStateDir(workspaceCwd);
+      const manifestPath = path.join(repairStateDir, "seed-manifest.json");
       let manifest: {
         attemptId?: unknown;
         source?: { configPath?: unknown; instanceId?: unknown };
@@ -467,14 +476,14 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         if (!projectWorkspace?.cwd) {
           throw new Error("Workspace repair requires a registered base project workspace.");
         }
-        const expectedTargetInstanceId = resolveManagedWorkspaceInstanceId(workspaceCwd);
+        const expectedTargetInstanceId = resolveManagedWorkspaceInstanceId(workspaceCwd, repairStateDir);
         if (!expectedTargetInstanceId) {
           throw new Error("Workspace repair cannot resolve the registered target instance.");
         }
         const resolvedRepairSeedSource = resolveCanonicalWorktreeSeedSource({
           registeredBaseWorkspaceCwd: projectWorkspace.cwd,
           explicitSourceConfigPath: resolveFallbackSeedSourceConfigPath(projectWorkspace.cwd),
-          targetConfigPath: path.join(workspaceCwd, ".paperclip", "config.json"),
+          targetConfigPath: path.join(repairStateDir, "config.json"),
           expectedTargetInstanceId,
           manifestSource: manifest.source,
           manifestTargetInstanceId: manifest.targetInstanceId,
@@ -484,6 +493,12 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         }
         repairSeedSource = resolvedRepairSeedSource;
         repairPreviousAttemptId = typeof manifest.attemptId === "string" ? manifest.attemptId : null;
+        repairTargetInstanceId = expectedTargetInstanceId;
+        // The `--to <worktree>` selector always resolves `.paperclip/config.json`,
+        // so a uid-scoped target config is named explicitly.
+        repairTargetArgs = repairStateDir === path.join(path.resolve(workspaceCwd), ".paperclip")
+          ? ["--to", workspaceCwd]
+          : ["--to-config", path.join(repairStateDir, "config.json")];
 
         const baseWorkspaceCwd = repairSeedSource.baseWorkspaceCwd;
         if (!baseWorkspaceCwd) {
@@ -775,10 +790,16 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               workspaceCwd,
             });
             await reportRepairPhase("managed_stop", "succeeded");
-            if (!repairSeedSource?.baseWorkspaceCwd || !repairCliArgs) {
+            if (
+              !repairSeedSource?.baseWorkspaceCwd
+              || !repairCliArgs
+              || !repairStateDir
+              || !repairTargetInstanceId
+              || !repairTargetArgs
+            ) {
               throw new Error("Workspace repair source preflight did not complete.");
             }
-            const manifestPath = path.join(workspaceCwd, ".paperclip", "seed-manifest.json");
+            const manifestPath = path.join(repairStateDir, "seed-manifest.json");
             const sourceConfigPath = repairSeedSource.configPath;
             const baseWorkspaceCwd = repairSeedSource.baseWorkspaceCwd;
 
@@ -789,8 +810,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               "reseed",
               "--from-config",
               sourceConfigPath,
-              "--to",
-              workspaceCwd,
+              ...repairTargetArgs,
               "--seed-mode",
               "full",
               "--yes",
@@ -887,7 +907,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             if (!manifest || !isVerifiedWorktreeSeedManifest(manifest)) {
               throw new Error("Workspace reseed returned without a verified terminal manifest.");
             }
-            const expectedInstanceId = resolveManagedWorkspaceInstanceId(workspaceCwd);
+            const expectedInstanceId = repairTargetInstanceId;
             if (manifest.targetInstanceId !== expectedInstanceId) {
               throw repairPreconditionError(
                 422,
@@ -898,7 +918,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             resolveCanonicalWorktreeSeedSource({
               registeredBaseWorkspaceCwd: baseWorkspaceCwd,
               explicitSourceConfigPath: resolveFallbackSeedSourceConfigPath(baseWorkspaceCwd),
-              targetConfigPath: path.join(workspaceCwd, ".paperclip", "config.json"),
+              targetConfigPath: path.join(repairStateDir, "config.json"),
               expectedTargetInstanceId: repairSeedSource.targetInstanceId,
               manifestSource: manifest.source as { configPath?: unknown; instanceId?: unknown } | undefined,
               manifestTargetInstanceId: manifest.targetInstanceId,
