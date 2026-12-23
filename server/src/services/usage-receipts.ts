@@ -23,6 +23,7 @@ import { logActivityInTransaction, type ActivityPublication } from "./activity-l
 import { createCostEventInTransaction } from "./costs.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
+import { hasCappedTokenCount, withCappedTokenProvenance } from "./capped-token-accounting.js";
 
 const token = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const price = z.number().finite().nonnegative().nullable().optional();
@@ -360,12 +361,15 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typ
       reconciled ? envelopeSchema.parse(reconciled.receiptJson).receipt : undefined) : null;
   if (growth && late) {
     const { event } = events[0];
-    const costStatus = growth.units === null && event.billingType !== "subscription_included" ? "unpriced" : growth.costStatus ?? event.costStatus;
+    const cappedReceipt = hasCappedTokenCount(receipt?.usage ?? {});
+    const growthCostStatus = growth.units === null && event.billingType !== "subscription_included" ? "unpriced" : growth.costStatus ?? event.costStatus;
+    const costStatus = cappedReceipt && growthCostStatus === "reported" ? "estimated" : growthCostStatus;
+    const baseProvenance = growth.pricingProvenance ?? event.pricingProvenance ?? {};
     await createCostEventInTransaction(tx, run.companyId, {
       idempotencyKey: `${automaticCorrectionPrefix}${late.id}`, agentId: run.agentId, heartbeatRunId: run.id,
       issueId: event.issueId, projectId: event.projectId, goalId: event.goalId, billingCode: event.billingCode,
       provider: event.provider, biller: event.biller, providerRequestId: receipt?.providerRequestId ?? null,
-      pricingProvenance: growth.pricingProvenance ?? event.pricingProvenance, model: event.model, billingType: event.billingType,
+      pricingProvenance: cappedReceipt ? withCappedTokenProvenance(baseProvenance as Record<string, unknown>) : baseProvenance, model: event.model, billingType: event.billingType,
       costStatus, inputTokens: growth.tokens.inputTokens, cachedInputTokens: growth.tokens.cachedInputTokens,
       outputTokens: growth.tokens.outputTokens, costCents: growth.units === null ? "0" : unitsToCents(growth.units),
       occurredAt: new Date(late.receivedAt),
@@ -429,11 +433,15 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typ
       JSON.stringify({ companyId: run.companyId, agentId: run.agentId }));
     return true;
   }
-  if (compareCents(events[0].exact, corrected) !== 0 || events[0].event.costStatus !== "reported"
+  const cappedCorrection = events[0].event.pricingProvenance?.tokenCountCapped === true
+    || hasCappedTokenCount(receipt.usage ?? {});
+  if (compareCents(events[0].exact, corrected) !== 0 || events[0].event.costStatus !== "reported" || cappedCorrection
     || receiptFingerprint(events[0].event.pricingProvenance) !== receiptFingerprint(receipt.pricingProvenance)) {
     await applyCostCorrectionInTransaction(tx, publications, { companyId: run.companyId, eventId: events[0].event.id,
       idempotencyKey: `heartbeat:${run.id}:late:${late.id}`, expectedCents: events[0].exact, correctedCents: corrected,
-      reason: "Authoritative late run usage receipt", pricing: receipt.pricingProvenance!, actorId: "cost_accounting" });
+      reason: "Authoritative late run usage receipt",
+      pricing: cappedCorrection ? withCappedTokenProvenance(receipt.pricingProvenance!) : receipt.pricingProvenance!,
+      costStatus: cappedCorrection ? "estimated" : undefined, actorId: "cost_accounting" });
   }
   await queueBudgetEvaluation(tx, { companyId: run.companyId, agentId: run.agentId,
     projectId: typeof (previous.ledgerScope as Record<string, unknown> | undefined)?.projectId === "string"

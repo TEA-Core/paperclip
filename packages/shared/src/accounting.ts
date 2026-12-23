@@ -14,6 +14,7 @@ export const pricingProvenanceSchema = z.object({
   source: z.enum(["provider_reported", "provider_invoice", "operator", "rate_card", "unknown"]).default("unknown"),
   version: z.string().max(100).optional(),
   evidence: z.string().max(1000).optional(),
+  tokenCountCapped: z.boolean().optional(),
   inputCentsPerMillion: exactCentsSchema.optional(),
   cachedInputCentsPerMillion: exactCentsSchema.optional(),
   outputCentsPerMillion: exactCentsSchema.optional(),
