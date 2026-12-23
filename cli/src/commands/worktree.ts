@@ -1017,7 +1017,18 @@ export function resolveWorktreeReseedTargetConfig(configPath: string): ResolvedW
   if (!lstatSync(resolvedConfigPath).isFile()) {
     throw new Error(`Reseed target config is not a regular file at ${resolvedConfigPath}.`);
   }
-  const rootPath = resolveWorktreeStateConfigRoot(resolvedConfigPath);
+  const stateDir = path.dirname(resolvedConfigPath);
+  const paperclipDir = path.dirname(stateDir);
+  if (
+    path.basename(resolvedConfigPath) !== "config.json"
+    || !/^uid-\d+$/.test(path.basename(stateDir))
+    || path.basename(paperclipDir) !== ".paperclip"
+  ) {
+    throw new Error(
+      `Reseed target config must use the <worktree>/.paperclip/uid-<uid>/config.json layout: ${resolvedConfigPath}.`,
+    );
+  }
+  const rootPath = path.dirname(paperclipDir);
   return { rootPath, configPath: resolvedConfigPath, label: path.basename(rootPath), isCurrent: false };
 }
 
@@ -4871,7 +4882,7 @@ export function registerWorktreeCommands(program: Command): void {
     .description("Re-seed an existing worktree-local instance from another Paperclip instance or worktree")
     .option("--from <worktree>", "Source worktree path, directory name, branch name, or current")
     .option("--to <worktree>", "Target worktree path, directory name, branch name, or current (defaults to current)")
-    .option("--to-config <path>", "Target config.json to reseed, such as a uid-scoped .paperclip/uid-<uid>/config.json (instead of --to)")
+    .option("--to-config <path>", "Target <worktree>/.paperclip/uid-<uid>/config.json to reseed (instead of --to); other layouts are refused")
     .option("--from-config <path>", "Source config.json to seed from")
     .option("--from-data-dir <path>", "Source PAPERCLIP_HOME used when deriving the source config")
     .option("--from-instance <id>", "Source instance id when deriving the source config")

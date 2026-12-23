@@ -2525,6 +2525,27 @@ describe("worktree helpers", () => {
     }
   });
 
+  it.each([
+    { variant: "canonical state config", relativePath: [".paperclip", "config.json"] },
+    { variant: "arbitrary state directory", relativePath: ["state", "uid-1001", "config.json"] },
+    { variant: "non-numeric uid directory", relativePath: [".paperclip", "uid-user", "config.json"] },
+    { variant: "different filename", relativePath: [".paperclip", "uid-1001", "other.json"] },
+  ] as const)("rejects a $variant as an explicit reseed target", ({ relativePath }) => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-layout-"));
+    const configPath = path.join(tempRoot, "repo", ...relativePath);
+
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, "{}\n");
+
+      expect(() => resolveWorktreeReseedTargetConfig(configPath)).toThrow(
+        `Reseed target config must use the <worktree>/.paperclip/uid-<uid>/config.json layout: ${configPath}.`,
+      );
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("rejects mixed reseed target selectors", async () => {
     await expect(worktreeReseedCommand({
       fromConfig: "source-config.json",
