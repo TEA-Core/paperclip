@@ -26022,9 +26022,8 @@ export function issueRoutes(
     const isSupersededCloseEligible = async (
       executor: Db,
       issue: typeof existing,
-      deliveryRequirement: IssueDeliveryRequirement,
     ) => {
-      if (deliveryRequirement !== "repository_delivery") return false;
+      if (issue.deliveryRequirement !== "repository_delivery") return false;
       const rawState = issue.executionState as { approvalStatus?: { publishedHeadSha?: unknown } } | null;
       if (typeof rawState?.approvalStatus?.publishedHeadSha === "string" && rawState.approvalStatus.publishedHeadSha) return false;
       const ownPr = await executor
@@ -26040,12 +26039,11 @@ export function issueRoutes(
         .then((rows) => rows[0] ?? null);
       return ownPr === null;
     };
-    const supersededCloseEligible = requestedTransitionStatus === "cancelled" && req.actor.type !== "board"
-      ? await isSupersededCloseEligible(
-          db,
-          existing,
-          (updateFields.deliveryRequirement as IssueDeliveryRequirement | undefined) ?? existing.deliveryRequirement,
-        )
+    const supersededCloseEligible =
+      requestedTransitionStatus === "cancelled" &&
+      req.actor.type !== "board" &&
+      updateFields.deliveryRequirement === undefined
+      ? await isSupersededCloseEligible(db, existing)
       : false;
     const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
       ? { patch: {} }
@@ -27567,11 +27565,10 @@ export function issueRoutes(
       if (
         transition.decision?.outcome === "cancelled" &&
         locked &&
-        !(await isSupersededCloseEligible(
-          tx as unknown as Db,
-          locked,
-          (updateFields.deliveryRequirement as IssueDeliveryRequirement | undefined) ?? locked.deliveryRequirement,
-        ))
+        (
+          updateFields.deliveryRequirement !== undefined ||
+          !(await isSupersededCloseEligible(tx as unknown as Db, locked))
+        )
       ) {
         throw conflict(
           "Superseded-close eligibility changed while this cancellation was in flight; re-read the issue before closing it.",

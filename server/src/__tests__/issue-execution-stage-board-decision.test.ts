@@ -429,10 +429,14 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
   describe("PATCH superseded close eligibility", () => {
     const reviewerRunId = "77777777-7777-4777-8777-777777777777";
 
-    function closeRequest(issueId: string, comment = "Superseded by delivery on the default branch.") {
+    function closeRequest(
+      issueId: string,
+      comment = "Superseded by delivery on the default branch.",
+      patch: Record<string, unknown> = {},
+    ) {
       return request(app)
         .patch(`/api/issues/${issueId}`)
-        .send({ status: "cancelled", comment });
+        .send({ status: "cancelled", comment, ...patch });
     }
 
     async function closeAndReadDecision(opts: SeedOptions = {}) {
@@ -508,6 +512,42 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       ["published stamp", { publishedHeadSha: HEAD_A }],
     ])("refuses the superseded encoding for %s", async (_label, options) => {
       const { response, decision } = await closeAndReadDecision(options);
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(decision?.outcome).toBe("changes_requested");
+    });
+
+    it.each([
+      ["a record_only card claiming repository_delivery", { deliveryRequirement: "record_only" as const }],
+      ["a repository_delivery restatement", { deliveryRequirement: "repository_delivery" as const }],
+    ])("refuses %s in the cancellation payload", async (_label, seedOptions) => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({
+        ...seedOptions,
+        returnAssigneeUserId: USER_ID,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: reviewerRunId,
+        companyId,
+        agentId: reviewerAgentId,
+        status: "running",
+      });
+      currentActor = {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId,
+        source: "agent_key",
+        runId: reviewerRunId,
+      } as Express.Request["actor"];
+
+      const response = await closeRequest(
+        issueId,
+        "Superseded by delivery on the default branch.",
+        { deliveryRequirement: "repository_delivery" },
+      );
+      const [decision] = await db
+        .select()
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, issueId));
 
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(decision?.outcome).toBe("changes_requested");
