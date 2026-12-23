@@ -441,6 +441,19 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
   });
 
+  it("marks a per-model-only capped cache-write count as estimated", async () => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
+      inputTokens: 10, cachedInputTokens: 0, outputTokens: 2,
+      usageByModel: [{ model: "test", costUsd: 0.01,
+        usage: { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: Number.MAX_SAFE_INTEGER, outputTokens: 2 } }],
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ model: "test", costStatus: "estimated" });
+    expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
   it("preserves per-model evidence byte-for-byte when a supplementary character crosses the former cut", async () => {
     const evidence = "p".repeat(924) + "\u{1F600}";
     const owner = await seed({ usageJson: {
@@ -851,6 +864,19 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(costAdjustments).where(eq(costAdjustments.costEventId, before.id))).toHaveLength(1);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, owner.runId)))[0].usageJson)
       .toMatchObject({ accountingLateReceiptPending: false, accountingReconciledReceiptId: late.id });
+  });
+
+  it("preserves capped estimation through a same-token late money correction", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01, Number.MAX_SAFE_INTEGER));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0.025, Number.MAX_SAFE_INTEGER);
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(event).toMatchObject({ costCents: 2.5, costStatus: "estimated" });
+    expect(event.pricingProvenance).toMatchObject({ source: "provider_reported", version: "test", tokenCountCapped: true });
   });
 
   it.each(["direct", "spool"])("does not revalue a corrected sequence3 from a late sequence2 via %s", async delivery => {

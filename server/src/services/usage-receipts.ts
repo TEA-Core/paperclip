@@ -435,9 +435,13 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typ
   }
   if (compareCents(events[0].exact, corrected) !== 0 || events[0].event.costStatus !== "reported"
     || receiptFingerprint(events[0].event.pricingProvenance) !== receiptFingerprint(receipt.pricingProvenance)) {
+    const cappedCorrection = events[0].event.pricingProvenance?.tokenCountCapped === true
+      || hasCappedTokenCount(receipt.usage ?? {});
     await applyCostCorrectionInTransaction(tx, publications, { companyId: run.companyId, eventId: events[0].event.id,
       idempotencyKey: `heartbeat:${run.id}:late:${late.id}`, expectedCents: events[0].exact, correctedCents: corrected,
-      reason: "Authoritative late run usage receipt", pricing: receipt.pricingProvenance!, actorId: "cost_accounting" });
+      reason: "Authoritative late run usage receipt",
+      pricing: cappedCorrection ? withCappedTokenProvenance(receipt.pricingProvenance!) : receipt.pricingProvenance!,
+      costStatus: cappedCorrection ? "estimated" : undefined, actorId: "cost_accounting" });
   }
   await queueBudgetEvaluation(tx, { companyId: run.companyId, agentId: run.agentId,
     projectId: typeof (previous.ledgerScope as Record<string, unknown> | undefined)?.projectId === "string"

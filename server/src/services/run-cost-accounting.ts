@@ -415,6 +415,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
       let allocated = 0n;
       for (const [index, part] of parts.entries()) {
         const partUsage = object(part.usage);
+        const cappedPart = hasCappedTokenCount(partUsage);
         const remainder = costUnits - allocated;
         const reported = usdToUnits(amount(part.costUsd) ?? 0);
         const partUnits = billingType === "subscription_included" ? 0n : index === parts.length - 1 ? remainder : reported < remainder ? reported : remainder;
@@ -422,6 +423,8 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
         const partCents = unitsToCents(partUnits);
         await createCostEventInTransaction(tx, run.companyId, {
           ...receipt, idempotencyKey: `heartbeat:${run.id}:model:${index}`, model: text(part.model)!,
+          pricingProvenance: cappedPart ? withCappedTokenProvenance(receipt.pricingProvenance) : receipt.pricingProvenance,
+          costStatus: cappedPart && receipt.costStatus === "reported" ? "estimated" : receipt.costStatus,
           inputTokens: count(partUsage.inputTokens), cachedInputTokens: count(partUsage.cachedInputTokens),
           outputTokens: count(partUsage.outputTokens), costCents: partCents,
         }, publications, undefined, { deferBudgetEvaluation: true });
