@@ -427,6 +427,12 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
   let seedCounter = 0;
 
   describe("PATCH superseded close eligibility", () => {
+    function closeRequest(issueId: string) {
+      return request(app)
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "cancelled", comment: "Superseded by delivery on the default branch." });
+    }
+
     async function closeAndReadDecision(opts: SeedOptions = {}) {
       const { companyId, issueId, reviewerAgentId } = await seedIssue(opts);
       currentActor = {
@@ -436,9 +442,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         source: "agent_key",
       } as Express.Request["actor"];
 
-      const response = await request(app)
-        .patch(`/api/issues/${issueId}`)
-        .send({ status: "cancelled", comment: "Superseded by delivery on the default branch." });
+      const response = await closeRequest(issueId);
       const [decision] = await db
         .select()
         .from(issueExecutionDecisions)
@@ -463,6 +467,57 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(decision?.outcome).toBe("changes_requested");
+    });
+
+    it.each([
+      ["delivery requirement", async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0], issueId: string) => {
+        await tx.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, issueId));
+      }],
+      ["pull request", async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0], issueId: string, companyId: string) => {
+        await tx.insert(issueWorkProducts).values({
+          companyId,
+          issueId,
+          type: "pull_request",
+          provider: "github",
+          externalId: "TEA-Core/paperclip#race",
+          title: "Concurrent delivery",
+          status: "open",
+        });
+      }],
+    ])("refuses a concurrent %s change after preflight", async (_label, mutate) => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue();
+      currentActor = {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId,
+        source: "agent_key",
+      } as Express.Request["actor"];
+      let responsePromise: Promise<{ status: number; body: Record<string, unknown> }> | null = null;
+
+      await db.transaction(async (tx) => {
+        const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid()::int as pid`);
+        await tx.execute(sql`select id from issues where id = ${issueId} for update`);
+        responsePromise = closeRequest(issueId).then((response) => response);
+        await vi.waitFor(async () => {
+          const [activity] = await db.execute<{ blocked: boolean }>(sql`
+            select exists (
+              select 1 from pg_stat_activity
+              where ${backend!.pid} = any(pg_blocking_pids(pid))
+            ) as blocked
+          `);
+          expect(activity?.blocked).toBe(true);
+        });
+        await mutate(tx, issueId, companyId);
+      });
+
+      const response = await responsePromise!;
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.code).toBe("superseded_close_eligibility_conflict");
+      const decisions = await db
+        .select()
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, issueId));
+      expect(decisions).toHaveLength(0);
     });
   });
 
