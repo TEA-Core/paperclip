@@ -39,7 +39,7 @@
     "packages/shared/src/__tests__/coordination-cel.test.ts": "c44d007cbeaaf3dee6c15f1bee502955f8f15da5",
     "packages/shared/src/account-handle.test.ts": "fb77e08a68b8deb3ab5ebf271724a268ac6bae56",
     "packages/shared/src/account-handle.ts": "4bc5d6ec16b854497e83ce781bd900dfec599cbd",
-    "packages/shared/src/accounting.ts": "3ae24373d765741adf167d630bc171a0fa5f9d5c",
+    "packages/shared/src/accounting.ts": "0a46a482f1990b57d01b5e1351c82a9787c755d4",
     "packages/shared/src/adapter-agnostic-keys.test.ts": "d4977904a18ec068dfe2a995357009cf15385bdc",
     "packages/shared/src/adapter-auth-check-code.test.ts": "5f466b2887051ce24ca92f2505ebf5d7cea3cd6c",
     "packages/shared/src/adapter-auth-check-code.ts": "a8995b2d4875834ece1a9d71af04ca2a2c7c742c",
