@@ -219,6 +219,15 @@ describeEmbeddedPostgres("heartbeat project summary workspace mode", () => {
   ) {
     expect(result.finished?.status, result.finished?.error ?? undefined).toBe("succeeded");
     expect(executeCalls.length).toBeGreaterThan(0);
+    const [boundWorkspace] = await db.select().from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, result.boundWorkspaceId));
+    const ranInDedicatedFolder = executeCalls.some((call) => {
+      const context = (call as { context?: Record<string, unknown> }).context ?? {};
+      const workspace = context.paperclipWorkspace as { cwd?: string } | undefined;
+      return context.executionWorkspaceId === result.boundWorkspaceId
+        && workspace?.cwd === boundWorkspace?.cwd;
+    });
+    expect(ranInDedicatedFolder).toBe(true);
     const [issue] = await db.select().from(issues).where(eq(issues.id, result.issueId));
     expect(issue?.executionWorkspaceId).toBe(result.boundWorkspaceId);
     const [workspace] = await db.select().from(executionWorkspaces)

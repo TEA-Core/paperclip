@@ -41,7 +41,7 @@ import {
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.ts";
 import { issueService } from "../services/issues.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
-import { cwdIsGitRepo, provisionNonGitSummaryDirectory, restoreArchivedProjectSummaryWorkspace } from "../services/summary-slot-workspace.ts";
+import { cwdIsGitRepo, isProjectSummaryWorkspaceReuse, provisionNonGitSummaryDirectory, restoreArchivedProjectSummaryWorkspace } from "../services/summary-slot-workspace.ts";
 import { executionWorkspaceService } from "../services/execution-workspaces.ts";
 import { cleanupExecutionWorkspaceArtifacts } from "../services/workspace-runtime.ts";
 import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY } from "../services/summary-non-git-path.ts";
@@ -2479,6 +2479,55 @@ describeEmbeddedPostgres("summary slot service", () => {
       } finally {
         await rm(checkout, { recursive: true, force: true });
       }
+    });
+
+    it("recognizes summary workspace reuse only for the summary-marked row", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Summary reuse predicate",
+        status: "todo",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+      });
+      await db.insert(summarySlots).values({
+        companyId,
+        scopeKind: "project",
+        scopeId: projectId,
+        slotKey: "header",
+        status: "generating",
+        generatingIssueId: issueId,
+      });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Summary workspace",
+        status: "active",
+        cwd: path.join(tmpdir(), "summary-reuse-predicate", issueId),
+        branchName: null,
+        repoUrl: null,
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).returning();
+      await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issueId));
+      const issue = { id: issueId, executionWorkspaceId: workspace.id };
+      await expect(isProjectSummaryWorkspaceReuse(db, companyId, issue)).resolves.toBe(true);
+      await db.update(executionWorkspaces).set({
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: false },
+      }).where(eq(executionWorkspaces.id, workspace.id));
+      await expect(isProjectSummaryWorkspaceReuse(db, companyId, issue)).resolves.toBe(false);
+      await db.update(executionWorkspaces).set({
+        metadata: { createdByRuntime: false, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).where(eq(executionWorkspaces.id, workspace.id));
+      await expect(isProjectSummaryWorkspaceReuse(db, companyId, issue)).resolves.toBe(true);
+      await expect(isProjectSummaryWorkspaceReuse(db, companyId, { id: issueId, executionWorkspaceId: null })).resolves.toBe(false);
     });
 
     it("provisions the summary folder with shared group ownership", async () => {
