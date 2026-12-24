@@ -439,6 +439,13 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     )).toBe("none");
   });
 
+  it("gives a gate-waiting reviewer the wait wording, and an ordinary reviewer the verdict wording", async () => {
+    const { reviewRecoveryInstruction } = await import("./merge-gate-labels.js");
+    expect(reviewRecoveryInstruction({ "merge-hold": "true" })).toContain("waits on an external gate");
+    expect(reviewRecoveryInstruction({ "merge-hold": "true" })).not.toContain("Submit the review decision now");
+    expect(reviewRecoveryInstruction({})).toContain("Submit the review decision now");
+  });
+
   it("refuses per the gate matrix and leaves unsignalled cards untouched", () => {
     const base = { displayName: "TEA-Core/paperclip#1" };
     expect(mergeArmGateRefusal({ ...base, mergeHold: true, gradeRequired: false, signal: "go" })?.message).toContain("skipped:merge-held");
@@ -5053,6 +5060,45 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(result.success).toBe(false);
       expect(result.error).toContain("skipped:merge-held");
       expect(graphqlCalls).toBe(0);
+    });
+
+    it("arms after one immediate re-read when the first comment read fails", async () => {
+      const issueId = await insertGateCard({ "grade-required": "true" });
+      let commentReads = 0;
+      installRoutes([
+        { url: GATE_PR_URL, body: { node_id: "PR_node_id_12345", head: { ref: "SUP-42-branch", sha: GATE_HEAD }, state: "open", title: "Fix thing (SUP-42)" } },
+        { url: GRAPHQL_URL, body: { data: { enablePullRequestAutoMerge: { clientMutationId: "m" } } } },
+        { url: POST_STATUS_URL(GATE_HEAD), body: {} },
+      ]);
+      const baseImpl = mockGhFetch.getMockImplementation();
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === GATE_COMMENTS_URL) {
+          commentReads += 1;
+          if (commentReads === 1) return { ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response;
+          return { ok: true, status: 200, json: async () => [gradeComment("GO at head " + GATE_HEAD8)], headers: new Headers() } as unknown as Response;
+        }
+        return baseImpl!(url, init);
+      });
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(outcome.kind).toBe("armed");
+      expect(commentReads).toBeGreaterThanOrEqual(2);
+    });
+
+    it("a fresh approval arm clears the operator-undo marker", async () => {
+      const issueId = await insertGateCard();
+      await db.update(issues).set({
+        executionState: {
+          completedStageIds: ["stage-a"],
+          lastDecisionOutcome: "approved",
+          approvalStatus: { publishedHeadSha: GATE_HEAD, mergeArmDisarmedAt: "2026-12-24T00:00:00.000Z" },
+        },
+      }).where(eq(issues.id, issueId));
+      gateRoutes([gradeComment("GO at head " + GATE_HEAD8)]);
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(outcome.kind).toBe("armed");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.mergeArmDisarmedAt).toBeUndefined();
     });
 
     it("undo disarms the certified PR even with no mention on the card", async () => {
