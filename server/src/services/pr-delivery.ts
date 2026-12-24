@@ -473,31 +473,28 @@ export function prDeliveryService(
           : metadata;
         const existing = await findExistingRow(tx, issueId, input.externalId);
         if (existing) {
-          // Never downgrade a descendant's recorded merge on a re-fan (same
-          // rationale as recordAtOpen: a merged row must stay merged, not reset
-          // to the open-time status). Only refresh non-merged rows.
-          if (existing.status !== "merged" || nextMetadata.serverProvenance) {
-            const patch = { status: existing.status === "merged" ? "merged" : input.status, url: input.url, metadata: nextMetadata };
-            await tx
-              .update(issueWorkProducts)
-              .set({
-                ...patch,
-                ...workProductLinkAuthorPatch(existing, patch, SYSTEM_WORK_PRODUCT_WRITER),
-                updatedAt: new Date(),
-              })
-              .where(eq(issueWorkProducts.id, existing.id));
-            await logActivityInTransaction(
-              tx as unknown as Db,
-              prDeliveryActivity(input.companyId, issueId, "issue.work_product_updated", {
-                workProductId: existing.id,
-                type: "pull_request",
-                provider: "github",
-                externalId: input.externalId,
-                status: input.status,
-                carrierFanOut: true,
-              }),
-            );
-          }
+          // Keep the merged status, but reconcile metadata on every re-fan so
+          // provenance from an earlier unverified write cannot remain trusted.
+          const patch = { status: existing.status === "merged" ? "merged" : input.status, url: input.url, metadata: nextMetadata };
+          await tx
+            .update(issueWorkProducts)
+            .set({
+              ...patch,
+              ...workProductLinkAuthorPatch(existing, patch, SYSTEM_WORK_PRODUCT_WRITER),
+              updatedAt: new Date(),
+            })
+            .where(eq(issueWorkProducts.id, existing.id));
+          await logActivityInTransaction(
+            tx as unknown as Db,
+            prDeliveryActivity(input.companyId, issueId, "issue.work_product_updated", {
+              workProductId: existing.id,
+              type: "pull_request",
+              provider: "github",
+              externalId: input.externalId,
+              status: input.status,
+              carrierFanOut: true,
+            }),
+          );
         } else {
           const [inserted] = await tx
             .insert(issueWorkProducts)

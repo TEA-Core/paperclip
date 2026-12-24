@@ -528,6 +528,55 @@ describeEmbeddedPostgres("prDeliveryService", () => {
     expect(rows[0]!.url).toBe(PR_URL);
   });
 
+  it("removes stale provenance from a merged descendant when the resolver cannot confirm the PR", async () => {
+    const ownerIssueId = childIds[0]!;
+    await assignOwnedWorkspace(ownerIssueId);
+    await db.insert(issueWorkProducts).values({
+      companyId,
+      issueId: ownerIssueId,
+      type: "pull_request",
+      provider: "github",
+      externalId: EXTERNAL_ID,
+      url: PR_URL,
+      title: `PR #${PR_NUMBER} ${REPOSITORY}`,
+      status: "merged",
+      isPrimary: false,
+      metadata: {
+        repository: REPOSITORY,
+        prNumber: PR_NUMBER,
+        mergedAt: "2026-08-31T17:26:58Z",
+        mergeCommitSha: "deadbeef",
+        headRef: "carrier-branch",
+        serverProvenance: {
+          actor: "pr-delivery",
+          repository: REPOSITORY,
+          prNumber: PR_NUMBER,
+          mergedAt: "2026-08-31T17:26:58Z",
+          mergeCommitSha: "deadbeef",
+        },
+      },
+    });
+    const resolvePullRequestDetails = vi.fn(async () => ({ state: "unknown" as const }));
+    const service = prDeliveryService(db, { resolvePullRequestDetails });
+
+    await service.recordCarrierFanOut({
+      companyId,
+      sourceIssueId,
+      externalId: EXTERNAL_ID,
+      url: PR_URL,
+      title: `PR #${PR_NUMBER} ${REPOSITORY}`,
+      status: "ready_for_review",
+      reviewState: "none",
+      metadata: { prNumber: PR_NUMBER, repository: REPOSITORY, headRef: "carrier-branch" },
+    });
+
+    const rows = await readRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("merged");
+    expect((rows[0]!.metadata as Record<string, unknown>).serverProvenance).toBeUndefined();
+    expect(resolvePullRequestDetails).toHaveBeenCalledTimes(1);
+  });
+
   it("recordCarrierFanOut is idempotent on the owning descendant", async () => {
     const ownerIssueId = childIds[0]!;
     await assignOwnedWorkspace(ownerIssueId);
