@@ -43,6 +43,23 @@ function pendingIssue(policy: ReturnType<typeof twoStagePolicy>) {
   };
 }
 
+function pendingApprovalIssue(policy: ReturnType<typeof twoStagePolicy>) {
+  const issue = pendingIssue(policy);
+  return {
+    ...issue,
+    assigneeAgentId: null,
+    assigneeUserId: ctoUserId,
+    executionState: {
+      ...issue.executionState,
+      currentStageId: policy.stages[1].id,
+      currentStageIndex: 1,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", userId: ctoUserId },
+      completedStageIds: [policy.stages[0].id],
+    },
+  };
+}
+
 describe("SUP-28073 superseded terminal encoding", () => {
   it("participant cancelled with comment records outcome cancelled, passes no later stage, wakes nobody", () => {
     const policy = twoStagePolicy();
@@ -88,6 +105,22 @@ describe("SUP-28073 superseded terminal encoding", () => {
       actor: { agentId: qaAgentId },
       commentBody: "cancel please",
       supersededCloseEligible: false,
+    });
+    expect(result.decision?.outcome).toBe("changes_requested");
+    const state = result.patch.executionState as Record<string, unknown>;
+    expect(state.lastDecisionOutcome).toBe("changes_requested");
+  });
+
+  it("approval-stage participant keeps today's changes_requested coercion", () => {
+    const policy = twoStagePolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: pendingApprovalIssue(policy),
+      policy,
+      requestedStatus: "cancelled",
+      requestedAssigneePatch: {},
+      actor: { userId: ctoUserId },
+      commentBody: "cancel please",
+      supersededCloseEligible: true,
     });
     expect(result.decision?.outcome).toBe("changes_requested");
     const state = result.patch.executionState as Record<string, unknown>;

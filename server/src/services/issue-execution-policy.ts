@@ -131,7 +131,7 @@ type TransitionInput = {
   /**
    * SUP-28073: the route proved this repository_delivery card carries no
    * pull_request work product of its own and no published merge stamp, so a
-   * stage participant's `cancelled` write may record the superseded terminal
+   * review-stage participant's `cancelled` write may record the superseded terminal
    * encoding (decision outcome `cancelled`) instead of the changes_requested
    * coercion. Absent or false keeps today's behaviour. Never set by board
    * override paths.
@@ -2300,7 +2300,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         );
       }
       // SUP-28073: post-create supersession terminal encoding. The active
-      // stage participant (never a board override) closes a superseded card
+      // review-stage participant (never a board override) closes a superseded card
       // as `cancelled`: the decision row records outcome `cancelled` — not
       // approved, not changes_requested — so no approval consumer (merge
       // stamp, ladder, durable-approval close, blocker release as landed)
@@ -2311,11 +2311,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       // passed: completedStageIds is carried over untouched.
       if (
         requestedStatus === "cancelled" &&
+        activeStage.type === "review" &&
         !input.allowBoardOverride &&
         input.supersededCloseEligible === true
       ) {
         if (!input.commentBody?.trim()) {
-          throw unprocessable(`Closing a superseded review or approval stage as cancelled requires a comment naming the superseding delivery. ${STAGE_DECISION_COMMENT_HINT}`);
+          throw unprocessable(`Closing a superseded review stage as cancelled requires a comment naming the superseding delivery. ${STAGE_DECISION_COMMENT_HINT}`);
         }
         patch.executionState = {
           status: COMPLETED_STATUS,
