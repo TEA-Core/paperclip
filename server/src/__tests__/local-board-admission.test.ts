@@ -147,7 +147,7 @@ async function serve(boundary: local.LocalAgentProcessBoundary, sessionMode: boo
       await once(client, "connect");
       client.write(
         `GET /api/companies/${companyId}/events/ws?case=${id} HTTP/1.1\r\n`
-        + `Host: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n`
+        + `Host: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n`
         + `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${callers.websocket.headers["sec-websocket-key"]}\r\n\r\n`,
       );
       return { client, socket: await arrival.promise, chunks };
@@ -158,7 +158,10 @@ async function serve(boundary: local.LocalAgentProcessBoundary, sessionMode: boo
       const response = deferred<number | "closed">();
       arrivals.set(id, arrival.resolve);
       const path = `/api/companies/${company}/${caller === "http" ? "probe" : "events/ws"}?case=${id}`;
-      const client = get({ host: "127.0.0.1", port, path, agent: false, headers: callers[caller].headers }, (res) => {
+      const headers = caller === "websocket"
+        ? { ...callers[caller].headers, origin: `http://127.0.0.1:${port}` }
+        : callers[caller].headers;
+      const client = get({ host: "127.0.0.1", port, path, agent: false, headers }, (res) => {
         res.resume();
         response.resolve(res.statusCode!);
       });

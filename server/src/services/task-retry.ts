@@ -208,8 +208,6 @@ export async function retireSupersededTaskRetry(db: Db, input: {
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
-  // Terminal history is not newer live work and must not cancel a person's new Retry.
-  if (latest && !["queued", "running", "scheduled_retry"].includes(latest.status)) return false;
   // An automatic scheduled successor in the same chain does not supersede a
   // user's durable Retry intent: the click replaces that chain (admission
   // retires the scheduled run), it is not retired by it.
@@ -478,7 +476,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.chatActionId ? { chatActionId: activeIntent.chatActionId } : {}),
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
-      ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
+      ...(input.initiatedBy && !active ? { initiatedBy: input.initiatedBy } : {}) };
     // Preserve external chat authority through its existing admission owner.
     // Generic board Retry must never manufacture a chat-inbound request.
     const [chat] = await tx.select({ id: chatConversations.id }).from(chatConversations)

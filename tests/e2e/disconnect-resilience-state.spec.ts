@@ -76,6 +76,7 @@ for (const status of [403, 404]) test(`a genuine ${status} replaces cached task 
     await page.goto(data.route);
     await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
     await expectCachedTask(page, data.issue);
+    await page.route("**/api/companies/*/issues/chat-bootstrap", route => route.fulfill({ status, json: { error: status === 403 ? "forbidden" : "not_found" } }));
     await page.route("**/api/issues/*?view=core", route => route.fulfill({ status, json: { error: status === 403 ? "forbidden" : "not_found" } }));
     await page.reload();
     await expect(page.getByText(status === 403 ? "You don’t have permission to do that." : "This item doesn’t exist or was moved.", { exact: true })).toBeVisible();

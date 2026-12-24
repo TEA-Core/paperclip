@@ -67,6 +67,14 @@ vi.mock("../lib/issue-detail-performance", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/issue-detail-performance")>(),
   useIssueDetailContentPaintedAt: () => Number.MAX_SAFE_INTEGER,
 }));
+vi.mock("../hooks/useIssueDetailReadiness", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../hooks/useIssueDetailReadiness")>(),
+  useIssueDetailNavigationPaint: () => ({
+    contentPaintedAt: Number.MAX_SAFE_INTEGER,
+    navigationGeneration: 1,
+  }),
+  useIssueDetailPageReadiness: () => undefined,
+}));
 vi.mock("../hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => coordinatorPreference,
 }));

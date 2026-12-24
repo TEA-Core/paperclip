@@ -105,6 +105,7 @@ function readPauseSuppressionHoldId(resultJson: Record<string, unknown> | null) 
   return typeof holdId === "string" && holdId.length > 0 ? holdId : null;
 }
 const ACTIVE_RUN_STATUSES = ["queued", "running"] as const;
+const MAX_PAUSE_HOLD_ANCESTOR_DEPTH = 100;
 const DEFAULT_RELEASE_POLICY: IssueTreeHoldReleasePolicy = { strategy: "manual" };
 export const ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS: ReadonlySet<string> = new Set([
   "issue_commented",
@@ -641,6 +642,7 @@ export function issueTreeControlService(db: Db) {
         from chain
         join issues parent on parent.id = chain.id and parent.company_id = ${companyId}::uuid
         where parent.parent_id is not null
+          and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
           and not (parent.parent_id = any(chain.path))
       )
       select
@@ -686,6 +688,7 @@ export function issueTreeControlService(db: Db) {
         from chain
         join issues parent on parent.id = chain.id and parent.company_id = ${companyId}
         where parent.parent_id is not null
+          and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
           and not parent.parent_id = any(chain.path)
       )
       select distinct chain.start_id::text as "issueId" from chain

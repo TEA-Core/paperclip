@@ -166,6 +166,11 @@ function registerRouteMocks() {
     ORPHANED_DUPLICATE_RUN_CONFLICT_CODE: "orphaned_duplicate_run",
     TERMINAL_HEARTBEAT_RUN_STATUSES: new Set(["succeeded", "interrupted", "failed", "cancelled", "timed_out"]),
     isTerminalOrMissingHeartbeatRun: mockIsTerminalOrMissingHeartbeatRun,
+    readRunContextIssueId: (contextSnapshot: unknown) => {
+      if (!contextSnapshot || typeof contextSnapshot !== "object" || Array.isArray(contextSnapshot)) return null;
+      const issueId = (contextSnapshot as Record<string, unknown>).issueId;
+      return typeof issueId === "string" && issueId.trim().length > 0 ? issueId.trim() : null;
+    },
   }));
 
   vi.doMock("../services/work-products.js", () => ({
@@ -404,6 +409,7 @@ function holderRunRow(status: string = "running") {
     companyId,
     agentId: holderAgentId,
     status,
+    contextSnapshot: { issueId },
     startedAt: new Date(),
     finishedAt: null,
   };
@@ -415,6 +421,7 @@ function duplicateRunRow(status: string = "running") {
     companyId,
     agentId: holderAgentId,
     status,
+    contextSnapshot: { issueId },
     startedAt: new Date(),
     finishedAt: null,
   };
