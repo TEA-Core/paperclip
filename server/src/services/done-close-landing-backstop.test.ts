@@ -264,12 +264,11 @@ function makeDb(state: DbState) {
         };
       }
       if ("executionState" in cols) {
+        const rows = [{ executionState: state.issueExecutionState ?? null }];
         return {
           from: () => ({
             where: () =>
-              Promise.resolve([
-                { executionState: state.issueExecutionState ?? null },
-              ]),
+              Object.assign(Promise.resolve(rows), { limit: () => Promise.resolve(rows) }),
           }),
         };
       }
