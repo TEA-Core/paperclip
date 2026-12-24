@@ -1510,12 +1510,12 @@ export async function disableAutoMerge(
   token: string,
   nodeId: string,
   options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number } = {},
-): Promise<{ success: boolean; error: string | null }> {
+): Promise<{ success: boolean; error: string | null; status: number }> {
   const timeoutMs = options.timeoutMs ?? 10_000;
   const attempts = options.attempts ?? 3;
   const retryDelayMs = options.retryDelayMs ?? 250;
   const query = `mutation { disablePullRequestAutoMerge(input: { pullRequestId: "${nodeId}" }) { clientMutationId } }`;
-  const once = async (): Promise<{ success: boolean; error: string | null; transient: boolean }> => {
+  const once = async (): Promise<{ success: boolean; error: string | null; status: number; transient: boolean }> => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<"timeout">((resolve) => {
@@ -1531,21 +1531,21 @@ export async function disableAutoMerge(
         });
         const body = await response.json().catch(() => null) as Record<string, unknown> | null;
         const errors = body?.errors as Array<{ message?: string }> | undefined;
-        if (!response.ok) return { success: false, error: errors?.[0]?.message ?? `HTTP ${response.status}`, transient: isTransientArmingStatus(response.status) };
+        if (!response.ok) return { success: false, error: errors?.[0]?.message ?? `HTTP ${response.status}`, status: response.status, transient: isTransientArmingStatus(response.status) };
         if (errors && errors.length > 0) {
           const message = errors[0]?.message ?? "";
           // Nothing to take back: GitHub says auto-merge is not enabled. ("already merged" is NOT this: the
           // merge happened, and the answer must say auto-merge was not turned off.)
-          if (/auto[- ]?merge (?:is )?not (?:currently )?enabled|is not enabled/i.test(message)) return { success: true, error: null, transient: false };
-          return { success: false, error: message, transient: false };
+          if (/auto[- ]?merge (?:is )?not (?:currently )?enabled|is not enabled/i.test(message)) return { success: true, error: null, status: response.status, transient: false };
+          return { success: false, error: message, status: response.status, transient: false };
         }
-        return { success: true, error: null, transient: false };
+        return { success: true, error: null, status: response.status, transient: false };
       })();
       work.catch(() => undefined);
       const result = await Promise.race([work, timedOut]);
-      return result === "timeout" ? { success: false, error: `timeout after ${timeoutMs}ms`, transient: true } : result;
+      return result === "timeout" ? { success: false, error: `timeout after ${timeoutMs}ms`, status: 0, transient: true } : result;
     } catch {
-      return { success: false, error: "network_error", transient: true };
+      return { success: false, error: "network_error", status: 0, transient: true };
     } finally {
       clearTimeout(timer);
     }
@@ -1555,7 +1555,7 @@ export async function disableAutoMerge(
     await new Promise((resolve) => setTimeout(resolve, retryDelayMs * 2 ** (attempt - 1)));
     result = await once();
   }
-  return { success: result.success, error: result.error };
+  return { success: result.success, error: result.error, status: result.status };
 }
 
 function mutationMayHaveApplied(result: { success: boolean; error: string | null; status: number }): boolean {

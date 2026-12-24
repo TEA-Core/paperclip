@@ -4853,7 +4853,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(bodies.some((b) => b.includes("dequeuePullRequest(input:"))).toBe(true);
     });
 
-    it("undo rotates token candidates when the first cannot dequeue", async () => {
+    it.each(["disablePullRequestAutoMerge", "dequeuePullRequest"])("undo rotates token candidates when the first cannot perform %s", async (refusedMutation) => {
       const issueId = await insertGateCard();
       mockGetByName.mockImplementation(async (_companyId: string, name: string) => {
         if (name === GITHUB_APP_PRIVATE_KEY_SECRET_NAME) return null;
@@ -4869,7 +4869,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
         const token = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "");
         const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
         callsByToken.set(token, [...(callsByToken.get(token) ?? []), query]);
-        if (token === "Bearer token-first" && query.includes("dequeuePullRequest")) {
+        if (token === "Bearer token-first" && query.includes(refusedMutation)) {
           return { ok: false, status: 403, json: async () => ({ errors: [{ message: "Resource not accessible by integration" }] }), headers: new Headers() } as unknown as Response;
         }
         return { ok: true, status: 200, json: async () => ({ data: {} }), headers: new Headers() } as unknown as Response;
@@ -4879,7 +4879,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
 
       expect(outcome.kind).toBe("skipped");
       expect(outcome.message).toContain("removed from the merge queue");
-      expect(callsByToken.get("Bearer token-first")?.some((query) => query.includes("dequeuePullRequest"))).toBe(true);
+      expect(callsByToken.get("Bearer token-first")?.some((query) => query.includes(refusedMutation))).toBe(true);
       expect(callsByToken.get("Bearer token-second")?.some((query) => query.includes("disablePullRequestAutoMerge"))).toBe(true);
       expect(callsByToken.get("Bearer token-second")?.some((query) => query.includes("dequeuePullRequest"))).toBe(true);
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
@@ -7988,7 +7988,7 @@ describe("disableAutoMerge (SUP-20772 round 10)", () => {
 
     const result = await disableAutoMerge("t", NODE, { retryDelayMs: 5 });
 
-    expect(result).toEqual({ success: true, error: null });
+    expect(result).toEqual({ success: true, error: null, status: 200 });
     expect(mockGhFetch).toHaveBeenCalledTimes(2);
   });
 
@@ -7998,6 +7998,7 @@ describe("disableAutoMerge (SUP-20772 round 10)", () => {
     const result = await disableAutoMerge("t", NODE, { retryDelayMs: 5 });
 
     expect(result.success).toBe(false);
+    expect(result.status).toBe(403);
     expect(mockGhFetch).toHaveBeenCalledTimes(1);
   });
 
