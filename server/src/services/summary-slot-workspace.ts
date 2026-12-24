@@ -17,7 +17,12 @@ import {
   SUMMARY_NONGIT_METADATA_KEY,
   isSummaryNonGitWorkspacePath,
   summaryNonGitDirectory,
+  summaryNonGitRoot,
 } from "./summary-non-git-path.js";
+import {
+  ensureSharedGroupTraversalPath,
+  type EnsureSharedGroupOwnershipOptions,
+} from "./shared-group-ownership.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -32,6 +37,43 @@ export async function cwdIsGitRepo(cwd: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * True when this issue is a project summary generation card whose bound
+ * execution workspace is its dedicated summary folder: summary-marked,
+ * `shared_workspace` / `project_primary`, owned by the card itself. A run
+ * that reuses that row must stay in shared mode; putting it into the
+ * project's isolated `git_worktree` mode makes workspace validation refuse
+ * the plain folder before the run starts.
+ */
+export async function isProjectSummaryWorkspaceReuse(
+  db: Db,
+  companyId: string,
+  issue: { id: string; executionWorkspaceId?: string | null },
+): Promise<boolean> {
+  if (!issue.executionWorkspaceId) return false;
+  if (!(await isProjectSummaryGenerationIssue(db, companyId, issue.id))) return false;
+  const [workspace] = await db
+    .select({
+      mode: executionWorkspaces.mode,
+      strategyType: executionWorkspaces.strategyType,
+      sourceIssueId: executionWorkspaces.sourceIssueId,
+      metadata: executionWorkspaces.metadata,
+    })
+    .from(executionWorkspaces)
+    .where(and(
+      eq(executionWorkspaces.id, issue.executionWorkspaceId),
+      eq(executionWorkspaces.companyId, companyId),
+    ))
+    .limit(1);
+  return Boolean(
+    workspace
+    && workspace.mode === "shared_workspace"
+    && workspace.strategyType === "project_primary"
+    && workspace.sourceIssueId === issue.id
+    && workspace.metadata?.[SUMMARY_NONGIT_METADATA_KEY] === true,
+  );
 }
 
 /** Same predicate the creator uses: a project-scoped summary slot owns this generation card. */
@@ -59,7 +101,7 @@ export async function isProjectSummaryGenerationIssue(
 export async function provisionNonGitSummaryDirectory(
   companyId: string,
   issueId: string,
-  options?: { unique?: boolean },
+  options?: { unique?: boolean; sharedGroupOwnership?: EnsureSharedGroupOwnershipOptions },
 ): Promise<string> {
   if (await cwdIsGitRepo(os.tmpdir())) {
     throw unprocessable("Cannot provision a non-git summary workspace: temp directory is inside a git checkout", {
@@ -72,6 +114,11 @@ export async function provisionNonGitSummaryDirectory(
     ? await mkdtemp(`${baseCwd}-`)
     : baseCwd;
   if (!options?.unique) await mkdir(cwd, { recursive: true, mode: 0o700 });
+  // Split-uid deployments run the agent as a different user in the shared
+  // `agents` group; a plain 0700 folder would lock the agent out of its own
+  // working directory. Give the folder (and its summary-namespace parents)
+  // the same shared group ownership the worktree paths get.
+  await ensureSharedGroupTraversalPath(cwd, summaryNonGitRoot(), options?.sharedGroupOwnership);
   if (await cwdIsGitRepo(cwd)) {
     throw unprocessable("Provisioned summary workspace is inside a git checkout", {
       code: "summary_workspace_git_cwd",

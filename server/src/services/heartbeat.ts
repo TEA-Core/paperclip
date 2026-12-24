@@ -298,6 +298,7 @@ export {
   EXECUTION_WORKSPACE_OCCUPIED_MAX_DEFERRALS,
   EXECUTION_WORKSPACE_OCCUPIED_DEFER_DELAY_MS,
 } from "./heartbeat/workspaces.js";
+import { isProjectSummaryWorkspaceReuse } from "./summary-slot-workspace.js";
 import { boundHeartbeatRunEventPayloadForStorage, runEventErrorText } from "./heartbeat/run-log.js";
 export {
   boundHeartbeatRunEventPayloadForStorage,
@@ -3453,10 +3454,21 @@ export function heartbeatService(
       // the card's settings; only that exact card shape selects `agent_default`
       // (failed-source workspace recovery card), every other issue keeps its policy.
       const failedSourceRecoveryCard = isFailedSourceWorkspaceRecoveryCardIssue(issueContext);
+      // A project summary card reuses its dedicated summary folder, which is
+      // not a Git checkout. The project's isolated mode must not be put on
+      // that reuse: workspace validation would refuse the plain folder as a
+      // git_worktree base before the run starts. This holds even when the
+      // project forbids issue overrides, which otherwise discards the card's
+      // own shared_workspace settings.
+      const summaryWorkspaceReuseCard = !failedSourceRecoveryCard && issueContext
+        ? await isProjectSummaryWorkspaceReuse(db, agent.companyId, issueContext)
+        : false;
       const freshIsolatedWorkspace = freshWorkspace?.mode === "fresh_isolated_workspace" && !failedSourceRecoveryCard;
       const resolvedExecutionWorkspaceMode = failedSourceRecoveryCard
         ? "agent_default"
-        : resolveExecutionWorkspaceMode({
+        : summaryWorkspaceReuseCard
+          ? "shared_workspace"
+          : resolveExecutionWorkspaceMode({
         projectPolicy: projectExecutionWorkspacePolicy,
         issueSettings: issueExecutionWorkspaceSettings,
         legacyUseProjectWorkspace:
@@ -3464,7 +3476,8 @@ export function heartbeatService(
       });
       const workspaceInputs = () => {
         const requestedExecutionWorkspaceMode = failedSourceRecoveryCard
-          ? "agent_default" : freshIsolatedWorkspace
+          ? "agent_default" : summaryWorkspaceReuseCard
+          ? "shared_workspace" : freshIsolatedWorkspace
           ? "isolated_workspace" : trustPreset.kind === "low_trust_review" &&
           resolvedExecutionWorkspaceMode === "shared_workspace"
             ? "isolated_workspace"

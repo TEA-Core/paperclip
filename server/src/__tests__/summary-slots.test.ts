@@ -41,7 +41,7 @@ import {
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.ts";
 import { issueService } from "../services/issues.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
-import { cwdIsGitRepo, restoreArchivedProjectSummaryWorkspace } from "../services/summary-slot-workspace.ts";
+import { cwdIsGitRepo, provisionNonGitSummaryDirectory, restoreArchivedProjectSummaryWorkspace } from "../services/summary-slot-workspace.ts";
 import { executionWorkspaceService } from "../services/execution-workspaces.ts";
 import { cleanupExecutionWorkspaceArtifacts } from "../services/workspace-runtime.ts";
 import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY } from "../services/summary-non-git-path.ts";
@@ -2354,6 +2354,150 @@ describeEmbeddedPostgres("summary slot service", () => {
         }
       } finally {
         await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("assigns the Summarizer on a project-workspace scoped summary", async () => {
+      const companyId = await seedCompany();
+      const projectId = await seedProject(companyId);
+      const projectWorkspaceId = await seedProjectWorkspace(companyId, projectId);
+      const summarizerAgentId = await seedSummarizer(companyId);
+      const result = await summarySlotService(db).generate(
+        { companyId, scopeKind: "project_workspace", slotKey: "header", scopeId: projectWorkspaceId },
+        { userId: "board-user" },
+      );
+      const issueRow = await db.select().from(issues).where(eq(issues.id, result.generatingIssue.id)).then((rows) => rows[0]!);
+      expect(issueRow.assigneeAgentId).toBe(summarizerAgentId);
+      expect(result.generatingIssue.assigneeAgentId).toBe(summarizerAgentId);
+    });
+
+    it("keeps a project summary card unassigned until its dedicated workspace is bound", async () => {
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        const summarizerAgentId = await seedSummarizer(companyId);
+        await db.execute(sql`CREATE TABLE summary_insert_assignee_audit (issue_id uuid, assignee_agent_id uuid)`);
+        await db.execute(sql`
+          CREATE OR REPLACE FUNCTION record_summary_insert_assignee() RETURNS trigger AS $fn$
+          BEGIN
+            INSERT INTO summary_insert_assignee_audit (issue_id, assignee_agent_id)
+            VALUES (NEW.id, NEW.assignee_agent_id);
+            RETURN NEW;
+          END;
+          $fn$ LANGUAGE plpgsql
+        `);
+        await db.execute(sql`
+          CREATE TRIGGER summary_insert_assignee_trigger
+          AFTER INSERT ON issues
+          FOR EACH ROW EXECUTE FUNCTION record_summary_insert_assignee()
+        `);
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const audit = await db.execute(sql`
+            SELECT assignee_agent_id FROM summary_insert_assignee_audit WHERE issue_id = ${result.generatingIssue.id}
+          `);
+          expect(audit).toHaveLength(1);
+          expect((audit[0] as { assignee_agent_id: string | null }).assignee_agent_id).toBeNull();
+          const issueRow = await db.select().from(issues).where(eq(issues.id, result.generatingIssue.id)).then((rows) => rows[0]!);
+          expect(issueRow.assigneeAgentId).toBe(summarizerAgentId);
+          expect(issueRow.executionWorkspaceId).toBeTruthy();
+        } finally {
+          await db.execute(sql`DROP TRIGGER IF EXISTS summary_insert_assignee_trigger ON issues`);
+          await db.execute(sql`DROP FUNCTION IF EXISTS record_summary_insert_assignee()`);
+          await db.execute(sql`DROP TABLE IF EXISTS summary_insert_assignee_audit`);
+        }
+      } finally {
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("binds a dedicated row for a policy-less Git project with isolation on", async () => {
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const projectId = await seedProject(companyId);
+        await db.insert(projectWorkspaces).values({
+          id: randomUUID(), companyId, projectId, name: "Primary",
+          sourceType: "git_repo", cwd: checkout,
+          repoUrl: "https://example.invalid/summary-fixture.git",
+        });
+        await seedSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const issueRow = await db.select().from(issues).where(eq(issues.id, result.generatingIssue.id)).then((rows) => rows[0]!);
+          expect(issueRow.executionWorkspacePreference).toBe("reuse_existing");
+          const workspace = await db.select().from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, issueRow.executionWorkspaceId!))
+            .then((rows) => rows[0]!);
+          expect(workspace).toMatchObject({
+            mode: "shared_workspace",
+            strategyType: "project_primary",
+            providerType: "local_fs",
+            sourceIssueId: issueRow.id,
+          });
+          expect(await cwdIsGitRepo(workspace.cwd!)).toBe(false);
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("binds a dedicated row when the Summarizer has a configured cwd", async () => {
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        const summarizerAgentId = await seedSummarizer(companyId);
+        await db.update(agents).set({
+          adapterConfig: { model: "gpt-5.4", cwd: checkout },
+        }).where(eq(agents.id, summarizerAgentId));
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const issueRow = await db.select().from(issues).where(eq(issues.id, result.generatingIssue.id)).then((rows) => rows[0]!);
+          expect(issueRow.assigneeAgentId).toBe(summarizerAgentId);
+          const workspace = await db.select().from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, issueRow.executionWorkspaceId!))
+            .then((rows) => rows[0]!);
+          expect(workspace).toMatchObject({
+            mode: "shared_workspace",
+            strategyType: "project_primary",
+            providerType: "local_fs",
+            sourceIssueId: issueRow.id,
+          });
+          expect(workspace.cwd).not.toBe(checkout);
+          expect(await cwdIsGitRepo(workspace.cwd!)).toBe(false);
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("provisions the summary folder with shared group ownership", async () => {
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const cwd = await provisionNonGitSummaryDirectory(companyId, issueId, {
+        sharedGroupOwnership: { resolveGid: async () => gid, warn: () => {} },
+      });
+      try {
+        const info = await stat(cwd);
+        expect(info.gid).toBe(gid);
+        expect(info.mode & 0o7777).toBe(0o2770);
+        const parentInfo = await stat(path.dirname(cwd));
+        expect(parentInfo.gid).toBe(gid);
+        expect(parentInfo.mode & 0o2070).toBe(0o2070);
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
       }
     });
 
