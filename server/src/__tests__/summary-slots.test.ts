@@ -2176,7 +2176,7 @@ describeEmbeddedPostgres("summary slot service", () => {
     async function expectHeartbeatAgentDefault(issueId: string) {
       const issueRow = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
       expect(issueRow.executionWorkspacePreference).toBe("agent_default");
-      expect(issueRow.executionWorkspaceSettings).toMatchObject({ mode: "agent_default" });
+      expect(issueRow.executionWorkspaceSettings).toEqual({ mode: "agent_default" });
       expect(issueRow.executionWorkspaceId).toBeNull();
       const [projectRow] = await db.select().from(projects).where(eq(projects.id, issueRow.projectId!));
       const hasWorkspace = (await db.select().from(projectWorkspaces)
@@ -2759,6 +2759,10 @@ describeEmbeddedPostgres("summary slot service", () => {
         if (issueRow.executionWorkspaceSettings && typeof issueRow.executionWorkspaceSettings === "object") {
           expect(issueRow.executionWorkspaceSettings).not.toMatchObject({
             workspaceStrategy: { type: "git_worktree" },
+          });
+          // Non-project scopes never take the project summary agent_default arm.
+          expect(issueRow.executionWorkspaceSettings).not.toMatchObject({
+            mode: "agent_default",
           });
         }
       } finally {
