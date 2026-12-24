@@ -553,6 +553,24 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       expect(decision?.outcome).toBe("changes_requested");
     });
 
+    it("refuses the superseded encoding for a board actor with source mcp_oauth who is also the seated reviewer", async () => {
+      const { companyId, issueId } = await seedIssue({
+        reviewerUserId: USER_ID,
+        returnAssigneeUserId: USER_ID,
+      });
+      currentActor = boardActor(companyId, { source: "mcp_oauth" });
+
+      const response = await closeRequest(issueId);
+      const decisions = await db
+        .select()
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, issueId));
+
+      expect(response.status, JSON.stringify(response.body)).toBe(403);
+      expect(response.body.code).toBe("MCP_REVIEW_REQUIRED");
+      expect(decisions).toHaveLength(0);
+    });
+
     it.each([
       ["delivery requirement", async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0], issueId: string) => {
         await tx.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, issueId));

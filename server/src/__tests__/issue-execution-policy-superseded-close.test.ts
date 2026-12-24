@@ -142,6 +142,90 @@ describe("SUP-28073 superseded terminal encoding", () => {
     expect(result.decision?.outcome).not.toBe("cancelled");
   });
 
+  it("second review stage: whole resulting state and whole decision match the literal encoding", () => {
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        { type: "review", participants: [{ type: "agent", agentId: coderAgentId }] },
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      ],
+    })!;
+    const [firstStage, secondStage, approvalStage] = policy.stages;
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: {
+          status: "pending",
+          currentStageId: secondStage.id,
+          currentStageAttemptId: "99999999-9999-4999-8999-999999999999",
+          currentStageIndex: 1,
+          currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: qaAgentId },
+          returnAssignee: { type: "agent", agentId: coderAgentId },
+          deliveryAuthor: { type: "agent", agentId: coderAgentId },
+          reviewRequest: { instructions: "Review the superseding delivery" },
+          completedStageIds: [firstStage.id],
+          skippedStageIds: [approvalStage.id],
+          lastDecisionId: "88888888-8888-4888-8888-888888888888",
+          lastDecisionOutcome: "changes_requested",
+          changesRequestedCount: 3,
+          pendingSince: "2026-12-20T00:00:00.000Z",
+          completedStageRounds: { [firstStage.id]: "2026-12-19T00:00:00.000Z" },
+          deliveredHeadSha: "d".repeat(40),
+          bouncedHeadSha: "b".repeat(40),
+          stallHandoff: {
+            stageId: secondStage.id,
+            arbiterAgentId: "77777777-7777-4777-8777-777777777777",
+            fromParticipant: { type: "agent", agentId: coderAgentId },
+            changesRequestedCount: 3,
+            signals: [],
+            handedOffAt: "2026-12-20T01:00:00.000Z",
+          },
+          approvalStatus: { approvedHeadSha: "a".repeat(40) },
+          delivery: { branch: "SUP-28055-sibling", headSha: "d".repeat(40) },
+          childCarrierClaim: { carrierIssueId: "66666666-6666-4666-8666-666666666666" },
+        },
+      },
+      policy,
+      requestedStatus: "cancelled",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "Superseded: payload landed via sibling card; no changes requested.",
+      supersededCloseEligible: true,
+    });
+    expect(result.decision).toEqual({
+      stageId: secondStage.id,
+      stageType: "review",
+      outcome: "cancelled",
+      body: "Superseded: payload landed via sibling card; no changes requested.",
+    });
+    expect(result.patch.executionState).toEqual({
+      status: "completed",
+      currentStageId: null,
+      currentStageAttemptId: null,
+      currentStageIndex: null,
+      currentStageType: null,
+      currentParticipant: null,
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+      deliveryAuthor: { type: "agent", agentId: coderAgentId },
+      reviewRequest: null,
+      completedStageIds: [firstStage.id],
+      skippedStageIds: [approvalStage.id],
+      lastDecisionId: "88888888-8888-4888-8888-888888888888",
+      lastDecisionOutcome: "cancelled",
+      monitor: null,
+      changesRequestedCount: 3,
+      approvalStatus: { approvedHeadSha: "a".repeat(40) },
+      delivery: { branch: "SUP-28055-sibling", headSha: "d".repeat(40) },
+      childCarrierClaim: { carrierIssueId: "66666666-6666-4666-8666-666666666666" },
+      deliveredHeadSha: "d".repeat(40),
+    });
+    expect(result.workflowControlledAssignment).toBeUndefined();
+  });
+
   it("cancelled record grants no approval consumer anything", () => {
     const policy = twoStagePolicy();
     const result = applyIssueExecutionPolicyTransition({
