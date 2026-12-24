@@ -577,73 +577,8 @@ const postgresSupport = await getEmbeddedPostgresTestSupport();
   }, 60_000);
   afterEach(async () => {
     issueUpdateHook.beforeUpdate = null;
-    // A lingering backend from this suite (a competingDb transaction, a one/two-connection
-    // pool left mid-transaction, or a fire-and-forget run write) can still hold a lock on a
-    // cascaded relation when the TRUNCATE asks for AccessExclusiveLock on every table.
-    // TRUNCATE then cross-waits that backend and Postgres aborts it with 40P01. Do NOT
-    // terminate backends: that kills connections mid-type-discovery and surfaces unhandled
-    // 57P01/ECONNRESET rejections. Instead, use a server-side bounded wait (pg_sleep polling
-    // inside Postgres, no JS wall-clock timer) for any other backend in this disposable
-    // database that holds a lock on a table in the companies cascade, then TRUNCATE. If a
-    // lock-holding backend is still active after the wait, fail with its query text so the
-    // owner is identifiable. Backends that are active but hold no lock on the cascaded tables
-    // do not block the TRUNCATE and are ignored.
-    // Real wall-clock polling is required here because the wait condition is a remote
-    // database state that cannot be driven by fake timers. The wait and TRUNCATE run in
-    // ONE transaction on ONE connection: the transaction's locks prevent a fire-and-forget
-    // work from acquiring a lock between the wait and the TRUNCATE (which would deadlock).
-    await db.transaction(async (tx) => {
-      await tx.execute(sql`
-        DO $$
-        DECLARE
-          deadline timestamptz := clock_timestamp() + interval '5 seconds';
-          remaining int;
-        BEGIN
-          LOOP
-            SELECT count(*) INTO remaining
-            FROM pg_locks l
-            JOIN pg_stat_activity a ON a.pid = l.pid
-            WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-              AND a.pid <> pg_backend_pid()
-              AND l.relation IN (
-                SELECT inhrelid FROM pg_inherits
-                UNION
-                SELECT oid FROM pg_class WHERE relname IN (
-                  'companies', 'issues', 'agents', 'agent_wakeup_requests',
-                  'heartbeat_runs', 'budget_policies', 'cost_events',
-                  'auth_users', 'company_memberships', 'issue_recovery_actions',
-                  'issue_relations'
-                )
-              );
-            EXIT WHEN remaining = 0;
-            EXIT WHEN clock_timestamp() >= deadline;
-            PERFORM pg_sleep(0.05);
-          END LOOP;
-          IF remaining > 0 THEN
-            RAISE EXCEPTION 'cleanup: % lock-holding backend(s) still active after 5s: %',
-              remaining,
-              (SELECT string_agg(
-                'pid=' || a.pid || ' state=' || a.state || ' query=' || left(a.query, 200),
-                '; '
-              ) FROM pg_locks l
-               JOIN pg_stat_activity a ON a.pid = l.pid
-               WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-                 AND a.pid <> pg_backend_pid()
-                 AND l.relation IN (
-                   SELECT inhrelid FROM pg_inherits
-                   UNION
-                   SELECT oid FROM pg_class WHERE relname IN (
-                     'companies', 'issues', 'agents', 'agent_wakeup_requests',
-                     'heartbeat_runs', 'budget_policies', 'cost_events',
-                     'auth_users', 'company_memberships', 'issue_recovery_actions',
-                     'issue_relations'
-                   )
-                 ));
-          END IF;
-        END $$;
-      `);
-      await tx.execute(sql`TRUNCATE TABLE companies CASCADE`);
-    });
+    await heartbeatService(db).drainActiveRunExecutions();
+    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
   });
   afterAll(async () => { await temp?.cleanup(); });
 
