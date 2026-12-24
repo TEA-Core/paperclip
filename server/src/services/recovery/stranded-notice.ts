@@ -466,6 +466,22 @@ export function buildExecutionReviewParticipantRecoveryNoticeSeed(): StrandedRec
   };
 }
 
+/** A review parked on an external merge gate: waiting, not stalled, and an approval is not the answer to a wait. */
+export function buildGateWaitingReviewRecoveryNoticeSeed(deferralLimit: number): StrandedRecoveryNoticeSeed {
+  return {
+    body:
+      "Paperclip re-armed the pending execution-review participant up to the deferral limit " +
+      `(${deferralLimit} attempts). The reviewer ran to completion and ` +
+      "commented each time but recorded no decision, because this card is waiting on an external gate " +
+      "(a merge-hold or grade-required label is set): the review is parked on that gate, not stalled, and " +
+      "an approval is not the answer to a wait. Moving it to `blocked` with a source-scoped recovery action " +
+      "so the recovery owner can clear the wait when the external gate lands, restore the review stage, or " +
+      "record an intentional manual resolution.",
+    title: "Review waiting on an external gate",
+    tone: "danger",
+  };
+}
+
 export function buildExecutionReviewParticipantUnavailableNoticeSeed(): StrandedRecoveryNoticeSeed {
   return {
     body:

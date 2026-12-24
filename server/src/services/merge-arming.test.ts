@@ -377,6 +377,8 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     expect(raGradeMarkerMatchesHead(marker("GO"), HEAD)).toBe(true);
     expect(raGradeMarkerMatchesHead(marker("GO", "deadbeef"), HEAD)).toBe(false);
     expect(raGradeMarkerMatchesHead("no marker here", HEAD)).toBe(false);
+    // Marker case is not significant: an upper-case head8 still binds the head.
+    expect(raGradeMarkerMatchesHead("<!-- ra-grade:215E62F5 -->\n**Release assurance: GO**", HEAD)).toBe(true);
   });
 
   it("reads GO only from the bold header, including stated residuals", () => {
@@ -405,6 +407,17 @@ describe("merge-arm gate labels and RA marker parsing", () => {
       { body: marker("GO"), authorAssociation: "OWNER", updatedAt: "2026-12-24T04:00:00Z" },
     ];
     expect(evaluateRaGradeSignal(edited, HEAD)).toBe("go");
+    // List order is not evidence: the newest update wins even when listed first.
+    const newestFirst = [
+      { body: marker("GO"), authorAssociation: "OWNER", updatedAt: "2026-12-24T04:00:00Z" },
+      { body: marker("NO-GO"), authorAssociation: "OWNER", updatedAt: "2026-12-24T01:00:00Z" },
+    ];
+    expect(evaluateRaGradeSignal(newestFirst, HEAD)).toBe("go");
+    // A trusted marker for a different head is not this head's grade.
+    expect(evaluateRaGradeSignal(
+      [{ body: marker("GO", "deadbeef"), authorAssociation: "OWNER", updatedAt: "2026-12-24T04:00:00Z" }],
+      HEAD,
+    )).toBe("none");
   });
 
   it("refuses per the gate matrix and leaves unsignalled cards untouched", () => {
@@ -437,7 +450,7 @@ describe("merge-arm gate labels and RA marker parsing", () => {
       ok: true, status: 200, json: async () => ({ data: { dequeuePullRequest: { clientMutationId: "x" } } }),
     } as unknown as Response);
     await expect(dequeuePullRequest("tok", "PR_node")).resolves.toMatchObject({ success: true });
-    expect(String(mockGhFetch.mock.calls.at(-1)?.[1]?.body ?? "")).toContain("dequeuePullRequest");
+    expect(String(mockGhFetch.mock.calls.at(-1)?.[1]?.body ?? "")).toContain("dequeuePullRequest(input:");
     mockGhFetch.mockResolvedValueOnce({
       ok: true, status: 200, json: async () => ({ errors: [{ message: "Pull request is not in the merge queue" }] }),
     } as unknown as Response);
@@ -4780,7 +4793,16 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.kind).toBe("skipped");
       expect(outcome.message).toContain("removed from the merge queue");
       expect(bodies.some((b) => b.includes("disablePullRequestAutoMerge"))).toBe(true);
-      expect(bodies.some((b) => b.includes("dequeuePullRequest"))).toBe(true);
+      expect(bodies.some((b) => b.includes("dequeuePullRequest(input:"))).toBe(true);
+    });
+
+    it("undo refuses when the card links multiple PRs", async () => {
+      const issueId = await insertGateCard();
+      await insertMention(issueId, { number: 43 });
+      installRoutes([]);
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("skipped:ambiguous");
     });
   });
 
