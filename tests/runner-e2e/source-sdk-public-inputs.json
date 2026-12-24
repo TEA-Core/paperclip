@@ -861,7 +861,7 @@
     "packages/shared/src/worktree-seed-source.test.ts": "dfeacc18b8b35fae26520692a36249c9f0e04029",
     "packages/shared/src/worktree-seed-source.ts": "a927f10db902b8ada1f97e2be00677b5817bb4af",
     "packages/shared/tsconfig.json": "5a24989cd30dcf3749ca7e60d4e83d6ddbb14714",
-    "pnpm-lock.yaml": "c2696a21550e9d80811e859611a5fd65c9b69800",
+    "pnpm-lock.yaml": "f83d4aeb5cf297c662feac6c17a878a349801865",
     "scripts/ensure-plugin-build-deps.mjs": "356e0e0f80e50890067027da3003485cf5d2ccbe",
     "tsconfig.base.json": "2d0e41f723add0c678936eb9ae1c60eab710f8e0",
     "tsconfig.json": "994ee490fb97be7cc0954f4dfd88cf0723290e6c"
