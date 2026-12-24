@@ -737,6 +737,7 @@ describe("worktree helpers", () => {
         sourceConfigPath,
         seedMode: "minimal",
         instanceId: "ensure-seeded-test",
+        targetPaths: expect.objectContaining({ cwd: targetRoot, configPath: targetConfigPath }),
       }));
       expect(fs.existsSync(path.join(targetRoot, ".paperclip", "seed-pending"))).toBe(false);
       expect(fs.existsSync(path.join(targetRoot, ".paperclip", "seed-complete"))).toBe(false);
@@ -2547,6 +2548,32 @@ describe("worktree helpers", () => {
   );
 
   it.each([
+    { variant: "another uid directory", linkedDir: (stateDir: string) => path.join(stateDir, `uid-${OTHER_UID}`) },
+    { variant: ".paperclip itself", linkedDir: (stateDir: string) => stateDir },
+  ] as const)("rejects a reseed target config whose uid directory is a symlink to $variant in the same worktree", ({ linkedDir }) => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-link-inside-"));
+    const stateDir = path.join(tempRoot, "repo", ".paperclip");
+    const ownStateDir = path.join(stateDir, `uid-${RUNNING_UID}`);
+    const scopedConfigPath = path.join(ownStateDir, "config.json");
+    // The regular config the link leads to: another uid's, or the canonical one.
+    const realConfigPath = path.join(linkedDir(stateDir), "config.json");
+
+    try {
+      fs.mkdirSync(path.dirname(realConfigPath), { recursive: true });
+      fs.writeFileSync(realConfigPath, "{}\n");
+      fs.symlinkSync(linkedDir(stateDir), ownStateDir);
+      const before = listTree(tempRoot);
+
+      expect(() => resolveWorktreeReseedTargetConfig(scopedConfigPath)).toThrow(
+        `Reseed target config must be a canonical path and cannot use a symlink alias: ${scopedConfigPath}.`,
+      );
+      expect(listTree(tempRoot)).toEqual(before);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
     { variant: "missing", message: /^Reseed target config not found at / },
     { variant: "directory", message: /^Reseed target config is not a regular file at / },
     { variant: "named pipe", message: /^Reseed target config is not a regular file at / },
@@ -2679,6 +2706,36 @@ describe("worktree helpers", () => {
     } finally {
       effectiveUid.mockRestore();
       realUid.mockRestore();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the running user's own directory when the running uid is 0", () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-uid-zero-"));
+    const worktreeRoot = path.join(tempRoot, "repo");
+    const rootConfigPath = path.join(worktreeRoot, ".paperclip", "uid-0", "config.json");
+    const otherConfigPath = path.join(worktreeRoot, ".paperclip", `uid-${OTHER_UID}`, "config.json");
+    // A uid of 0 is a running user like any other, not a missing value. The tests
+    // run unprivileged, so that uid is reported in place for this row.
+    const getuid = vi.spyOn(process, "getuid").mockReturnValue(0);
+
+    try {
+      for (const configPath of [rootConfigPath, otherConfigPath]) {
+        fs.mkdirSync(path.dirname(configPath), { recursive: true });
+        fs.writeFileSync(configPath, "{}\n");
+      }
+
+      expect(resolveWorktreeReseedTargetConfig(rootConfigPath)).toEqual({
+        rootPath: worktreeRoot,
+        configPath: rootConfigPath,
+        label: "repo",
+        isCurrent: false,
+      });
+      expect(() => resolveWorktreeReseedTargetConfig(otherConfigPath)).toThrow(
+        `Reseed target config must be the running user's own state directory <worktree>/.paperclip/uid-0/config.json, not ${otherConfigPath}.`,
+      );
+    } finally {
+      getuid.mockRestore();
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
