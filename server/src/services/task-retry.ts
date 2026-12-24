@@ -212,7 +212,7 @@ export async function retireSupersededTaskRetry(db: Db, input: {
   // Retry. Deliberate newer terminal work still supersedes an older request.
   const latestContext = latest?.contextSnapshot;
   const latestIsAutomaticRecovery = latestContext && typeof latestContext === "object" && !Array.isArray(latestContext) &&
-    ["previousRunId", "recoveryActionId"].some(key => typeof (latestContext as Record<string, unknown>)[key] === "string");
+    typeof (latestContext as Record<string, unknown>).recoveryActionId === "string";
   if (latest && latestIsAutomaticRecovery && !["queued", "running", "scheduled_retry"].includes(latest.status)) return false;
   // An automatic scheduled successor in the same chain does not supersede a
   // user's durable Retry intent: the click replaces that chain (admission
