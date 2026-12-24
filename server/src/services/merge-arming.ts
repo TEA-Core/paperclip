@@ -7621,6 +7621,25 @@ export async function recordMergeArmDisarmed(db: Db, companyId: string, issueId:
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
 }
 
+async function recordPendingOperatorUndo(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  record: PendingAutoMergeDisarm,
+): Promise<void> {
+  const patch = JSON.stringify({
+    mergeArmDisarmedAt: new Date().toISOString(),
+    autoMergeDisarm: record,
+  });
+  await db
+    .update(issues)
+    .set({
+      executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
+        coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) || ${patch}::jsonb)`,
+    })
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+}
+
 /** Clears the operator-undo marker when a fresh approval arm stands. */
 export async function clearMergeArmDisarmed(db: Db, companyId: string, issueId: string): Promise<void> {
   await db
@@ -7750,8 +7769,7 @@ export async function undoMergeArm(
     break;
   }
   if (lastFailure) {
-    await recordMergeArmDisarmed(db, companyId, issueId);
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+    await recordPendingOperatorUndo(db, companyId, issueId, {
       owner: pr.owner,
       repo: pr.repo,
       number: pr.number,
