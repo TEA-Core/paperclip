@@ -45,6 +45,15 @@ import { cwdIsGitRepo, realizedAgentDefaultCwd, restoreArchivedProjectSummaryWor
 import { executionWorkspaceService } from "../services/execution-workspaces.ts";
 import { cleanupExecutionWorkspaceArtifacts } from "../services/workspace-runtime.ts";
 import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY } from "../services/summary-non-git-path.ts";
+import {
+  applyDefaultIsolatedExecutionWorkspacePolicy,
+  buildExecutionWorkspaceAdapterConfig,
+  gateProjectExecutionWorkspacePolicy,
+  parseIssueExecutionWorkspaceSettings,
+  parseProjectExecutionWorkspacePolicy,
+  resolveEffectiveWorkspaceStrategyType,
+  resolveExecutionWorkspaceMode,
+} from "../services/execution-workspace-policy.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -2161,6 +2170,45 @@ describeEmbeddedPostgres("summary slot service", () => {
       return { issueRow, cwd };
     }
 
+    // Resolves the mode/strategy exactly as heartbeat.ts does for a run:
+    // stored project policy, gated, with the operator isolated default
+    // substituted for a policy-less project that has a workspace.
+    async function expectHeartbeatAgentDefault(issueId: string) {
+      const issueRow = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+      expect(issueRow.executionWorkspacePreference).toBe("agent_default");
+      expect(issueRow.executionWorkspaceSettings).toMatchObject({ mode: "agent_default" });
+      expect(issueRow.executionWorkspaceId).toBeNull();
+      const [projectRow] = await db.select().from(projects).where(eq(projects.id, issueRow.projectId!));
+      const hasWorkspace = (await db.select().from(projectWorkspaces)
+        .where(eq(projectWorkspaces.projectId, issueRow.projectId!))).length > 0;
+      const effectivePolicy = applyDefaultIsolatedExecutionWorkspacePolicy({
+        projectPolicy: gateProjectExecutionWorkspacePolicy(
+          parseProjectExecutionWorkspacePolicy(projectRow?.executionWorkspacePolicy), true),
+        defaultIsolatedWorkspacesEnabled: true,
+        hasProjectWorkspace: hasWorkspace,
+      });
+      const issueSettings = parseIssueExecutionWorkspaceSettings(issueRow.executionWorkspaceSettings);
+      const resolvedMode = resolveExecutionWorkspaceMode({
+        projectPolicy: effectivePolicy, issueSettings, legacyUseProjectWorkspace: null,
+      });
+      expect(resolvedMode).toBe("agent_default");
+      const managed = buildExecutionWorkspaceAdapterConfig({
+        agentConfig: {}, projectPolicy: effectivePolicy, issueSettings,
+        mode: resolvedMode, legacyUseProjectWorkspace: null,
+      });
+      expect(resolveEffectiveWorkspaceStrategyType(resolvedMode, managed)).not.toBe("git_worktree");
+      return issueRow;
+    }
+
+    async function seedOpencodeSummarizer(companyId: string) {
+      const summarizerAgentId = await seedSummarizer(companyId);
+      await db.update(agents).set({
+        adapterType: "opencode_local",
+        adapterConfig: { model: "test-model" },
+      }).where(eq(agents.id, summarizerAgentId));
+      return summarizerAgentId;
+    }
+
     it("realizes a non-git workspace for a project-scoped summary card", async () => {
       const checkout = await gitCheckout();
       try {
@@ -2286,6 +2334,145 @@ describeEmbeddedPostgres("summary slot service", () => {
         else process.env.PAPERCLIP_HOME = previousHome;
         await rm(checkout, { recursive: true, force: true });
         await rm(home, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps a policy-less project summary on agent_default at heartbeat realization", async () => {
+      const home = await mkdtemp(path.join(tmpdir(), "summary-safe-home-"));
+      const previousHome = process.env.PAPERCLIP_HOME;
+      process.env.PAPERCLIP_HOME = home;
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const projectId = await seedProject(companyId);
+        // No stored executionWorkspacePolicy: heartbeat substitutes the
+        // operator isolated default for this git-backed project workspace.
+        await db.insert(projectWorkspaces).values({
+          id: randomUUID(), companyId, projectId, name: "Primary",
+          sourceType: "git_repo", cwd: checkout,
+          repoUrl: "https://example.invalid/summary-fixture.git",
+        });
+        await seedOpencodeSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const issueRow = await expectHeartbeatAgentDefault(result.generatingIssue.id);
+          expect(issueRow.projectWorkspaceId).toBeNull();
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousHome;
+        await rm(checkout, { recursive: true, force: true });
+        await rm(home, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps a stored isolated_workspace project summary on agent_default at heartbeat realization", async () => {
+      const home = await mkdtemp(path.join(tmpdir(), "summary-safe-home-"));
+      const previousHome = process.env.PAPERCLIP_HOME;
+      process.env.PAPERCLIP_HOME = home;
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        await db.update(projects).set({
+          executionWorkspacePolicy: {
+            enabled: true,
+            defaultMode: "isolated_workspace",
+            allowIssueOverride: true,
+          },
+        }).where(eq(projects.id, projectId));
+        await seedOpencodeSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          await expectHeartbeatAgentDefault(result.generatingIssue.id);
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousHome;
+        await rm(checkout, { recursive: true, force: true });
+        await rm(home, { recursive: true, force: true });
+      }
+    });
+
+    it("stays dedicated_non_git when the project disallows issue overrides", async () => {
+      const checkout = await gitCheckout();
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        await db.update(projects).set({
+          executionWorkspacePolicy: {
+            enabled: true,
+            defaultMode: "shared_workspace",
+            allowIssueOverride: false,
+          },
+        }).where(eq(projects.id, projectId));
+        await seedOpencodeSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const issueRow = await db.select().from(issues).where(eq(issues.id, result.generatingIssue.id)).then((rows) => rows[0]!);
+          expect(issueRow.executionWorkspacePreference).toBe("reuse_existing");
+          expect(issueRow.executionWorkspaceSettings).toMatchObject({ mode: "shared_workspace" });
+          const workspace = await db.select().from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, issueRow.executionWorkspaceId!))
+            .then((rows) => rows[0]!);
+          expect(workspace).toMatchObject({
+            mode: "shared_workspace",
+            strategyType: "project_primary",
+            providerType: "local_fs",
+            sourceIssueId: issueRow.id,
+          });
+          expect(await cwdIsGitRepo(workspace.cwd!)).toBe(false);
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        await rm(checkout, { recursive: true, force: true });
+      }
+    });
+
+    it("stays dedicated_non_git when isolated workspaces are off", async () => {
+      const checkout = await gitCheckout();
+      const previousHome = process.env.PAPERCLIP_HOME;
+      // A git instance root forces the dedicated choice on the agent_default
+      // predicate too, so this isolates the isolation-off arm.
+      process.env.PAPERCLIP_HOME = checkout;
+      try {
+        const companyId = await seedCompany();
+        const { projectId } = await seedGitProject(companyId, checkout);
+        await seedOpencodeSummarizer(companyId);
+        const previous = await instanceSettingsService(db).getExperimental();
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
+        try {
+          const result = await summarySlotService(db).generate(projectSelector(companyId, projectId), { userId: "board-user" });
+          const issueRow = await db.select().from(issues).where(eq(issues.id, result.generatingIssue.id)).then((rows) => rows[0]!);
+          expect(issueRow.executionWorkspacePreference).toBe("reuse_existing");
+          expect(issueRow.executionWorkspaceSettings).toMatchObject({ mode: "shared_workspace" });
+          const workspace = await db.select().from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, issueRow.executionWorkspaceId!))
+            .then((rows) => rows[0]!);
+          expect(workspace).toMatchObject({
+            mode: "shared_workspace",
+            strategyType: "project_primary",
+            providerType: "local_fs",
+            sourceIssueId: issueRow.id,
+          });
+        } finally {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
+        }
+      } finally {
+        if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousHome;
+        await rm(checkout, { recursive: true, force: true });
       }
     });
 

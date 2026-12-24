@@ -851,7 +851,13 @@ export function summarySlotService(db: Db) {
       projectWorkspaceId,
       executionWorkspaceId,
       ...(projectSummaryChoice?.kind === "agent_default"
-        ? { executionWorkspacePreference: "agent_default" as const }
+        ? {
+            executionWorkspacePreference: "agent_default" as const,
+            // The heartbeat mode resolver reads settings, not the preference:
+            // without this the card resolves the project/operator isolated
+            // default and gets its own git_worktree.
+            executionWorkspaceSettings: { mode: "agent_default" as const },
+          }
         : {}),
       title: generationIssueTitle(sel, createdAt),
       description,
