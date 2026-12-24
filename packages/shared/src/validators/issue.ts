@@ -1457,6 +1457,25 @@ export const recordOnlyDispositionSchema = z.object({
 
 export type RecordOnlyDisposition = z.infer<typeof recordOnlyDispositionSchema>;
 
+/**
+ * Names the merged pull request that superseded a `repository_delivery` card,
+ * sent with `status: "cancelled"` on an issue update. The server verifies every
+ * field itself: the pull request must be merged on GitHub, it must be in the
+ * card's delivery repository, and it must be recorded as a `pull_request` work
+ * product on a sibling or the parent card of the same company.
+ */
+export const issueSupersededPullRequestSchema = z
+  .object({
+    owner: z.string().trim().min(1),
+    repo: z.string().trim().min(1),
+    pullRequestNumber: z.number().int().positive(),
+  })
+  .strict()
+  .describe(
+    "Names the merged pull request that superseded this card; send it with status=cancelled to close a repository_delivery card that has no pull request of its own and no published merge stamp. Refused with 422 superseded_delivery_proof_unverified unless GitHub reports the pull request merged, it is in this card's repository, and a sibling or the parent card of the same company records it as a pull request.",
+  );
+export type IssueSupersededPullRequest = z.infer<typeof issueSupersededPullRequestSchema>;
+
 // This is a request to prove first-review admission, never a close declaration.
 const reviewEntryPreconditionSchema = z.object({
   kind: z.enum(["noRepositoryDelivery", "defaultBranchLanding"]),
@@ -1501,6 +1520,8 @@ export const updateIssueObjectSchema = objectWithoutDefaults(
     onBehalfOfUserId: z.string().trim().min(1).optional().nullable(),
     reviewInteractionId: z.string().guid().optional(),
     reviewRequest: issueReviewRequestSchema.optional().nullable(),
+    /** Only read on a `cancelled` update; never an issue column. */
+    supersededByPullRequest: issueSupersededPullRequestSchema.optional(),
     reopen: z.boolean().optional(),
     resume: z.boolean().optional(),
     interrupt: z.boolean().optional(),

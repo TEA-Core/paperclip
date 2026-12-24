@@ -2471,17 +2471,27 @@ executor work.
 When an execution-policy review stage has a pending agent participant, the participant's run is part of the review path only while it is live or queued. If that participant run reaches a terminal state while `executionState.status` remains `pending`, no decision has been recorded. After a successful run with no review decision, Paperclip should queue one bounded normal-model recovery wake for the same participant when the agent is invokable and no other review path exists. A failed participant instead follows the provider-continuity rules below: local conversational adapters can start a bounded continuation turn, while native sessions use validated resume/replacement. Other adapters retain their action-recovery gates. The original assignee stays unchanged. If that recovery run also finishes while the stage remains pending, or the participant cannot be invoked, Paperclip must move the source issue to an explicit blocked/recovery path instead of leaving `in_review` to drift silently.
 
 A non-board review-stage participant may close a superseded
-`repository_delivery` card with `PATCH { status: "cancelled", comment }` when
-the card has no `pull_request` work product of its own and no published merge
-stamp. The comment must name the superseding delivery. Paperclip records a
-`cancelled` stage-decision outcome, preserves the completed-stage set, and does
-not wake the return assignee or expose the decision as an approval. This
-eligibility deliberately does not prove a sibling landing. A `record_only`
-card, any own pull-request work product (open or merged), or a published merge
-stamp keeps the ordinary `changes_requested` decision behavior. The route
-rechecks all three eligibility facts under the issue-row write lock; if one
+`repository_delivery` card only with
+`PATCH { status: "cancelled", comment, supersededByPullRequest: { owner, repo,
+pullRequestNumber } }` and only when the card has no `pull_request` work product
+of its own and no published merge stamp. The server verifies the declared
+pull request itself: GitHub reports it merged (read with the server's own
+GitHub credential), its repository is the card's delivery repository, and the
+parent or a sibling card of the same company records it as a `pull_request`
+work product. The free comment is never parsed for the proof. A missing or
+unverifiable proof is refused with 422 `superseded_delivery_proof_unverified`
+(`details.reason` names the fact that failed) and never falls back to the
+`changes_requested` decision: nothing is recorded and the return assignee is
+not woken. The comment must still name the superseding delivery. Paperclip
+records a `cancelled` stage-decision outcome, preserves the completed-stage
+set, and does not wake the return assignee or expose the decision as an
+approval. A `record_only` card, any own pull-request work product (open or
+merged), or a published merge stamp keeps the ordinary `changes_requested`
+decision behavior. The route rechecks the stored eligibility facts, the card's
+repository and the work-product link under the issue-row write lock; if one
 changed after preflight, it refuses the close with
-`superseded_close_eligibility_conflict`.
+`superseded_close_eligibility_conflict`. The merged state is read once before
+the write, because a merged pull request cannot be unmerged.
 
 ### Issue monitors
 
