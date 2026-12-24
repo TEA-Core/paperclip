@@ -4593,7 +4593,7 @@ async function runWorktreeReseed(opts: WorktreeReseedOptions): Promise<void> {
     throw new Error(`Unsupported seed mode "${seedMode}". Expected one of: minimal, full.`);
   }
 
-  if (opts.to && opts.toConfig !== undefined) {
+  if (opts.to !== undefined && opts.toConfig !== undefined) {
     throw new Error("Use either --to <worktree> or --to-config, not both.");
   }
   const targetEndpoint = opts.toConfig !== undefined

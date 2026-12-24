@@ -2578,6 +2578,7 @@ describe("worktree helpers", () => {
     { variant: "longer uid directory with the running uid as a suffix", relativePath: [".paperclip", `uid-1${RUNNING_UID}`, "config.json"] },
     { variant: "uid directory numbered one below the running uid", relativePath: [".paperclip", `uid-${RUNNING_UID - 1}`, "config.json"] },
     { variant: "zero-uid directory", relativePath: [".paperclip", ZERO_UID_DIR, "config.json"] },
+    { variant: "uid directory with the running uid zero-padded", relativePath: [".paperclip", `uid-0${RUNNING_UID}`, "config.json"] },
     { variant: "filename with a config.json suffix", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "old-config.json"] },
     { variant: "state parent with a .paperclip suffix", relativePath: ["my.paperclip", `uid-${RUNNING_UID}`, "config.json"] },
     { variant: "state parent in different case", relativePath: [".Paperclip", `uid-${RUNNING_UID}`, "config.json"] },
@@ -2687,6 +2688,9 @@ describe("worktree helpers", () => {
     { variant: "uid directory with a leading prefix", relativePath: [".paperclip", `xuid-${RUNNING_UID}`, "config.json"], stateRoot: [".paperclip"] },
     { variant: "state parent with a .paperclip prefix", relativePath: [".paperclip-extra", `uid-${RUNNING_UID}`, "config.json"], stateRoot: [".paperclip-extra"] },
     { variant: "state parent other than .paperclip", relativePath: ["state", `uid-${RUNNING_UID}`, "config.json"], stateRoot: ["state"] },
+    { variant: "short uid directory", relativePath: [".paperclip", "uid-501", "config.json"], stateRoot: [] },
+    { variant: "uid directory without digits", relativePath: [".paperclip", "uid-", "config.json"], stateRoot: [".paperclip"] },
+    { variant: "uid directory in different case", relativePath: [".paperclip", "UID-1000", "config.json"], stateRoot: [".paperclip"] },
   ] as const)("keeps the state root one level above a $variant", ({ relativePath, stateRoot }) => {
     const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-state-root-"));
     const worktreeRoot = path.join(tempRoot, "repo");
@@ -2762,13 +2766,125 @@ describe("worktree helpers", () => {
     }
   });
 
-  it.each(["target-config.json", ""])("rejects mixed reseed target selectors when --to-config is %j", async (toConfig) => {
+  it.each([
+    { to: "current", toConfig: "target-config.json" },
+    { to: "current", toConfig: "" },
+    { to: "", toConfig: "target-config.json" },
+    { to: "", toConfig: "" },
+  ] as const)("rejects mixed reseed target selectors when --to is %j and --to-config is %j", async ({ to, toConfig }) => {
     await expect(worktreeReseedCommand({
       fromConfig: "source-config.json",
-      to: "current",
+      to,
       toConfig,
       yes: true,
     })).rejects.toThrow("Use either --to <worktree> or --to-config, not both.");
+  });
+
+  it.each([
+    {
+      variant: "worktreeReseedCommand",
+      run: (to: string, toConfig: string, fromConfig: string) => worktreeReseedCommand({ fromConfig, to, toConfig, yes: true }),
+    },
+    {
+      variant: "commander parser",
+      run: async (to: string, toConfig: string, fromConfig: string) => {
+        const program = new Command().exitOverride();
+        registerWorktreeCommands(program);
+        await program.parseAsync(["worktree", "reseed", "--from-config", fromConfig, "--to", to, "--to-config", toConfig, "--yes"], { from: "user" });
+      },
+    },
+  ] as const)("refuses an empty --to given with --to-config through the $variant before any write", async ({ run }) => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-empty-to-"));
+    const worktreeRoot = path.join(tempRoot, "repo");
+    const scopedDir = path.join(worktreeRoot, ".paperclip", `uid-${RUNNING_UID}`);
+    const scopedConfigPath = path.join(scopedDir, "config.json");
+    const sourceConfigPath = path.join(tempRoot, "source", "config.json");
+
+    try {
+      // The target is the running user's own state directory, which the reseed
+      // would write into if an empty --to did not count as a second selector.
+      fs.mkdirSync(scopedDir, { recursive: true });
+      fs.writeFileSync(scopedConfigPath, "{}\n");
+      fs.writeFileSync(path.join(scopedDir, ".env"), "PAPERCLIP_HOME=/tmp/paperclip-worktrees\nPAPERCLIP_INSTANCE_ID=own-uid-instance\n");
+      fs.mkdirSync(path.dirname(sourceConfigPath), { recursive: true });
+      fs.writeFileSync(sourceConfigPath, "{}\n");
+      const before = listTree(tempRoot);
+      process.chdir(worktreeRoot);
+
+      await expect(run("", scopedConfigPath, sourceConfigPath)).rejects.toThrow("Use either --to <worktree> or --to-config, not both.");
+      expect(listTree(tempRoot)).toEqual(before);
+    } finally {
+      process.chdir(ORIGINAL_CWD);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { variant: "omitted", to: undefined, argv: [] as string[] },
+    { variant: "empty", to: "", argv: ["--to", ""] },
+    { variant: "current", to: "current", argv: ["--to", "current"] },
+  ] as const)("selects the current worktree when --to is $variant", async ({ to, argv }) => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-current-target-"));
+    const worktreeRoot = path.join(tempRoot, "repo");
+    const currentConfigPath = path.join(worktreeRoot, ".paperclip", "config.json");
+    const runs = [
+      () => worktreeReseedCommand({ fromConfig: currentConfigPath, yes: true, ...(to === undefined ? {} : { to }) }),
+      async () => {
+        const program = new Command().exitOverride();
+        registerWorktreeCommands(program);
+        await program.parseAsync(["worktree", "reseed", "--from-config", currentConfigPath, ...argv, "--yes"], { from: "user" });
+      },
+    ];
+
+    try {
+      fs.mkdirSync(path.dirname(currentConfigPath), { recursive: true });
+      fs.writeFileSync(currentConfigPath, "{}\n");
+      const before = listTree(tempRoot);
+      process.chdir(worktreeRoot);
+
+      // The source is the current worktree's own config, so the same-config
+      // guard names the selected target.
+      for (const run of runs) {
+        await expect(run()).rejects.toThrow("Source and target Paperclip configs are the same. Choose different --from/--to values.");
+      }
+      expect(listTree(tempRoot)).toEqual(before);
+    } finally {
+      process.chdir(ORIGINAL_CWD);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("selects the worktree named by a filled --to path", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-to-path-"));
+    const worktreeRoot = path.join(tempRoot, "repo");
+    const otherRoot = path.join(tempRoot, "other");
+    const otherConfigPath = path.join(otherRoot, ".paperclip", "config.json");
+
+    try {
+      for (const dir of [path.join(worktreeRoot, ".paperclip"), path.dirname(otherConfigPath)]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(otherConfigPath, "{}\n");
+      // The selector lists the worktrees of the current repository before it
+      // looks at the path, so the current worktree is a Git repository.
+      execFileSync("git", ["init", "-q"], { cwd: worktreeRoot, stdio: "ignore" });
+      const before = listTree(tempRoot);
+      process.chdir(worktreeRoot);
+
+      // The source is the named worktree's own config, so the same-config guard
+      // names the selected target.
+      await expect(worktreeReseedCommand({ fromConfig: otherConfigPath, to: otherRoot, yes: true }))
+        .rejects.toThrow("Source and target Paperclip configs are the same. Choose different --from/--to values.");
+      expect(listTree(tempRoot)).toEqual(before);
+    } finally {
+      process.chdir(ORIGINAL_CWD);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a whitespace-only --to value instead of selecting a worktree", async () => {
+    await expect(worktreeReseedCommand({ fromConfig: "source-config.json", to: " ", yes: true }))
+      .rejects.toThrow("Worktree selector cannot be empty.");
   });
 
   it("keeps the same-config guard for an explicit reseed target config", async () => {
