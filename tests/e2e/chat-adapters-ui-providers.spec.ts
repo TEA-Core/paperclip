@@ -33,7 +33,12 @@ async function expectCompletedSlackSetupCloses(page: Page, seed: Seed) {
 // the click, but only a request recorded after the click is invoked
 // counts: a same-path request that was already in flight, or that starts
 // in the window before the click, must not satisfy the wait.
-async function retrySetupOptions(page: Page, seed: Seed, retryButton: Locator): Promise<Response> {
+async function retrySetupOptions(
+  page: Page,
+  seed: Seed,
+  retryButton: Locator,
+  beforeClick?: () => Promise<void>,
+): Promise<Response> {
   const requests: Request[] = [];
   const onRequest = (request: Request) => {
     const url = new URL(request.url());
@@ -46,6 +51,7 @@ async function retrySetupOptions(page: Page, seed: Seed, retryButton: Locator): 
   };
   page.on("request", onRequest);
   try {
+    await beforeClick?.();
     const preClickCount = requests.length;
     await retryButton.click();
     await expect.poll(() => requests.length).toBeGreaterThan(preClickCount);
@@ -287,15 +293,15 @@ test.describe("native chat adapter UI", () => {
     await expect(page.getByText("Managed Slack setup is unavailable. Try again later.")).toBeVisible();
     const retryButton = page.getByRole("button", { name: "Retry", exact: true });
     await expect(retryButton).toBeEnabled();
-    // Start a same-path request in the window just before the Retry click
-    // and hold its unavailable response until the recovered screen shows.
-    const windowFetch = page.evaluate(async (path) => {
-      const response = await fetch(path);
-      return response.json() as Promise<{ managedAvailable: boolean }>;
-    }, `/api/companies/${seed.companyId}/chat-slack/setup-options?window=1`);
-    await windowSeen;
     available = true;
-    const setupOptionsResponse = await retrySetupOptions(page, seed, retryButton);
+    let windowFetch!: Promise<{ managedAvailable: boolean }>;
+    const setupOptionsResponse = await retrySetupOptions(page, seed, retryButton, async () => {
+      windowFetch = page.evaluate(async (path) => {
+        const response = await fetch(path);
+        return response.json() as Promise<{ managedAvailable: boolean }>;
+      }, `/api/companies/${seed.companyId}/chat-slack/setup-options?window=1`);
+      await windowSeen;
+    });
     expect(setupOptionsResponse.ok()).toBe(true);
     expect(await setupOptionsResponse.json()).toMatchObject({
       managedAvailable: true,
