@@ -177,26 +177,81 @@ test.describe("native chat adapter UI", () => {
     const retryButton = page.getByRole("button", { name: "Retry", exact: true });
     await expect(retryButton).toBeEnabled();
     available = true;
-    // Wait on the setup-options response the Retry click refetches, so the
-    // workspace assertions below start only once the browser has received
-    // the now-available options instead of racing that refetch.
-    const setupOptionsResponsePromise = page.waitForResponse((response) => {
-      const url = new URL(response.url());
+    // Wait on the request the Retry click starts, then on that request's
+    // own response. A response for the same path that was already in
+    // flight before the click must not satisfy this wait.
+    const setupOptionsRequestPromise = page.waitForRequest((request) => {
+      const url = new URL(request.url());
       return (
-        response.request().method() === "GET" &&
+        request.method() === "GET" &&
         url.pathname === `/api/companies/${seed.companyId}/chat-slack/setup-options`
       );
     });
     await retryButton.click();
-    const setupOptionsResponse = await setupOptionsResponsePromise;
-    expect(setupOptionsResponse.ok()).toBe(true);
-    expect(await setupOptionsResponse.json()).toMatchObject({
+    const setupOptionsResponse = await (await setupOptionsRequestPromise).response();
+    expect(setupOptionsResponse).not.toBeNull();
+    expect(setupOptionsResponse!.ok()).toBe(true);
+    expect(await setupOptionsResponse!.json()).toMatchObject({
       managedAvailable: true,
       workspaces: [{ workspaceName: "Paperclip" }],
     });
     await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     // The person must see the workspace name from that response, not just
     // receive it in JSON.
+    await expect(page.getByRole("heading", { name: "Add Maya to Paperclip", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
+  });
+  test("Slack: retry ignores an earlier setup-options response released late", async ({ page }) => {
+    const slack = PROVIDERS.find(provider => provider.provider === "slack")!;
+    await installChatControlPlaneMock(page, slack, seed, { enableChatConnectors: true, managedSlack: true });
+    let available = false;
+    let releaseEarly!: () => void;
+    const earlyGate = new Promise<void>((resolve) => { releaseEarly = resolve; });
+    let markEarlySeen!: () => void;
+    const earlySeen = new Promise<void>((resolve) => { markEarlySeen = resolve; });
+    await page.route("**/chat-slack/setup-options**", async route => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("overlap") === "1") {
+        markEarlySeen();
+        await earlyGate;
+        await route.fulfill({ json: { managedAvailable: false, defaultMethod: "automatic", workspaces: [] } });
+        return;
+      }
+      if (available) return route.fallback();
+      await route.fulfill({ json: { managedAvailable: false, defaultMethod: "automatic", workspaces: [] } });
+    });
+    await page.goto(`/${seed.prefix}/apps/chat/connect?provider=slack&purpose=chat&resume=endpoint-slack`);
+    await expect(page.getByText("Managed Slack setup is unavailable. Try again later.")).toBeVisible();
+    const retryButton = page.getByRole("button", { name: "Retry", exact: true });
+    await expect(retryButton).toBeEnabled();
+    // Start an earlier same-path request and hold its unavailable response.
+    const earlyFetch = page.evaluate(async (path) => {
+      const response = await fetch(path);
+      return response.json() as Promise<{ managedAvailable: boolean }>;
+    }, `/api/companies/${seed.companyId}/chat-slack/setup-options?overlap=1`);
+    await earlySeen;
+    available = true;
+    const setupOptionsRequestPromise = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return (
+        request.method() === "GET" &&
+        url.pathname === `/api/companies/${seed.companyId}/chat-slack/setup-options`
+      );
+    });
+    await retryButton.click();
+    const setupOptionsResponse = await (await setupOptionsRequestPromise).response();
+    expect(setupOptionsResponse).not.toBeNull();
+    expect(setupOptionsResponse!.ok()).toBe(true);
+    expect(await setupOptionsResponse!.json()).toMatchObject({
+      managedAvailable: true,
+      workspaces: [{ workspaceName: "Paperclip" }],
+    });
+    await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Add Maya to Paperclip", exact: true })).toBeVisible();
+    // Release the held earlier response; the recovered screen must not change.
+    releaseEarly();
+    await expect(earlyFetch).resolves.toMatchObject({ managedAvailable: false });
     await expect(page.getByRole("heading", { name: "Add Maya to Paperclip", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
