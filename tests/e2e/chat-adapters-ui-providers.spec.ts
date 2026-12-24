@@ -195,6 +195,9 @@ test.describe("native chat adapter UI", () => {
       workspaces: [{ workspaceName: "Paperclip" }],
     });
     await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
+    // The person must see the workspace name from that response, not just
+    // receive it in JSON.
+    await expect(page.getByRole("heading", { name: "Add Maya to Paperclip", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
   });

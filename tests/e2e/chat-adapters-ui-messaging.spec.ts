@@ -1641,7 +1641,7 @@ test.describe("Failed chat task and exact run retry", () => {
             ),
           );
           await expect(
-            page.getByText(issue.title, { exact: true }).first(),
+            page.getByText(issue.title, { exact: true }).filter({ visible: true }).first(),
           ).toBeVisible();
           await expect(
             page.getByText("Run retry failed", { exact: true }),
