@@ -1,6 +1,6 @@
 import { oauthCallbackInterstitialHtml } from "../../server/src/lib/oauth-browser-return";
 import { createServer } from "node:http";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Request, type Response } from "@playwright/test";
 
 import {
   expectSetupRail,
@@ -26,6 +26,35 @@ async function expectCompletedSlackSetupCloses(page: Page, seed: Seed) {
   await page.reload();
   await expect(page.getByRole("link", { name: "Open Slack", exact: true })).toBeVisible();
   expect(finishRequests).toBe(0);
+}
+
+// Click Retry and return the response of the setup-options request that
+// the click itself starts. Matching requests are collected from before
+// the click, but only a request recorded after the click is invoked
+// counts: a same-path request that was already in flight, or that starts
+// in the window before the click, must not satisfy the wait.
+async function retrySetupOptions(page: Page, seed: Seed, retryButton: Locator): Promise<Response> {
+  const requests: Request[] = [];
+  const onRequest = (request: Request) => {
+    const url = new URL(request.url());
+    if (
+      request.method() === "GET" &&
+      url.pathname === `/api/companies/${seed.companyId}/chat-slack/setup-options`
+    ) {
+      requests.push(request);
+    }
+  };
+  page.on("request", onRequest);
+  try {
+    const preClickCount = requests.length;
+    await retryButton.click();
+    await expect.poll(() => requests.length).toBeGreaterThan(preClickCount);
+    const response = await requests[preClickCount]!.response();
+    expect(response).not.toBeNull();
+    return response!;
+  } finally {
+    page.off("request", onRequest);
+  }
 }
 
 async function findConnectorBySearch(page: Page, query: string, slug: string) {
@@ -177,21 +206,9 @@ test.describe("native chat adapter UI", () => {
     const retryButton = page.getByRole("button", { name: "Retry", exact: true });
     await expect(retryButton).toBeEnabled();
     available = true;
-    // Wait on the request the Retry click starts, then on that request's
-    // own response. A response for the same path that was already in
-    // flight before the click must not satisfy this wait.
-    const setupOptionsRequestPromise = page.waitForRequest((request) => {
-      const url = new URL(request.url());
-      return (
-        request.method() === "GET" &&
-        url.pathname === `/api/companies/${seed.companyId}/chat-slack/setup-options`
-      );
-    });
-    await retryButton.click();
-    const setupOptionsResponse = await (await setupOptionsRequestPromise).response();
-    expect(setupOptionsResponse).not.toBeNull();
-    expect(setupOptionsResponse!.ok()).toBe(true);
-    expect(await setupOptionsResponse!.json()).toMatchObject({
+    const setupOptionsResponse = await retrySetupOptions(page, seed, retryButton);
+    expect(setupOptionsResponse.ok()).toBe(true);
+    expect(await setupOptionsResponse.json()).toMatchObject({
       managedAvailable: true,
       workspaces: [{ workspaceName: "Paperclip" }],
     });
@@ -232,17 +249,8 @@ test.describe("native chat adapter UI", () => {
     }, `/api/companies/${seed.companyId}/chat-slack/setup-options?overlap=1`);
     await earlySeen;
     available = true;
-    const setupOptionsRequestPromise = page.waitForRequest((request) => {
-      const url = new URL(request.url());
-      return (
-        request.method() === "GET" &&
-        url.pathname === `/api/companies/${seed.companyId}/chat-slack/setup-options`
-      );
-    });
-    await retryButton.click();
-    const setupOptionsResponse = await (await setupOptionsRequestPromise).response();
-    expect(setupOptionsResponse).not.toBeNull();
-    expect(setupOptionsResponse!.ok()).toBe(true);
+    const setupOptionsResponse = await retrySetupOptions(page, seed, retryButton);
+    expect(setupOptionsResponse.ok()).toBe(true);
     expect(await setupOptionsResponse!.json()).toMatchObject({
       managedAvailable: true,
       workspaces: [{ workspaceName: "Paperclip" }],
@@ -252,6 +260,51 @@ test.describe("native chat adapter UI", () => {
     // Release the held earlier response; the recovered screen must not change.
     releaseEarly();
     await expect(earlyFetch).resolves.toMatchObject({ managedAvailable: false });
+    await expect(page.getByRole("heading", { name: "Add Maya to Paperclip", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
+  });
+  test("Slack: retry ignores a same-path request started just before the click", async ({ page }) => {
+    const slack = PROVIDERS.find(provider => provider.provider === "slack")!;
+    await installChatControlPlaneMock(page, slack, seed, { enableChatConnectors: true, managedSlack: true });
+    let available = false;
+    let releaseWindow!: () => void;
+    const windowGate = new Promise<void>((resolve) => { releaseWindow = resolve; });
+    let markWindowSeen!: () => void;
+    const windowSeen = new Promise<void>((resolve) => { markWindowSeen = resolve; });
+    await page.route("**/chat-slack/setup-options**", async route => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("window") === "1") {
+        markWindowSeen();
+        await windowGate;
+        await route.fulfill({ json: { managedAvailable: false, defaultMethod: "automatic", workspaces: [] } });
+        return;
+      }
+      if (available) return route.fallback();
+      await route.fulfill({ json: { managedAvailable: false, defaultMethod: "automatic", workspaces: [] } });
+    });
+    await page.goto(`/${seed.prefix}/apps/chat/connect?provider=slack&purpose=chat&resume=endpoint-slack`);
+    await expect(page.getByText("Managed Slack setup is unavailable. Try again later.")).toBeVisible();
+    const retryButton = page.getByRole("button", { name: "Retry", exact: true });
+    await expect(retryButton).toBeEnabled();
+    // Start a same-path request in the window just before the Retry click
+    // and hold its unavailable response until the recovered screen shows.
+    const windowFetch = page.evaluate(async (path) => {
+      const response = await fetch(path);
+      return response.json() as Promise<{ managedAvailable: boolean }>;
+    }, `/api/companies/${seed.companyId}/chat-slack/setup-options?window=1`);
+    await windowSeen;
+    available = true;
+    const setupOptionsResponse = await retrySetupOptions(page, seed, retryButton);
+    expect(setupOptionsResponse.ok()).toBe(true);
+    expect(await setupOptionsResponse.json()).toMatchObject({
+      managedAvailable: true,
+      workspaces: [{ workspaceName: "Paperclip" }],
+    });
+    await expect(page.getByRole("heading", { name: "Add Maya to Paperclip", exact: true })).toBeVisible();
+    // Release the pre-click response; the recovered screen must not change.
+    releaseWindow();
+    await expect(windowFetch).resolves.toMatchObject({ managedAvailable: false });
     await expect(page.getByRole("heading", { name: "Add Maya to Paperclip", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
