@@ -7357,7 +7357,13 @@ export interface RaGradeComment {
   updatedAt: string | null;
 }
 
-/** Associations whose `ra-grade:` markers are trusted. */
+/**
+ * Associations whose `ra-grade:` markers are trusted. These roles already
+ * carry repository merge authority; accepting public-repository contributors
+ * would let outsiders forge a GO or block a merge. The fleet grader is a
+ * MEMBER. If the server token cannot see that membership, GitHub reports a
+ * lower association and the marker is intentionally ignored.
+ */
 export const RA_GRADE_TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 const RA_GRADE_MARKER = /<!--\s*ra-grade:([0-9a-f]{8})\s*-->/i;
@@ -7413,6 +7419,34 @@ export interface RaGradeCommentsResult {
 }
 
 const RA_GRADE_MAX_PAGES = 10;
+const GITHUB_GATE_OPERATION_TIMEOUT_MS = 10_000;
+
+async function boundedGateFetch(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<{ response: Response | null; error: string | null }> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve("timeout");
+    }, timeoutMs);
+  });
+  try {
+    const request = ghFetch(url, { ...init, signal: controller.signal });
+    request.catch(() => undefined);
+    const result = await Promise.race([request, timedOut]);
+    return result === "timeout"
+      ? { response: null, error: `timeout after ${timeoutMs}ms` }
+      : { response: result, error: null };
+  } catch {
+    return { response: null, error: "network_error" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Reads every issue comment on the PR (the comments endpoint covers PRs).
@@ -7424,23 +7458,22 @@ export async function fetchPullRequestComments(
   owner: string,
   repo: string,
   number: number,
+  options: { timeoutMs?: number } = {},
 ): Promise<RaGradeCommentsResult> {
   const comments: RaGradeComment[] = [];
+  const deadline = Date.now() + (options.timeoutMs ?? GITHUB_GATE_OPERATION_TIMEOUT_MS);
   for (let page = 1; page <= RA_GRADE_MAX_PAGES; page++) {
     const url = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments?per_page=100&page=${page}`;
-    let response: Response;
-    try {
-      response = await ghFetch(url, {
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: `Bearer ${token}`,
-          "user-agent": "paperclip-merge-arming",
-          "x-github-api-version": "2022-11-28",
-        },
-      });
-    } catch {
-      return { ok: false, comments: [], status: 0, error: "network_error" };
-    }
+    const fetched = await boundedGateFetch(url, {
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${token}`,
+        "user-agent": "paperclip-merge-arming",
+        "x-github-api-version": "2022-11-28",
+      },
+    }, Math.max(1, deadline - Date.now()));
+    if (!fetched.response) return { ok: false, comments: [], status: 0, error: fetched.error };
+    const response = fetched.response;
     if (!response.ok) {
       return { ok: false, comments: [], status: response.status, error: `HTTP ${response.status}` };
     }
@@ -7503,14 +7536,17 @@ export function mergeArmGateRefusal(input: {
 export async function dequeuePullRequest(
   token: string,
   nodeId: string,
+  options: { timeoutMs?: number } = {},
 ): Promise<{ success: boolean; error: string | null; status: number }> {
   const query = `mutation { dequeuePullRequest(input: { id: "${nodeId}" }) { clientMutationId } }`;
+  const fetched = await boundedGateFetch(GITHUB_GRAPHQL_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ query }),
+  }, options.timeoutMs ?? GITHUB_GATE_OPERATION_TIMEOUT_MS);
+  if (!fetched.response) return { success: false, error: fetched.error, status: 0 };
   try {
-    const response = await ghFetch(GITHUB_GRAPHQL_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({ query }),
-    });
+    const response = fetched.response;
     const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
     const errors = body?.errors as Array<{ message?: string }> | undefined;
     if (!response.ok) {

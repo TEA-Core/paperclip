@@ -452,6 +452,20 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     ]);
   });
 
+  it("bounds and aborts a stalled comment read", async () => {
+    const signals: AbortSignal[] = [];
+    mockGhFetch.mockImplementation((_url: string, init?: RequestInit) => {
+      signals.push(init!.signal as AbortSignal);
+      return new Promise(() => {});
+    });
+    await expect(fetchPullRequestComments("tok", OWNER, REPO, 42, { timeoutMs: 20 })).resolves.toMatchObject({
+      ok: false,
+      error: "timeout after 20ms",
+    });
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
+  });
+
   it("fails the comment read closed when the page cap cannot prove completeness", async () => {
     mockGhFetch.mockResolvedValue({
       ok: true,
@@ -475,6 +489,21 @@ describe("merge-arm gate labels and RA marker parsing", () => {
       ok: true, status: 200, json: async () => ({ errors: [{ message: "Pull request is not in the merge queue" }] }),
     } as unknown as Response);
     await expect(dequeuePullRequest("tok", "PR_node")).resolves.toMatchObject({ success: true });
+  });
+
+  it("bounds and aborts a stalled dequeue", async () => {
+    const signals: AbortSignal[] = [];
+    mockGhFetch.mockImplementation((_url: string, init?: RequestInit) => {
+      signals.push(init!.signal as AbortSignal);
+      return new Promise(() => {});
+    });
+    await expect(dequeuePullRequest("tok", "PR_node", { timeoutMs: 20 })).resolves.toEqual({
+      success: false,
+      error: "timeout after 20ms",
+      status: 0,
+    });
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
   });
 });
 
