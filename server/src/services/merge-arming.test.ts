@@ -442,7 +442,11 @@ describe("merge-arm gate labels and RA marker parsing", () => {
       status: 200,
       json: async () => [{ body: marker("GO"), author_association: "MEMBER", updated_at: "2026-12-24T01:00:00Z" }],
     } as unknown as Response);
-    await expect(fetchPullRequestComments("tok", OWNER, REPO, 42)).resolves.toMatchObject({ ok: true });
+    const fetched = await fetchPullRequestComments("tok", OWNER, REPO, 42);
+    expect(fetched.ok).toBe(true);
+    expect(fetched.comments).toEqual([
+      { body: marker("GO"), authorAssociation: "MEMBER", updatedAt: "2026-12-24T01:00:00Z" },
+    ]);
   });
 
   it("dequeues with the dequeue mutation and treats not-queued as success", async () => {
