@@ -89,14 +89,20 @@ const OTHER_UID = RUNNING_UID === 1001 ? 1002 : 1001;
 const ZERO_UID_DIR = RUNNING_UID === 0 ? "uid-00" : "uid-0";
 
 // Every regular file under `root` with its contents, to prove a refusal wrote nothing.
+// Walks real directories only, by `lstat`: a link is neither followed nor listed, so
+// a link that leads back into the tree cannot turn the walk into a loop.
 function listTree(root: string): Array<[string, string]> {
-  return fs.readdirSync(root, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry): [string, string] => {
-      const filePath = path.join(entry.parentPath, entry.name);
-      return [path.relative(root, filePath), fs.readFileSync(filePath, "utf8")];
-    })
-    .sort(([a], [b]) => a.localeCompare(b));
+  const files: Array<[string, string]> = [];
+  const walk = (dir: string): void => {
+    for (const name of fs.readdirSync(dir)) {
+      const filePath = path.join(dir, name);
+      const stats = fs.lstatSync(filePath);
+      if (stats.isDirectory()) walk(filePath);
+      else if (stats.isFile()) files.push([path.relative(root, filePath), fs.readFileSync(filePath, "utf8")]);
+    }
+  };
+  walk(root);
+  return files.sort(([a], [b]) => a.localeCompare(b));
 }
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 // Every test in the embedded-Postgres cost class shares one time budget
