@@ -145,8 +145,18 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
           repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
           sender: { id: 42, login: "octocat" }, pull_request: pull } });
       expect((await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
-      const readWake = async () => (await db.select().from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
+      // The wake row becomes visible as deferred before its inbound chat
+      // action settles to "processed", and the review service only counts a
+      // wake whose action is processed. Poll for that settled state, not
+      // just the wake row, or the execute below can race the settlement.
+      const readWake = async () => {
+        const wake = (await db.select().from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
+        if (!wake) return undefined;
+        const [action] = await db.select({ status: chatActions.status }).from(chatActions)
+          .where(eq(chatActions.id, wake.id));
+        return action?.status === "processed" ? wake : undefined;
+      };
       await expect.poll(readWake, { timeout: 10_000 }).toMatchObject({ status: "deferred_issue_execution", runId: null });
       const wake = (await readWake())!;
       for (const stop of [
@@ -192,6 +202,64 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       }
       const [issue] = await db.select().from(issues).where(eq(issues.id, f.session.issueId));
       expect(["done", "cancelled"]).not.toContain(issue.status);
+    }, 60_000);
+
+    it("records the task_backlog recovery reason when the task moves to backlog after Stop", async () => {
+      const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
+      const currentHead = "f".repeat(40);
+      const context = githubAutomaticReviewEvent({ action: "opened", repository: { id: 97531, full_name: "paperclipai/paperclip" },
+        sender: { id: 42, login: "octocat" }, pull_request: { number: 418, title: "Review", body: "", draft: false,
+          base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "e".repeat(40) }, user: { id: 42, login: "octocat" }, labels: [] } },
+      randomUUID())!;
+      await db.update(chatDeliveries).set({ normalizedEvent: { ...delivery.normalizedEvent, githubAutomatic: { context } } })
+        .where(eq(chatDeliveries.id, delivery.id));
+      const heartbeat = heartbeatService(db);
+      await db.update(companies).set({ defaultResponsibleUserId: "owner-user" }).where(eq(companies.id, f.companyId));
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
+        .where(eq(agents.id, f.assignedAgentId));
+      await db.update(heartbeatRuns).set({ runtimeMode: "legacy", startedAt: new Date(), resultJson: null })
+        .where(eq(heartbeatRuns.id, f.run.id));
+      await db.update(issues).set({ status: "in_progress", executionRunId: f.run.id,
+        executionAgentNameKey: "maya", executionLockedAt: new Date() }).where(eq(issues.id, f.session.issueId));
+      f.wakeup.mockImplementation((agentId, options) => heartbeat.wakeup(agentId, { ...options, allowRunCoalescing: false }));
+      const pull = { number: 418, title: "Review", body: "", state: "open", draft: false,
+        base: { sha: "a".repeat(40), ref: "master" }, head: { sha: currentHead }, user: { id: 42, login: "octocat" }, labels: [] };
+      f.setSupplementalProviderFetch(async input => String(input).endsWith("/pulls/418")
+        ? Response.json(pull)
+        : undefined);
+      const request = gh.signedGitHubWebhookRequest({ event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
+        payload: { action: "synchronize", installation: { id: 2468 },
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+          sender: { id: 42, login: "octocat" }, pull_request: pull } });
+      expect((await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
+      const readSettledWake = async () => {
+        const wake = (await db.select().from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
+        if (!wake) return undefined;
+        const [action] = await db.select({ status: chatActions.status }).from(chatActions)
+          .where(eq(chatActions.id, wake.id));
+        return action?.status === "processed" ? wake : undefined;
+      };
+      await expect.poll(readSettledWake, { timeout: 10_000 }).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      const wake = (await readSettledWake())!;
+      // Event-controlled sequencing: the successful Stop moves the task to
+      // backlog before the review service resumes the replacement wake.
+      const stopSupersededRun = vi.fn(async (runId: string) => {
+        const result = await heartbeat.cancelRun(runId, "Replacement review queued", {
+          expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true,
+        });
+        await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, f.session.issueId));
+        return result;
+      });
+      const service = githubChatReviewService(db, f.providerFetch, stopSupersededRun);
+      await expect(service.execute(f.session, "read_pull_request", { section: "metadata" }))
+        .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
+      expect(stopSupersededRun).toHaveBeenCalledExactlyOnceWith(f.run.id);
+      const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+      expect(saved).toMatchObject({ id: wake.id, status: "deferred_issue_execution", runId: null, error: "task_backlog",
+        payload: { chatResume: { attempts: 1, reason: "task_backlog" } } });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake.id))).toEqual([]);
     }, 60_000);
 
     it("loads only the current configured instruction skills, never provider links or another company", async () => {
