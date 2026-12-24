@@ -7938,11 +7938,18 @@ export async function armMergeOnApproval(
       // A revocation that committed while the call was in flight could not be seen before it: look again,
       // and take the arm back if the authority is no longer what was checked.
       // A recheck that cannot be completed is treated as a change: an arm that cannot be re-verified is taken back.
-      const changedDuringArm = await mergeAuthorityChanged().catch((error) =>
+      const authorityRevokedDuringArm = await authorityChanged().catch((error) =>
         `the authority could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
+      const gateChangedDuringArm = authorityRevokedDuringArm
+        ? null
+        : await checkMergeGates().catch((error) =>
+          `the merge gates could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
+      const changedDuringArm = authorityRevokedDuringArm ?? gateChangedDuringArm;
       if (changedDuringArm) {
         const disabled = await disableAutoMerge(token, nodeId);
-        const dequeued = disabled.success ? await dequeuePullRequest(token, nodeId) : { success: false, error: disabled.error };
+        const dequeued = authorityRevokedDuringArm || !disabled.success
+          ? { success: disabled.success, error: disabled.error }
+          : await dequeuePullRequest(token, nodeId);
         const takenBack = disabled.success && dequeued.success;
         if (takenBack) await forget();
         const takeBackError = disabled.success ? dequeued.error : disabled.error;
@@ -7950,7 +7957,11 @@ export async function armMergeOnApproval(
         return {
           kind: "failed",
           message: `failed:authority-revoked: ${pr.displayName} — ${changedDuringArm} while auto-merge was being enabled; ` +
-            (takenBack ? "auto-merge was disabled and the pull request was dequeued" : `the merge arm could NOT be fully removed (${takeBackError ?? "unknown"})${kept}`),
+            (takenBack
+              ? authorityRevokedDuringArm ? "auto-merge was disabled again" : "auto-merge was disabled again and the pull request was dequeued"
+              : authorityRevokedDuringArm
+                ? `auto-merge could NOT be disabled (${takeBackError ?? "unknown"}) and is STILL ENABLED${kept}`
+                : `the merge arm could NOT be fully removed (${takeBackError ?? "unknown"})${kept}`),
         };
       }
       await forget();
