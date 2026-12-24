@@ -60,7 +60,7 @@ test("Docker Hub mirrors apply to both image builders without widening publicati
   assert.match(preview, /outputs: type=docker,dest=\$\{\{ runner\.temp \}\}\/preview-image\.tar/);
   assert.doesNotMatch(preview, /docker\/login-action|secrets\.|packages: write|id-token: write/);
   assert.match(releaseWorkflow, /publish_image_preview:\n[\s\S]*?needs: \[plan_preview, image_preview\]/);
-  const mergeAndPush = dockerWorkflow.split("  merge-and-push:\n")[1];
+  const mergeAndPush = dockerWorkflow.split("  merge-and-push:\n")[1].split("\n  promote_canary_channel:")[0];
   assert.doesNotMatch(mergeAndPush, /buildkitd-config-inline|docker\/setup-buildx-action/,
     "the registry-only manifest merge does not need a BuildKit container or Docker Hub mirror");
 
