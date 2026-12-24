@@ -4311,7 +4311,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function getById(companyId: string, id: string, database: DbOrTransaction = db) {
-    const requestCache = database === db ? currentSkillRequestLookupCache(db, options.actor) : null;
+    const requestCache = !isTransactionHandle(database) ? currentSkillRequestLookupCache(db, options.actor) : null;
     const cached = requestCache?.getById(companyId, id);
     if (cached) return cached;
     const row = await database

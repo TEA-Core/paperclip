@@ -436,7 +436,12 @@ export function fetchAgentDetailWithAliases(
     for (const ref of seedRefs) {
       for (const cKey of seedCompanyKeys) {
         if (ref === agentRef && cKey === requestedCompanyKey) continue;
-        queryClient.setQueryData(agentDetailQueryKey(ref, cKey), data);
+        queryClient.setQueryData<AgentDetail>(agentDetailQueryKey(ref, cKey), (cached) => {
+          if (cached === undefined) return data;
+          const cachedAt = new Date(cached.updatedAt).getTime();
+          const lookupAt = new Date(data.updatedAt).getTime();
+          return lookupAt > cachedAt ? data : undefined;
+        });
       }
     }
     if (data.id) {

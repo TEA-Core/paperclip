@@ -6,6 +6,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 import type { StorageService } from "../storage/types.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const { createAssetMock, getAssetByIdMock, canActorReadAssetContentMock } = vi.hoisted(() => ({
   createAssetMock: vi.fn(),
@@ -72,7 +73,7 @@ async function buildApp(storage: StorageService) {
     };
     next();
   });
-  app.use("/api", assetRoutes({} as never, storage));
+  app.use("/api", assetRoutes(makeRouteDbStub() as never, storage));
   app.use(errorHandler);
   return app;
 }

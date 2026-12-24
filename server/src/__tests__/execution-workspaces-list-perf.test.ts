@@ -4,6 +4,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const mockAuthz = vi.hoisted(() => ({
   executionWorkspaceReadSqlCondition: vi.fn(),
@@ -102,7 +103,7 @@ function createApp() {
     };
     next();
   });
-  app.use("/api", executionWorkspaceRoutes({} as any));
+  app.use("/api", executionWorkspaceRoutes(makeRouteDbStub() as any));
   app.use(errorHandler);
   return app;
 }

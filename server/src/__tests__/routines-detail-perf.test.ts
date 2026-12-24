@@ -3,6 +3,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { issues, projects, routineRuns, routineTriggers, routines } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const mockIssueGetById = vi.hoisted(() => vi.fn());
 const mockRoutineService = vi.hoisted(() => ({
@@ -188,7 +189,7 @@ describe("GET /api/routines/:id overlap and fail-closed access", () => {
       req.actor = actor;
       next();
     });
-    app.use("/api", routineRoutes({} as never));
+    app.use("/api", routineRoutes(makeRouteDbStub() as never));
     app.use(errorHandler);
     return app;
   }

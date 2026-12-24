@@ -5,6 +5,7 @@ import sharp from "sharp";
 import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StorageService } from "../storage/types.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -151,10 +152,8 @@ function makeAttachment(overrides: Record<string, unknown> = {}) {
 }
 
 async function createApp(storage: StorageService, options?: { companyIds?: string[] }) {
-  const [{ errorHandler }, { issueRoutes }] = await Promise.all([
-    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-    vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
-  ]);
+  const { errorHandler } = await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js");
+  const { issueRoutes } = await vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js");
   const app = express();
   app.use((req, _res, next) => {
     (req as any).actor = {
@@ -166,7 +165,7 @@ async function createApp(storage: StorageService, options?: { companyIds?: strin
     };
     next();
   });
-  app.use("/api", issueRoutes({} as any, storage));
+  app.use("/api", issueRoutes(makeRouteDbStub() as any, storage));
   app.use(errorHandler);
   return app;
 }
@@ -175,10 +174,8 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
   beforeAll(async () => {
     vi.resetModules();
     registerRouteMocks();
-    await Promise.all([
-      vi.importActual("../middleware/index.js"),
-      vi.importActual("../routes/issues.js"),
-    ]);
+    await vi.importActual("../middleware/index.js");
+    await vi.importActual("../routes/issues.js");
   });
 
   beforeEach(() => {

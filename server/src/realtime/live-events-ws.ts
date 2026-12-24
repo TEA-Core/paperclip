@@ -407,7 +407,7 @@ export async function authorizeUpgrade(
   const key = await agentApiKeyAuthenticationQuery(db, tokenHash)
     .then((rows) => rows[0] ?? null);
 
-  const responsibleUserId = typeof key?.responsibleUserId === "string" ? key.responsibleUserId.trim() : "";
+  const responsibleUserId = typeof key?.responsibleUserId === "string" ? key.responsibleUserId.trim() || null : null;
   if (
     !key
     || key.companyId !== companyId

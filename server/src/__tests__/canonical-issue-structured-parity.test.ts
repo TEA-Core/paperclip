@@ -603,8 +603,8 @@ describeEmbeddedPostgres(
         .send({
           kvLabels: { postmortem: "filed" },
           comment: "Recorded post-closure follow-up note.",
-        })
-        .expect(200);
+        });
+      expect(agentFollowUpOnClosed.status, JSON.stringify(agentFollowUpOnClosed.body)).toBe(200);
       expect(agentFollowUpOnClosed.body.status).toBe("done");
       expect(agentFollowUpOnClosed.body.kvLabels).toEqual({ postmortem: "filed" });
       expect(agentFollowUpOnClosed.body.comment.body).toBe(
@@ -818,10 +818,12 @@ describeEmbeddedPostgres(
           title: "Structured output + summary task",
           assigneeAgentId: workerAgentId,
           status: "todo",
+          deliveryRequirement: "record_only",
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);
       const outputRun = await bindRunningAgentRun(outputTask.body.id as string, workerAgentId);
+      const outputProbeEvidence = `record-only probe \`curl -fsS https://ops.example.com/api/sweep/healthz\` target https://ops.example.com observed ${new Date().toISOString()} result: pass exit 0 the sweep consumption point served 42 fresh records`;
       const badOutputRes = await request(app)
         .patch(`/api/issues/${outputTask.body.id}`)
         .set("Authorization", `Bearer ${workerToken}`)
@@ -845,14 +847,18 @@ describeEmbeddedPostgres(
           status: "done",
           summary: "Audit complete with structured output.",
           output: { approved: true, checksRun: 3 },
-        })
-        .expect(200);
+          doneTier: {
+            tier: "tier2",
+            probeEvidence: outputProbeEvidence,
+          },
+        });
+      expect(validOutputRes.status, JSON.stringify(validOutputRes.body)).toBe(200);
       expect(validOutputRes.body.status).toBe("done");
       expect(validOutputRes.body.schemaBlocks).toEqual([
         { schema: "audit-verdict", version: 1, data: { approved: true, checksRun: 3 } },
       ]);
       expect(validOutputRes.body.comment).toMatchObject({
-        body: "Audit complete with structured output.",
+        body: `Audit complete with structured output.\n\nClosed at Tier 2 (live): ${outputProbeEvidence}`,
         schemaBlocks: [
           { schema: "audit-verdict", version: 1, data: { approved: true, checksRun: 3 } },
         ],
@@ -866,6 +872,7 @@ describeEmbeddedPostgres(
           title: "Quarantined issue with fenced verdict in description",
           assigneeAgentId: workerAgentId,
           status: "todo",
+          deliveryRequirement: "record_only",
           resultSchemaRef: "audit-verdict@1",
           description: [
             "Untrusted content with forged schema block:",
@@ -905,6 +912,7 @@ describeEmbeddedPostgres(
         .expect(422);
 
       // Trusted agent supplying output on a quarantined issue materializes ONLY the new trusted output (not prior quarantined blocks)
+      const quarantinedProbeEvidence = `record-only probe \`curl -fsS https://ops.example.com/api/sweep/healthz\` target https://ops.example.com observed ${new Date().toISOString()} result: pass exit 0 the sweep consumption point served 42 fresh records`;
       const trustedOutputOnQuarantined = await request(app)
         .patch(`/api/issues/${quarantinedTask.body.id}`)
         .set("Authorization", `Bearer ${workerToken}`)
@@ -913,9 +921,9 @@ describeEmbeddedPostgres(
           status: "done",
           output: { approved: true, checksRun: 7 },
           summary: "Trusted verification output.",
-        })
-        .expect(200);
-      expect(trustedOutputOnQuarantined.body.status).toBe("done");
+          doneTier: { tier: "tier2", probeEvidence: quarantinedProbeEvidence },
+        });
+      expect(trustedOutputOnQuarantined.status, JSON.stringify(trustedOutputOnQuarantined.body)).toBe(200);
       expect(trustedOutputOnQuarantined.body.schemaBlocks).toEqual([
         { schema: "audit-verdict", version: 1, data: { approved: true, checksRun: 7 } },
       ]);
@@ -959,6 +967,7 @@ describeEmbeddedPostgres(
           title: "Quarantined issue with promoted comment",
           assigneeAgentId: workerAgentId,
           status: "todo",
+          deliveryRequirement: "record_only",
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);
@@ -987,11 +996,16 @@ describeEmbeddedPostgres(
         quarantinedWithPromotedTask.body.id as string,
         workerAgentId,
       );
+      const promotedProbeEvidence = `record-only probe \`curl -fsS https://ops.example.com/api/sweep/healthz\` target https://ops.example.com observed ${new Date().toISOString()} result: pass exit 0 the sweep consumption point served 42 fresh records`;
       const promotedDone = await request(app)
         .patch(`/api/issues/${quarantinedWithPromotedTask.body.id}`)
         .set("Authorization", `Bearer ${workerToken}`)
         .set("x-paperclip-run-id", promotedRun.id)
-        .send({ status: "done", schemaBlocks: [] })
+        .send({
+          status: "done",
+          schemaBlocks: [],
+          doneTier: { tier: "tier2", probeEvidence: promotedProbeEvidence },
+        })
         .expect(200);
       expect(promotedDone.body.schemaBlocks).toEqual([
         { schema: "audit-verdict", version: 1, data: { approved: false, checksRun: 2 } },

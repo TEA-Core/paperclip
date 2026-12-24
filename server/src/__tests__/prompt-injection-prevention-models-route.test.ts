@@ -2,6 +2,7 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const CONNECTION_ID = "00000000-0000-4000-8000-000000000003";
 
@@ -87,7 +88,7 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
       };
       next();
     });
-    app.use("/api", promptInjectionPreventionRoutes({} as Db));
+    app.use("/api", promptInjectionPreventionRoutes(makeRouteDbStub() as unknown as Db));
     app.use(errorHandler);
 
     const pendingRequest = request(app)
@@ -140,7 +141,7 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
       };
       next();
     });
-    app.use("/api", promptInjectionPreventionRoutes({} as Db));
+    app.use("/api", promptInjectionPreventionRoutes(makeRouteDbStub() as unknown as Db));
     app.use(errorHandler);
 
     const pendingRequest = request(app)
@@ -180,7 +181,7 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
       };
       next();
     });
-    app.use("/api", promptInjectionPreventionRoutes({} as Db));
+    app.use("/api", promptInjectionPreventionRoutes(makeRouteDbStub() as unknown as Db));
     app.use(errorHandler);
 
     mocks.canManageAiConnections.mockResolvedValue(false);

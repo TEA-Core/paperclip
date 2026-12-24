@@ -369,7 +369,8 @@ function OrganizationIssues({
     enabled: !!selectedCompanyId && statusFilter !== null,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
-    placeholderData: (previousData) => previousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === selectedCompanyId ? previousData : undefined,
   });
 
   const { data: issuePages, isFetchingNextPage, hasNextPage, fetchNextPage } = issuesQuery;

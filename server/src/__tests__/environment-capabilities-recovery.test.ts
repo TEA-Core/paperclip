@@ -44,6 +44,7 @@ vi.mock("../services/execution-workspaces.js", () => ({
 
 import { errorHandler } from "../middleware/index.js";
 import { environmentRoutes } from "../routes/environments.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const LOGIN_PTY_METHODS = [
   "environmentAcquireLease",
@@ -124,7 +125,7 @@ describe("GET /companies/:companyId/environments/capabilities worker recovery or
     });
     app.use(
       "/api",
-      environmentRoutes({} as any, {
+      environmentRoutes(makeRouteDbStub() as any, {
         pluginWorkerManager: workerManager as any,
         recoverMissingPluginWorker: {
           pluginKeys: ["acme.dual"],

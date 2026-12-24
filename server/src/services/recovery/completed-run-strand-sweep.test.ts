@@ -379,7 +379,7 @@ function makeFakeDb(state: FakeDbState): Db {
     return chain;
   }
 
-  return { select, update } as unknown as Db;
+  return { select, update, execute: async () => [] } as unknown as Db;
 }
 
 describe("sweepCompletedRunStrandedIssues", () => {

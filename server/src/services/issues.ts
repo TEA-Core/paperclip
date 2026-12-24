@@ -5183,7 +5183,7 @@ function createIssueBlockerAttention(
 }
 
 function blockerSampleIdentifier(
-  node: IssueBlockerAttentionNode | null | undefined,
+  node: Pick<IssueBlockerAttentionNode, "id" | "identifier"> | null | undefined,
 ) {
   return node?.identifier ?? node?.id ?? null;
 }
@@ -5518,7 +5518,7 @@ async function readIssueBlockerAttentionBatch(
     for (const root of admittedRoots) {
       const probe = probeById.get(root.id);
       if (probe && !probe.has_blocker_edge && !probe.has_recovery_action
-        && !carrierParks.has(root.id) && (rootBlockers.get(root.id)?.length ?? 0) === 0) {
+        && !carrierParks.has(root.id)) {
         attentionMap.set(
           root.id,
           probe.has_active_work
@@ -5527,6 +5527,10 @@ async function readIssueBlockerAttentionBatch(
                 state: "needs_attention",
                 reason: "attention_required",
                 terminalBlockerIssueId: root.id,
+                terminalBlocker: probe.terminal_blocker ?? undefined,
+                sampleBlockerIdentifier: probe.terminal_blocker
+                  ? blockerSampleIdentifier(probe.terminal_blocker)
+                  : null,
               }),
         );
         continue;
@@ -6459,6 +6463,11 @@ async function readIssueBlockerAttentionBatch(
           reason: "attention_required",
           computed: true,
           terminalBlockerIssueId: root.id,
+          terminalBlocker: {
+            id: terminalSampleNode.id,
+            identifier: terminalSampleNode.identifier,
+            title: terminalSampleNode.title,
+          },
           sampleBlockerIdentifier: blockerSampleIdentifier(terminalSampleNode),
         }));
       } else if (zeroEdgeWaitingIssueIds.has(root.id)) {

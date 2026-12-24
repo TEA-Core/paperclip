@@ -48,6 +48,7 @@ vi.mock("../services/workspace-runtime-read-model.js", () => ({
 import { errorHandler } from "../middleware/index.js";
 import { projectRoutes } from "../routes/projects.js";
 import { projectService } from "../services/projects.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -66,7 +67,7 @@ function createRouteApp(actor: Express.Request["actor"]) {
     req.actor = actor;
     next();
   });
-  app.use("/api", projectRoutes({} as Db));
+  app.use("/api", projectRoutes(makeRouteDbStub() as unknown as Db));
   app.use(errorHandler);
   return app;
 }

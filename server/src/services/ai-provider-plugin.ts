@@ -27,7 +27,7 @@ import {
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import {
   createAiProviderCatalogReader,
   deleteManagedProvisionedEntry,
@@ -512,7 +512,7 @@ export function aiProviderPluginService(
         }
 
         if (createdConnection || updatedRouting || createdGrant || createdInstall) {
-          await logActivity(
+          await logActivityInTransaction(
             tx as unknown as Db,
             {
               companyId,

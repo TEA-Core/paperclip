@@ -699,6 +699,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
   it("disallows agents from setting human_only or board_only on ask_user_questions while preserving human callers, governance, confirmations, and internal bridges", async () => {
     const fixture = await seedSourceQuestionFixture({});
+    await seedQuestionUser(fixture.companyId, "board-user");
     const scope = { id: fixture.issueId, companyId: fixture.companyId };
     const agentActor = { agentId: fixture.agentId, runId: fixture.runId };
 
@@ -734,6 +735,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       {
         kind: "request_confirmation",
         resolverPolicy: "human_only",
+        addresseeUserId: "board-user",
         continuationPolicy: "wake_assignee",
         title: "Confirm deploy",
         payload: { version: 1, prompt: "Deploy now?" },

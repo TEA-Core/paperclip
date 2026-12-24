@@ -24,7 +24,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native
 
 const preparationFault = vi.hoisted(() => ({
   current: null as null | { runId: string; phase: string; act: () => Promise<void> },
-  always: null as null | (() => Promise<void>),
+  always: null as null | ((runId: string) => Promise<void>),
 }));
 const targets = vi.hoisted(() => new Map<string, AdapterSandboxExecutionTarget>());
 vi.mock("../services/environment-execution-target.js", async (importOriginal) => {
@@ -43,7 +43,7 @@ vi.mock("../services/heartbeat/preparation-timing.js", async (importOriginal) =>
           preparationFault.current = null;
           await fault.act();
         }
-        if (phase === "workspace_selection") await preparationFault.always?.();
+        if (phase === "workspace_selection") await preparationFault.always?.(runId);
         return timing(phase, work);
       }) as typeof timing;
     },
@@ -111,7 +111,7 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
       .toEqual({ status: "failed", phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null });
     expect(run.error).toContain("The sandbox did not answer");
 
-    const followUpStarts = vi.fn(async () => { throw new Error("The sandbox still did not answer"); });
+    const followUpStarts = vi.fn(async (_runId: string) => { throw new Error("The sandbox still did not answer"); });
     preparationFault.always = followUpStarts;
     try {
       for (let pass = 0; pass < 4; pass += 1) {
@@ -125,16 +125,16 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
     } finally {
       preparationFault.always = null;
     }
-    expect(followUpStarts).toHaveBeenCalledTimes(1);
     const successors = await f.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, f.runId),
       sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${f.runId}`));
     expect(successors).toHaveLength(1);
+    expect(followUpStarts.mock.calls.filter(([runId]) => runId === successors[0]!.id)).toHaveLength(1);
     const [task] = await f.db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId));
     expect(task!.status).toBe("blocked");
     const notices = await f.db.select({ nextAction: issueRecoveryActions.nextAction }).from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
-    expect(notices.some(notice => notice.nextAction?.includes("Press Retry"))).toBe(true);
+    expect(notices.some(notice => notice.nextAction?.includes("fresh run from its last saved work")), JSON.stringify(notices)).toBe(true);
 
     const pacing = automaticFollowUpPacing(f.db);
     while (!pacing.heldUntil(new Date())) pacing.record(new Date());

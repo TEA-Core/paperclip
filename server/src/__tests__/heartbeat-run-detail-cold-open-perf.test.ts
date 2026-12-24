@@ -130,6 +130,7 @@ vi.mock("../adapters/index.js", () => ({
 
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const companyId = "11111111-1111-4111-8111-111111111111";
 const runId = "22222222-2222-4222-8222-222222222222";
@@ -185,7 +186,7 @@ function createApp(actor: Express.Request["actor"]) {
     req.actor = actor;
     next();
   });
-  app.use("/api", agentRoutes({} as never));
+  app.use("/api", agentRoutes(makeRouteDbStub() as never));
   app.use(errorHandler);
   return app;
 }

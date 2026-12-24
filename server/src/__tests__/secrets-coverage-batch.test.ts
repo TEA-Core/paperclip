@@ -84,6 +84,7 @@ vi.mock("../services/execution-workspaces.js", () => ({
 import { errorHandler } from "../middleware/index.js";
 import { secretRoutes } from "../routes/secrets.js";
 import { environmentRoutes } from "../routes/environments.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 import {
   buildUserSecretCoverageMap,
   listUserSecretDefinitionsWithCoverage,
@@ -96,7 +97,7 @@ function createSecretsApp(actor: Record<string, unknown>) {
     (req as any).actor = actor;
     next();
   });
-  app.use("/api", secretRoutes({} as any));
+  app.use("/api", secretRoutes(makeRouteDbStub() as any));
   app.use(errorHandler);
   return app;
 }
@@ -108,7 +109,7 @@ function createEnvironmentsApp(actor: Record<string, unknown>) {
     (req as any).actor = actor;
     next();
   });
-  app.use("/api", environmentRoutes({} as any));
+  app.use("/api", environmentRoutes(makeRouteDbStub() as any));
   app.use(errorHandler);
   return app;
 }

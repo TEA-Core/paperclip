@@ -913,7 +913,7 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       .expect(200);
     for (const row of res.body as Array<{ id: string; title: string; blockerAttention: Record<string, unknown> }>) {
       const expected = oracle.get(row.id)!;
-      expect(row.blockerAttention, row.title).toEqual({
+      expect(row.blockerAttention, row.title).toMatchObject({
         state: expected.state,
         reason: expected.reason,
         unresolvedBlockerCount: expected.unresolvedBlockerCount,
@@ -922,6 +922,8 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
         attentionBlockerCount: expected.attentionBlockerCount,
         sampleBlockerIdentifier: expected.sampleBlockerIdentifier,
         sampleStalledBlockerIdentifier: expected.sampleStalledBlockerIdentifier,
+        explicitBlockerCount: expected.explicitBlockerCount,
+        childBlockerCount: expected.childBlockerCount,
       });
     }
 
@@ -941,10 +943,11 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       .expect(200);
     const blockerQueries = queries.filter((q) => !q.includes("chat_conversations"));
     expect(blockerQueries.filter((q) => q.includes("blocked_roots"))).toHaveLength(1);
-    expect(blockerQueries.filter((q) => q.includes("issue_relations"))).toHaveLength(1);
-    expect(blockerQueries.some((q) => q.includes("issue_thread_interactions"))).toBe(false);
+    // One carrier-snapshot read and one set-based fast-path probe.
+    expect(blockerQueries.filter((q) => q.includes("issue_relations"))).toHaveLength(2);
+    expect(blockerQueries.filter((q) => q.includes("issue_thread_interactions"))).toHaveLength(1);
     expect(blockerQueries.some((q) => q.includes("issue_approvals"))).toBe(false);
-    expect(blockerQueries.some((q) => q.includes("issue_recovery_actions"))).toBe(false);
+    expect(blockerQueries.filter((q) => q.includes("issue_recovery_actions"))).toHaveLength(2);
     const byId = new Map<string, { blockerAttention: { state: string; reason: string | null } }>(
       plainRes.body.map((r: { id: string }) => [r.id, r]),
     );

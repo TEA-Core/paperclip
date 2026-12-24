@@ -1,4 +1,4 @@
-import { useCallback, useContext, useMemo } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef } from "react";
 import { QueryClientContext, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   INBOX_MINE_ISSUE_STATUS_FILTER,
@@ -252,6 +252,18 @@ export function useInboxMineIssues({ companyId, userId, enabled }: {
   const queryKey = useMemo(() => queryKeys.issues.listMineByMeIndex(companyId!, userId), [companyId, userId]);
   const { data: snapshot } = useQuery<InboxMineSnapshot>({ queryKey: contextKey, enabled: false });
   const active = enabled && !!companyId && !!userId;
+  const previousIdentityRef = useRef({ companyId, userId });
+  useEffect(() => {
+    const previous = previousIdentityRef.current;
+    previousIdentityRef.current = { companyId, userId };
+    if (
+      active
+      && (previous.companyId !== companyId || previous.userId !== userId)
+      && client.getQueryState(queryKey)?.fetchStatus !== "fetching"
+    ) {
+      void client.invalidateQueries({ queryKey, exact: true });
+    }
+  }, [active, client, companyId, queryKey, userId]);
   const query = useQuery({
     queryKey,
     queryFn: ({ signal }) => fetchInboxMineIssues(client, companyId!, userId!, signal),

@@ -409,7 +409,7 @@ describe.skipIf(!support.supported)("prepare_before_environment chain optimizati
       svc.checkout(tenantB.issueId, tenantA.agentId, ["todo"], tenantA.runId, {
         companyId: tenantA.companyId,
       }),
-    ).rejects.toThrow("Task not found");
+    ).rejects.toThrow("Issue not found");
 
     const [afterIssueB] = await db.select().from(issues).where(eq(issues.id, tenantB.issueId));
     expect(afterIssueB?.status).toBe("todo");

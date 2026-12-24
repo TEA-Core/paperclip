@@ -10354,6 +10354,9 @@ export function issueRoutes(
     // holder is a straggler, not a concurrently-dispatched duplicate.
     const actorRun = await heartbeat.getRun(actorRunId);
     if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status)) return true;
+    const holderIssueId = readRunContextIssueId(holderRun.contextSnapshot);
+    const actorIssueId = readRunContextIssueId(actorRun.contextSnapshot);
+    if (!holderIssueId || !actorIssueId || holderIssueId !== issue.id || actorIssueId !== issue.id) return true;
     const liveness = (run: {
       id: string;
       agentId: string;
@@ -16283,7 +16286,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueReadAccessContext(req, id),
+      getIssueById(req, id),
       "Issue not found",
     );
     if (!issue) return;

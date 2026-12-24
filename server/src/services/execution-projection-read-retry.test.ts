@@ -155,8 +155,8 @@ describe("execution projection read retries", () => {
     // The merged matched-runs statement carries the candidate list, backfill
     // and projection inputs in one read; projection retries do not replay it.
     expect(test.count("heartbeat_runs")).toBe(1);
-    // Fork backfill counts events in raw SQL (db.execute); only the retry-exhaustion lookup is a select.
-    expect(test.count("heartbeat_run_events")).toBe(1);
+    // This succeeded run is not an exhaustion candidate, so no event lookup is needed.
+    expect(test.count("heartbeat_run_events")).toBe(0);
     expect(test.update).toHaveBeenCalledTimes(1);
     expect(test.updateWhere).toHaveBeenCalledTimes(1);
     expect(test.transaction).not.toHaveBeenCalled();

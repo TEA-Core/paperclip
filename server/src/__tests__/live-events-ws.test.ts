@@ -319,6 +319,9 @@ describe("setupLiveEventsWebSocketServer", () => {
               : (agentRow ? [agentRow] : []);
             return Object.assign(Promise.resolve(rows), {
               limit: async () => rows,
+              prepare: () => ({
+                execute: async () => [{ companyId: "company-1", membershipRole: "member", status: "active" }],
+              }),
             });
           },
         }),

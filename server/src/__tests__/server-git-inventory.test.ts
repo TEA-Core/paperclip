@@ -17,7 +17,7 @@ const USES_HELPER: Record<string, number> = {
   "packages/adapter-utils/src/ssh.ts": 1,
   "packages/adapter-utils/src/workspace-git-stream.ts": 1,
   "server/src/services/git-restore-point.ts": 2,
-  "server/src/services/workspace-runtime.ts": 9,
+  "server/src/services/workspace-runtime.ts": 19,
 };
 const NO_TASK_REPOSITORY: Record<string, number> = {
   "packages/adapter-utils/src/execution-target.ts": 2,
@@ -30,10 +30,12 @@ const NO_TASK_REPOSITORY: Record<string, number> = {
 };
 const STARTS_GIT_ITSELF: Record<string, number> = {
   "packages/plugins/plugin-workspace-diff/src/workspace-diff.ts": 5,
+  "server/src/services/base-repo-reset-lease.ts": 2,
   "server/src/services/company-portability.ts": 2,
   "server/src/services/execution-workspace-repositories.ts": 2,
-  "server/src/services/execution-workspaces.ts": 1,
+  "server/src/services/execution-workspaces.ts": 2,
   "server/src/services/fresh-workspace-seed.ts": 7,
+  "server/src/services/hardened-git-probe.ts": 1,
   "server/src/services/isolated-remote-workspace-source.ts": 2,
   "server/src/services/isolated-repository-rehome.ts": 1,
   "server/src/services/persisted-workspace-source.ts": 3,
@@ -45,6 +47,7 @@ const STARTS_GIT_ITSELF: Record<string, number> = {
   "server/src/services/repository-object-cache.ts": 4,
   "server/src/services/sandbox-cache-reclaim.ts": 1,
   "server/src/services/skill-source-git-snapshot.ts": 1,
+  "server/src/services/summary-slot-workspace.ts": 1,
   "server/src/services/workspace-compaction.ts": 1,
 };
 const MOVED_COMPLETELY = ["git-workspace-restoration.ts", "heartbeat/workspaces.ts", "managed-repository-checkout.ts", "nested-clone-migration.ts", "nested-repository-worktrees.ts"].map((file) => `server/src/services/${file}`);
@@ -67,9 +70,10 @@ const CLEANS_UP = /: \(\) => (undefined|\{\})$/;
 const REPORTS_THE_ERROR: Record<string, number> = {
   "packages/adapter-utils/src/git-workspace-sync.ts": 1,
   "packages/adapter-utils/src/remote-managed-runtime.ts": 2,
-  "server/src/routes/execution-workspaces.ts": 1,
+  "server/src/routes/execution-workspaces.ts": 2,
   "server/src/services/agent-directory-working-copies.ts": 3,
-  "server/src/services/execution-workspaces.ts": 9,
+  "server/src/services/execution-workspace-provisioning.ts": 1,
+  "server/src/services/execution-workspaces.ts": 15,
   "server/src/services/git-credentials.ts": 2,
   "server/src/services/git-workspace-contents.ts": 1,
   "server/src/services/git-workspace-expiration.ts": 3,
@@ -82,7 +86,7 @@ const REPORTS_THE_ERROR: Record<string, number> = {
   "server/src/services/recovery/legacy-workspace-rehome.ts": 1,
   "server/src/services/remote-workspace-migration.ts": 3,
   "server/src/services/workspace-recovery.ts": 2,
-  "server/src/services/workspace-runtime.ts": 5,
+  "server/src/services/workspace-runtime.ts": 75,
 };
 
 type Syntax = { type: string; start: number; end: number; name?: string; id?: Syntax | null; init?: Syntax | null; body?: Syntax | null; local?: Syntax; block?: Syntax; handler?: Syntax | null; callee?: Syntax; object?: Syntax; property?: Syntax; arguments?: Syntax[]; param?: Syntax | null; params?: Syntax[]; argument?: Syntax | null; specifiers?: Syntax[]; imported?: Syntax; source?: Syntax; key?: Syntax; value?: unknown };
@@ -170,7 +174,7 @@ describe("starts of Git by the server", () => {
   it("are followed through a module that is loaded later", () => {
     const files: Record<string, string> = {
       "src/a.ts": "export async function look() { return await serverGit([]); }",
-      "src/b.ts": "const [{ look: read }] = await Promise.all([import('./a.js')]);\nconst x = await read().catch(() => null);",
+      "src/b.ts": "const { look: read } = await import('./a.js');\nconst x = await read().catch(() => null);",
     };
     expect(findHiddenErrors(Object.keys(files), (file) => files[file]!)).toEqual(["src/b.ts: () => null"]);
   });

@@ -5,6 +5,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 import { createInviteRateLimiter } from "../services/invite-rate-limit.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const mockToolAccessSvc = vi.hoisted(() => ({
   peekOAuthState: vi.fn(),
@@ -231,7 +232,7 @@ describe("OAuth callback HTML CSP, rate limiting, returnTo sanitization, and /p/
     });
     app.use(
       "/api",
-      toolAccessRoutes({} as never, { oauthCallbackRateLimiter: limiter }),
+      toolAccessRoutes(makeRouteDbStub() as never, { oauthCallbackRateLimiter: limiter }),
     );
     app.use(errorHandler);
 
@@ -292,7 +293,7 @@ describe("OAuth callback HTML CSP, rate limiting, returnTo sanitization, and /p/
     });
     boardApp.use(
       "/api",
-      toolAccessRoutes({} as never, {
+      toolAccessRoutes(makeRouteDbStub() as never, {
         authPublicBaseUrl: "https://acme.paperclip.app",
       }),
     );
@@ -372,7 +373,7 @@ describe("OAuth callback HTML CSP, rate limiting, returnTo sanitization, and /p/
     });
     agentApp.use(
       "/api",
-      toolAccessRoutes({} as never, {
+      toolAccessRoutes(makeRouteDbStub() as never, {
         authPublicBaseUrl: "https://acme.paperclip.app",
       }),
     );
@@ -397,7 +398,7 @@ describe("OAuth callback HTML CSP, rate limiting, returnTo sanitization, and /p/
   it("hardens /p/:token preview HTML and 404 HTML with CSP, X-Frame-Options: DENY, nosniff, and no-referrer", async () => {
     const { photonLinkPreviewRoutes } = await import("../routes/photon-link-previews.js");
     const app = express();
-    app.use(photonLinkPreviewRoutes({} as never, () => "https://acme.paperclip.app"));
+    app.use(photonLinkPreviewRoutes(makeRouteDbStub() as never, () => "https://acme.paperclip.app"));
 
     mockReadPhotonCard.mockResolvedValueOnce(null);
     const missing = await request(app).get("/p/missing-token").expect(404);

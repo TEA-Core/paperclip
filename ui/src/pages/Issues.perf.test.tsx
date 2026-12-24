@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -83,11 +83,18 @@ vi.mock("@/hooks/useSharedPolling", () => ({
   usePublishSharedQueryData: () => {},
 }));
 vi.mock("../components/IssuesList", () => ({
-  IssuesList: ({ issues, isLoading }: { issues: Array<{ id: string; title: string }>; isLoading?: boolean }) => (
-    <div data-testid="issues-list" data-loading={String(Boolean(isLoading))}>
-      {issues.map((issue) => issue.title).join(",")}
-    </div>
-  ),
+  IssuesList: ({ issues, isLoading, onStatusFilterChange }: {
+    issues: Array<{ id: string; title: string }>;
+    isLoading?: boolean;
+    onStatusFilterChange: (statuses: string[]) => void;
+  }) => {
+    useEffect(() => onStatusFilterChange([]), [onStatusFilterChange]);
+    return (
+      <div data-testid="issues-list" data-loading={String(Boolean(isLoading))}>
+        {issues.map((issue) => issue.title).join(",")}
+      </div>
+    );
+  },
 }));
 vi.mock("@/lib/router", () => ({
   useLocation: () => ({ pathname: "/issues", search: navState.search, hash: "" }),

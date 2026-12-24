@@ -53,7 +53,7 @@ import {
 } from "./workspaces.js";
 import { assertLowTrustExecutionTarget } from "../low-trust-runtime-containment.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
-import { isHostedTaskFolder, permittedHostFolder } from "../managed-sandbox-host-floor.js";
+import { hostCommandsRestricted, isHostedTaskFolder, permittedHostFolder } from "../managed-sandbox-host-floor.js";
 import { addRepositoryWhenFolderHasNone } from "../managed-repository-checkout.js";
 import { nextPendingFolderNotice, PENDING_FOLDER_NOTICE_KEY, unusedFolderText } from "./unused-saved-settings.js";
 import fs from "node:fs/promises";
@@ -783,6 +783,9 @@ async function prepareHeartbeatWorkspaceLocked(
     ? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id,
       workspaceId: nativeRecoveryExecutionWorkspaceId!, reference: admittedSync }).catch(() => null) : null;
   const finishingAdmittedRun = admittedCwd !== null && path.resolve(admittedCwd) === path.resolve(reusableExistingExecutionWorkspace!.cwd!);
+  if (nativeRecoveryExecutionWorkspaceId && !finishingAdmittedRun && await hostCommandsRestricted()) {
+    throw new Error("The interrupted run's saved workspace sync record does not match this workspace.");
+  }
   if (detachedWorkspaceId) {
     resolvedWorkspace.warnings.push("This run uses a separate workspace. Files from the previous workspace stay in its original environment.");
   }

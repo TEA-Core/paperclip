@@ -6,6 +6,7 @@ export type BlockedRootProbeRow = {
   has_blocker_edge: boolean;
   has_active_work: boolean;
   has_recovery_action: boolean;
+  terminal_blocker: { id: string; identifier: string | null; title: string } | null;
 };
 
 /** Canonical explicit-blocker candidate predicate shared between the probe and BFS. */
@@ -121,7 +122,18 @@ export async function probeBlockedRootsFastPath(
               and (${agentWakeupRequests.payload} ->> 'issueId') = p.id::text
           )
         )
-      end as has_active_work
+      end as has_active_work,
+      (
+        select jsonb_build_object('id', terminal.id, 'identifier', terminal.identifier, 'title', terminal.title)
+        from ${issueRelations}
+        inner join ${issues} as terminal on terminal.id = ${issueRelations.issueId}
+        where ${issueRelations.companyId} = ${companyId}
+          and ${issueRelations.type} = 'blocks'
+          and ${issueRelations.relatedIssueId} = p.id
+          and terminal.company_id = ${companyId}
+          and terminal.status = 'done'
+        limit 1
+      ) as terminal_blocker
     from probed p
   `);
   return new Map(rows.map((row) => [row.id, row]));
