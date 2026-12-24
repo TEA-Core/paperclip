@@ -161,7 +161,7 @@ For an already-created worktree where you want to keep the existing repo-local c
 |---|---|
 | `--from <worktree>` | Source worktree path, directory name, branch name, or `current` |
 | `--to <worktree>` | Target worktree path, directory name, branch name, or `current` (defaults to `current`) |
-| `--to-config <path>` | Target `<worktree>/.paperclip/uid-<uid>/config.json` to reseed instead of `--to`. The resolved path must be the running user's own state directory, `<worktree>/.paperclip/uid-<process uid>/config.json`: a regular file reached without a symlink, under any worktree root. Relative spellings are resolved first. Every other layout, including canonical `.paperclip/config.json` and another uid's directory, is refused |
+| `--to-config <path>` | Target `<worktree>/.paperclip/uid-<uid>/config.json` to reseed instead of `--to`. The resolved path must be the running user's own state directory, `<worktree>/.paperclip/uid-<process uid>/config.json`: a regular file reached without a symlink, under any worktree root. Relative spellings are resolved first. Every other path, including an empty value, the canonical `.paperclip/config.json` and another uid's directory, is refused |
 | `--from-config <path>` | Source config.json to seed from |
 | `--from-data-dir <path>` | Source `PAPERCLIP_HOME` used when deriving the source config |
 | `--from-instance <id>` | Source instance id when deriving the source config |

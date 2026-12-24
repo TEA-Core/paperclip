@@ -1000,8 +1000,10 @@ export function resolveWorktreeReseedTargetPaths(input: {
  * resolves `.paperclip/config.json`, so a uid-scoped state config is named
  * explicitly instead. Only the running user's own
  * `<worktree>/.paperclip/uid-<uid>/config.json` is a target, under any worktree
- * root, because the path names the target. A linked `.paperclip`, `uid-<uid>`
- * directory or config is refused rather than followed to another instance's state.
+ * root: the resolved path must equal the one expected path, built from the
+ * worktree root it sits under and the running uid. A path that reaches the config
+ * through a symlink (a linked worktree root, `.paperclip`, `uid-<uid>` directory
+ * or config) is refused rather than followed to another instance's state.
  */
 export function resolveWorktreeReseedTargetConfig(configPath: string): ResolvedWorktreeEndpoint {
   const resolvedConfigPath = path.resolve(configPath);
@@ -1019,28 +1021,18 @@ export function resolveWorktreeReseedTargetConfig(configPath: string): ResolvedW
   if (!lstatSync(resolvedConfigPath).isFile()) {
     throw new Error(`Reseed target config is not a regular file at ${resolvedConfigPath}.`);
   }
-  const stateDir = path.dirname(resolvedConfigPath);
-  const paperclipDir = path.dirname(stateDir);
-  const stateDirName = path.basename(stateDir);
-  if (
-    path.basename(resolvedConfigPath) !== "config.json"
-    || !/^uid-\d+$/.test(stateDirName)
-    || path.basename(paperclipDir) !== ".paperclip"
-  ) {
-    throw new Error(
-      `Reseed target config must use the <worktree>/.paperclip/uid-<uid>/config.json layout: ${resolvedConfigPath}.`,
-    );
-  }
   // Managed repair names the state directory the server's uid resolves and runs
   // this command as that same user, so only that user's own directory is a
-  // target. The uid is read exactly as `resolveWorktreeStateDir` reads it.
+  // target, whichever worktree root it sits under. The uid is read exactly as
+  // `resolveWorktreeStateDir` reads it.
   const uid = process.getuid?.() ?? -1;
-  if (stateDirName !== `uid-${uid}`) {
+  const rootPath = path.dirname(path.dirname(path.dirname(resolvedConfigPath)));
+  const expectedConfigPath = path.join(rootPath, ".paperclip", `uid-${uid}`, "config.json");
+  if (resolvedConfigPath !== expectedConfigPath) {
     throw new Error(
-      `Reseed target config must be the running user's own state directory <worktree>/.paperclip/uid-${uid}/config.json, not ${stateDirName}: ${resolvedConfigPath}.`,
+      `Reseed target config must be the running user's own state directory <worktree>/.paperclip/uid-${uid}/config.json, not ${resolvedConfigPath}.`,
     );
   }
-  const rootPath = path.dirname(paperclipDir);
   return { rootPath, configPath: resolvedConfigPath, label: path.basename(rootPath), isCurrent: false };
 }
 
@@ -4601,10 +4593,10 @@ async function runWorktreeReseed(opts: WorktreeReseedOptions): Promise<void> {
     throw new Error(`Unsupported seed mode "${seedMode}". Expected one of: minimal, full.`);
   }
 
-  if (opts.to && opts.toConfig) {
+  if (opts.to && opts.toConfig !== undefined) {
     throw new Error("Use either --to <worktree> or --to-config, not both.");
   }
-  const targetEndpoint = opts.toConfig
+  const targetEndpoint = opts.toConfig !== undefined
     ? resolveWorktreeReseedTargetConfig(opts.toConfig)
     : opts.to
       ? resolveWorktreeEndpointFromSelector(opts.to, { allowCurrent: true })
