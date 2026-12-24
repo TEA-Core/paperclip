@@ -998,8 +998,10 @@ export function resolveWorktreeReseedTargetPaths(input: {
 /**
  * The reseed target named by `--to-config`. The `--to <worktree>` selector always
  * resolves `.paperclip/config.json`, so a uid-scoped state config is named
- * explicitly instead. A linked `.paperclip`, `uid-<uid>` directory or config is
- * refused rather than followed to another instance's state.
+ * explicitly instead. Only the running user's own
+ * `<worktree>/.paperclip/uid-<uid>/config.json` is a target, under any worktree
+ * root, because the path names the target. A linked `.paperclip`, `uid-<uid>`
+ * directory or config is refused rather than followed to another instance's state.
  */
 export function resolveWorktreeReseedTargetConfig(configPath: string): ResolvedWorktreeEndpoint {
   const resolvedConfigPath = path.resolve(configPath);
@@ -1019,13 +1021,23 @@ export function resolveWorktreeReseedTargetConfig(configPath: string): ResolvedW
   }
   const stateDir = path.dirname(resolvedConfigPath);
   const paperclipDir = path.dirname(stateDir);
+  const stateDirName = path.basename(stateDir);
   if (
     path.basename(resolvedConfigPath) !== "config.json"
-    || !/^uid-\d+$/.test(path.basename(stateDir))
+    || !/^uid-\d+$/.test(stateDirName)
     || path.basename(paperclipDir) !== ".paperclip"
   ) {
     throw new Error(
       `Reseed target config must use the <worktree>/.paperclip/uid-<uid>/config.json layout: ${resolvedConfigPath}.`,
+    );
+  }
+  // Managed repair names the state directory the server's uid resolves and runs
+  // this command as that same user, so only that user's own directory is a
+  // target. The uid is read exactly as `resolveWorktreeStateDir` reads it.
+  const uid = process.getuid?.() ?? -1;
+  if (stateDirName !== `uid-${uid}`) {
+    throw new Error(
+      `Reseed target config must be the running user's own state directory <worktree>/.paperclip/uid-${uid}/config.json, not ${stateDirName}: ${resolvedConfigPath}.`,
     );
   }
   const rootPath = path.dirname(paperclipDir);
@@ -4882,7 +4894,7 @@ export function registerWorktreeCommands(program: Command): void {
     .description("Re-seed an existing worktree-local instance from another Paperclip instance or worktree")
     .option("--from <worktree>", "Source worktree path, directory name, branch name, or current")
     .option("--to <worktree>", "Target worktree path, directory name, branch name, or current (defaults to current)")
-    .option("--to-config <path>", "Target <worktree>/.paperclip/uid-<uid>/config.json to reseed (instead of --to); other layouts are refused")
+    .option("--to-config <path>", "Target <worktree>/.paperclip/uid-<uid>/config.json to reseed (instead of --to); only the running user's own uid directory, other layouts are refused")
     .option("--from-config <path>", "Source config.json to seed from")
     .option("--from-data-dir <path>", "Source PAPERCLIP_HOME used when deriving the source config")
     .option("--from-instance <id>", "Source instance id when deriving the source config")

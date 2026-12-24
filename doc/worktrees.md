@@ -161,7 +161,7 @@ For an already-created worktree where you want to keep the existing repo-local c
 |---|---|
 | `--from <worktree>` | Source worktree path, directory name, branch name, or `current` |
 | `--to <worktree>` | Target worktree path, directory name, branch name, or `current` (defaults to `current`) |
-| `--to-config <path>` | Target `<worktree>/.paperclip/uid-<uid>/config.json` to reseed instead of `--to`. Every other layout, including canonical `.paperclip/config.json`, and any linked state directory or config is refused |
+| `--to-config <path>` | Target `<worktree>/.paperclip/uid-<uid>/config.json` to reseed instead of `--to`. The resolved path must be the running user's own state directory, `<worktree>/.paperclip/uid-<process uid>/config.json`: a regular file reached without a symlink, under any worktree root. Relative spellings are resolved first. Every other layout, including canonical `.paperclip/config.json` and another uid's directory, is refused |
 | `--from-config <path>` | Source config.json to seed from |
 | `--from-data-dir <path>` | Source `PAPERCLIP_HOME` used when deriving the source config |
 | `--from-instance <id>` | Source instance id when deriving the source config |
@@ -190,7 +190,7 @@ npx paperclipai worktree reseed \
 
 Managed workspace repair uses this same verified full-reseed contract through `POST /api/execution-workspaces/:id/runtime-commands/repair`. The exclusive, audited operation stops managed services, writes a recoverable pre-repair database backup under the isolated instance's backup directory, performs the full seed/migration/quarantine/rebinding sequence, and restarts only after terminal manifest and service-health validation. It preserves the worktree filesystem. On failure, services remain stopped while the database backup, seed manifest, bounded phase diagnostics, and operation log are retained for inspection; repair never retries itself in a loop.
 
-Repair reads its seed manifest, target config and instance pointer from the state directory the server's uid resolves, `.paperclip/uid-<uid>/` when it holds an `.env` and `.paperclip/` otherwise, which is the directory the runtime provisioner seeds. A uid-scoped target is passed to `worktree reseed` as `--to-config`, because `--to <worktree>` always resolves `.paperclip/config.json`.
+Repair reads its seed manifest, target config and instance pointer from the state directory the server's uid resolves, `.paperclip/uid-<uid>/` when it holds an `.env` and `.paperclip/` otherwise, which is the directory the runtime provisioner seeds. A uid-scoped target is passed to `worktree reseed` as `--to-config`, because `--to <worktree>` always resolves `.paperclip/config.json`. `--to-config` accepts only the running user's own `.paperclip/uid-<uid>/config.json`, and the repair command runs as the same user as the server that resolved the directory.
 
 **`npx paperclipai worktree:make <name> [options]`** — Create `~/NAME` as a git worktree, then initialize an isolated Paperclip instance inside it. This combines `git worktree add` with `worktree init` in a single step.
 
