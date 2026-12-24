@@ -26085,6 +26085,36 @@ export function issueRoutes(
         ? await prepareForgeReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor)
         : await prepareReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor);
     const nextStatus = updateFields.status ?? existing.status;
+    // SUP-28073: superseded-close eligibility, proved here (the transition
+    // engine is pure). Only a non-board `cancelled` write is considered; the
+    // card must require repository delivery, carry no pull_request work
+    // product of its own, and have no already-published merge stamp.
+    const isSupersededCloseEligible = async (
+      executor: Db,
+      issue: typeof existing,
+    ) => {
+      if (issue.deliveryRequirement !== "repository_delivery") return false;
+      const rawState = issue.executionState as { approvalStatus?: { publishedHeadSha?: unknown } } | null;
+      if (typeof rawState?.approvalStatus?.publishedHeadSha === "string" && rawState.approvalStatus.publishedHeadSha) return false;
+      const ownPr = await executor
+        .select({ id: issueWorkProducts.id })
+        .from(issueWorkProducts)
+        .where(
+          and(
+            eq(issueWorkProducts.companyId, issue.companyId),
+            eq(issueWorkProducts.issueId, issue.id),
+            eq(issueWorkProducts.type, "pull_request"),
+          ),
+        )
+        .then((rows) => rows[0] ?? null);
+      return ownPr === null;
+    };
+    const supersededCloseEligible =
+      requestedTransitionStatus === "cancelled" &&
+      req.actor.type !== "board" &&
+      updateFields.deliveryRequirement === undefined
+      ? await isSupersededCloseEligible(db, existing)
+      : false;
     const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
       ? { patch: {} }
       : applyIssueExecutionPolicyTransition({
@@ -26117,6 +26147,7 @@ export function issueRoutes(
         executionState: existing.executionState,
         requestedStatus: requestedTransitionStatus,
       }),
+      supersededCloseEligible,
       decidedStageIds: durableApprovals?.stageIds,
       decisionApprovedStageIds: durableApprovals?.decisionApprovedStageIds,
       decidedStagesHeadSha: durableApprovalBinding && "proof" in durableApprovalBinding ? durableApprovalBinding.proof.headSha : undefined,
@@ -27618,6 +27649,19 @@ export function issueRoutes(
       if (!stallLockRequired && !snapshotCompareRequired && !durableApprovalClose && !computedSkipClose && !recordedApprovalClose) return;
       const locked = await svc.getByIdForUpdate(id, tx);
       refuseIfLockedAlreadyDone(locked);
+      if (
+        transition.decision?.outcome === "cancelled" &&
+        locked &&
+        (
+          updateFields.deliveryRequirement !== undefined ||
+          !(await isSupersededCloseEligible(tx as unknown as Db, locked))
+        )
+      ) {
+        throw conflict(
+          "Superseded-close eligibility changed while this cancellation was in flight; re-read the issue before closing it.",
+          { code: "superseded_close_eligibility_conflict", issueId: existing.id },
+        );
+      }
       if (
         computedSkipClose &&
         locked &&
