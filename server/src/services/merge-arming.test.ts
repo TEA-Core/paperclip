@@ -5129,6 +5129,35 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(mergeQueries).toEqual([]);
     });
 
+    it("does not direct-merge when a merge hold appears while reading the merge method", async () => {
+      const issueId = await insertApprovedCardWithPublishedHead(VERIFIED_HEAD);
+      const mergeQueries: string[] = [];
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === GRAPHQL_URL) {
+          const query = String(JSON.parse((init?.body as string) ?? "{}").query ?? "");
+          if (query.includes("mergePullRequest")) mergeQueries.push(query);
+          return { ok: true, status: 200, json: async () => ({ errors: [{ message: "Pull request Pull request is in clean status" }] }) } as unknown as Response;
+        }
+        if (url === REPO_URL) {
+          await db.update(issues).set({ kvLabels: { "merge-hold": "true" } }).where(eq(issues.id, issueId));
+          return { ok: true, status: 200, json: async () => ({ default_merge_method: "merge" }) } as unknown as Response;
+        }
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+
+      const armingOutcome = await armMergeOnApproval(
+        db, companyId, issueId,
+        { stageId: "stage-a", stageType: "review", outcome: "approved", body: "LGTM" },
+        certifiedPr,
+        { expectedHeadOid: VERIFIED_HEAD },
+      );
+
+      expect(armingOutcome.kind).toBe("skipped");
+      expect(armingOutcome.message).toContain("skipped:authority-changed");
+      expect(armingOutcome.message).toContain("skipped:merge-held");
+      expect(mergeQueries).toEqual([]);
+    });
+
     // Round 11: a direct merge has no undo, so a head the board released is never direct-merged.
     it("does not direct-merge a head that carries a board-release confirmation", async () => {
       const issueId = await insertApprovedCardWithPublishedHead(VERIFIED_HEAD);

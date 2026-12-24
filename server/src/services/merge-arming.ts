@@ -7846,6 +7846,7 @@ export async function armMergeOnApproval(
   if (initialGateRefusal) {
     return { kind: initialGateRefusal.startsWith("failed:") ? "failed" : "skipped", message: initialGateRefusal };
   }
+  const mergeAuthorityChanged = async () => (await authorityChanged()) ?? await checkMergeGates();
 
   for (const candidate of candidates) {
     const token = candidate.token;
@@ -7884,14 +7885,14 @@ export async function armMergeOnApproval(
     const result = await enableAutoMerge(token, nodeId, {
       ...(options.expectedHeadOid ? { expectedHeadOid: options.expectedHeadOid } : {}),
       // Before the first attempt and before every retry.
-      beforeAttempt: async () => (await authorityChanged()) ?? await checkMergeGates(),
+      beforeAttempt: mergeAuthorityChanged,
     });
     await armRecord.settleEnable(result);
     if (result.success) {
       // A revocation that committed while the call was in flight could not be seen before it: look again,
       // and take the arm back if the authority is no longer what was checked.
       // A recheck that cannot be completed is treated as a change: an arm that cannot be re-verified is taken back.
-      const changedDuringArm = await (async () => (await authorityChanged()) ?? await checkMergeGates())().catch((error) =>
+      const changedDuringArm = await mergeAuthorityChanged().catch((error) =>
         `the authority could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
       if (changedDuringArm) {
         const disabled = await disableAutoMerge(token, nodeId);
@@ -7977,11 +7978,11 @@ export async function armMergeOnApproval(
       }
 
       const defaultMergeMethod = await fetchDefaultMergeMethod(token, pr.owner, pr.repo) ?? "MERGE";
-      const changedBeforeMerge = await authorityChanged();
+      const changedBeforeMerge = await mergeAuthorityChanged();
       if (changedBeforeMerge) {
         return { kind: "skipped", message: `skipped:authority-changed: ${pr.displayName} — ${changedBeforeMerge}; no direct merge` };
       }
-      const mergeResult = await mergePullRequest(token, nodeId, mergeHead, defaultMergeMethod, { beforeAttempt: authorityChanged });
+      const mergeResult = await mergePullRequest(token, nodeId, mergeHead, defaultMergeMethod, { beforeAttempt: mergeAuthorityChanged });
 
       if (mergeResult.success) {
         return {
