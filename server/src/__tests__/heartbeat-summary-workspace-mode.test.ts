@@ -31,6 +31,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.ts";
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.ts";
+import { retainedIssueWorkspaceForRetry } from "../services/fresh-workspace-continuation.ts";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import { summarySlotService } from "../services/summary-slots.ts";
@@ -223,11 +224,17 @@ describeEmbeddedPostgres("heartbeat project summary workspace mode", () => {
       .where(eq(executionWorkspaces.id, result.boundWorkspaceId));
     const ranInDedicatedFolder = executeCalls.some((call) => {
       const context = (call as { context?: Record<string, unknown> }).context ?? {};
-      const workspace = context.paperclipWorkspace as { cwd?: string } | undefined;
+      const workspace = context.paperclipWorkspace as { cwd?: string; mode?: string } | undefined;
       return context.executionWorkspaceId === result.boundWorkspaceId
         && workspace?.cwd === boundWorkspace?.cwd;
     });
     expect(ranInDedicatedFolder).toBe(true);
+    const requestedModes = executeCalls.map((call) => {
+      const context = (call as { context?: Record<string, unknown> }).context ?? {};
+      return (context.paperclipWorkspace as { mode?: string } | undefined)?.mode;
+    });
+    expect(requestedModes.length).toBeGreaterThan(0);
+    expect(requestedModes.every((mode) => mode === "shared_workspace")).toBe(true);
     const [issue] = await db.select().from(issues).where(eq(issues.id, result.issueId));
     expect(issue?.executionWorkspaceId).toBe(result.boundWorkspaceId);
     const [workspace] = await db.select().from(executionWorkspaces)
@@ -298,6 +305,48 @@ describeEmbeddedPostgres("heartbeat project summary workspace mode", () => {
       });
       await rm(seed.checkout, { recursive: true, force: true });
     }
+  });
+
+  it("runs a project summary in shared mode when the project policy names a git_worktree strategy", async () => {
+    const seed = await seedProjectSummary({
+      enabled: true,
+      defaultMode: "isolated_workspace",
+      allowIssueOverride: true,
+      workspaceStrategy: { type: "git_worktree" },
+    });
+    const result = await generateAndInvoke(seed);
+    await expectSummaryRunSucceeded(seed, result);
+  });
+
+  it("does not retain the summary folder for a Retry, so a retry starts a fresh attempt", async () => {
+    const seed = await seedProjectSummary({
+      enabled: true,
+      defaultMode: "shared_workspace",
+      allowIssueOverride: true,
+    });
+    const generated = await summarySlotService(db).generate(
+      { companyId: seed.companyId, scopeKind: "project", slotKey: "header", scopeId: seed.projectId },
+      { userId: "responsible-user" },
+    );
+    const retained = await retainedIssueWorkspaceForRetry(db, {
+      companyId: seed.companyId,
+      issueId: generated.generatingIssue.id,
+      agentId: seed.agentId,
+      successorRunId: randomUUID(),
+      cause: null,
+      source: {
+        id: randomUUID(),
+        resultJson: null,
+        status: "failed",
+        finishedAt: new Date(Date.now() - 60_000),
+        controllerLeaseExpiresAt: null,
+      },
+      evidence: null,
+    });
+    // The disclosed limit: the shared summary folder is never retained for a
+    // Retry, so the retry starts a fresh isolated attempt instead.
+    expect(retained).toBeNull();
+    await rm(seed.checkout, { recursive: true, force: true });
   });
 
   it("runs a project summary in its dedicated folder when isolated + override-forbidden is set after generate", async () => {

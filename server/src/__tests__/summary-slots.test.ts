@@ -44,7 +44,7 @@ import { instanceSettingsService } from "../services/instance-settings.ts";
 import { cwdIsGitRepo, isProjectSummaryWorkspaceReuse, provisionNonGitSummaryDirectory, restoreArchivedProjectSummaryWorkspace } from "../services/summary-slot-workspace.ts";
 import { executionWorkspaceService } from "../services/execution-workspaces.ts";
 import { cleanupExecutionWorkspaceArtifacts } from "../services/workspace-runtime.ts";
-import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY, summaryNonGitDirectory } from "../services/summary-non-git-path.ts";
+import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY, summaryNonGitDirectory, summaryNonGitRoot } from "../services/summary-non-git-path.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -2531,6 +2531,69 @@ describeEmbeddedPostgres("summary slot service", () => {
       }).where(eq(executionWorkspaces.id, workspace.id));
       await expect(isProjectSummaryWorkspaceReuse(db, companyId, issue)).resolves.toBe(true);
       await expect(isProjectSummaryWorkspaceReuse(db, companyId, { id: issueId, executionWorkspaceId: null })).resolves.toBe(false);
+      // Each recognition check the predicate names, wrong one at a time.
+      const otherIssueId = randomUUID();
+      await db.insert(issues).values({
+        id: otherIssueId,
+        companyId,
+        projectId,
+        title: "Other card",
+        status: "todo",
+        priority: "medium",
+        deliveryRequirement: "record_only",
+      });
+      const wrongFieldCases: Array<[string, Record<string, unknown>]> = [
+        ["mode", { mode: "isolated_workspace" }],
+        ["strategy", { strategyType: "git_worktree" }],
+        ["provider", { providerType: "git_worktree" }],
+        ["owner", { sourceIssueId: otherIssueId }],
+        ["namespace", { cwd: path.join(tmpdir(), "outside-summary-namespace", issueId) }],
+      ];
+      for (const [label, patch] of wrongFieldCases) {
+        await db.update(executionWorkspaces).set({
+          mode: "shared_workspace",
+          strategyType: "project_primary",
+          providerType: "local_fs",
+          sourceIssueId: issueId,
+          cwd: summaryNonGitDirectory(companyId, issueId),
+          metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
+          ...patch,
+        }).where(eq(executionWorkspaces.id, workspace.id));
+        await expect(
+          isProjectSummaryWorkspaceReuse(db, companyId, issue),
+          label,
+        ).resolves.toBe(false);
+      }
+      await db.update(executionWorkspaces).set({
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        sourceIssueId: issueId,
+        cwd: summaryNonGitDirectory(companyId, issueId),
+        metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
+      }).where(eq(executionWorkspaces.id, workspace.id));
+      await expect(isProjectSummaryWorkspaceReuse(db, randomUUID(), issue)).resolves.toBe(false);
+      await expect(isProjectSummaryWorkspaceReuse(db, companyId, issue)).resolves.toBe(true);
+      // Another card's row must not be recognized through this card's binding:
+      // the card is bound to a plain row while a marked row exists alongside.
+      const [plainRow] = await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        providerType: "local_fs",
+        name: "Plain workspace",
+        status: "active",
+        cwd: summaryNonGitDirectory(companyId, issueId),
+        branchName: null,
+        repoUrl: null,
+        metadata: {},
+      }).returning();
+      await expect(isProjectSummaryWorkspaceReuse(db, companyId, {
+        id: issueId,
+        executionWorkspaceId: plainRow.id,
+      })).resolves.toBe(false);
     });
 
     it("provisions the summary folder with shared group ownership", async () => {
@@ -2572,6 +2635,121 @@ describeEmbeddedPostgres("summary slot service", () => {
         expect((await stat(outside)).mode & 0o7777).toBe(0o700);
       } finally {
         await unlink(companyDir).catch(() => undefined);
+        await rm(outside, { recursive: true, force: true });
+      }
+    });
+
+    it("repairs summary parents from a 0700 chain for a non-primary group", async () => {
+      const egid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (egid == null) return;
+      const groups = typeof process.getgroups === "function" ? process.getgroups() : [];
+      const otherGid = groups.find((group) => group !== egid) ?? egid;
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(summaryNonGitRoot(), 0o700);
+      await chmod(companyDir, 0o700);
+      const cwd = await provisionNonGitSummaryDirectory(companyId, issueId, {
+        sharedGroupOwnership: { resolveGid: async () => otherGid, warn: () => {} },
+      });
+      try {
+        for (const dir of [summaryNonGitRoot(), companyDir]) {
+          const info = await stat(dir);
+          expect(info.gid).toBe(otherGid);
+          expect(info.mode & 0o2000).toBe(0o2000);
+          expect(info.mode & 0o0010).toBe(0o0010);
+          expect(info.mode & 0o0020).toBe(0);
+        }
+        const leaf = await stat(cwd);
+        expect(leaf.gid).toBe(otherGid);
+        expect(leaf.mode & 0o7777).toBe(0o2770);
+      } finally {
+        await rm(path.join(summaryNonGitRoot(), companyId), { recursive: true, force: true });
+      }
+    });
+
+    it("clears group write on summary parents created with mode 0775", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(companyDir, 0o775);
+      const cwd = await provisionNonGitSummaryDirectory(companyId, issueId, {
+        sharedGroupOwnership: { resolveGid: async () => gid, warn: () => {} },
+      });
+      try {
+        const parentInfo = await stat(companyDir);
+        expect(parentInfo.gid).toBe(gid);
+        expect(parentInfo.mode & 0o2000).toBe(0o2000);
+        expect(parentInfo.mode & 0o0010).toBe(0o0010);
+        expect(parentInfo.mode & 0o0020).toBe(0);
+        const leaf = await stat(cwd);
+        expect(leaf.mode & 0o7777).toBe(0o2770);
+      } finally {
+        await rm(path.join(summaryNonGitRoot(), companyId), { recursive: true, force: true });
+      }
+    });
+
+    it("resolves the default agents group for summary parents", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const binDir = await mkdtemp(path.join(tmpdir(), "summary-getent-"));
+      await writeFile(
+        path.join(binDir, "getent"),
+        `#!/bin/sh\nif [ "$1" = "group" ] && [ "$2" = "agents" ]; then echo "agents:x:${gid}:"; exit 0; fi\nexit 2\n`,
+        { mode: 0o755 },
+      );
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(companyDir, 0o700);
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+      try {
+        const cwd = await provisionNonGitSummaryDirectory(companyId, issueId);
+        const parentInfo = await stat(companyDir);
+        expect(parentInfo.gid).toBe(gid);
+        expect(parentInfo.mode & 0o0010).toBe(0o0010);
+        expect(parentInfo.mode & 0o0020).toBe(0);
+        const leaf = await stat(cwd);
+        expect(leaf.gid).toBe(gid);
+        expect(leaf.mode & 0o7777).toBe(0o2770);
+      } finally {
+        process.env.PATH = previousPath;
+        await rm(path.join(summaryNonGitRoot(), companyId), { recursive: true, force: true });
+        await rm(binDir, { recursive: true, force: true });
+      }
+    });
+
+    it("does not repair a company folder when the summary root itself is a symlink", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null || process.platform === "win32") return;
+      const tmpRoot = await mkdtemp(path.join(tmpdir(), "summary-link-root-"));
+      const outside = await mkdtemp(path.join(tmpdir(), "summary-link-outside-"));
+      await chmod(outside, 0o775);
+      await symlink(outside, path.join(tmpRoot, "paperclip-summary-nongit"), "dir");
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      const previousTmpdir = process.env.TMPDIR;
+      process.env.TMPDIR = tmpRoot;
+      try {
+        await provisionNonGitSummaryDirectory(companyId, issueId, {
+          sharedGroupOwnership: { resolveGid: async () => gid, warn: () => {} },
+        });
+        // Root-first repair stops at the symlinked root: neither the outside
+        // target nor the company folder created through it is chmodded.
+        expect((await stat(outside)).mode & 0o7777).toBe(0o775);
+        const companyInfo = await stat(path.join(outside, companyId));
+        expect(companyInfo.mode & 0o2000).toBe(0);
+        expect(companyInfo.gid).toBe(gid);
+      } finally {
+        if (previousTmpdir === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = previousTmpdir;
+        await rm(tmpRoot, { recursive: true, force: true });
         await rm(outside, { recursive: true, force: true });
       }
     });
