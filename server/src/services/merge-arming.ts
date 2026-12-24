@@ -7553,6 +7553,7 @@ export async function undoMergeArm(
   if (candidates.length === 0) {
     return { kind: "failed", message: `failed:auth_required: No GitHub token resolvable for ${pr.owner}/${pr.repo}` };
   }
+  let lastFailure: { nodeId: string; parts: string } | null = null;
   for (const candidate of candidates) {
     let nodeId = pr.nodeId;
     if (!nodeId) {
@@ -7573,18 +7574,25 @@ export async function undoMergeArm(
       disabled.success ? null : `auto-merge disable failed (${disabled.error ?? "unknown"})`,
       dequeued.success ? null : `merge-queue removal failed (${dequeued.error ?? "unknown"})`,
     ].filter(Boolean).join("; ");
+    lastFailure = { nodeId, parts };
+    const authorizationFailure = (!disabled.success && (disabled.status === 401 || disabled.status === 403))
+      || (!dequeued.success && (dequeued.status === 401 || dequeued.status === 403));
+    if (authorizationFailure && candidate !== candidates[candidates.length - 1]) continue;
+    break;
+  }
+  if (lastFailure) {
     await recordPendingAutoMergeDisarm(db, companyId, issueId, {
       owner: pr.owner,
       repo: pr.repo,
       number: pr.number,
-      nodeId,
+      nodeId: lastFailure.nodeId,
       headSha: null,
-      reason: `operator undo of the merge arm: ${parts}`,
+      reason: `operator undo of the merge arm: ${lastFailure.parts}`,
       since: new Date().toISOString(),
       attempts: 0,
-      lastError: parts,
+      lastError: lastFailure.parts,
     });
-    return { kind: "failed", message: `failed:disarm-incomplete: ${pr.displayName} — ${parts}; the take-back is recorded and will be retried` };
+    return { kind: "failed", message: `failed:disarm-incomplete: ${pr.displayName} — ${lastFailure.parts}; the take-back is recorded and will be retried` };
   }
   return { kind: "failed", message: "failed:internal: exhausted GitHub token candidates" };
 }

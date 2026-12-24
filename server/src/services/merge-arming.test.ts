@@ -4830,6 +4830,39 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(bodies.some((b) => b.includes("dequeuePullRequest(input:"))).toBe(true);
     });
 
+    it("undo rotates token candidates when the first cannot dequeue", async () => {
+      const issueId = await insertGateCard();
+      mockGetByName.mockImplementation(async (_companyId: string, name: string) => {
+        if (name === GITHUB_APP_PRIVATE_KEY_SECRET_NAME) return null;
+        if (name === "GITHUB_TOKEN") return { id: "secret-first", name };
+        if (name === "GH_TOKEN") return { id: "secret-second", name };
+        return null;
+      });
+      mockResolveSecretValue.mockImplementation(async (_companyId: string, secretId: string) =>
+        secretId === "secret-first" ? "token-first" : "token-second");
+      const callsByToken = new Map<string, string[]>();
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url !== GRAPHQL_URL) throw new Error(`unmocked ghFetch URL: ${url}`);
+        const token = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "");
+        const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+        callsByToken.set(token, [...(callsByToken.get(token) ?? []), query]);
+        if (token === "Bearer token-first" && query.includes("dequeuePullRequest")) {
+          return { ok: false, status: 403, json: async () => ({ errors: [{ message: "Resource not accessible by integration" }] }), headers: new Headers() } as unknown as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ data: {} }), headers: new Headers() } as unknown as Response;
+      });
+
+      const outcome = await undoMergeArm(db, companyId, issueId);
+
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("removed from the merge queue");
+      expect(callsByToken.get("Bearer token-first")?.some((query) => query.includes("dequeuePullRequest"))).toBe(true);
+      expect(callsByToken.get("Bearer token-second")?.some((query) => query.includes("disablePullRequestAutoMerge"))).toBe(true);
+      expect(callsByToken.get("Bearer token-second")?.some((query) => query.includes("dequeuePullRequest"))).toBe(true);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(row?.executionState).not.toHaveProperty("approvalStatus.autoMergeDisarm");
+    });
+
     it("undo refuses when the card links multiple PRs", async () => {
       const issueId = await insertGateCard();
       await insertMention(issueId, { number: 43 });
