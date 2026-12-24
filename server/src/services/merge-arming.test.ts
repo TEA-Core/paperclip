@@ -4933,8 +4933,16 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
     it("undo disables auto-merge and dequeues in one step", async () => {
       const issueId = await insertGateCard();
       const bodies: string[] = [];
+      let durableIntentSeen = false;
       mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
         if (url === GRAPHQL_URL) {
+          const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+          const approvalStatus = (row?.executionState as Record<string, unknown> | null)?.approvalStatus as Record<string, unknown> | undefined;
+          const pendingDisarm = approvalStatus?.autoMergeDisarm as Record<string, unknown> | undefined;
+          durableIntentSeen = durableIntentSeen || (
+            Object.prototype.hasOwnProperty.call(approvalStatus ?? {}, "mergeArmDisarmedAt")
+            && pendingDisarm?.dequeueRequired === true
+          );
           const body = String(init?.body ?? "");
           bodies.push(body);
           const data = body.includes("disablePullRequestAutoMerge")
@@ -4947,6 +4955,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       const outcome = await undoMergeArm(db, companyId, issueId);
       expect(outcome.kind).toBe("skipped");
       expect(outcome.message).toContain("removed from the merge queue");
+      expect(durableIntentSeen).toBe(true);
       expect(bodies.some((b) => b.includes("disablePullRequestAutoMerge"))).toBe(true);
       expect(bodies.some((b) => b.includes("dequeuePullRequest(input:"))).toBe(true);
     });
