@@ -577,7 +577,22 @@ const postgresSupport = await getEmbeddedPostgresTestSupport();
   }, 60_000);
   afterEach(async () => {
     issueUpdateHook.beforeUpdate = null;
-    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+    // A lingering backend from this suite (a competingDb transaction, a one/two-connection
+    // pool left mid-transaction, or a fire-and-forget run write) can still hold a lock on a
+    // cascaded relation when the TRUNCATE asks for AccessExclusiveLock on every table.
+    // TRUNCATE then cross-waits that backend and Postgres aborts it with 40P01; the aborted
+    // TRUNCATE leaves the prior company row behind, so the next seed() hits the
+    // companies_issue_prefix_idx unique constraint. End every other backend in this disposable
+    // database and TRUNCATE in ONE transaction on ONE connection, so pg_backend_pid() spares
+    // the truncating backend and no lingering lock holder survives.
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`
+        SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND pid <> pg_backend_pid()
+      `);
+      await tx.execute(sql`TRUNCATE TABLE companies CASCADE`);
+    });
   });
   afterAll(async () => { await temp?.cleanup(); });
 
