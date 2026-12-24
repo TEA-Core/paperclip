@@ -762,15 +762,15 @@ applies only when the project policy is enabled, allows issue override, does
 not already default to isolation, names no strategy other than `git_worktree`,
 and the project workspace is Git-backed; otherwise the project default stands.
 Project-scoped summary-generation cards do not run in the project's shared checkout.
-They use `agent_default` only when that realized cwd is outside a Git repository
-and the preference can be stored. Otherwise the creator binds a dedicated non-Git
-directory before assigning the card. If that directory is later removed, the next
-wake restores a fresh non-Git directory on the same workspace row. It does not
-bind the shared checkout. This does not change the project's workspace policy
-or migrate cards that already finished. Ordinary preparation preserves cleanup
-ownership only when the stored row is runtime-created, carries the summary marker,
-and its canonical path remains inside the summary temporary namespace; it never
-promotes an unowned row. Archiving and the archived-workspace sweep remove both
+The creator always binds a dedicated non-Git directory before assigning the card,
+independently of the current isolated-workspace and issue-override policies. If
+that directory is later removed, the next wake restores a fresh non-Git directory
+on the same workspace row. It does not bind the shared checkout. This does not
+change the project's workspace policy or migrate cards that already finished.
+Ordinary preparation preserves cleanup ownership only when the stored row is
+runtime-created, carries the summary marker, and its canonical path remains inside
+the summary temporary namespace; it never promotes an unowned row. Archiving and
+the archived-workspace sweep remove both
 the directory and row only under those same conditions after the source issue is
 `done` or `cancelled` and no run is active. Archiving still succeeds while the
 source is nonterminal or its run remains active, but retains the directory and
