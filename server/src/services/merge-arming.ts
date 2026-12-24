@@ -19,6 +19,7 @@ import {
   projectWorkspaces,
 } from "@paperclipai/db";
 import { ghFetch, gitHubApiBase } from "./github-fetch.js";
+import { readMergeGateLabels } from "./merge-gate-labels.js";
 import { logger } from "../middleware/logger.js";
 import {
   isGitHubTokenResolution,
@@ -1112,6 +1113,14 @@ export interface EnableAutoMergeOptions {
    * approval that was revoked in between gets armed.
    */
   beforeAttempt?: () => Promise<string | null>;
+  /**
+   * The merge gate for this arm. When set, `enableAutoMerge` itself evaluates
+   * the gate before every attempt (after `beforeAttempt`), so no production
+   * caller can arm a held, ungraded, or operator-undone PR by skipping the
+   * check. Transport-level unit tests omit it; both production arm paths
+   * (the approval arm and the done-close landing sweep) always pass it.
+   */
+  gate?: MergeGateContext;
 }
 
 /**
@@ -1596,6 +1605,11 @@ export async function enableAutoMerge(
         const refusal = await options.beforeAttempt?.();
         if (controller.signal.aborted) return { success: false, alreadyQueued: false, error: `timeout after ${attemptTimeoutMs}ms`, status: 0 };
         if (refusal) return { success: false, alreadyQueued: false, error: `authority_changed: ${refusal}`, status: 0 };
+        if (options.gate) {
+          const gateRefusal = await evaluateMergeGate(options.gate);
+          if (controller.signal.aborted) return { success: false, alreadyQueued: false, error: `timeout after ${attemptTimeoutMs}ms`, status: 0 };
+          if (gateRefusal) return { success: false, alreadyQueued: false, error: `authority_changed: ${gateRefusal}`, status: 0 };
+        }
         const headBinding = options.expectedHeadOid ? `, expectedHeadOid: "${options.expectedHeadOid}"` : "";
         const query = `mutation { enablePullRequestAutoMerge(input: { pullRequestId: "${nodeId}"${headBinding} }) { clientMutationId } }`;
 
@@ -7338,24 +7352,7 @@ export async function createAuthorityGuard(
  * plain writable labels. Residual: anyone who can PATCH the card can remove
  * a label, so the labels are an operator signal, not an authorization boundary.
  */
-export const MERGE_HOLD_LABEL = "merge-hold";
-export const GRADE_REQUIRED_LABEL = "grade-required";
-
-export function readMergeGateLabels(kvLabels: Record<string, string> | null | undefined): {
-  mergeHold: boolean;
-  gradeRequired: boolean;
-} {
-  return {
-    mergeHold: kvLabels?.[MERGE_HOLD_LABEL] === "true",
-    gradeRequired: kvLabels?.[GRADE_REQUIRED_LABEL] === "true",
-  };
-}
-
-/** True when the card declares a wait on an external merge gate. */
-export function isGateWaitingCard(kvLabels: Record<string, string> | null | undefined): boolean {
-  const labels = readMergeGateLabels(kvLabels);
-  return labels.mergeHold || labels.gradeRequired;
-}
+export { MERGE_HOLD_LABEL, GRADE_REQUIRED_LABEL, readMergeGateLabels, isGateWaitingCard } from "./merge-gate-labels.js";
 
 /** A PR comment as the RA-grade read consumes it. */
 export interface RaGradeComment {
@@ -7544,6 +7541,97 @@ export function mergeArmGateRefusal(input: {
   return null;
 }
 
+/** Everything the merge gate needs to judge one arm of one PR. */
+export interface MergeGateContext {
+  db: Db;
+  companyId: string;
+  issueId: string;
+  pr: LinkedPullRequest;
+  candidates: Array<{ token: string }>;
+  expectedHeadOid?: string | null;
+  /** The landing sweep passes true: a recorded operator undo blocks re-arming. A fresh approval arm passes false and clears the marker when it arms. */
+  respectOperatorDisarm?: boolean;
+}
+
+/**
+ * The one merge-gate evaluation every arm passes: the card labels, the
+ * operator-undo marker (when respected), and the newest trusted RA marker
+ * for the approved head. Returns the refusal message, or null to proceed.
+ * `armMergeOnApproval` calls it before arming and `enableAutoMerge` calls
+ * it again before every enable attempt, so no caller can skip it.
+ */
+export async function evaluateMergeGate(ctx: MergeGateContext): Promise<string | null> {
+  const { db, companyId, issueId, pr, candidates } = ctx;
+  const [fresh] = await db
+    .select({ kvLabels: issues.kvLabels, executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+    .limit(1);
+  if (!fresh) return "the card no longer exists";
+  const freshLabels = readMergeGateLabels(fresh.kvLabels as Record<string, string> | null);
+  const gateState = fresh.executionState as Record<string, unknown> | null;
+  const gateApproval = gateState?.approvalStatus as Record<string, unknown> | null;
+  if (ctx.respectOperatorDisarm && typeof gateApproval?.mergeArmDisarmedAt === "string" && gateApproval.mergeArmDisarmedAt) {
+    return `skipped:operator-disarmed: ${pr.displayName} — an operator undid this arm; nothing was re-armed`;
+  }
+  let gateHead = ctx.expectedHeadOid ?? (typeof gateApproval?.publishedHeadSha === "string" ? gateApproval.publishedHeadSha : null);
+  // No recorded approved head: read markers for the PR's live head instead.
+  // A live head that cannot be read stays a failed read, never a pass.
+  if (!gateHead) {
+    for (const candidate of candidates) {
+      const live = await fetchPullRequestHeadSha(candidate.token, pr.owner, pr.repo, pr.number);
+      if (live.ok && live.headSha) { gateHead = live.headSha; break; }
+      if (live.status !== 401 && live.status !== 403) break;
+    }
+  }
+  let signal: RaGradeSignal | "read-failed" = "read-failed";
+  if (gateHead) {
+    let commentsResult: RaGradeCommentsResult | null = null;
+    for (const candidate of candidates) {
+      commentsResult = await fetchPullRequestComments(candidate.token, pr.owner, pr.repo, pr.number);
+      // One immediate re-read on a failed read; no retry subsystem.
+      if (!commentsResult.ok && commentsResult.status !== 401 && commentsResult.status !== 403) {
+        commentsResult = await fetchPullRequestComments(candidate.token, pr.owner, pr.repo, pr.number);
+      }
+      if (commentsResult.ok) break;
+      if (commentsResult.status !== 401 && commentsResult.status !== 403) break;
+    }
+    if (commentsResult?.ok) {
+      signal = evaluateRaGradeSignal(commentsResult.comments, gateHead);
+    }
+  }
+  const gateRefusal = mergeArmGateRefusal({
+    mergeHold: freshLabels.mergeHold,
+    gradeRequired: freshLabels.gradeRequired,
+    signal,
+    displayName: pr.displayName,
+  });
+  return gateRefusal?.message ?? null;
+}
+
+/** Records a durable operator undo on the card; the landing sweep respects it. */
+export async function recordMergeArmDisarmed(db: Db, companyId: string, issueId: string): Promise<void> {
+  const patch = JSON.stringify({ mergeArmDisarmedAt: new Date().toISOString() });
+  await db
+    .update(issues)
+    .set({
+      executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
+        coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) || ${patch}::jsonb)`,
+    })
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+}
+
+/** Clears the operator-undo marker when a fresh approval arm stands. */
+export async function clearMergeArmDisarmed(db: Db, companyId: string, issueId: string): Promise<void> {
+  await db
+    .update(issues)
+    .set({
+      executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
+        coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) - 'mergeArmDisarmedAt')`,
+    })
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+}
+
 /** Removes a PR from the merge queue. Distinct from disabling auto-merge: a queued PR stays queued until dequeued. */
 export async function dequeuePullRequest(
   token: string,
@@ -7591,7 +7679,29 @@ export async function undoMergeArm(
   companyId: string,
   issueId: string,
 ): Promise<ArmingOutcome> {
-  const linkedPRs = await resolveLinkedPullRequests(db, companyId, issueId);
+  // The PR that was really armed comes first: the recorded final-delivery
+  // certificate names it, and cached mentions can disagree with it.
+  const [card] = await db
+    .select({ executionState: issues.executionState, kvLabels: issues.kvLabels })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+    .limit(1);
+  const certified = card ? readCertifiedFinalDelivery(card.executionState as Record<string, unknown> | null) : undefined;
+  const linkedPRs = certified
+    ? [{
+        id: `${certified.owner}/${certified.repo}#${certified.number}`,
+        owner: certified.owner,
+        repo: certified.repo,
+        number: certified.number,
+        nodeId: null,
+        headRefName: null,
+        displayName: certified.displayName,
+        title: null,
+        cachedState: null,
+        lastErrorCode: null,
+        reviewDecision: null,
+      } satisfies LinkedPullRequest]
+    : await resolveLinkedPullRequests(db, companyId, issueId);
   if (linkedPRs.length === 0) {
     return { kind: "skipped", message: "skipped:no-pr: No linked pull request found; nothing to undo" };
   }
@@ -7618,7 +7728,15 @@ export async function undoMergeArm(
     const disabled = await disableAutoMerge(candidate.token, nodeId);
     const dequeued = await dequeuePullRequest(candidate.token, nodeId);
     if (disabled.success && dequeued.success) {
-      await clearAutoMergeDisarmRecord(db, companyId, issueId);
+      // Record the durable undo so the landing sweep does not re-arm this PR.
+      await recordMergeArmDisarmed(db, companyId, issueId);
+      // A pending gate-closing record is not ours to delete: the sweep still
+      // owes the closing write, so leave that record in place.
+      const existing = (card?.executionState as Record<string, unknown> | null)?.approvalStatus as Record<string, unknown> | null;
+      const pending = existing?.autoMergeDisarm as PendingAutoMergeDisarm | undefined;
+      if (!pending?.gateClosing) {
+        await clearAutoMergeDisarmRecord(db, companyId, issueId);
+      }
       return { kind: "skipped", message: `disarmed: Auto-merge disabled and ${pr.displayName} removed from the merge queue` };
     }
     const parts = [
@@ -7860,50 +7978,11 @@ export async function armMergeOnApproval(
     };
   }
 
-  const checkMergeGates = async (): Promise<string | null> => {
-    const [fresh] = await db
-      .select({ kvLabels: issues.kvLabels, executionState: issues.executionState })
-      .from(issues)
-      .where(and(eq(issues.companyId, companyId), eq(issues.id, ownerRow.id)))
-      .limit(1);
-    if (!fresh) return "the card no longer exists";
-    const freshLabels = readMergeGateLabels(fresh.kvLabels as Record<string, string> | null);
-    const gateState = fresh.executionState as Record<string, unknown> | null;
-    const gateApproval = gateState?.approvalStatus as Record<string, unknown> | null;
-    let gateHead = options.expectedHeadOid ?? (typeof gateApproval?.publishedHeadSha === "string" ? gateApproval.publishedHeadSha : null);
-    // No recorded approved head: read markers for the PR's live head instead.
-    // A live head that cannot be read stays a failed read, never a pass.
-    if (!gateHead) {
-      for (const candidate of candidates) {
-        const live = await fetchPullRequestHeadSha(candidate.token, pr.owner, pr.repo, pr.number);
-        if (live.ok && live.headSha) { gateHead = live.headSha; break; }
-        if (live.status !== 401 && live.status !== 403) break;
-      }
-    }
-    let signal: RaGradeSignal | "read-failed" = "read-failed";
-    if (gateHead) {
-      let commentsResult: RaGradeCommentsResult | null = null;
-      for (const candidate of candidates) {
-        commentsResult = await fetchPullRequestComments(candidate.token, pr.owner, pr.repo, pr.number);
-        // One immediate re-read on a failed read; no retry subsystem.
-        if (!commentsResult.ok && commentsResult.status !== 401 && commentsResult.status !== 403) {
-          commentsResult = await fetchPullRequestComments(candidate.token, pr.owner, pr.repo, pr.number);
-        }
-        if (commentsResult.ok) break;
-        if (commentsResult.status !== 401 && commentsResult.status !== 403) break;
-      }
-      if (commentsResult?.ok) {
-        signal = evaluateRaGradeSignal(commentsResult.comments, gateHead);
-      }
-    }
-    const gateRefusal = mergeArmGateRefusal({
-      mergeHold: freshLabels.mergeHold,
-      gradeRequired: freshLabels.gradeRequired,
-      signal,
-      displayName: pr.displayName,
-    });
-    return gateRefusal?.message ?? null;
+  const gateContext: MergeGateContext = {
+    db, companyId, issueId: ownerRow.id, pr, candidates,
+    expectedHeadOid: options.expectedHeadOid ?? null,
   };
+  const checkMergeGates = async (): Promise<string | null> => evaluateMergeGate(gateContext);
 
   const initialGateRefusal = await checkMergeGates();
   if (initialGateRefusal) {
@@ -7949,6 +8028,7 @@ export async function armMergeOnApproval(
       ...(options.expectedHeadOid ? { expectedHeadOid: options.expectedHeadOid } : {}),
       // Before the first attempt and before every retry.
       beforeAttempt: mergeAuthorityChanged,
+      gate: gateContext,
     });
     await armRecord.settleEnable(result);
     if (result.success) {
@@ -7980,6 +8060,7 @@ export async function armMergeOnApproval(
         };
       }
       await forget();
+      await clearMergeArmDisarmed(db, companyId, ownerRow.id).catch(() => undefined);
       if (result.alreadyQueued) {
         return {
           kind: "skipped",

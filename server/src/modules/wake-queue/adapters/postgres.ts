@@ -1,4 +1,5 @@
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
+import { reviewRecoveryInstruction } from "../../../services/merge-gate-labels.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { insertLiveRun, withAlreadyHeldIssueGuard } from "../../../services/heartbeat/live-run-insert.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
@@ -192,6 +193,7 @@ function toIssueSnapshot(row: IssueRow): IssueSnapshot {
     originKind: row.originKind,
     monitorNextCheckAt: row.monitorNextCheckAt,
     executionState: (row.executionState as Record<string, unknown> | null) ?? null,
+    kvLabels: (row.kvLabels as Record<string, unknown> | null) ?? null,
     responsibleUserId: row.responsibleUserId,
     parentId: row.parentId,
     originId: row.originId,
@@ -800,8 +802,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               retryOfRunId: finishingRun.id,
               currentStageId: executionState?.currentStageId ?? null,
               currentStageType: executionState?.currentStageType ?? null,
-              reviewRecoveryInstruction:
-                "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
+              reviewRecoveryInstruction: reviewRecoveryInstruction(issue.kvLabels as Record<string, string> | null),
             },
             "normal_model",
           ),

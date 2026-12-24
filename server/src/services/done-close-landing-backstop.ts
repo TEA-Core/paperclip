@@ -22,6 +22,8 @@ import {
   fetchHeadApprovedStatusViaTokenCandidates,
   fetchLastMergeQueueEjectionViaTokenCandidates,
   consumableReleaseStatusId,
+  dequeuePullRequest,
+  evaluateMergeGate,
   narrowToDelivered,
   notDeliveredReasonForPr,
   resolveGitHubTokenCandidatesForRepo,
@@ -1799,6 +1801,25 @@ export function createDoneCloseLandingBackstopService(
       return false;
     }
     if (await authorityChanged()) return false;
+    // The merge gate (labels, operator undo, RA markers) judges this re-arm
+    // before anything is written, and `enableAutoMerge` judges it again
+    // before every attempt: a held, ungraded, or operator-undone PR is
+    // never re-armed by this sweep.
+    const gateContext = {
+      db, companyId, issueId,
+      pr,
+      candidates: [{ token: tokenResult.token }],
+      expectedHeadOid: authorizedHeadSha,
+      respectOperatorDisarm: true,
+    };
+    const gateRefusal = await evaluateMergeGate(gateContext);
+    if (gateRefusal) {
+      logger.info(
+        { companyId, pr: `${pr.owner}/${pr.repo}#${pr.number}`, gateRefusal },
+        "done-close backstop: re-enqueue skipped — the merge gate refuses this arm",
+      );
+      return false;
+    }
     // The take-back record goes on the card BEFORE the enable call (an arm GitHub accepts is then covered even if this
     // process dies right after); nothing is armed when it cannot be written.
     const armRecord = await openArmRecord(db, companyId, issueId, pr, `${pr.owner}/${pr.repo}#${pr.number}`, nodeId, authorizedHeadSha, guard);
@@ -1811,6 +1832,7 @@ export function createDoneCloseLandingBackstopService(
       expectedHeadOid: authorizedHeadSha,
       // Before the first attempt and before every retry.
       beforeAttempt: authorityChanged,
+      gate: gateContext,
     });
     await armRecord.settleEnable(result);
     if (result.success) {
@@ -1818,13 +1840,21 @@ export function createDoneCloseLandingBackstopService(
       // A recheck that cannot be completed is treated as a change: an arm that cannot be re-verified is taken back.
       const changed = await authorityChanged().catch((error) =>
         `the authority could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
-      if (changed) {
+      const gateChanged = changed ? null : await evaluateMergeGate(gateContext).catch((error) =>
+        `the merge gates could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
+      const takeBackReason = changed ?? gateChanged;
+      if (takeBackReason) {
         const disabled = await disableAutoMerge(tokenResult.token, nodeId);
-        if (disabled.success) await armRecord.forget();
+        // A gate change also owes a dequeue; an authority-only change stays disable-only.
+        const dequeued = !gateChanged || !disabled.success
+          ? { success: disabled.success, error: disabled.error }
+          : await dequeuePullRequest(tokenResult.token, nodeId);
+        if (disabled.success && dequeued.success) await armRecord.forget();
         // An accepted arm that could not be turned off stays on the card and is retried every reconciler tick.
-        const kept = disabled.success ? "" : await keepAutoMergeDisarmPending(db, companyId, issueId, pr, nodeId, authorizedHeadSha, changed, disabled.error);
-        const where = { companyId, pr: `${pr.owner}/${pr.repo}#${pr.number}`, changed, disabled: disabled.success, disableError: disabled.error, kept };
-        if (disabled.success) {
+        const takenBack = disabled.success && dequeued.success;
+        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, issueId, pr, nodeId, authorizedHeadSha, takeBackReason, disabled.success ? dequeued.error : disabled.error, Boolean(gateChanged));
+        const where = { companyId, pr: `${pr.owner}/${pr.repo}#${pr.number}`, changed: takeBackReason, disabled: disabled.success, disableError: disabled.error, kept };
+        if (takenBack) {
           logger.warn(where, "done-close backstop: re-enqueue taken back — the card's authority changed while auto-merge was being enabled");
         } else {
           logger.error(where, "done-close backstop: auto-merge could NOT be disabled after the card's authority changed while it was being enabled; it must be disabled by hand");

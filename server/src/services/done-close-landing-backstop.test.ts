@@ -58,6 +58,19 @@ vi.mock("./merge-arming.js", async (importOriginal) => {
 });
 
 const mockCreateGitHubExternalObjectProvider = vi.hoisted(() => vi.fn());
+// The merge gate reads PR comments through the real transport in this suite;
+// a fake that does not model the RA marker read serves an empty comment list.
+vi.mock("./github-fetch.js", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("./github-fetch.js")>();
+  return {
+    ...orig,
+    ghFetch: (url: string, init?: RequestInit) =>
+      /\/issues\/\d+\/comments/.test(url)
+        ? Promise.resolve({ ok: true, status: 200, json: async () => [], headers: new Headers() } as unknown as Response)
+        : orig.ghFetch(url, init),
+  };
+});
+
 vi.mock("./github-external-object-provider.js", () => ({
   createGitHubExternalObjectProvider: mockCreateGitHubExternalObjectProvider,
 }));
@@ -109,6 +122,8 @@ type DbState = {
   sweptIssueId?: string;
   /** SUP-15315: the card's executionState (drives the approval-stamp read). */
   issueExecutionState?: Record<string, unknown> | null;
+  /** The card's kvLabels (drives the merge-gate read). */
+  issueKvLabels?: Record<string, string> | null;
   /**
    * The card's control-plane delivery identity and execution workspace. Tests
    * without these rows cannot prove ownership of an open draft.
@@ -236,6 +251,17 @@ function makeDb(state: DbState) {
       }
       if ("principalId" in cols) {
         return { from: () => ({ innerJoin: () => ({ where: () => Promise.resolve(state.memberRows ?? []) }) }) };
+      }
+      if ("kvLabels" in cols) {
+        return {
+          from: () => ({
+            where: () => Object.assign(Promise.resolve([
+              { kvLabels: state.issueKvLabels ?? null, executionState: state.issueExecutionState ?? null },
+            ]), { limit: () => Promise.resolve([
+              { kvLabels: state.issueKvLabels ?? null, executionState: state.issueExecutionState ?? null },
+            ]) }),
+          }),
+        };
       }
       if ("executionState" in cols) {
         return {
@@ -1659,7 +1685,7 @@ describe("createDoneCloseLandingBackstopService", () => {
       });
 
       expect(mockEnableAutoMerge).toHaveBeenCalledTimes(1);
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       expect(mockLogActivity).toHaveBeenCalledTimes(1);
       expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
         action: "issue.done_close_landing_reenqueued",
@@ -1670,6 +1696,61 @@ describe("createDoneCloseLandingBackstopService", () => {
       }));
       expect(mockUpdate).not.toHaveBeenCalled();
       expect(mockAddComment).not.toHaveBeenCalled();
+    });
+
+    it("does not re-enqueue a merge-held card (the merge gate judges the sweep)", async () => {
+      const { service } = makeService(
+        {
+          candidates: [candidateRow()],
+          existingLandingRows: [],
+          companyMergeArmingEnabled: true,
+          issueExecutionState: { approvalStatus: { approvedHeadSha: LIVE_SHA } },
+          issueKvLabels: { "merge-hold": "true" },
+        },
+      );
+      mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+        linkedPr({ number: 514, nodeId: "PRNode_abc123", displayName: "paperclipai/paperclip#514" }),
+      ]);
+      mockResolver(async () => openSnapshot);
+      mockFetchHeadViaTokenCandidates.mockResolvedValue({ ok: true, headSha: LIVE_SHA });
+      mockFetchHeadApprovedStatusViaTokenCandidates.mockResolvedValue({ ok: true, approved: true });
+      mockResolveGitHubTokenForRepo.mockResolvedValue({
+        token: "[REDACTED]",
+        scope: "company",
+        secretName: "github-token",
+      });
+      mockEnableAutoMerge.mockResolvedValue({ success: true, alreadyQueued: false, error: null, status: 200 });
+
+      const result = await service.sweep();
+      expect(result.reenqueued).toBe(0);
+      expect(mockEnableAutoMerge).not.toHaveBeenCalled();
+    });
+
+    it("does not re-enqueue after an operator undo (the durable disarm marker is respected)", async () => {
+      const { service } = makeService(
+        {
+          candidates: [candidateRow()],
+          existingLandingRows: [],
+          companyMergeArmingEnabled: true,
+          issueExecutionState: { approvalStatus: { approvedHeadSha: LIVE_SHA, mergeArmDisarmedAt: "2026-12-24T00:00:00.000Z" } },
+        },
+      );
+      mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+        linkedPr({ number: 514, nodeId: "PRNode_abc123", displayName: "paperclipai/paperclip#514" }),
+      ]);
+      mockResolver(async () => openSnapshot);
+      mockFetchHeadViaTokenCandidates.mockResolvedValue({ ok: true, headSha: LIVE_SHA });
+      mockFetchHeadApprovedStatusViaTokenCandidates.mockResolvedValue({ ok: true, approved: true });
+      mockResolveGitHubTokenForRepo.mockResolvedValue({
+        token: "[REDACTED]",
+        scope: "company",
+        secretName: "github-token",
+      });
+      mockEnableAutoMerge.mockResolvedValue({ success: true, alreadyQueued: false, error: null, status: 200 });
+
+      const result = await service.sweep();
+      expect(result.reenqueued).toBe(0);
+      expect(mockEnableAutoMerge).not.toHaveBeenCalled();
     });
 
     // SUP-20772: a board release (paperclip/approved with a "released by" description) is a human
@@ -1791,7 +1872,7 @@ describe("createDoneCloseLandingBackstopService", () => {
         await armingFixture().sweep();
 
         expect(mockEnableAutoMerge).toHaveBeenCalledTimes(1);
-        expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+        expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       });
 
       it("never re-enqueues a done child attribution even when the carrier head is already approved", async () => {
@@ -2081,7 +2162,7 @@ describe("createDoneCloseLandingBackstopService", () => {
       });
 
       expect(mockFetchGitHubNodeId).toHaveBeenCalledWith("ghp_fetched", "paperclipai", "paperclip", 514);
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_fetched", "PRNode_fetched", { expectedHeadOid: expect.stringMatching(/^[0-9a-f]{40}$/), beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_fetched", "PRNode_fetched", { expectedHeadOid: expect.stringMatching(/^[0-9a-f]{40}$/), beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
     });
 
     it("re-examines and re-enqueues again on a later sweep while the cap is unexhausted (SUP-15073)", async () => {
@@ -2371,7 +2452,7 @@ describe("createDoneCloseLandingBackstopService", () => {
         reenqueued: 1,
         escalated: 0, draftStranded: 0, unarmable: [],
       });
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
         action: "issue.done_close_landing_reenqueued",
       }));
@@ -4113,7 +4194,7 @@ describe("SUP-16689: draft-stranded done cards", () => {
         draftStranded: 0, unarmable: [],
       });
       expect(mockEnableAutoMerge).toHaveBeenCalledTimes(1);
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       expect(mockLogActivity).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
@@ -4169,7 +4250,7 @@ describe("SUP-16689: draft-stranded done cards", () => {
 
       // Re-enqueue proceeded through the pre-existing path (guard inert).
       expect(mockEnableAutoMerge).toHaveBeenCalledTimes(1);
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       // No delivery-refusal / escalation was emitted and the card was not blocked.
       expect(mockUpdate).not.toHaveBeenCalled();
       for (const call of mockLogActivity.mock.calls) {

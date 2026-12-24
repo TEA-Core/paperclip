@@ -232,7 +232,7 @@ import {
   shouldBlockReviewParticipantRecovery,
 } from "./fork-helpers.js";
 import { isUuidLike } from "@paperclipai/shared";
-import { isGateWaitingCard } from "../merge-arming.js";
+import { isGateWaitingCard, reviewRecoveryInstruction } from "../merge-gate-labels.js";
 import {
   type ProviderResourceDisposition,
 } from "../environment-runtime.js";
@@ -3416,9 +3416,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 retryOfRunId: run.id,
                 currentStageId: executionState?.currentStageId ?? null,
                 currentStageType: executionState?.currentStageType ?? null,
-                reviewRecoveryInstruction: isGateWaitingCard(issue.kvLabels as Record<string, string> | null)
-                  ? "The previous reviewer run ended while this execution-review stage was still pending, but this review waits on an external gate. An approval is never the answer to a wait; record the hold and keep waiting for the gate."
-                  : "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
+                reviewRecoveryInstruction: reviewRecoveryInstruction(issue.kvLabels as Record<string, string> | null),
               },
               "normal_model",
             ),

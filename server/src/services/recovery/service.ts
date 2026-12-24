@@ -298,6 +298,7 @@ import {
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
+import { reviewRecoveryInstruction } from "../merge-gate-labels.js";
 import {
   TIMER_DISPATCH_SUPPRESSED_ACTION,
   TODO_STRANDED_ACTION,
@@ -9239,8 +9240,7 @@ export function recoveryService(
           extraContext: {
             currentStageId: pendingExecutionState.currentStageId ?? null,
             currentStageType: pendingExecutionState.currentStageType ?? null,
-            reviewRecoveryInstruction:
-              "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
+            reviewRecoveryInstruction: reviewRecoveryInstruction(issue.kvLabels as Record<string, string> | null),
           },
           outcome: reviewOutcome,
         });
