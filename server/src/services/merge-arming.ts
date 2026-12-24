@@ -7750,6 +7750,7 @@ export async function undoMergeArm(
     break;
   }
   if (lastFailure) {
+    await recordMergeArmDisarmed(db, companyId, issueId);
     await recordPendingAutoMergeDisarm(db, companyId, issueId, {
       owner: pr.owner,
       repo: pr.repo,

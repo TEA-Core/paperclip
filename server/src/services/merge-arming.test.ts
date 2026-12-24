@@ -4974,11 +4974,13 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.kind).toBe("failed");
       const [pending] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       expect(pending?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.dequeueRequired", true);
+      expect(pending?.executionState).toHaveProperty("approvalStatus.mergeArmDisarmedAt");
 
       await expect(retryPendingAutoMergeDisarms(db)).resolves.toMatchObject({ checked: 1, disabled: 1, stillArmed: 0 });
       expect(dequeueAttempts).toBe(2);
       const [settled] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       expect(settled?.executionState).not.toHaveProperty("approvalStatus.autoMergeDisarm");
+      expect(settled?.executionState).toHaveProperty("approvalStatus.mergeArmDisarmedAt");
       await db.delete(activityLog).where(eq(activityLog.entityId, issueId));
     });
 
