@@ -575,10 +575,17 @@ const postgresSupport = await getEmbeddedPostgresTestSupport();
     db = createDb(temp.connectionString);
     competingDb = createDb(temp.connectionString);
   }, 60_000);
-  afterEach(async () => {
+  // The cleanup must drain in-flight heartbeat work before the TRUNCATE, or a
+  // run still writing rows deadlocks the cascade (merge-queue flake). Exposed as
+  // a helper so the regression tests below can observe it holding pending work.
+  async function cleanupPendingRecoveryDatabase(
+    drain: () => Promise<void> = () => heartbeatService(db).drainActiveRunExecutions(),
+  ) {
     issueUpdateHook.beforeUpdate = null;
+    await drain();
     await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
-  });
+  }
+  afterEach(async () => { await cleanupPendingRecoveryDatabase(); });
   afterAll(async () => { await temp?.cleanup(); });
 
   async function seed(status: "active" | "error" | "paused" | "terminated" | "pending_approval" | "budget_paused" | "over_budget" | "archived" | "active_wake_fail", state = stage) {
@@ -948,5 +955,82 @@ const postgresSupport = await getEmbeddedPostgresTestSupport();
     expect(issue).toMatchObject({
       companyId, status: "todo", assigneeAgentId: managerId, executionState: null,
     });
+  });
+
+  // Regression for the merge-queue flake: cleanup must drain in-flight heartbeat
+  // work before the TRUNCATE, or a run still writing rows deadlocks the cascade.
+  // These tests drive a queued run whose claim blocks on a held issue-row lock,
+  // then observe cleanupPendingRecoveryDatabase() around that pending work.
+  describe("cleanup drains pending heartbeat work before truncating", () => {
+    async function holdIssueWithCompetingLock(issueId: string) {
+      const lock = await competingDb.$client.reserve();
+      await lock.unsafe("begin");
+      await lock.unsafe("select 1 from issues where id = $1::uuid for update", [issueId]);
+      return lock;
+    }
+
+    it("keeps cleanup pending while registered heartbeat work is pending, then truncates once released", async () => {
+      const { issueId, companyId } = await seed("active");
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId, agentId: participantId, status: "queued",
+        invocationSource: "assignment", runtimeMode: "legacy",
+        contextSnapshot: { issueId, wakeReason: "source_scoped_recovery_action" },
+      });
+
+      // Hold the issue row so the queued run's claim blocks inside its tracked
+      // execution promise; the run is now registered pending work.
+      const lock = await holdIssueWithCompetingLock(issueId);
+      const heartbeat = heartbeatService(db);
+      const resume = heartbeat.resumeQueuedRuns().catch(() => undefined);
+      // Wait until the run execution is actually pending (claim blocked on lock).
+      await vi.waitFor(async () => {
+        const [run] = await db.select({ status: heartbeatRuns.status })
+          .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        expect(run?.status).not.toBe("cancelled");
+        const inflight = await db.execute<{ n: number }>(sql`
+          select count(*)::int as n from pg_stat_activity
+          where wait_event_type = 'Lock' and query ilike '%from "issues"%for update%'`);
+        expect(inflight[0]!.n).toBeGreaterThan(0);
+      }, { timeout: 20_000, interval: 50 });
+
+      // Cleanup must stay pending: the drain awaits the blocked run, so the
+      // TRUNCATE has not run and the company row is still present.
+      let truncated = false;
+      const cleanup = cleanupPendingRecoveryDatabase().then(() => { truncated = true; });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(truncated).toBe(false);
+      const [stillHere] = await db.select({ id: companies.id }).from(companies)
+        .where(eq(companies.id, companyId));
+      expect(stillHere?.id).toBe(companyId);
+
+      // Release the lock; the blocked claim proceeds and the drain completes.
+      await lock.unsafe("rollback");
+      lock.release();
+      await resume;
+      await cleanup;
+      expect(truncated).toBe(true);
+      const [gone] = await db.select({ id: companies.id }).from(companies)
+        .where(eq(companies.id, companyId));
+      expect(gone).toBeUndefined();
+      await heartbeat.drainActiveRunExecutions();
+    }, 60_000);
+
+    it("surfaces a drain failure instead of silently truncating", async () => {
+      const { companyId } = await seed("active");
+      // A rejecting drain must surface: cleanupPendingRecoveryDatabase must
+      // propagate it before the TRUNCATE, never swallow it and truncate anyway.
+      await expect(
+        cleanupPendingRecoveryDatabase(async () => {
+          throw new Error("drain-failure-injected");
+        }),
+      ).rejects.toThrow("drain-failure-injected");
+      // The failure surfaced before any truncate: the company row is intact.
+      const [stillHere] = await db.select({ id: companies.id }).from(companies)
+        .where(eq(companies.id, companyId));
+      expect(stillHere?.id).toBe(companyId);
+      // The afterEach cleanup still drains and truncates for the next test.
+      await heartbeatService(db).drainActiveRunExecutions();
+    }, 60_000);
   });
 });
