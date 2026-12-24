@@ -426,10 +426,13 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "not-go" })?.message).toContain("skipped:ra-grade-refused");
     expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: true, signal: "none" })?.message).toContain("skipped:ra-grade-missing");
     expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: true, signal: "read-failed" })).toEqual({
-      kind: "failed",
-      message: expect.stringContaining("failed:ra-grade-unreadable"),
+      kind: "skipped",
+      message: expect.stringContaining("skipped:ra-grade-unreadable"),
     });
-    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "read-failed" })).toBeNull();
+    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "read-failed" })).toEqual({
+      kind: "skipped",
+      message: expect.stringMatching(/read failed.*Re-approve the card to retry the read/),
+    });
     expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "none" })).toBeNull();
     expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: true, signal: "go" })).toBeNull();
   });
@@ -447,6 +450,19 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     expect(fetched.comments).toEqual([
       { body: marker("GO"), authorAssociation: "MEMBER", updatedAt: "2026-12-24T01:00:00Z" },
     ]);
+  });
+
+  it("fails the comment read closed when the page cap cannot prove completeness", async () => {
+    mockGhFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => Array.from({ length: 100 }, () => ({ body: "comment" })),
+    } as unknown as Response);
+    await expect(fetchPullRequestComments("tok", OWNER, REPO, 42)).resolves.toMatchObject({
+      ok: false,
+      error: "comment list exceeded the page cap",
+    });
+    expect(mockGhFetch).toHaveBeenCalledTimes(10);
   });
 
   it("dequeues with the dequeue mutation and treats not-queued as success", async () => {
@@ -4747,7 +4763,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.message).toContain("skipped:ra-grade-refused");
     });
 
-    it("refuses a grade-required card with no GO marker, and fails closed when the read fails", async () => {
+    it("refuses missing required grades and refuses unreadable grades on every card", async () => {
       const issueId = await insertGateCard({ "grade-required": "true" });
       gateRoutes([]);
       const missing = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
@@ -4755,8 +4771,15 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
 
       installRoutes([{ url: GATE_COMMENTS_URL, ok: false, status: 502, body: {} }]);
       const unreadable = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
-      expect(unreadable.kind).toBe("failed");
-      expect(unreadable.message).toContain("failed:ra-grade-unreadable");
+      expect(unreadable.kind).toBe("skipped");
+      expect(unreadable.message).toContain("skipped:ra-grade-unreadable");
+
+      await db.update(issues).set({ kvLabels: {} }).where(eq(issues.id, issueId));
+      installRoutes([{ url: GATE_COMMENTS_URL, ok: false, status: 502, body: {} }]);
+      const ordinaryUnreadable = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(ordinaryUnreadable.kind).toBe("skipped");
+      expect(ordinaryUnreadable.message).toContain("release-assurance marker read failed");
+      expect(ordinaryUnreadable.message).toContain("Re-approve the card to retry the read");
     });
 
     it("arms a grade-required card when the newest trusted marker is a GO", async () => {

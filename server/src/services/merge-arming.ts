@@ -7462,9 +7462,8 @@ export async function fetchPullRequestComments(
 
 /**
  * The arm-gate refusal for one approval, or null when the arm may proceed.
- * A trusted non-GO marker refuses every card; a missing GO or an unreadable
- * marker set refuses only a grade-required card (fail closed). A read failure
- * on any other card is left to the caller to log — it does not block the arm.
+ * A trusted non-GO marker refuses every card; a missing GO refuses a
+ * grade-required card; an unreadable marker set refuses every card.
  */
 export function mergeArmGateRefusal(input: {
   mergeHold: boolean;
@@ -7491,10 +7490,10 @@ export function mergeArmGateRefusal(input: {
       message: `skipped:ra-grade-missing: ${displayName} — the card requires a release-assurance grade (grade-required label) and no trusted GO marker covers this head; nothing was armed`,
     };
   }
-  if (gradeRequired && signal === "read-failed") {
+  if (signal === "read-failed") {
     return {
-      kind: "failed",
-      message: `failed:ra-grade-unreadable: ${displayName} — the release-assurance marker read failed on a grade-required card; refusing to arm`,
+      kind: "skipped",
+      message: `skipped:ra-grade-unreadable: ${displayName} — the release-assurance marker read failed; nothing was armed. Re-approve the card to retry the read`,
     };
   }
   return null;
@@ -7829,17 +7828,7 @@ export async function armMergeOnApproval(
       }
       if (commentsResult?.ok) {
         signal = evaluateRaGradeSignal(commentsResult.comments, gateHead);
-      } else if (!freshLabels.gradeRequired) {
-        logger.warn(
-          { issueId: ownerRow.id, pr: pr.displayName, error: commentsResult?.error ?? "unknown" },
-          "release-assurance marker read failed; arming without it (card does not require a grade)",
-        );
       }
-    } else if (!freshLabels.gradeRequired) {
-      logger.warn(
-        { issueId: ownerRow.id, pr: pr.displayName },
-        "release-assurance marker read skipped; no approved head is known (card does not require a grade)",
-      );
     }
     const gateRefusal = mergeArmGateRefusal({
       mergeHold: freshLabels.mergeHold,
