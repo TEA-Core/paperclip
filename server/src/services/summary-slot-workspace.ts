@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import fsSync from "node:fs";
 import { mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -141,20 +142,24 @@ async function ensureSummaryParentTraverse(
     if (parent === current || !current.startsWith(root + path.sep)) return;
     current = parent;
   }
+  chain.reverse();
+  const serverUid = typeof process.getuid === "function" ? process.getuid() : null;
+  const openFlags = fsSync.constants.O_RDONLY
+    | (fsSync.constants.O_NOFOLLOW ?? 0)
+    | (fsSync.constants.O_DIRECTORY ?? 0);
   for (const dir of chain) {
     try {
-      const handle = await open(dir, "r");
+      const handle = await open(dir, openFlags);
       try {
         const stat = await handle.stat();
-        if (!stat.isDirectory()) continue;
+        if (!stat.isDirectory() || serverUid == null || stat.uid !== serverUid) return;
         if (stat.gid !== gid) await handle.chown(stat.uid, gid);
         await handle.chmod(((stat.mode & 0o7777) & ~0o70) | 0o2010);
       } finally {
         await handle.close();
       }
     } catch {
-      // Fail-open: the leaf ownership call above is the access grant; a
-      // parent that cannot be repaired keeps its existing mode.
+      return;
     }
   }
 }

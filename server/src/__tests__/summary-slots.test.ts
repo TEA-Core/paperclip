@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -2552,6 +2552,27 @@ describeEmbeddedPostgres("summary slot service", () => {
         expect(parentInfo.mode & 0o0020).toBe(0);
       } finally {
         await rm(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it("does not change a symlinked summary parent's target mode", async () => {
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null || process.platform === "win32") return;
+      const companyDir = path.dirname(summaryNonGitDirectory(companyId, issueId));
+      const outside = await mkdtemp(path.join(tmpdir(), "paperclip-summary-outside-"));
+      await chmod(outside, 0o700);
+      await mkdir(path.dirname(companyDir), { recursive: true });
+      await symlink(outside, companyDir, "dir");
+      try {
+        await provisionNonGitSummaryDirectory(companyId, issueId, {
+          sharedGroupOwnership: { resolveGid: async () => gid, warn: () => {} },
+        });
+        expect((await stat(outside)).mode & 0o7777).toBe(0o700);
+      } finally {
+        await unlink(companyDir).catch(() => undefined);
+        await rm(outside, { recursive: true, force: true });
       }
     });
 
