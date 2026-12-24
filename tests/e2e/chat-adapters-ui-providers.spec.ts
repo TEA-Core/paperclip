@@ -346,7 +346,7 @@ test.describe("native chat adapter UI", () => {
     await page.getByRole("navigation", { name: "Connection setup progress" }).getByRole("button", { name: /Choose agent/ }).click();
     await page.locator("summary:visible").filter({ hasText: "Advanced" }).click();
     await expect(page.getByLabel("Slack app name", { exact: true })).toHaveAttribute("readonly", "");
-    await page.waitForTimeout(3_250);
+    await page.waitForTimeout(3_250); // test-budget:allow-sleep: verify controls after the announcement settle delay
     await expect(page.getByRole("complementary", { name: "Paperclip announcements" })).toHaveCount(0);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await page.locator("summary:visible").filter({ hasText: "Advanced" }).click();
