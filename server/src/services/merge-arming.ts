@@ -7957,28 +7957,26 @@ export async function armMergeOnApproval(
       // A recheck that cannot be completed is treated as a change: an arm that cannot be re-verified is taken back.
       const authorityRevokedDuringArm = await authorityChanged().catch((error) =>
         `the authority could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
-      const gateChangedDuringArm = authorityRevokedDuringArm
-        ? null
-        : await checkMergeGates().catch((error) =>
-          `the merge gates could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
-      const changedDuringArm = authorityRevokedDuringArm ?? gateChangedDuringArm;
+      const gateChangedDuringArm = await checkMergeGates().catch((error) =>
+        `the merge gates could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
+      const changedDuringArm = [authorityRevokedDuringArm, gateChangedDuringArm].filter(Boolean).join("; ");
       if (changedDuringArm) {
         const disabled = await disableAutoMerge(token, nodeId);
-        const dequeued = authorityRevokedDuringArm || !disabled.success
+        const dequeued = !gateChangedDuringArm || !disabled.success
           ? { success: disabled.success, error: disabled.error }
           : await dequeuePullRequest(token, nodeId);
         const takenBack = disabled.success && dequeued.success;
         if (takenBack) await forget();
         const takeBackError = disabled.success ? dequeued.error : disabled.error;
-        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, changedDuringArm, takeBackError, !authorityRevokedDuringArm);
+        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, changedDuringArm, takeBackError, Boolean(gateChangedDuringArm));
         return {
           kind: "failed",
           message: `failed:authority-revoked: ${pr.displayName} — ${changedDuringArm} while auto-merge was being enabled; ` +
             (takenBack
-              ? authorityRevokedDuringArm ? "auto-merge was disabled again" : "auto-merge was disabled again and the pull request was dequeued"
-              : authorityRevokedDuringArm
-                ? `auto-merge could NOT be disabled (${takeBackError ?? "unknown"}) and is STILL ENABLED${kept}`
-                : `the merge arm could NOT be fully removed (${takeBackError ?? "unknown"})${kept}`),
+              ? gateChangedDuringArm ? "auto-merge was disabled again and the pull request was dequeued" : "auto-merge was disabled again"
+              : gateChangedDuringArm
+                ? `the merge arm could NOT be fully removed (${takeBackError ?? "unknown"})${kept}`
+                : `auto-merge could NOT be disabled (${takeBackError ?? "unknown"}) and is STILL ENABLED${kept}`),
         };
       }
       await forget();

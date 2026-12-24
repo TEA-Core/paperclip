@@ -4866,7 +4866,10 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.kind).toBe("armed");
     });
 
-    it("takes an accepted arm back when a merge hold appears during the enable call", async () => {
+    it.each([
+      ["a merge hold appears", false],
+      ["a merge hold appears while authority is revoked", true],
+    ] as const)("takes an accepted arm back when %s during the enable call", async (_scenario, revokeAuthority) => {
       const issueId = await insertGateCard({ "grade-required": "true" });
       let enableSeen = false;
       mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -4880,7 +4883,12 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
           const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
           if (query.includes("enablePullRequestAutoMerge")) {
             enableSeen = true;
-            await db.update(issues).set({ kvLabels: { "merge-hold": "true", "grade-required": "true" } }).where(eq(issues.id, issueId));
+            await db.update(issues).set({
+              kvLabels: { "merge-hold": "true", "grade-required": "true" },
+              ...(revokeAuthority ? {
+                executionState: sql`jsonb_set(${issues.executionState}, '{lastDecisionOutcome}', '"rejected"'::jsonb)`,
+              } : {}),
+            }).where(eq(issues.id, issueId));
           }
           const data = query.includes("disablePullRequestAutoMerge")
             ? { disablePullRequestAutoMerge: { clientMutationId: "d" } }
@@ -4964,6 +4972,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(dequeueAttempts).toBe(2);
       const [settled] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       expect(settled?.executionState).not.toHaveProperty("approvalStatus.autoMergeDisarm");
+      await db.delete(activityLog).where(eq(activityLog.entityId, issueId));
     });
 
     it.each(["disablePullRequestAutoMerge", "dequeuePullRequest"])("undo rotates token candidates when the first cannot perform %s", async (refusedMutation) => {
@@ -5581,6 +5590,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       it.each(revocations)("takes the arm back when %s while the enable call is in flight", async (_name, revoke) => {
         const { issueId, reviewerId } = await seedAuthorityCard();
       mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.includes("/issues/125/comments?")) return { ok: true, status: 200, json: async () => [], headers: new Headers() } as unknown as Response;
         if (url !== GRAPHQL_URL) throw new Error(`unexpected ghFetch URL: ${url}`);
         const query = String(JSON.parse(String(init?.body)).query);
         if (query.includes("enablePullRequestAutoMerge")) await revoke({ issueId, reviewerId });
@@ -5616,6 +5626,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
           const { issueId, reviewerId } = await seedAuthorityCard();
           const authorityGuard = await guardFor(issueId);
           mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+            if (url.includes("/issues/125/comments?")) return { ok: true, status: 200, json: async () => [], headers: new Headers() } as unknown as Response;
             if (url !== GRAPHQL_URL) throw new Error(`unexpected ghFetch URL: ${url}`);
             const query = String(JSON.parse(String(init?.body)).query);
             if (query.includes("disablePullRequestAutoMerge")) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "m" } } }) } as unknown as Response;
