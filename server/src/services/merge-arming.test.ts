@@ -384,6 +384,7 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     expect(isRaGradeGo(marker("GO WITH STATED RESIDUALS at head 215e62f5"))).toBe(true);
     expect(isRaGradeGo("<!-- ra-grade:215e62f5 -->\n**Release assurance grade: GO with stated residuals**")).toBe(true);
     expect(isRaGradeGo(marker("NO-GO at head 215e62f5"))).toBe(false);
+    expect(isRaGradeGo(marker("GONE at head 215e62f5"))).toBe(false);
     expect(isRaGradeGo(marker("HOLD pending the grade"))).toBe(false);
     expect(isRaGradeGo("<!-- ra-grade:215e62f5 -->\nRelease assurance: GO (not bold)")).toBe(false);
     expect(isRaGradeGo("<!-- ra-grade:215e62f5 -->\n**Some other header: GO**")).toBe(false);
