@@ -7504,7 +7504,8 @@ export async function fetchPullRequestComments(
 /**
  * The arm-gate refusal for one approval, or null when the arm may proceed.
  * A trusted non-GO marker refuses every card; a missing GO refuses a
- * grade-required card; an unreadable marker set refuses every card.
+ * grade-required card; an unreadable marker set refuses only a
+ * grade-required card because only that card requires proof of a GO.
  */
 export function mergeArmGateRefusal(input: {
   mergeHold: boolean;
@@ -7531,7 +7532,7 @@ export function mergeArmGateRefusal(input: {
       message: `skipped:ra-grade-missing: ${displayName} — the card requires a release-assurance grade (grade-required label) and no trusted GO marker covers this head; nothing was armed`,
     };
   }
-  if (signal === "read-failed") {
+  if (gradeRequired && signal === "read-failed") {
     return {
       kind: "skipped",
       message: `skipped:ra-grade-unreadable: ${displayName} — the release-assurance marker read failed; nothing was armed. Re-approve the card to retry the read`,

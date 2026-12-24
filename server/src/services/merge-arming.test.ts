@@ -429,10 +429,7 @@ describe("merge-arm gate labels and RA marker parsing", () => {
       kind: "skipped",
       message: expect.stringContaining("skipped:ra-grade-unreadable"),
     });
-    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "read-failed" })).toEqual({
-      kind: "skipped",
-      message: expect.stringMatching(/read failed.*Re-approve the card to retry the read/),
-    });
+    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "read-failed" })).toBeNull();
     expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "none" })).toBeNull();
     expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: true, signal: "go" })).toBeNull();
   });
@@ -4814,7 +4811,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.message).toContain("skipped:ra-grade-refused");
     });
 
-    it("refuses missing required grades and refuses unreadable grades on every card", async () => {
+    it("refuses missing or unreadable required grades without imposing that requirement on ordinary cards", async () => {
       const issueId = await insertGateCard({ "grade-required": "true" });
       gateRoutes([]);
       const missing = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
@@ -4826,11 +4823,14 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(unreadable.message).toContain("skipped:ra-grade-unreadable");
 
       await db.update(issues).set({ kvLabels: {} }).where(eq(issues.id, issueId));
-      installRoutes([{ url: GATE_COMMENTS_URL, ok: false, status: 502, body: {} }]);
+      installRoutes([
+        { url: GATE_COMMENTS_URL, ok: false, status: 502, body: {} },
+        { url: GATE_PR_URL, body: { node_id: "PR_node_id_12345", head: { ref: "SUP-42-branch", sha: GATE_HEAD }, state: "open", title: "Fix thing (SUP-42)" } },
+        { url: GRAPHQL_URL, body: { data: { enablePullRequestAutoMerge: { clientMutationId: "mutation-123" } } } },
+        { url: POST_STATUS_URL(GATE_HEAD), body: {} },
+      ]);
       const ordinaryUnreadable = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
-      expect(ordinaryUnreadable.kind).toBe("skipped");
-      expect(ordinaryUnreadable.message).toContain("release-assurance marker read failed");
-      expect(ordinaryUnreadable.message).toContain("Re-approve the card to retry the read");
+      expect(ordinaryUnreadable.kind).toBe("armed");
     });
 
     it("arms a grade-required card when the newest trusted marker is a GO", async () => {

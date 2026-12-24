@@ -996,7 +996,11 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
         .filter((call) => (call[1] as RequestInit | undefined)?.method !== "POST")
         .map((call) => String(call[0]));
       const distinct = [...new Set(getUrls)];
-      expect(distinct).toEqual([PR_URL, COMBINED_STATUS_URL]);
+      expect(distinct).toEqual([
+        PR_URL,
+        COMBINED_STATUS_URL,
+        "https://api.github.com/repos/TEA-Core/paperclip/issues/42/comments?per_page=100&page=1",
+      ]);
       expect(getUrls.slice(0, 2)).toEqual([PR_URL, COMBINED_STATUS_URL]);
 
       // The live head still matches publishedHeadSha — nothing is voided,

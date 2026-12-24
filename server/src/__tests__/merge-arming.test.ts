@@ -37,6 +37,12 @@ vi.mock("../services/secrets.js", () => ({
 
 vi.mock("../services/github-fetch.js", () => ({
   ghFetch: (url: string, init?: RequestInit) => {
+    // These legacy actuator cases exercise their named GitHub operation, not
+    // release-assurance markers. Give the shared gate an observable empty
+    // comment list without consuming or reordering that operation's fake.
+    if (typeof url === "string" && /\/issues\/\d+\/comments\?per_page=100&page=\d+$/.test(url)) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => [] } as unknown as Response);
+    }
     // The arming actuator writes a `paperclip/arm-gate` status around every enable; GitHub accepts it here, apart from each test's own fake.
     if (typeof url === "string" && /\/statuses\//.test(url) && init?.method === "POST" && String(init.body ?? "").includes('"paperclip/arm-gate"')) {
       return Promise.resolve({ ok: true, status: 201, json: async () => ({ id: 9000 }) } as unknown as Response);
@@ -846,6 +852,9 @@ describeEmbeddedPostgres("armMergeOnApproval", () => {
           if (!allowDisable) return createMockResponse({ errors: [{ message: "disable forbidden" }] }, false, 403);
           providerEnabled = false;
           return createMockResponse({ data: { disablePullRequestAutoMerge: { clientMutationId: "m" } } });
+        }
+        if (query.includes("dequeuePullRequest")) {
+          return createMockResponse({ data: { dequeuePullRequest: { clientMutationId: "d" } } });
         }
         return createMockResponse({ data: {} });
       });
