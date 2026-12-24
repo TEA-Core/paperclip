@@ -4,7 +4,7 @@ import { KIMI_DISTRIBUTION_CLOSURE_SHA256 } from "../drivers/acpx/kimi-closure-p
 import { ANTIGRAVITY_DISTRIBUTION_PINS } from "../drivers/acpx/generated-profiles.js";
 import { canonicalNativeRuntimeContextDigest } from "../contracts/runtime-context.js";
 import { acpxProfileActivity } from "../drivers/acpx/profile-activity.js";
-import { createCursorTaskSubagentTracker, cursorDelegationId } from "../drivers/acpx/cursor-extensions.js";
+import { cursorDelegationId } from "../drivers/acpx/cursor-extensions.js";
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import { appendSemanticToolReceipt, readNativeSemanticReceipt, semanticInputSha256 } from "../drivers/semantic-tool-receipt.js";
 import { startRunnerToolBridge, type RunnerToolCall } from "../drivers/runner-tool-bridge.js";
@@ -240,50 +240,65 @@ describe("qualified ACPX runtime sidecar", () => {
     expect(emitted).toEqual([]);
   });
 
-  it("emits only runtime.rich_event for tracked Cursor task calls in the sidecar without duplicate runtime.event", () => {
-    const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
-    const start = source.indexOf("function createRuntimeEventStep(");
-    const end = source.indexOf("/** Turns whose native plan approval", start);
-    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
-    const emitted: Array<{ kind: string; event: Record<string, unknown>; turnId: string }> = [];
-    const buildStep = new Function(
-      "initializedAgent", "openParams", "acpxProfileActivity", "createAcpxToolEventNormalizer",
-      "createCursorTaskSubagentTracker", "claudeHookCanonicalEvent", "validateAcpxRichEvent",
-      "sanitizeRuntimeEvent", "withSidecarToolDetail", "boundRuntimeEventForNormalization",
-      "toolUseAdmission", "emit",
-      `${stripTypeScriptTypes(source.slice(start, end))}; return createRuntimeEventStep;`,
-    );
-    const createStep = buildStep(
-      "cursor", { agent: "cursor" }, acpxProfileActivity, () => (e: unknown) => e,
-      createCursorTaskSubagentTracker, () => null, validateAcpxRichEvent,
-      (e: unknown) => e, (e: unknown) => e, (e: unknown) => e,
-      null,
-      (kind: string, event: Record<string, unknown>, turnId: string) => emitted.push({ kind, event, turnId }),
-    );
-    const step = createStep("turn-1");
+  it("emits only runtime.rich_event for tracked Cursor task calls in the sidecar without duplicate runtime.event", async () => {
+    const root = mkdtempSync(join(tmpdir(), "acpx-cursor-task-events-"));
+    const loader = join(root, "provider-loader.mjs"), host = join(root, "cursor-task-host.mjs");
+    const baseHost = new URL("../test-support/acpx-blocked-output-host.mjs", import.meta.url).href;
     const toolCallId = "0_tool_57cf4165-6295-4ada-b751-5588de3fb";
-    step.accept({
-      type: "tool_call", tag: "tool_call", toolCallId,
-      title: "Task: Read alpha.txt", status: "pending",
-      rawInput: { _toolName: "task", description: "Read alpha.txt", prompt: "Read alpha.txt" },
-    });
-    step.accept({ type: "tool_call", tag: "tool_call_update", toolCallId, status: "in_progress" });
-    step.accept({
-      type: "tool_call", tag: "tool_call_update", toolCallId, status: "completed",
-      rawOutput: { durationMs: 31898, isBackground: false },
-    });
-    step.accept({
-      type: "tool_call", tag: "tool_call", toolCallId: "read-1",
-      title: "Read alpha.txt", status: "pending",
-      rawInput: { _toolName: "read_file", path: "alpha.txt" },
-    });
-    expect(emitted.map((entry) => [entry.kind, entry.event.eventType ?? entry.event.toolCallId])).toEqual([
+    const events = [
+      { type: "tool_call", tag: "tool_call", toolCallId, title: "Task: Read alpha.txt", status: "pending",
+        rawInput: { _toolName: "task", description: "Read alpha.txt", prompt: "Read alpha.txt" } },
+      { type: "tool_call", tag: "tool_call_update", toolCallId, status: "in_progress" },
+      { type: "tool_call", tag: "tool_call_update", toolCallId, status: "completed",
+        rawOutput: { durationMs: 31898, isBackground: false } },
+      { type: "tool_call", tag: "tool_call", toolCallId: "read-1", title: "Read alpha.txt", status: "pending",
+        rawInput: { _toolName: "read_file", path: "alpha.txt" } },
+    ];
+    writeFileSync(host, `import { AcpxRuntimeHost as BaseHost } from ${JSON.stringify(baseHost)};
+      export class AcpxRuntimeHost extends BaseHost {
+        static async open(options) { const host = await BaseHost.open(options); Object.setPrototypeOf(host, this.prototype); return host; }
+        startTurn({ requestId }) { return { requestId, promptStarted: Promise.resolve(),
+          result: Promise.resolve({ status: "completed" }), events: (async function* () {
+            for (const event of ${JSON.stringify(events)}) yield event;
+          })() }; }
+      }`);
+    writeFileSync(loader, `import { registerHooks } from "node:module";
+      import { pathToFileURL } from "node:url";
+      registerHooks({ resolve(specifier, context, next) {
+        if (context.parentURL?.includes("/acpx-runtime-sidecar.") && specifier.endsWith("/runtime-host.js"))
+          return { url: pathToFileURL(${JSON.stringify(host)}).href, shortCircuit: true };
+        return next(specifier, context);
+      } });`);
+    const sidecar = new SidecarProcess({loader, environment:{PAPERCLIP_TEST_OUTPUT_ROOT:root}});
+    children.add(sidecar);
+    const send = async (id:number, command:string, params:Record<string,unknown>) => {
+      sidecar.write({protocolVersion:ACPX_SIDECAR_PROTOCOL_VERSION,id,command,params});
+      expect(await sidecar.next(frame=>frame.id === id)).toMatchObject({ok:true});
+    };
+    try {
+      sidecar.write(initializeRequest(1,"cursor"));
+      expect(await sidecar.next(frame=>frame.id === 1)).toMatchObject({ok:true});
+      await send(2,"session.open",{agent:"cursor",model:"gpt-5.6-sol",runtimeDirectory:root,workingDirectory:root,
+        normalizedSessionId:"cursor-task-session",permissionMode:"deny-all",systemInstructions:"Test task events.",tools:[]});
+      await send(3,"run.attach",{runId:"cursor-task-run",catalogRevision:1,tools:[]});
+      await send(4,"turn.start",{turnId:"turn-1",message:"Read alpha.txt"});
+      const emitted = await Promise.all([
+        sidecar.next(frame=>frame.eventType === "runtime.rich_event" && (frame.payload as Record<string,unknown>).eventType === "delegation.started"),
+        sidecar.next(frame=>frame.eventType === "runtime.rich_event" && (frame.payload as Record<string,unknown>).eventType === "delegation.updated"),
+        sidecar.next(frame=>frame.eventType === "runtime.rich_event" && (frame.payload as Record<string,unknown>).eventType === "delegation.completed"),
+        sidecar.next(frame=>frame.eventType === "runtime.event" && (frame.payload as Record<string,unknown>).toolCallId === "read-1"),
+      ]);
+      expect(emitted.map((frame) => [frame.eventType, (frame.payload as Record<string,unknown>).eventType ?? (frame.payload as Record<string,unknown>).toolCallId])).toEqual([
       ["runtime.rich_event", "delegation.started"],
       ["runtime.rich_event", "delegation.updated"],
       ["runtime.rich_event", "delegation.completed"],
       ["runtime.event", "read-1"],
-    ]);
-    expect(emitted[0]!.event.itemId).toBe(cursorDelegationId(toolCallId));
+      ]);
+      expect((emitted[0]!.payload as Record<string,unknown>).itemId).toBe(cursorDelegationId(toolCallId));
+      await sidecar.next(frame=>frame.eventType === "runtime.turn_terminal");
+      expect(sidecar.pending(frame=>frame.eventType === "runtime.event" &&
+        (frame.payload as Record<string,unknown>).toolCallId === toolCallId)).toBe(0);
+    } finally {await sidecar.close();children.delete(sidecar);rmSync(root,{recursive:true,force:true});}
   });
 
   it.each(["projection", "validation", "emission"])("preserves standard usage when optional Cursor notice %s fails", async failure => {
