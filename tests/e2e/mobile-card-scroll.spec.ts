@@ -34,8 +34,6 @@ for (const surface of ["Chat", "Tasks"]) test(`long mobile approval cards scroll
   await page.route("**/api/workspace-preferences/me", route => route.fulfill({
     json: { ...preferences, coordinatorWorkspaceEnabled: true },
   }));
-  await page.route("**/api/announcements/current", route =>
-    route.fulfill({ status: 200, contentType: "application/json", body: "null" }));
   const agent = await json(await request.post(`${base}/agents`, { data: {
     name: "Mobile review agent", adapterType: "process", adapterConfig: { command: "/usr/bin/false" },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
