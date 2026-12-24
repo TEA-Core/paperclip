@@ -54,10 +54,10 @@ export type ManagedWorkspaceIdentity = {
 /**
  * Resolve the isolated instance id a worktree actually runs as.
  *
- * The worktree's `.paperclip/.env` pointer is authoritative because it is what
- * the guest process itself loads. The path-derived id is only a fallback for a
- * worktree provisioned before the pointer existed, and the two agree by
- * construction for anything Paperclip provisioned.
+ * The worktree's active state-directory `.env` pointer is authoritative because
+ * it is what the guest process itself loads. The path-derived id is only a
+ * fallback for a worktree provisioned before the pointer existed, and the two
+ * agree by construction for anything Paperclip provisioned.
  *
  * `stateDir` is the state directory holding that pointer. It defaults to the
  * canonical `.paperclip`; a caller that targets the uid-scoped state a running
