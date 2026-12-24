@@ -3614,7 +3614,12 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
           if (url === COMBINED_STATUS_URL) return respond({ state: "success", statuses: [RELEASE_STATUS] });
           if (url === GRAPHQL_URL) {
             const query = String(JSON.parse(String(init?.body)).query);
-            if (query.includes("disablePullRequestAutoMerge")) return respond({ data: {} });
+            if (query.includes("disablePullRequestAutoMerge")) {
+              return respond({ data: { disablePullRequestAutoMerge: { clientMutationId: "m" } } });
+            }
+            if (query.includes("dequeuePullRequest")) {
+              return respond({ data: { dequeuePullRequest: { clientMutationId: "m" } } });
+            }
             enables += 1;
             await revoke();
             return opts.revokeOn === "first-attempt-502" ? respond({}, false, 502) : respond(GRAPHQL_ARM_OK_BODY);
@@ -3689,7 +3694,12 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
               if (url === COMBINED_STATUS_URL) return respond({ state: "success", statuses: [RELEASE_STATUS] });
               if (url === GRAPHQL_URL) {
                 const query = String(JSON.parse(String(init?.body)).query);
-                if (query.includes("disablePullRequestAutoMerge")) return respond({ data: {} });
+                if (query.includes("disablePullRequestAutoMerge")) {
+                  return respond({ data: { disablePullRequestAutoMerge: { clientMutationId: "m" } } });
+                }
+                if (query.includes("dequeuePullRequest")) {
+                  return respond({ data: { dequeuePullRequest: { clientMutationId: "m" } } });
+                }
                 if (query.includes("mergePullRequest")) { directMerges += 1; return respond({ data: {} }); }
                 enables += 1;
                 await revoke({ issueId, agentId });
