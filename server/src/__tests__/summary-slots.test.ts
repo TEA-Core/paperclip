@@ -44,7 +44,7 @@ import { instanceSettingsService } from "../services/instance-settings.ts";
 import { cwdIsGitRepo, isProjectSummaryWorkspaceReuse, provisionNonGitSummaryDirectory, restoreArchivedProjectSummaryWorkspace } from "../services/summary-slot-workspace.ts";
 import { executionWorkspaceService } from "../services/execution-workspaces.ts";
 import { cleanupExecutionWorkspaceArtifacts } from "../services/workspace-runtime.ts";
-import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY } from "../services/summary-non-git-path.ts";
+import { deleteReclaimedSummaryWorkspaceRow, SUMMARY_NONGIT_METADATA_KEY, summaryNonGitDirectory } from "../services/summary-non-git-path.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -2511,13 +2511,16 @@ describeEmbeddedPostgres("summary slot service", () => {
         providerType: "local_fs",
         name: "Summary workspace",
         status: "active",
-        cwd: path.join(tmpdir(), "summary-reuse-predicate", issueId),
+        cwd: summaryNonGitDirectory(companyId, issueId),
         branchName: null,
         repoUrl: null,
         metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: true },
       }).returning();
       await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issueId));
       const issue = { id: issueId, executionWorkspaceId: workspace.id };
+      await expect(isProjectSummaryWorkspaceReuse(db, companyId, issue)).resolves.toBe(true);
+      // The row alone is the recognition: no slot needs to name the card yet.
+      await db.delete(summarySlots).where(eq(summarySlots.generatingIssueId, issueId));
       await expect(isProjectSummaryWorkspaceReuse(db, companyId, issue)).resolves.toBe(true);
       await db.update(executionWorkspaces).set({
         metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: false },
@@ -2544,7 +2547,9 @@ describeEmbeddedPostgres("summary slot service", () => {
         expect(info.mode & 0o7777).toBe(0o2770);
         const parentInfo = await stat(path.dirname(cwd));
         expect(parentInfo.gid).toBe(gid);
-        expect(parentInfo.mode & 0o2070).toBe(0o2070);
+        // Parents grant traverse only: group execute, never group write.
+        expect(parentInfo.mode & 0o0010).toBe(0o0010);
+        expect(parentInfo.mode & 0o0020).toBe(0);
       } finally {
         await rm(cwd, { recursive: true, force: true });
       }
