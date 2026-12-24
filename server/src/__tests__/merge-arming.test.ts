@@ -845,6 +845,7 @@ describeEmbeddedPostgres("armMergeOnApproval", () => {
         if (query.includes("disablePullRequestAutoMerge")) {
           if (!allowDisable) return createMockResponse({ errors: [{ message: "disable forbidden" }] }, false, 403);
           providerEnabled = false;
+          return createMockResponse({ data: { disablePullRequestAutoMerge: { clientMutationId: "m" } } });
         }
         return createMockResponse({ data: {} });
       });

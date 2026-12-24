@@ -491,6 +491,19 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     await expect(dequeuePullRequest("tok", "PR_node")).resolves.toMatchObject({ success: true });
   });
 
+  it("does not confirm dequeue from a malformed successful response", async () => {
+    mockGhFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: {} }),
+    } as unknown as Response);
+    await expect(dequeuePullRequest("tok", "PR_node")).resolves.toEqual({
+      success: false,
+      error: "unexpected GraphQL response",
+      status: 200,
+    });
+  });
+
   it("bounds and aborts a stalled dequeue response body", async () => {
     const signals: AbortSignal[] = [];
     mockGhFetch.mockImplementation((_url: string, init?: RequestInit) => {
@@ -4837,7 +4850,12 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
             enableSeen = true;
             await db.update(issues).set({ kvLabels: { "merge-hold": "true", "grade-required": "true" } }).where(eq(issues.id, issueId));
           }
-          return { ok: true, status: 200, json: async () => ({ data: {} }), headers: new Headers() } as unknown as Response;
+          const data = query.includes("disablePullRequestAutoMerge")
+            ? { disablePullRequestAutoMerge: { clientMutationId: "d" } }
+            : query.includes("dequeuePullRequest")
+              ? { dequeuePullRequest: { clientMutationId: "q" } }
+              : { enablePullRequestAutoMerge: { clientMutationId: "e" } };
+          return { ok: true, status: 200, json: async () => ({ data }), headers: new Headers() } as unknown as Response;
         }
         if (url === POST_STATUS_URL(GATE_HEAD)) return { ok: true, status: 200, json: async () => ({}), headers: new Headers() } as unknown as Response;
         throw new Error(`unmocked ghFetch URL: ${url}`);
@@ -4870,8 +4888,12 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       const bodies: string[] = [];
       mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
         if (url === GRAPHQL_URL) {
-          bodies.push(String(init?.body ?? ""));
-          return { ok: true, status: 200, json: async () => ({ data: {} }), headers: new Headers() } as unknown as Response;
+          const body = String(init?.body ?? "");
+          bodies.push(body);
+          const data = body.includes("disablePullRequestAutoMerge")
+            ? { disablePullRequestAutoMerge: { clientMutationId: "d" } }
+            : { dequeuePullRequest: { clientMutationId: "q" } };
+          return { ok: true, status: 200, json: async () => ({ data }), headers: new Headers() } as unknown as Response;
         }
         throw new Error(`unmocked ghFetch URL: ${url}`);
       });
@@ -4901,7 +4923,10 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
         if (token === "Bearer token-first" && query.includes(refusedMutation)) {
           return { ok: false, status: 403, json: async () => ({ errors: [{ message: "Resource not accessible by integration" }] }), headers: new Headers() } as unknown as Response;
         }
-        return { ok: true, status: 200, json: async () => ({ data: {} }), headers: new Headers() } as unknown as Response;
+        const data = query.includes("disablePullRequestAutoMerge")
+          ? { disablePullRequestAutoMerge: { clientMutationId: "d" } }
+          : { dequeuePullRequest: { clientMutationId: "q" } };
+        return { ok: true, status: 200, json: async () => ({ data }), headers: new Headers() } as unknown as Response;
       });
 
       const outcome = await undoMergeArm(db, companyId, issueId);
@@ -4913,6 +4938,28 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(callsByToken.get("Bearer token-second")?.some((query) => query.includes("dequeuePullRequest"))).toBe(true);
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       expect(row?.executionState).not.toHaveProperty("approvalStatus.autoMergeDisarm");
+    });
+
+    it.each(["disablePullRequestAutoMerge", "dequeuePullRequest"])("undo retains a pending disarm when %s returns malformed success", async (malformedMutation) => {
+      const issueId = await insertGateCard();
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url !== GRAPHQL_URL) throw new Error(`unmocked ghFetch URL: ${url}`);
+        const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+        if (query.includes(malformedMutation)) {
+          return { ok: true, status: 200, json: async () => ({ data: {} }), headers: new Headers() } as unknown as Response;
+        }
+        const data = query.includes("disablePullRequestAutoMerge")
+          ? { disablePullRequestAutoMerge: { clientMutationId: "d" } }
+          : { dequeuePullRequest: { clientMutationId: "q" } };
+        return { ok: true, status: 200, json: async () => ({ data }), headers: new Headers() } as unknown as Response;
+      });
+
+      const outcome = await undoMergeArm(db, companyId, issueId);
+
+      expect(outcome.kind).toBe("failed");
+      expect(outcome.message).toContain("unexpected GraphQL response");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(row?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm");
     });
 
     it("undo refuses when the card links multiple PRs", async () => {
@@ -5471,11 +5518,15 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
 
       it.each(revocations)("takes the arm back when %s while the enable call is in flight", async (_name, revoke) => {
         const { issueId, reviewerId } = await seedAuthorityCard();
-        mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
-          if (url !== GRAPHQL_URL) throw new Error(`unexpected ghFetch URL: ${url}`);
-          if (String(JSON.parse(String(init?.body)).query).includes("enablePullRequestAutoMerge")) await revoke({ issueId, reviewerId });
-          return okBody();
-        });
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url !== GRAPHQL_URL) throw new Error(`unexpected ghFetch URL: ${url}`);
+        const query = String(JSON.parse(String(init?.body)).query);
+        if (query.includes("enablePullRequestAutoMerge")) await revoke({ issueId, reviewerId });
+        if (query.includes("disablePullRequestAutoMerge")) {
+          return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "m" } } }) } as unknown as Response;
+        }
+        return okBody();
+      });
 
         const outcome = await armMergeOnApproval(db, companyId, issueId, decide, certifiedPr, { expectedHeadOid: AUTH_HEAD });
 
@@ -8013,7 +8064,7 @@ describe("disableAutoMerge (SUP-20772 round 10)", () => {
   });
 
   it("retries a transient failure and reports the disable that went through", async () => {
-    mockGhFetch.mockResolvedValueOnce(answer(502)).mockResolvedValueOnce(answer(200, { data: {} }));
+    mockGhFetch.mockResolvedValueOnce(answer(502)).mockResolvedValueOnce(answer(200, { data: { disablePullRequestAutoMerge: { clientMutationId: "m" } } }));
 
     const result = await disableAutoMerge("t", NODE, { retryDelayMs: 5 });
 
@@ -8029,6 +8080,16 @@ describe("disableAutoMerge (SUP-20772 round 10)", () => {
     expect(result.success).toBe(false);
     expect(result.status).toBe(403);
     expect(mockGhFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not confirm disable from a malformed successful response", async () => {
+    mockGhFetch.mockResolvedValue(answer(200, { data: {} }));
+
+    await expect(disableAutoMerge("t", NODE)).resolves.toEqual({
+      success: false,
+      error: "unexpected GraphQL response",
+      status: 200,
+    });
   });
 
   it("counts 'auto-merge is not enabled' as off, but not 'already merged'", async () => {

@@ -1539,6 +1539,10 @@ export async function disableAutoMerge(
           if (/auto[- ]?merge (?:is )?not (?:currently )?enabled|is not enabled/i.test(message)) return { success: true, error: null, status: response.status, transient: false };
           return { success: false, error: message, status: response.status, transient: false };
         }
+        const data = body?.data as Record<string, unknown> | undefined;
+        if (!data || typeof data.disablePullRequestAutoMerge !== "object" || data.disablePullRequestAutoMerge === null) {
+          return { success: false, error: "unexpected GraphQL response", status: response.status, transient: false };
+        }
         return { success: true, error: null, status: response.status, transient: false };
       })();
       work.catch(() => undefined);
@@ -7562,6 +7566,10 @@ export async function dequeuePullRequest(
         return { success: true, error: null, status: response.status };
       }
       return { success: false, error: message, status: response.status };
+    }
+    const data = body?.data as Record<string, unknown> | undefined;
+    if (!data || typeof data.dequeuePullRequest !== "object" || data.dequeuePullRequest === null) {
+      return { success: false, error: "unexpected GraphQL response", status: response.status };
     }
     return { success: true, error: null, status: response.status };
   } catch {
