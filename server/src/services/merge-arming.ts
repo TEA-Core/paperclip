@@ -7421,11 +7421,11 @@ export interface RaGradeCommentsResult {
 const RA_GRADE_MAX_PAGES = 10;
 const GITHUB_GATE_OPERATION_TIMEOUT_MS = 10_000;
 
-async function boundedGateFetch(
+async function boundedGateJson(
   url: string,
   init: RequestInit,
   timeoutMs: number,
-): Promise<{ response: Response | null; error: string | null }> {
+): Promise<{ response: Pick<Response, "ok" | "status"> | null; body: unknown; error: string | null }> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<"timeout">((resolve) => {
@@ -7435,14 +7435,18 @@ async function boundedGateFetch(
     }, timeoutMs);
   });
   try {
-    const request = ghFetch(url, { ...init, signal: controller.signal });
-    request.catch(() => undefined);
-    const result = await Promise.race([request, timedOut]);
+    const requestAndBody = (async () => {
+      const response = await ghFetch(url, { ...init, signal: controller.signal });
+      const body = await response.json().catch(() => null);
+      return { response: { ok: response.ok, status: response.status }, body };
+    })();
+    requestAndBody.catch(() => undefined);
+    const result = await Promise.race([requestAndBody, timedOut]);
     return result === "timeout"
-      ? { response: null, error: `timeout after ${timeoutMs}ms` }
-      : { response: result, error: null };
+      ? { response: null, body: null, error: `timeout after ${timeoutMs}ms` }
+      : { ...result, error: null };
   } catch {
-    return { response: null, error: "network_error" };
+    return { response: null, body: null, error: "network_error" };
   } finally {
     clearTimeout(timer);
   }
@@ -7464,7 +7468,7 @@ export async function fetchPullRequestComments(
   const deadline = Date.now() + (options.timeoutMs ?? GITHUB_GATE_OPERATION_TIMEOUT_MS);
   for (let page = 1; page <= RA_GRADE_MAX_PAGES; page++) {
     const url = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments?per_page=100&page=${page}`;
-    const fetched = await boundedGateFetch(url, {
+    const fetched = await boundedGateJson(url, {
       headers: {
         accept: "application/vnd.github+json",
         authorization: `Bearer ${token}`,
@@ -7477,7 +7481,7 @@ export async function fetchPullRequestComments(
     if (!response.ok) {
       return { ok: false, comments: [], status: response.status, error: `HTTP ${response.status}` };
     }
-    const body = (await response.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+    const body = fetched.body as Array<Record<string, unknown>> | null;
     if (!Array.isArray(body)) {
       return { ok: false, comments: [], status: response.status, error: "unexpected comment list body" };
     }
@@ -7539,7 +7543,7 @@ export async function dequeuePullRequest(
   options: { timeoutMs?: number } = {},
 ): Promise<{ success: boolean; error: string | null; status: number }> {
   const query = `mutation { dequeuePullRequest(input: { id: "${nodeId}" }) { clientMutationId } }`;
-  const fetched = await boundedGateFetch(GITHUB_GRAPHQL_URL, {
+  const fetched = await boundedGateJson(GITHUB_GRAPHQL_URL, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
     body: JSON.stringify({ query }),
@@ -7547,7 +7551,7 @@ export async function dequeuePullRequest(
   if (!fetched.response) return { success: false, error: fetched.error, status: 0 };
   try {
     const response = fetched.response;
-    const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    const body = fetched.body as Record<string, unknown> | null;
     const errors = body?.errors as Array<{ message?: string }> | undefined;
     if (!response.ok) {
       return { success: false, error: errors?.[0]?.message ?? `HTTP ${response.status}`, status: response.status };

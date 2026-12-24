@@ -452,11 +452,11 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     ]);
   });
 
-  it("bounds and aborts a stalled comment read", async () => {
+  it("bounds and aborts a stalled comment response body", async () => {
     const signals: AbortSignal[] = [];
     mockGhFetch.mockImplementation((_url: string, init?: RequestInit) => {
       signals.push(init!.signal as AbortSignal);
-      return new Promise(() => {});
+      return Promise.resolve({ ok: true, status: 200, json: () => new Promise(() => {}) } as unknown as Response);
     });
     await expect(fetchPullRequestComments("tok", OWNER, REPO, 42, { timeoutMs: 20 })).resolves.toMatchObject({
       ok: false,
@@ -491,11 +491,11 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     await expect(dequeuePullRequest("tok", "PR_node")).resolves.toMatchObject({ success: true });
   });
 
-  it("bounds and aborts a stalled dequeue", async () => {
+  it("bounds and aborts a stalled dequeue response body", async () => {
     const signals: AbortSignal[] = [];
     mockGhFetch.mockImplementation((_url: string, init?: RequestInit) => {
       signals.push(init!.signal as AbortSignal);
-      return new Promise(() => {});
+      return Promise.resolve({ ok: true, status: 200, json: () => new Promise(() => {}) } as unknown as Response);
     });
     await expect(dequeuePullRequest("tok", "PR_node", { timeoutMs: 20 })).resolves.toEqual({
       success: false,
