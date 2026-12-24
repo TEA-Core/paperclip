@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -144,8 +144,12 @@ describeEmbeddedPostgres("heartbeat project summary workspace mode", () => {
     });
     const checkout = await mkdtemp(path.join(tmpdir(), "summary-heartbeat-git-"));
     await execFileAsync("git", ["init", checkout]);
+    await writeFile(path.join(checkout, "README.md"), "fixture\n");
+    await execFileAsync("git", ["-C", checkout, "add", "."]);
+    await execFileAsync("git", ["-C", checkout, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "init"]);
+    const projectWorkspaceId = randomUUID();
     await db.insert(projectWorkspaces).values({
-      id: randomUUID(),
+      id: projectWorkspaceId,
       companyId,
       projectId,
       name: "Primary",
@@ -166,7 +170,7 @@ describeEmbeddedPostgres("heartbeat project summary workspace mode", () => {
       permissions: {},
       metadata: withBuiltInAgentMarker(null, { key: "summarizer", featureKeys: ["summarizer"] }),
     });
-    return { companyId, projectId, agentId, checkout };
+    return { companyId, projectId, projectWorkspaceId, agentId, checkout };
   }
 
   async function generateAndInvoke(
@@ -242,6 +246,49 @@ describeEmbeddedPostgres("heartbeat project summary workspace mode", () => {
     });
     const result = await generateAndInvoke(seed);
     await expectSummaryRunSucceeded(seed, result);
+  });
+
+  it("still isolates a non-summary card in the same isolated + override-forbidden project", async () => {
+    const seed = await seedProjectSummary({
+      enabled: true,
+      defaultMode: "isolated_workspace",
+      allowIssueOverride: false,
+    });
+    const previousExperimental = await instanceSettingsService(db).getExperimental();
+    await instanceSettingsService(db).updateExperimental({
+      enableIsolatedWorkspaces: true,
+      enableIsolatedWorkspacesByDefault: true,
+    });
+    try {
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId: seed.companyId,
+        projectId: seed.projectId,
+        projectWorkspaceId: seed.projectWorkspaceId,
+        title: "Ordinary repository task",
+        status: "todo",
+        priority: "medium",
+        deliveryRequirement: "repository_delivery",
+        assigneeAgentId: seed.agentId,
+        responsibleUserId: "responsible-user",
+      });
+      const run = await heartbeat.invoke(seed.agentId, "on_demand", { issueId }, "manual");
+      expect(run).not.toBeNull();
+      const finished = await waitForRunToFinish(heartbeat, run!.id);
+      expect(finished?.status, finished?.error ?? undefined).toBe("succeeded");
+      const worktrees = await db.select().from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.companyId, seed.companyId),
+        eq(executionWorkspaces.strategyType, "git_worktree"),
+      ));
+      expect(worktrees.length).toBeGreaterThan(0);
+    } finally {
+      await instanceSettingsService(db).updateExperimental({
+        enableIsolatedWorkspaces: previousExperimental.enableIsolatedWorkspaces,
+        enableIsolatedWorkspacesByDefault: previousExperimental.enableIsolatedWorkspacesByDefault,
+      });
+      await rm(seed.checkout, { recursive: true, force: true });
+    }
   });
 
   it("runs a project summary in its dedicated folder when isolated + override-forbidden is set after generate", async () => {
