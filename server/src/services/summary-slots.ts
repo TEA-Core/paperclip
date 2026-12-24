@@ -41,7 +41,6 @@ import {
 } from "./summary-slot-finalization.js";
 import {
   bindDedicatedNonGitSummaryWorkspace,
-  chooseProjectSummaryWorkspace,
 } from "./summary-slot-workspace.js";
 
 /** Built-in agent key for the Summarizer bundle (see PAP-13920). */
@@ -837,34 +836,18 @@ export function summarySlotService(db: Db) {
     // Project scope only. Passing the null workspace ids is an explicit override
     // that skips the record-only git_worktree default; it does not by itself
     // leave the shared checkout. Choose a non-git cwd, and do not omit the keys.
-    const projectSummaryChoice = sel.scopeKind === "project" && projectId
-      ? await chooseProjectSummaryWorkspace(db, {
-          companyId: sel.companyId,
-          projectId,
-          agentId: summarizerAgentId,
-          issueId: generationIssueId,
-        })
-      : null;
+    const needsDedicatedSummaryWorkspace = sel.scopeKind === "project" && Boolean(projectId);
     const created = await issuesSvc.create(sel.companyId, {
       id: generationIssueId,
       projectId,
       projectWorkspaceId,
       executionWorkspaceId,
-      ...(projectSummaryChoice?.kind === "agent_default"
-        ? {
-            executionWorkspacePreference: "agent_default" as const,
-            // The heartbeat mode resolver reads settings, not the preference:
-            // without this the card resolves the project/operator isolated
-            // default and gets its own git_worktree.
-            executionWorkspaceSettings: { mode: "agent_default" as const },
-          }
-        : {}),
       title: generationIssueTitle(sel, createdAt),
       description,
       status: "todo",
       priority: "medium",
       deliveryRequirement: "record_only",
-      assigneeAgentId: projectSummaryChoice?.kind === "dedicated_non_git"
+      assigneeAgentId: needsDedicatedSummaryWorkspace
         ? null
         : summarizerAgentId,
       createdByAgentId: actor.agentId ?? null,
@@ -884,7 +867,7 @@ export function summarySlotService(db: Db) {
     });
     let generationIssue: NonNullable<Awaited<ReturnType<typeof issuesSvc.getById>>> = created;
     if (
-      projectSummaryChoice?.kind === "dedicated_non_git" &&
+      needsDedicatedSummaryWorkspace &&
       created.id === generationIssueId &&
       projectId
     ) {
