@@ -679,6 +679,39 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       expect(githubPullRequests.reads).toContain(deliveringPullRequestRead);
     });
 
+    it.each([
+      // Capitals on the card's repository name; the link row is lower case.
+      ["capitals on the card, a url", "PaperClip", { url: "https://github.com/tea-core/paperclip/pull/1488" }],
+      ["capitals on the card, an externalId", "PaperClip", { url: null as string | null, externalId: "TEA-Core/paperclip#1488" }],
+      [
+        "capitals on the card, metadata",
+        "PaperClip",
+        { url: null as string | null, externalId: null as string | null, metadata: { repository: "tea-core/paperclip", prNumber: 1488 } },
+      ],
+      // Capitals on the link row; the card's repository name is lower case.
+      ["capitals on the link, a url", "paperclip", { url: "https://github.com/TEA-Core/PaperClip/pull/1488", externalId: null as string | null }],
+      ["capitals on the link, an externalId", "paperclip", { url: null as string | null, externalId: "TEA-Core/PaperClip#1488" }],
+      [
+        "capitals on the link, metadata",
+        "paperclip",
+        { url: null as string | null, externalId: null as string | null, metadata: { repo: "TEA-Core/PaperClip", number: 1488 } },
+      ],
+    ])("matches the card's repository name and the sibling link across letter case: %s", async (_label, cardRepo, columns) => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await db.update(executionWorkspaces).set({ repoUrl: `https://github.com/TEA-Core/${cardRepo}` });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId);
+      await db.update(issueWorkProducts).set(columns).where(eq(issueWorkProducts.issueId, siblingIssueId));
+      stubPullRequest(mergedPullRequest(), { owner: "TEA-Core", repo: cardRepo, pullRequestNumber: 1488 });
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect((await readDecisions(issueId))[0]?.outcome).toBe("cancelled");
+      expect(githubPullRequests.reads).toContain(`https://api.github.com/repos/TEA-Core/${cardRepo}/pulls/1488`);
+    });
+
     it("trims the declared owner and repo before matching them", async () => {
       const { issueId } = await seededSupersededClose();
 
