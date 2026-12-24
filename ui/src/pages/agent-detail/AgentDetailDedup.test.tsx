@@ -516,6 +516,29 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     });
   });
 
+  it("keeps a newer cached alias record when an older lookup completes", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    const older = makeAgent({
+      companyId,
+      name: "Older lookup",
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    const newer = {
+      ...older,
+      name: "Newer cached record",
+      updatedAt: new Date(older.updatedAt.getTime() + 1000),
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(agentDetailQueryKey(older.id, companyId), newer);
+    mockAgentsApi.get.mockResolvedValueOnce(older);
+
+    await fetchAgentDetailWithAliases(queryClient, older.urlKey, companyId);
+
+    expect(queryClient.getQueryData(agentDetailQueryKey(older.id, companyId))).toMatchObject({
+      name: "Newer cached record",
+    });
+  });
+
   it("starts a fresh detail fetch on invalidation after save and prevents a late pre-save response from overwriting cache", async () => {
     const companyId = "00000000-0000-4000-8000-000000000099";
     const staleAgent = makeAgent({ companyId, name: "Before Save" });

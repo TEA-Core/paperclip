@@ -907,6 +907,10 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       undefined,
       { preloaded: {} },
     );
+    expect(oracle.get(doneRelationBlocked!.id)?.terminalBlocker).toMatchObject({
+      id: doneBlocker!.id,
+      identifier: "BLK-2",
+    });
     const res = await request(app(f.actor))
       .get(url(f.companyId))
       .query({ ids: allBlocked.map((r) => r.id).join(",") })

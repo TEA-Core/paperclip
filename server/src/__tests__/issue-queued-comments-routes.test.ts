@@ -40,7 +40,7 @@ import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
-import { queuedCommentQueueRevision } from "../services/issue-queued-comment-queue.js";
+import { queuedCommentQueueRevision, readQueuedCommentsIssueContext } from "../services/issue-queued-comment-queue.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { initializeRunIdentity, reconcileSteeredIdentity } from "../services/run-identity.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
@@ -2753,6 +2753,21 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(successor.status).toBe("queued");
     expect(successor.contextSnapshot?.wakeCommentIds).toEqual(seeded.commentIds);
   });
+  it("preserves creator and conversation identity for queue authorization and held-message reads", async () => {
+    const f = await seedQueue();
+    await db.update(issues).set({
+      createdByAgentId: f.agentId,
+      conversationAgentId: f.agentId,
+      conversationUserId: "queue-owner",
+      conversationState: "active",
+    }).where(eq(issues.id, f.issueId));
+
+    expect(await readQueuedCommentsIssueContext(db, f.issueId)).toMatchObject({
+      createdByAgentId: f.agentId,
+      conversationAgentId: f.agentId,
+    });
+  });
+
   it("serves empty queued-comments for UUID and identifier without full issue, labels, active-run, or redaction queries, and keeps auth/redaction/held parity", async () => {
     const f = await seedQueue();
     await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));

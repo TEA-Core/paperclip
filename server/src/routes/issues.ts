@@ -28212,9 +28212,6 @@ export function issueRoutes(
       ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
       ...(updateFields.parentId !== undefined ? { parentDepthPolicy } : {}),
       ...(expectedParentId !== undefined ? { expectedParentId } : {}),
-      ...(expectedPersonalProjectResponsibleUserId !== undefined
-        ? { expectedPersonalProjectResponsibleUserId }
-        : {}),
       workspaceSelectionActor: req.actor,
       expectedExecutionPolicy:
         expectedExecutionPolicy === undefined && executionPolicyWriteRequested && req.actor.type !== "board"

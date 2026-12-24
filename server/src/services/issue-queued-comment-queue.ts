@@ -166,7 +166,6 @@ const queuedCommentsIssueContextColumns = {
   responsibleUserId: issues.responsibleUserId,
   executionWorkspaceId: issues.executionWorkspaceId,
   conversationAgentId: issues.conversationAgentId,
-  conversationUserId: issues.conversationUserId,
   executionRunId: issues.executionRunId,
 };
 

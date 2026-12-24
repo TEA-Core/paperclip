@@ -1372,6 +1372,35 @@ describe("Inbox toolbar", () => {
     } finally { await act(() => root.unmount()); client.clear(); }
   });
 
+  it("refreshes a fresh cached Mine list when returning to an earlier account", async () => {
+    routerMock.location.pathname = "/inbox/mine";
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+    const root = createRoot(container);
+    let currentUserId = "local-board";
+    const sourceKey = (userId: string) => [...queryKeys.issues.listMineByMe("company-1"), "index", "with-routine-executions", "live-descendant-summary", 100, userId];
+    for (const userId of ["local-board", "next-account"]) {
+      client.setQueryData(sourceKey(userId), [createIssue({ title: `${userId} task` })]);
+    }
+    client.setQueryData(queryKeys.auth.session, { user: { id: currentUserId }, session: { userId: currentUserId } });
+    apiMocks.inboxMine.mockImplementation(async () => createMineSnapshot({
+      userId: currentUserId,
+      issues: [createIssue({ title: `${currentUserId} task` })],
+    }));
+    try {
+      await act(() => root.render(<QueryClientProvider client={client}><Inbox /></QueryClientProvider>));
+      await vi.waitFor(() => expect(container.textContent).toContain("local-board task"));
+      expect(apiMocks.inboxMine).toHaveBeenCalledTimes(1);
+      currentUserId = "next-account";
+      await act(() => { client.setQueryData(queryKeys.auth.session, { user: { id: currentUserId }, session: { userId: currentUserId } }); });
+      await vi.waitFor(() => expect(apiMocks.inboxMine).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(container.textContent).toContain("next-account task"));
+      currentUserId = "local-board";
+      await act(() => { client.setQueryData(queryKeys.auth.session, { user: { id: currentUserId }, session: { userId: currentUserId } }); });
+      await vi.waitFor(() => expect(apiMocks.inboxMine).toHaveBeenCalledTimes(3));
+      await vi.waitFor(() => expect(container.textContent).toContain("local-board task"));
+    } finally { await act(() => root.unmount()); client.clear(); }
+  });
+
   it("cannot reuse another account's private parent caption in a cached Mine fallback", async () => {
     routerMock.location.pathname = "/inbox/mine";
     localStorage.setItem("paperclip:inbox:nesting", "false");
