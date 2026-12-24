@@ -2430,6 +2430,7 @@ const AGENT_ALLOW_GUARD =
 const REQUEST_FIELD_GUARD = /if\s*\(\s*req\.body\.[A-Za-z_$][\w$]*\s*\)\s*\{[\s\S]*?\n\s*\}/g;
 const IA_ASSERT = /assertInstanceAdmin\s*\(/;
 const BOARD_ASSERT = /assertBoard\s*\(|assertBoardOrgAccess\s*\(/;
+const BOARD_LIFECYCLE_ASSERT = /assertCompanyLifecycleAccess\s*\(/;
 
 type AuthBlock = { file: string; text: string };
 
@@ -2714,12 +2715,12 @@ function isBoardGuardHelper(helperBody: string): boolean {
 // Only top-of-body gates count: a board-reject reached only through a sub-branch
 // (e.g. `if (filter === "me")`) or an agent-success path leaves the route
 // agent-callable, so it is not classified board-only.
-function deriveAuthLevel(block: AuthBlock | undefined): "instance_admin" | "board" | null {
+function deriveAuthLevel(block: AuthBlock | undefined, includeLifecycleHelper = false): "instance_admin" | "board" | null {
   if (!block) return null;
   const text = block.text.replace(AGENT_ALLOW_GUARD, " ").replace(REQUEST_FIELD_GUARD, " ");
   let sawBoard = false;
   let sawIa = false;
-  if (BOARD_ASSERT.test(text)) sawBoard = true;
+  if (BOARD_ASSERT.test(text) || (includeLifecycleHelper && BOARD_LIFECYCLE_ASSERT.test(text))) sawBoard = true;
   if (IA_ASSERT.test(text)) sawIa = true;
   if (sawIa) return "instance_admin";
   if (sawBoard) return "board";
@@ -2850,7 +2851,7 @@ describe("openapi auth parity (SUP-14798)", () => {
         block,
         `${route}: could not locate its route registration in server/src/routes (cannot classify)`,
       ).toBeDefined();
-      const derived = deriveAuthLevel(block);
+      const derived = deriveAuthLevel(block, true);
       expect(
         derived,
         `${route}: handler has no ${

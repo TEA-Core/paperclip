@@ -384,12 +384,11 @@ export async function startServer(): Promise<StartedServer> {
 async function startServerWithDatabaseTeardown(
   startupDatabase: StartupDatabaseTeardown,
 ): Promise<StartedServer> {
+  process.umask(0o002);
   setStartupRecoveryPhase("starting");
   markServerEnvironment();
   setRemoteCommandEnvironmentReporter((entry) => logger.warn(entry, "Removed inherited settings from a remote command"));
   warnIfUnsupportedNodeVersion(process.versions.node, (message) => logger.warn(message));
-
-  process.umask(0o002);
   // Tracing must be active (or have failed and logged) before the first DB
   // connection or the HTTP server exists — see instrumentation.ts.
   await instrumentationReady;

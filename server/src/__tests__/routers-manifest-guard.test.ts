@@ -1321,8 +1321,10 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       "readAgentFile", "snapshotAgentFiles",
     ].sort());
     expect(Object.keys(instructionsExports).sort()).toEqual([
-      "agentInstructionsBundleMode", "agentInstructionsService", "assertEphemeralAgentInstructions",
-      "deriveBundleState", "resolveManagedInstructionsRoot", "syncInstructionsBundleConfigFromFilePath",
+      "ENTRY_KEY", "FILE_KEY", "MANAGED_INSTRUCTIONS_STORAGE_MESSAGE", "MODE_KEY", "ROOT_KEY",
+      "agentInstructionsBundleMode", "agentInstructionsService", "asString", "assertEphemeralAgentInstructions",
+      "deriveBundleState", "instructionLocationPaths", "permittedInstructionsRoot", "resolveManagedInstructionsRoot",
+      "syncInstructionsBundleConfigFromFilePath",
     ].sort());
     const storeClassification: Record<string, string> = {
       locked: "boundary-adopts-and-authorizes",

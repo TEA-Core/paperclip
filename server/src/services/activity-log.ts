@@ -90,6 +90,7 @@ export interface LogActivityInput {
   details?: Record<string, unknown> | null;
   responsibleUserIdOverride?: string | null;
   authorization?: { action: string; operation: string; reason: string };
+  createdAt?: Date;
 }
 
 
@@ -338,6 +339,7 @@ function buildActivityLogRow(
     boardApiKeyId,
     responsibleUserId,
     details: redactedDetails,
+    ...(input.createdAt ? { createdAt: input.createdAt } : {}),
   };
 }
 

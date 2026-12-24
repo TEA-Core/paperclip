@@ -3421,27 +3421,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 
   async function processPendingDeliveries(limit = 25, onlyDeliveryId?: string, maintenance = true) {
     await settleRejectedInboundWakeups(onlyDeliveryId);
-    // Provider-visible effects that are not backed by a task publication use
-    // chat_actions as their outbox. Reconcile them before inbound deliveries
-    // so a crashed processing claim is quarantined before the delivery worker
-    // could otherwise replay it.
-    const actionRecovery = onlyDeliveryId || !maintenance ? null : Promise.allSettled([
-      processPendingChatMaintenance(limit), processFailedChatRunRetries(limit),
-      processPendingGitHubWebhookIngress(limit),
-      processPendingProviderEffects(limit), processPendingSlackBoardMessages(limit),
-      processPendingSlackTaskStarts(limit), processPendingReceiptReactions(limit),
-      processPendingSlackSessionStops(limit), slackRegistration.processPendingVerificationMessages(limit),
-    ]);
-    const reactionRecovery = processPendingReactionDeliveries(
-      limit,
-      onlyDeliveryId,
-    ).catch((error) => {
-      logger.warn(
-        { error: redactError(error) },
-        "chat reaction-link recovery selection failed",
-      );
-      return 0;
-    });
     let ordinaryFailed = false;
     let ordinaryError: unknown = null;
     let rows: DeliveryRow[] = [];
@@ -3555,6 +3534,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     // Provider recovery runs independently so a slow Slack Web API request
     // cannot hold unrelated verified inbound messages behind it. Callers that
     // explicitly replay one delivery skip these global sweeps entirely.
+    const actionRecovery = onlyDeliveryId || !maintenance ? null : Promise.allSettled([
+      processPendingChatMaintenance(limit), processFailedChatRunRetries(limit),
+      processPendingGitHubWebhookIngress(limit),
+      processPendingProviderEffects(limit), processPendingSlackBoardMessages(limit),
+      processPendingSlackTaskStarts(limit), processPendingReceiptReactions(limit),
+      processPendingSlackSessionStops(limit), slackRegistration.processPendingVerificationMessages(limit),
+    ]);
+    const reactionRecovery = processPendingReactionDeliveries(
+      limit,
+      onlyDeliveryId,
+    ).catch((error) => {
+      logger.warn(
+        { error: redactError(error) },
+        "chat reaction-link recovery selection failed",
+      );
+      return 0;
+    });
     if (actionRecovery) await actionRecovery;
     const reactionCount = await reactionRecovery;
     if (ordinaryFailed) throw ordinaryError;

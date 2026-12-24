@@ -2488,13 +2488,13 @@ describe("IssuesList", () => {
     });
   });
 
-  it("does not request workspace summaries when no workspace ids are referenced", async () => {
+  it("uses referenced workspace summaries instead of the full workspace list on the issues page", async () => {
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableIsolatedWorkspaces: true });
     mockExecutionWorkspacesApi.listSummariesByIds.mockResolvedValue([]);
 
     const { root } = renderWithQueryClient(
       <IssuesList
-        issues={[createIssue()]}
+        issues={[createIssue({ executionWorkspaceId: "execution-workspace-1" })]}
         agents={[]}
         projects={[]}
         viewStateKey="paperclip:test-issues"
@@ -2504,8 +2504,7 @@ describe("IssuesList", () => {
     );
 
     await waitForAssertion(() => {
-      expect(container.textContent).toContain("PAP-1");
-      expect(mockExecutionWorkspacesApi.listSummariesByIds).not.toHaveBeenCalled();
+      expect(mockExecutionWorkspacesApi.listSummariesByIds).toHaveBeenCalledWith("company-1", ["execution-workspace-1"]);
       expect(mockExecutionWorkspacesApi.listSummaries).not.toHaveBeenCalled();
       expect(mockExecutionWorkspacesApi.list).not.toHaveBeenCalled();
     });

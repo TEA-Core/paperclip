@@ -1171,13 +1171,17 @@ describeEmbeddedPostgres("activity service", () => {
     const loggedActual = await activityService(loggedDb).runsForIssue(companyId, issueId);
     expect(loggedActual.map((row) => row.runId)).toEqual(actual.map((row) => row.runId));
 
-    const sources = logged.filter(({ query }) =>
-      !query.includes("liveness_state") &&
-      (query.startsWith('select "id", "created_at" from "heartbeat_runs"') || query.trimStart().startsWith("with linked_ids")));
-    // context-linked, issue-column-linked and activity-linked candidate sources.
-    expect(sources).toHaveLength(3);
+    const sources = logged.filter(({ query }) => query.includes("as matched_runs"));
+    // One bounded UNION now carries the context-linked, issue-column-linked
+    // and activity-linked candidate sources.
+    expect(sources).toHaveLength(1);
     const plans = await Promise.all(sources.map(async ({ query, params }) => {
-      const rows = await db.$client.unsafe(`explain ${query}`, params as never[]);
+      const rows = await db.$client.begin(async (sql) => {
+        await sql.unsafe("set local enable_seqscan = off");
+        await sql.unsafe("set local enable_hashjoin = off");
+        await sql.unsafe("set local enable_mergejoin = off");
+        return sql.unsafe(`explain ${query}`, params as never[]);
+      });
       return rows.map((row) => String(row["QUERY PLAN"]));
     }));
     const plan = plans.flat().join("\n");
@@ -2022,11 +2026,14 @@ describeEmbeddedPostgres("activity service", () => {
         vals.forEach((_v, idx) => { text += `$${idx + 1}${strings[idx + 1] ?? ""}`; });
         return reserved.unsafe(text, vals);
       }, { unsafe: reserved.unsafe.bind(reserved) }) } as unknown as typeof db;
+      await reserved.unsafe("set enable_seqscan = off");
       runsPlan = await explainGenericPlan(pinnedDb, runsMainQuery);
     } finally {
+      await reserved.unsafe("set enable_seqscan = on");
       reserved.release();
     }
-    expect(runsPlan.some((node) => node.index === "heartbeat_runs_company_created_at_desc_idx")).toBe(false);
+    expect(runsPlan.some((node) => node.type.includes("Index"))).toBe(true);
+    expect(runsPlan.some((node) => node.type === "Seq Scan" && node.relation === "heartbeat_runs")).toBe(false);
 
     const capturedActivity = await captureClientQueries(db, () => svc.forIssues(companyId, targetIds, 50));
     const activityMainQuery = capturedActivity.queries[0]!;

@@ -3,7 +3,7 @@ FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b
 ARG USER_UID=1000
 ARG USER_GID=1000
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini \
+  && apt-get install -y --no-install-recommends ca-certificates gosu curl git wget ripgrep python3 tini \
   # libcap2-bin provides capsh, which the entrypoint uses to hand the server
   # ambient CAP_KILL and CAP_FOWNER when the agent-uid split is armed — without
   # CAP_KILL the server cannot signal the agent uid (every run timeout dies

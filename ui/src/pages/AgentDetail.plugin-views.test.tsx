@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentDetail } from "./AgentDetail";
 import { parseAgentDetailView } from "./agent-detail-navigation";
 import { DialogProvider } from "../context/DialogContext";
+import { ToastProvider } from "../context/ToastContext";
 
 const AGENT_ID = "11111111-2222-4333-8444-555555555555";
 
@@ -217,14 +218,16 @@ async function renderAt(path: string) {
     root.render(
       <QueryClientProvider client={queryClient}>
         <DialogProvider>
-          <MemoryRouter initialEntries={[path]} useTransitions={false}>
+          <ToastProvider>
+            <MemoryRouter initialEntries={[path]} useTransitions={false}>
             <LocationProbe />
             <Routes>
               <Route path="/:companyPrefix/agents/:agentId/overview" element={<p data-testid="overview-landing">overview</p>} />
               <Route path="/:companyPrefix/agents/:agentId/:tab" element={<AgentDetail />} />
               <Route path="/:companyPrefix/agents/:agentId/runs/:runId" element={<AgentDetail />} />
             </Routes>
-          </MemoryRouter>
+            </MemoryRouter>
+          </ToastProvider>
         </DialogProvider>
       </QueryClientProvider>,
     );

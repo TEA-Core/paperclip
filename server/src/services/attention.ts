@@ -2570,8 +2570,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
         for (const issue of blockedIssues) {
           const descriptor = issue.unblockDescriptor;
+          const blockerAttention = blockerAttentionOf(issue);
           const humanOwnerMatches = descriptor?.owner === "board"
             || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
+          const selfOwnedWithLiveBlocker = typeof descriptor?.owner === "object" && "agentId" in descriptor.owner
+            && descriptor.owner.agentId === issue.assigneeAgentId
+            && blockerAttention?.blockingTreeLive;
           const parkedWithLiveWait = descriptor && humanOwnerMatches && parkedUnblockHasLiveWait({
             issue,
             assigneeViable: issue.assigneeAgentId
@@ -2579,7 +2583,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               : false,
             now,
           });
-          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue) && !parkedWithLiveWait) {
+          if (descriptor && (humanOwnerMatches || selfOwnedWithLiveBlocker) && isProspectiveBlockedTransition(issue) && !parkedWithLiveWait) {
             const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
             const ownerDedupKey = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;
             if (!summaryOnly) {
@@ -2597,7 +2601,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 { id: "reassign", label: "Reassign", description: "Route this blocked issue to another owner." },
               ),
               inlineResolvable: false,
-              entryRule: "blocked issue has a human-owned unblockDescriptor",
+              entryRule: selfOwnedWithLiveBlocker
+                ? "blocked issue has a self-owned unblockDescriptor and a live blocker tree"
+                : "blocked issue has a human-owned unblockDescriptor",
               exitRule: "Issue leaves blocked status.",
               dedupKey: ownerDedupKey,
               severity: "high",
@@ -2623,7 +2629,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               since: issue.blockedTransitionAt,
             }, { key: `blocked:${issue.id}`, anchor: true });
           }
-          const blockerAttention = blockerAttentionOf(issue);
           if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
           const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
           const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;

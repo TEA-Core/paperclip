@@ -7,9 +7,11 @@
  * `server/tsconfig.json` excludes `src/__tests__`, and the root `pnpm
  * typecheck` chain stops at the runner cargo build before it reaches the
  * server workspace, so the server test files were never type-checked by CI.
- * This check runs `tsc --noEmit -p server/src/__tests__/tsconfig.json`
- * directly (TypeScript only, no cargo) and compares the diagnostics against a
- * recorded baseline.
+ * This check runs `tsc --noEmit --singleThreaded -p
+ * server/src/__tests__/tsconfig.json` directly (TypeScript only, no cargo)
+ * and compares the diagnostics against a recorded baseline. TypeScript 7 is
+ * a native binary whose peak memory is driven by parallel checkers, so the
+ * check runs single-threaded: same diagnostics, far lower peak.
  *
  * The suite carries pre-existing upstream type errors (recorded in
  * `server/src/__tests__/typecheck-baseline.txt`, see SUP-16604). The gate
@@ -92,7 +94,9 @@ export function renderBaseline(entries) {
 export function runTsc({ repoRoot, spawn = spawnSync } = {}) {
   return spawn(
     process.execPath,
-    [path.join(repoRoot, TSC_RELATIVE_PATH), "--noEmit", "-p", TSCONFIG_RELATIVE_PATH],
+    // Single-threaded: TypeScript 7 duplicates type data per checker, which
+    // dominates this program's peak memory; diagnostics are unchanged.
+    [path.join(repoRoot, TSC_RELATIVE_PATH), "--noEmit", "--singleThreaded", "-p", TSCONFIG_RELATIVE_PATH],
     { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
 }

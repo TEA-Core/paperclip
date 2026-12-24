@@ -246,12 +246,10 @@ describeDatabase("effective tool assignments", () => {
       .where(eq(toolCatalogEntries.id, f.read.id));
     await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.id, f.profile.id));
 
-    const [{ default: express }, { default: request }, { toolAccessRoutes }, { errorHandler }] = await Promise.all([
-      import("express"),
-      import("supertest"),
-      import("../routes/tool-access.js"),
-      import("../middleware/error-handler.js"),
-    ]);
+    const { default: express } = await import("express");
+    const { default: request } = await import("supertest");
+    const { toolAccessRoutes } = await import("../routes/tool-access.js");
+    const { errorHandler } = await import("../middleware/error-handler.js");
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -642,14 +640,14 @@ describeDatabase("effective tool assignments", () => {
     ).rejects.toThrow("Tool connection install agent not found");
   });
 
-  it("replays pinned 0550_lovely_morgan_stark.sql concurrently and selects both new indexes sort-free under force_generic_plan", async () => {
+  it("replays pinned 0586_lovely_morgan_stark.sql concurrently and selects both new indexes sort-free under force_generic_plan", async () => {
     const expectedIndexes = [
       "heartbeat_runs_company_agent_created_id_idx",
       "tool_catalog_entries_company_active_tool_name_idx",
     ] as const;
 
     const migrationSql = await readFile(
-      new URL("../../../packages/db/src/migrations/0550_lovely_morgan_stark.sql", import.meta.url),
+      new URL("../../../packages/db/src/migrations/0586_lovely_morgan_stark.sql", import.meta.url),
       "utf8",
     );
     const migrationHash = createHash("sha256").update(migrationSql).digest("hex");

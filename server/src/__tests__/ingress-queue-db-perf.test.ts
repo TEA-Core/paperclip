@@ -640,18 +640,25 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
     });
 
     const originalSelect = db.select.bind(db);
+    const originalTransaction = db.transaction.bind(db);
 
     // Case 1: Concurrent full queued-run row fetch rejects -> reservation must be released and no run started.
     const releaseOnError = vi.fn().mockResolvedValue(undefined);
     const reserveErrorSpy = vi
       .spyOn(automaticRunBrake, "reserveStart")
       .mockResolvedValueOnce({ held: false, release: releaseOnError });
+    let errorReadCount = 0;
     const selectErrorSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
       if (args.length === 0) {
         return {
           from: (table: unknown) => {
             if (table === heartbeatRuns) {
-              return { where: () => Promise.reject(new Error("simulated queued row fetch failure")) };
+              const query = originalSelect().from(table as never);
+              return { where: (...whereArgs: unknown[]) => {
+                errorReadCount += 1;
+                if (errorReadCount === 1) return query.where(whereArgs[0] as never);
+                return Promise.reject(new Error("simulated queued row fetch failure"));
+              } };
             }
             return originalSelect().from(table as never);
           },
@@ -659,6 +666,33 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       }
       return (originalSelect as (...inner: unknown[]) => unknown)(...args) as never;
     }) as typeof db.select);
+    let transactionErrorReads = 0;
+    const transactionErrorSpy = vi.spyOn(db, "transaction").mockImplementation(((callback: (tx: any) => unknown) =>
+      originalTransaction(async (tx: any) => {
+        const txSelect = tx.select.bind(tx);
+        const proxied = new Proxy(tx, { get(target, property) {
+          if (property === "select") return (...selectArgs: unknown[]) => selectArgs.length === 0
+            ? { from: (table: unknown) => {
+              if (table !== heartbeatRuns) return txSelect().from(table as never);
+              return { where: (...whereArgs: unknown[]) => {
+                const query = txSelect().from(table as never).where(whereArgs[0] as never);
+                return {
+                  for: (...forArgs: unknown[]) => {
+                    transactionErrorReads += 1;
+                    return transactionErrorReads === 1
+                      ? query.for(forArgs[0] as never)
+                      : Promise.reject(new Error("simulated queued row fetch failure"));
+                  },
+                  then: query.then.bind(query),
+                };
+              } };
+            } }
+            : txSelect(selectArgs[0] as never);
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        } });
+        return callback(proxied);
+      })) as typeof db.transaction);
     try {
       const deps = createHeartbeatQueueTestDependencies(db);
       deps.getAgent.mockResolvedValue(agent!);
@@ -669,6 +703,7 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       expect(releaseOnError).toHaveBeenCalledTimes(1);
       expect(deps.executeRun).not.toHaveBeenCalled();
     } finally {
+      transactionErrorSpy.mockRestore();
       selectErrorSpy.mockRestore();
       reserveErrorSpy.mockRestore();
     }
@@ -679,12 +714,18 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
     const reserveMissingSpy = vi
       .spyOn(automaticRunBrake, "reserveStart")
       .mockResolvedValueOnce({ held: false, release: releaseOnMissing });
+    let missingReadCount = 0;
     const selectMissingSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
       if (args.length === 0) {
         return {
           from: (table: unknown) => {
             if (table === heartbeatRuns) {
-              return { where: () => Promise.resolve([]) };
+              const query = originalSelect().from(table as never);
+              return { where: (...whereArgs: unknown[]) => {
+                missingReadCount += 1;
+                if (missingReadCount === 1) return query.where(whereArgs[0] as never);
+                return Promise.resolve([]);
+              } };
             }
             return originalSelect().from(table as never);
           },
@@ -692,6 +733,31 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       }
       return (originalSelect as (...inner: unknown[]) => unknown)(...args) as never;
     }) as typeof db.select);
+    let transactionMissingReads = 0;
+    const transactionMissingSpy = vi.spyOn(db, "transaction").mockImplementation(((callback: (tx: any) => unknown) =>
+      originalTransaction(async (tx: any) => {
+        const txSelect = tx.select.bind(tx);
+        const proxied = new Proxy(tx, { get(target, property) {
+          if (property === "select") return (...selectArgs: unknown[]) => selectArgs.length === 0
+            ? { from: (table: unknown) => {
+              if (table !== heartbeatRuns) return txSelect().from(table as never);
+              return { where: (...whereArgs: unknown[]) => {
+                const query = txSelect().from(table as never).where(whereArgs[0] as never);
+                return {
+                  for: (...forArgs: unknown[]) => {
+                    transactionMissingReads += 1;
+                    return transactionMissingReads === 1 ? query.for(forArgs[0] as never) : Promise.resolve([]);
+                  },
+                  then: query.then.bind(query),
+                };
+              } };
+            } }
+            : txSelect(selectArgs[0] as never);
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        } });
+        return callback(proxied);
+      })) as typeof db.transaction);
     try {
       const deps = createHeartbeatQueueTestDependencies(db);
       deps.getAgent.mockResolvedValue(agent!);
@@ -701,6 +767,7 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       expect(releaseOnMissing).toHaveBeenCalledTimes(1);
       expect(deps.executeRun).not.toHaveBeenCalled();
     } finally {
+      transactionMissingSpy.mockRestore();
       selectMissingSpy.mockRestore();
       reserveMissingSpy.mockRestore();
     }

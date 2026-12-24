@@ -1247,10 +1247,8 @@ describeEmbeddedPostgres("access service", () => {
   });
 
   it("attaches effective per-company permissionKeys in resolveBoardAccess and /api/cli-auth/me matching canUser", async () => {
-    const [{ PERMISSION_KEYS }, { boardAuthService }] = await Promise.all([
-      import("@paperclipai/shared"),
-      import("../services/board-auth.js"),
-    ]);
+    const { PERMISSION_KEYS } = await import("@paperclipai/shared");
+    const { boardAuthService } = await import("../services/board-auth.js");
     const { company, owner } = await createCompanyWithOwner(db);
     const access = accessService(db);
     const boardAuth = boardAuthService(db);
@@ -1350,15 +1348,12 @@ describeEmbeddedPostgres("access service", () => {
     expect(operatorMembership.permissionKeys).toContain("tools:view_audit");
     expect(operatorMembership.permissionKeys).toContain("audit:view_agent_actions");
 
-    const [{ authUsers }, { default: express }, { default: request }, { actorMiddleware }, { accessRoutes }, { errorHandler }] =
-      await Promise.all([
-        import("@paperclipai/db"),
-        import("express"),
-        import("supertest"),
-        import("../middleware/auth.js"),
-        import("../routes/access.js"),
-        import("../middleware/error-handler.js"),
-      ]);
+    const { authUsers } = await import("@paperclipai/db");
+    const { default: express } = await import("express");
+    const { default: request } = await import("supertest");
+    const { actorMiddleware } = await import("../middleware/auth.js");
+    const { accessRoutes } = await import("../routes/access.js");
+    const { errorHandler } = await import("../middleware/error-handler.js");
     const now = new Date();
     await db.insert(authUsers).values([
       {

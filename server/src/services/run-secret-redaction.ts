@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -345,10 +345,17 @@ export function createRunSecretRedactionRegistry(db: Db) {
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
         hasRegisteredSecretRedactions,
-        or(
-          inArray(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`, issueIds),
-          inArray(sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id'`, issueIds),
-        ),
+        sql`${heartbeatRuns.id} in (
+          select hr_ctx.id
+          from ${heartbeatRuns} hr_ctx
+          where hr_ctx.company_id = ${companyId}::uuid
+            and (hr_ctx.context_snapshot ->> 'issueId') = any(${sql.param(issueIds)}::text[])
+          union
+          select hr_legacy.id
+          from ${heartbeatRuns} hr_legacy
+          where hr_legacy.company_id = ${companyId}::uuid
+            and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = any(${sql.param(issueIds)}::text[])
+        )`,
       ));
     const valuesByIssue = new Map<string, Promise<string[]>>();
     for (const issueId of issueIds) {

@@ -54,7 +54,7 @@ import { currentNativeControllerIdentity } from "../native-runtime/native-restar
 import { projectService } from "../projects.js";
 import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS, WorkspaceBusyDeferral } from "./retries.js";
 import { withWorkspaceSourceLocks } from "../workspace-source-lock.js";
-import { resolveManagedProjectWorkspaceDir } from "../../home-paths.js";
+import { resolveDefaultAgentWorkspaceDir, resolveManagedProjectWorkspaceDir } from "../../home-paths.js";
 
 const execFile = promisify(execFileCallback);
 import {
@@ -1512,6 +1512,130 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     });
     expect(selection.useIsolatedTaskDirectory).toBe(strategySource === "implicit");
     expect(selection.reusableExistingExecutionWorkspace?.id).toBe(task.executionWorkspaceId);
+  });
+
+  it("keeps an already bound local task workspace during reviewer repository admission", async () => {
+    const { input, issue } = await fixture(true);
+    const original = await prepareHeartbeatWorkspace(db, input);
+    const workspace = original.persistedExecutionWorkspace!;
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+
+    input.task.issueRef = await readIssue(issue.id);
+    input.task.context = {
+      issueId: issue.id,
+      wakeReason: "native_completion_review",
+      nativeReviewInteractionId: randomUUID(),
+      nativeReviewDecisionId: randomUUID(),
+    };
+    await reuse(input, workspace);
+    const review = await prepareHeartbeatWorkspace(db, input);
+    expect(review.persistedExecutionWorkspace?.id).toBe(workspace.id);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+  });
+
+  it("does not bind a non-review workspace whose task binding must be preserved", async () => {
+    const { input, issue } = await fixture();
+    input.task.preserveIssueWorkspaceBinding = true;
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      status: 403,
+      message: "Task repository publication binding is unavailable",
+    });
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBeNull();
+    const allocated = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, issue.id));
+    expect(allocated).toMatchObject([{ providerType: "local_fs" }]);
+  });
+
+  it("lets a queued run recover its retained archived workspace during environment selection", async () => {
+    const { input, issue } = await fixture(true);
+    const prepared = await prepareHeartbeatWorkspace(db, input);
+    const workspaceId = prepared.persistedExecutionWorkspace!.id;
+    await db.update(executionWorkspaces).set({
+      status: "archived",
+      closedAt: new Date(),
+      cleanupReason: "issue_terminal",
+    }).where(eq(executionWorkspaces.id, workspaceId));
+    await db.update(issues).set({ executionWorkspacePreference: "reuse_existing" })
+      .where(eq(issues.id, issue.id));
+    await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, input.run.id));
+    const queuedRun = await readRun(input.run.id);
+    const boundIssue = await readIssue(issue.id);
+
+    const selection = await selectHeartbeatEnvironment(db, {
+      run: queuedRun,
+      agent: input.agent,
+      task: {
+        issueRef: boundIssue,
+        issueContext: boundIssue,
+        issueId: issue.id,
+        context: input.task.context,
+        executionProjectId: issue.projectId,
+        workspaceProjectContext: { hasWorkspace: true },
+        boundSourceWorkspace: null,
+        hasSelectedWorkspaceSource: true,
+        taskWorkspaceIntent: null,
+        responsibleUserId: null,
+      },
+      policy: input.policy,
+      config: {
+        config: input.agent.adapterConfig,
+        sourceWorkspaceConfig: input.agent.adapterConfig,
+        issueAssigneeOverrides: null,
+      },
+      services: {
+        environmentsSvc: environmentService(db),
+        executionWorkspacesSvc: executionWorkspaceService(db),
+        instanceSettings: instanceSettingsService(db),
+        findSharedWorkspaceHolder: async () => null,
+        findExecutionWorkspaceHolder: async () => null,
+      },
+    });
+
+    expect(selection.reusableExistingExecutionWorkspace?.id).toBe(workspaceId);
+    expect((await db.select({ status: executionWorkspaces.status })
+      .from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId)))[0]?.status).toBe("active");
+  });
+
+  async function fallbackWorkspaceFixture() {
+    const f = await fixture();
+    const fallback = resolveDefaultAgentWorkspaceDir(f.input.agent.id);
+    await mkdir(fallback, { recursive: true });
+    vi.spyOn(f.input.services, "resolveWorkspaceForRun").mockResolvedValue({
+      cwd: fallback, source: "agent_home", projectId: f.issue.projectId, workspaceId: null,
+      repoUrl: null, repoRef: null, additionalWorkspaces: [], workspaceHints: [], warnings: [],
+      baseCwdFallback: true, materializationFailures: [], referencedProjectFailures: [],
+    });
+    return { ...f, fallback };
+  }
+
+  it("prepares a plugin task workspace even when its project base fell back to agent home", async () => {
+    const { input, issue, envOrchestrator, fallback } = await fallbackWorkspaceFixture();
+    input.agent.adapterType = "paperclip_runner";
+    input.environment.selectedEnvironmentForConfig = { ...input.environment.localEnvironment, driver: "plugin" };
+    vi.spyOn(envOrchestrator, "realizeForRun").mockImplementation(async args => ({
+      lease: args.lease, workspaceRealization: {}, remoteExecution: null, executionTarget: null,
+      persistedExecutionWorkspace: args.persistedExecutionWorkspace,
+    }));
+    const result = await prepareHeartbeatWorkspace(db, input);
+    expect(result.executionWorkspace).toMatchObject({ cwd: fallback, strategy: "project_primary" });
+    expect(result.persistedExecutionWorkspace).toMatchObject({
+      providerType: "adapter_managed", sourceIssueId: issue.id,
+      metadata: expect.objectContaining({ runnerTaskWorkspaceOwner: expect.objectContaining({ agentId: input.agent.id }) }),
+    });
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(result.persistedExecutionWorkspace!.id);
+  });
+
+  it("refuses an ordinary project_primary task before minting a workspace from agent-home fallback", async () => {
+    const { input, issue, fallback } = await fallbackWorkspaceFixture();
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      code: "workspace_validation_failed",
+      resultJson: { workspaceValidation: expect.objectContaining({
+        reason: "project_primary_base_agent_home", issueId: issue.id, resolvedWorkspaceCwd: fallback,
+      }) },
+    });
+    expect(await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, issue.id))).toEqual([]);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBeNull();
+    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, input.run.id))).toEqual([]);
   });
 
 });

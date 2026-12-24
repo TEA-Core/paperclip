@@ -4146,7 +4146,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const f = await toolReplyFixture();
       const initialEndpoint = await f.service.get(f.endpoint.id);
       const toolsBefore = await githubBotToolsForSession(db, f.session);
-      expect(toolsBefore).toHaveLength(7);
+      expect(toolsBefore).toHaveLength(9);
       const runtime = f.runtime.endpoints.get(f.endpoint.id)!;
       runtime.postError = Object.assign(new Error("Provider rejected publication"), { status });
       const comment = await issueService(db).addComment(f.conversation.issueId!, "Rejected response",
@@ -4194,8 +4194,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         providerUrl: "https://github.com/paperclipai/paperclip/pull/418#discussion_r41901",
       });
       const tools = await githubBotToolsForSession(db, f.session);
-      expect(tools).toHaveLength(7);
-      expect(new Set(tools.map(tool => tool.name)).size).toBe(7);
+      expect(tools).toHaveLength(9);
+      expect(new Set(tools.map(tool => tool.name)).size).toBe(9);
       expect(await githubBotToolsForSession(db, { ...f.session, issueId: randomUUID() })).toEqual([]);
       expect(await readChatConversationsByEndpointId(f.endpoint.id)).toHaveLength(2);
     });
@@ -8733,7 +8733,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         issueId: conversation.issueId,
         runId: run.id,
       };
-      expect(await githubBotToolsForSession(db, session)).toHaveLength(7);
+      expect(await githubBotToolsForSession(db, session)).toHaveLength(9);
       expect(
         await githubBotToolsForSession(db, { ...session, issueId: randomUUID() }),
       ).toHaveLength(0);
@@ -35544,6 +35544,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   async function waitForProcessedReceiptRemoval(
     endpointId: string,
     receipt: { threadId: string; messageId: string; emoji: string },
+    drive?: () => Promise<unknown>,
   ) {
     // Publication settlement only schedules this non-critical provider I/O.
     // A sweep skips an action already owned by a fresh processing worker.
@@ -35570,19 +35571,33 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     expect(removal.providerActionId).toBe(
       `receipt_reaction_remove:${removal.deliveryId}`,
     );
-    await waitFor(async () => {
-      await expect(
-        db
-          .select({ status: chatActions.status })
-          .from(chatActions)
-          .where(
-            and(
-              eq(chatActions.endpointId, endpointId),
-              eq(chatActions.id, removal.id),
-            ),
+    const removalStatus = () =>
+      db
+        .select({ status: chatActions.status })
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.endpointId, endpointId),
+            eq(chatActions.id, removal.id),
           ),
-      ).resolves.toEqual([{ status: "processed" }]);
-    });
+        );
+    if (drive) {
+      // Drive the scheduled removal and the receipt sweep until the row
+      // settles. The outcome then depends on the work itself, not on a
+      // deferred task winning a race against a wall-clock polling budget.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const [row] = await removalStatus();
+        if (row?.status === "processed") return removal.id;
+        await drive();
+      }
+    } else {
+      await waitFor(async () => {
+        await expect(removalStatus()).resolves.toEqual([
+          { status: "processed" },
+        ]);
+      });
+    }
+    await expect(removalStatus()).resolves.toEqual([{ status: "processed" }]);
     return removal.id;
   }
 
@@ -55458,11 +55473,21 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
               messageId: progressMessageId,
               text: close.payload.text,
             });
-            await waitForProcessedReceiptRemoval(f.endpoint.id, {
-              threadId: f.conversation.externalThreadId,
-              messageId: sourceMessageId,
-              emoji: "eyes",
-            });
+            await waitForProcessedReceiptRemoval(
+              f.endpoint.id,
+              {
+                threadId: f.conversation.externalThreadId,
+                messageId: sourceMessageId,
+                emoji: "eyes",
+              },
+              async () => {
+                // Sweep first; the removal is also dispatched as held
+                // deferred work on publication settlement, so drain that
+                // queue for any sweep that could not claim it.
+                await f.service.processPendingReceiptReactions();
+                while (f.queued.length > 0) await f.queued.shift()!();
+              },
+            );
             expect(runtime.removedReactions).toContainEqual({
               threadId: f.conversation.externalThreadId,
               messageId: sourceMessageId,
@@ -67371,7 +67396,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           const identityProof = vi.spyOn(runIdentityModule, "initializeRunIdentity").mockImplementation(async (database, input) => {
             const identity = await realInitialize(database, input);
             if (input.companyId === companyId && mode === "legacy_execution" && verified.length > 1) {
-              identitySources.push({ runId: input.runId, messageId: identity.messageId });
+              // The bounded retry of this synthetic failure must not append a
+              // third identity source; only the intended new chat run belongs here.
+              if (verified.length === 2) identitySources.push({ runId: input.runId, messageId: identity.messageId });
               // Exercise the actual initializer after the real Retry execution
               // authority, without allocating a native provider for this probe.
               throw new Error("certified_retry_identity_probe_complete");
@@ -67483,7 +67510,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
               contextSnapshot: { source: "chat:github", wakeCommentId: saved.payload.commentId,
                 wakeCommentIds: [saved.payload.commentId] } });
             expect(verified).toEqual([firstAttempt.id, nextRun.id]);
-            expect(identitySources).toEqual([{ runId: nextRun.id, messageId: saved.payload.commentId }]);
+            expect(identitySources.filter((source) => source.runId === nextRun.id))
+              .toEqual([{ runId: nextRun.id, messageId: saved.payload.commentId }]);
             await expect(chatRunSourceMessageId(db, nextRun, { provider: "github" })).resolves.toBe(saved.payload.commentId);
             expect((await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.contextSnapshot?.wakeCommentId === saved.payload.commentId))
               .toHaveLength(2);
@@ -73755,29 +73783,15 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         // per-message catch. Recovery's credential leases must keep working.
         const sentinel = new Error("injected ordinary drain lease failure");
         let ordinaryFailed = false;
-        const originalInsert = db.insert.bind(db);
-        const insertSpy = vi.spyOn(db, "insert").mockImplementation((table) => {
-          const builder = originalInsert(table);
-          if (table === chatEndpointLeases) {
-            const originalValues = builder.values.bind(builder);
-            builder.values = ((values: {
-              endpointId?: string;
-              leaseKey?: string;
-            }) => {
-              if (
-                !ordinaryFailed &&
-                values.endpointId === endpoint.id &&
-                values.leaseKey?.startsWith("inbound:")
-              ) {
-                ordinaryFailed = true;
-                throw sentinel;
-              }
-              return originalValues(values);
-            }) as typeof builder.values;
+        const previousDebug = db.$client.options.debug;
+        db.$client.options.debug = (_connection, query, parameters) => {
+          if (!ordinaryFailed && query.includes('insert into "chat_endpoint_leases"')
+            && parameters.includes(endpoint.id) && parameters.some(value => typeof value === "string" && value.startsWith("inbound:"))) {
+            ordinaryFailed = true;
+            throw sentinel;
           }
-          return builder;
-        });
-        restoreMocks.push(() => insertSpy.mockRestore());
+        };
+        restoreMocks.push(() => { db.$client.options.debug = previousDebug; });
         // Order-stable comparison: these selects have no natural order, and a
         // recovery write settling between the baseline read and this final
         // read can move a row's heap position without changing the id set.
@@ -73848,7 +73862,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         const outcome = await sweep;
         expect(outcome.ok).toBe(false);
         if (outcome.ok) throw new Error("Expected the ordinary drain failure");
-        expect(outcome.error).toBe(sentinel);
+        expect(outcome.error).toMatchObject({ cause: sentinel });
         expect(await actionState()).toBe("processed");
         await expect(
           readChatDeliveriesById(reaction.id),

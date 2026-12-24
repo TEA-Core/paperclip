@@ -1,10 +1,11 @@
 import { sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 
 export type BlockedRootProbeRow = {
   id: string;
   has_blocker_edge: boolean;
   has_active_work: boolean;
+  has_recovery_action: boolean;
 };
 
 /** Canonical explicit-blocker candidate predicate shared between the probe and BFS. */
@@ -81,12 +82,20 @@ export async function probeBlockedRootsFastPath(
               and child.parent_id = b.id
               and ${openChildBlockerCondition("child")}
           )
-        ) as has_blocker_edge
+        ) as has_blocker_edge,
+        exists (
+          select 1
+          from ${issueRecoveryActions}
+          where ${issueRecoveryActions.companyId} = ${companyId}
+            and ${issueRecoveryActions.sourceIssueId} = b.id
+            and ${issueRecoveryActions.status} in ('active', 'escalated')
+        ) as has_recovery_action
       from blocked_roots b
     )
     select
       p.id,
       p.has_blocker_edge,
+      p.has_recovery_action,
       case
         when p.has_blocker_edge then false
         else (

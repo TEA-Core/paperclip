@@ -122,6 +122,8 @@ const liveState = vi.hoisted(() => ({
   pluginSlots: [] as Array<Record<string, unknown>>,
   pluginEmbeds: [] as Array<Record<string, unknown>>,
   slowCoordinatorOverlays: false,
+  slowPluginEmbedIssueId: null as string | null,
+  slowPluginEmbedRelease: null as (() => void) | null,
   slowMentionPoolResolve: null as (() => void) | null,
 }));
 
@@ -180,6 +182,11 @@ vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
 
 vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
   useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
+}));
+
+vi.mock("../lib/issue-detail-performance", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/issue-detail-performance")>(),
+  useIssueDetailContentPaintedAt: () => Number.MAX_SAFE_INTEGER,
 }));
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
@@ -251,6 +258,8 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     liveState.liveRuns = [];
     liveState.pluginEmbeds = [];
     liveState.slowCoordinatorOverlays = false;
+    liveState.slowPluginEmbedIssueId = null;
+    liveState.slowPluginEmbedRelease = null;
     liveState.slowMentionPoolResolve = null;
     liveState.recentRuns = [
       {
@@ -375,7 +384,11 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         return json({ items: [], nextCursor: null });
       }
       if (/^\/api\/issues\/[^/]+\/plugin-chat-embeds$/.test(pathname)) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
+        if (liveState.slowPluginEmbedIssueId && pathname.includes(liveState.slowPluginEmbedIssueId)) {
+          await new Promise<void>((resolve) => { liveState.slowPluginEmbedRelease = resolve; });
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
         return json(liveState.pluginEmbeds);
       }
       if (pathname === `/api/companies/${COMPANY_ID}/environments`) {
@@ -763,6 +776,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       { runId: RUN_ID, agentId: AGENT.id, pluginKey: "acme.panel", slotId: "slot-1", lastSeq: 1, recordedAt: "2026-08-01T10:00:05.000Z" },
     ];
     const firstIssue: Issue = { ...BASE_ISSUE, id: "99999999-9999-4999-8999-999999999999", identifier: "ACME-1", issueNumber: 1 };
+    liveState.slowPluginEmbedIssueId = firstIssue.id;
     for (const [k, v] of [["ACME-1", firstIssue], [firstIssue.id, firstIssue], [ISSUE_KEY, BASE_ISSUE], [ISSUE_UUID, BASE_ISSUE]] as const) {
       liveState.issuesByRef.set(k, v);
     }
@@ -791,10 +805,11 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     seedEmptyBootstrap(ISSUE_KEY, BASE_ISSUE, Date.now() - 12_000);
     await prefetchIssueChatHistory(client, ISSUE_KEY, { issue: BASE_ISSUE, staleTime: 30_000 });
     requests.length = 0;
-    abortedRequests.length = 0;
 
     await act(async () => { navigateTo(`/ACME/issues/${ISSUE_KEY}`); });
-    await settleUi(3);
+    await settleUi(1);
+    liveState.slowPluginEmbedRelease?.();
+    await settleUi(2);
     liveState.connected = true;
     await act(async () => { root.render(renderIssueRoutes()); });
     await settleUi(6);

@@ -97,15 +97,10 @@ test.describe.serial("dark-mode Apps surfaces", () => {
     // Healthy app.
     await connectApp(request, seed, healthy.url);
 
-    // Broken app → needs attention. Use a `localhost` URL so the derived
-    // connection name differs from the healthy `127.0.0.1` app.
+    // Broken app → needs attention. Stop its server instead of rebinding a
+    // saved credential to another origin.
     const ephemeral = await startMockMcp();
     brokenId = await connectApp(request, seed, ephemeral.url.replace("127.0.0.1", "localhost"));
-    const brokenUrl = "http://localhost:65535/";
-    const patch = await request.patch(`/api/tool-connections/${brokenId}`, {
-      data: { config: { url: brokenUrl } },
-    });
-    expect(patch.ok(), `patch broken url failed ${patch.status()}: ${await patch.text()}`).toBe(true);
     await ephemeral.close();
     const health = await request.post(`/api/tool-connections/${brokenId}/health-check`);
     expect(health.status()).toBe(502);

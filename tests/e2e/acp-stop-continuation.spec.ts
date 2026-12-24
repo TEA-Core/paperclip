@@ -57,6 +57,8 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
         if (route.request().method() !== "GET" || ![
           `/api/issues/${issue.id}`,
           `/api/issues/${issue.identifier}`,
+          `/api/issues/${issue.id}/chat-bootstrap`,
+          `/api/issues/${issue.identifier}/chat-bootstrap`,
         ].includes(pathname)) return route.fallback();
         if (!delayedCoreRead) {
           delayedCoreRead = true;

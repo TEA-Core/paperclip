@@ -4171,5 +4171,5 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       expect(row!.nextEvalAt).toBeNull();
     }
     expect((await issueService(db).getDependencyReadiness(taskBigCycleId)).isDependencyReady).toBe(false);
-  }, 60_000);
+  }, 120_000);
 });

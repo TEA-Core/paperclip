@@ -81,7 +81,7 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
 
   it("creates all five partial indexes valid and ready and re-executes top-level DDL idempotently", async () => {
     const migrationSql = await readFile(
-      new URL("../../../packages/db/src/migrations/0548_abnormal_namor.sql", import.meta.url),
+      new URL("../../../packages/db/src/migrations/0584_abnormal_namor.sql", import.meta.url),
       "utf8",
     );
     const migrationHash = createHash("sha256").update(migrationSql).digest("hex");

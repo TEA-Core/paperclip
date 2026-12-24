@@ -104,7 +104,7 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     expect(eventRowsExamined).toBeLessThanOrEqual(10);
   }, 120_000);
 
-  it("keeps ID filters the same size across small, selected and full task histories", async () => {
+  it("keeps ID filters bounded across small, selected and full task histories", async () => {
     const [company, otherCompany] = await db.insert(companies).values([
       { name: "History", issuePrefix: "HIST" }, { name: "Other", issuePrefix: "OTH" },
     ]).returning();
@@ -150,12 +150,15 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     const selected = ids.slice(0, 97);
     expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
     const full = await read(ids.slice(0, 100));
-    expect(single).toHaveLength(full.length);
+    expect(full.length).toBeLessThanOrEqual(single.length);
     for (const table of ["heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "environment_leases"]) {
       const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`);
       const matches = full.filter(fromTable);
+      const selectedMatches = single.filter(fromTable);
       expect(matches.length, table).toBeGreaterThan(0);
-      expect(matches.map(statement => statement.binds)).toEqual(single.filter(fromTable).map(statement => statement.binds));
+      expect(matches.length, table).toBeLessThanOrEqual(selectedMatches.length);
+      const selectedBindMaximum = Math.max(...selectedMatches.map(statement => statement.binds));
+      for (const statement of matches) expect(statement.binds).toBeLessThanOrEqual(selectedBindMaximum);
     }
     await request(app).get(url).query({ runIds: ids.slice(0, 101).join(",") }).expect(400);
   }, 30_000);

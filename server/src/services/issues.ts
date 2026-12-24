@@ -50,7 +50,7 @@ import {
   parseSqlTimestamp,
   readUserCommentStatsForIssues,
 } from "./issue-comment-stats.js";
-import { resolveConfiguredProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { resolveConfiguredProjectDefaultWorkspaceId, resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import {
   assertTaskReassignmentStorageCompatible,
@@ -207,6 +207,7 @@ import type {
   IssueCommentAuthorType,
   IssueCommentMetadata,
   IssueCommentPresentation,
+  IssueExecutionPolicy,
   IssueBlockerAttention,
   IssueReviewAttention,
   IssueBlockedInboxAttention,
@@ -4921,6 +4922,9 @@ type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
 };
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
+  recoveryActionId?: string | null;
+  recoveryStatus?: string | null;
+  recoveryOutcome?: string | null;
 };
 type IssueBlockerAttentionAgentRow = {
   id: string;
@@ -5307,7 +5311,7 @@ async function ensurePreviousResponsibleUserAccessGrant(
   dbOrTx: any,
   issue: typeof issues.$inferSelect,
   previous: Pick<typeof issues.$inferSelect, "responsibleUserId" | "createdByUserId"> | null,
-  actor: { agentId?: string | null; userId?: string | null },
+  actor: { agentId?: string | null; userId?: string | null; boardApiKeyId?: string | null },
 ) {
   if (
     issue.visibility !== "private" ||
@@ -5352,6 +5356,7 @@ async function ensurePreviousResponsibleUserAccessGrant(
     actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
     actorId: actor.agentId ?? actor.userId ?? "issue_service",
     agentId: actor.agentId ?? null,
+    boardApiKeyId: actor.boardApiKeyId ?? null,
     action: "issue_access_grant.created",
     entityType: "issue_access_grant",
     entityId: grant.id,
@@ -5512,7 +5517,8 @@ async function readIssueBlockerAttentionBatch(
     const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
     for (const root of admittedRoots) {
       const probe = probeById.get(root.id);
-      if (probe && !probe.has_blocker_edge) {
+      if (probe && !probe.has_blocker_edge && !probe.has_recovery_action
+        && !carrierParks.has(root.id) && (rootBlockers.get(root.id)?.length ?? 0) === 0) {
         attentionMap.set(
           root.id,
           probe.has_active_work
@@ -5844,7 +5850,7 @@ async function readIssueBlockerAttentionBatch(
           return out;
         })(),
     preloaded?.activeWakes !== undefined && preloadedLiveRunIdSet !== undefined
-      ? Promise.resolve(
+      ? Promise.resolve<IssueBlockerAttentionActivePathRow[]>(
           preloaded.activeWakes.flatMap((row) => {
             if (row.companyId !== companyId) return [];
             if (row.status !== "queued" && row.status !== "deferred_issue_execution") return [];
@@ -5857,36 +5863,55 @@ async function readIssueBlockerAttentionBatch(
       : (async () => {
           const out: IssueBlockerAttentionActivePathRow[] = [];
           for (const chunk of chunkList(nodeIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-            out.push(
-              ...(await dbOrTx
-                .select({
-                  issueId: sql<
-                    string | null
-                  >`${agentWakeupRequests.payload} ->> 'issueId'`,
-                })
-                .from(agentWakeupRequests)
-                .leftJoin(
-                  heartbeatRuns,
-                  and(
-                    eq(heartbeatRuns.id, agentWakeupRequests.runId),
-                    eq(heartbeatRuns.companyId, companyId),
+            const wakeRows = dbOrTx
+              .select({
+                issueId: sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`,
+                recoveryActionId: sql<string | null>`null`,
+                recoveryStatus: sql<string | null>`null`,
+                recoveryOutcome: sql<string | null>`null`,
+              })
+              .from(agentWakeupRequests)
+              .leftJoin(
+                heartbeatRuns,
+                and(
+                  eq(heartbeatRuns.id, agentWakeupRequests.runId),
+                  eq(heartbeatRuns.companyId, companyId),
+                ),
+              )
+              .where(
+                and(
+                  eq(agentWakeupRequests.companyId, companyId),
+                  blockerAttentionActiveWakeStatusCondition(),
+                  or(
+                    sql`${agentWakeupRequests.runId} is null`,
+                    sql`${heartbeatRuns.status} in ('queued', 'running')`,
                   ),
-                )
-                .where(
-                  and(
-                    eq(agentWakeupRequests.companyId, companyId),
-                    blockerAttentionActiveWakeStatusCondition(),
-                    or(
-                      sql`${agentWakeupRequests.runId} is null`,
-                      activeBlockerRunStatusCondition(),
-                    ),
-                    inArray(
-                      sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
-                      chunk,
-                    ),
+                  inArray(
+                    sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
+                    chunk,
                   ),
-                )),
-            );
+                ),
+              );
+            if (edgeCount !== 0) {
+              out.push(...(await wakeRows as IssueBlockerAttentionActivePathRow[]));
+              continue;
+            }
+            const recoveryRows = dbOrTx
+              .select({
+                issueId: sql<string>`${issueRecoveryActions.sourceIssueId}::text`,
+                recoveryActionId: sql<string>`${issueRecoveryActions.id}::text`,
+                recoveryStatus: issueRecoveryActions.status,
+                recoveryOutcome: issueRecoveryActions.outcome,
+              })
+              .from(issueRecoveryActions)
+              .where(and(
+                eq(issueRecoveryActions.companyId, companyId),
+                sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+                inArray(issueRecoveryActions.sourceIssueId, chunk),
+              ));
+            // One statement covers isolated roots' queued wakes and recovery
+            // actions without adding another query wave.
+            out.push(...(await unionAll(wakeRows, recoveryRows) as IssueBlockerAttentionActivePathRow[]));
           }
           return out;
         })(),
@@ -5999,7 +6024,7 @@ async function readIssueBlockerAttentionBatch(
             (row) =>
               row.companyId === companyId &&
               (row.status === "active" || row.status === "escalated") &&
-              explicitWaitCandidateIdSet.has(row.sourceIssueId),
+              nodeIdSet.has(row.sourceIssueId),
           ),
         )
       : (async () => {
@@ -6063,7 +6088,10 @@ async function readIssueBlockerAttentionBatch(
     if (issueId) activeIssueIds.add(issueId);
   }
   for (const row of activeWakeRows) {
-    if (row.issueId) activeIssueIds.add(row.issueId);
+    if (row.issueId && !row.recoveryActionId) activeIssueIds.add(row.issueId);
+    if (row.issueId && row.recoveryActionId && !isTerminalRecoveryAction({
+      status: row.recoveryStatus!, outcome: row.recoveryOutcome,
+    })) zeroEdgeWaitingIssueIds.add(row.issueId);
   }
   for (const row of explicitInteractionRows) {
     const interactionHost = evidenceNodes.get(row.issueId);
@@ -13243,6 +13271,25 @@ export function issueService(
           const workspace = await assertValidExecutionWorkspace(companyId, null, executionWorkspaceId, tx);
           projectWorkspaceId = workspace.projectWorkspaceId;
         }
+        // An explicit mode without a typed source selection still needs the
+        // project's source binding. Typed task/existing-source selections own
+        // their null binding and must not be replaced by a project default.
+        if (!executionWorkspaceId && !projectWorkspaceId && issueData.projectId
+          && !workspaceIntent
+          && (issueData.executionWorkspaceSettings !== undefined || issueData.deliveryRequirement === "record_only")) {
+          projectWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
+            companyId,
+            projectId: issueData.projectId,
+          });
+          const mode = executionWorkspaceSettings?.mode;
+          if (projectWorkspaceId && isolatedWorkspacesEnabled && mode !== "shared_workspace" && mode !== "agent_default") {
+            workspaceIntent = {
+              version: 1,
+              source: "project",
+              selection: { kind: "configured_source", projectWorkspaceId, mode: "managed_isolated" },
+            };
+          }
+        }
         const projectGoalId = await getProjectDefaultGoalId(
           tx,
           companyId,
@@ -14264,6 +14311,7 @@ export function issueService(
         /** Internal only: bounded Wiki monitor-only write with its required reason. */
         wikiHandoffMonitorWriteReason?: string;
         expectedPersonalProjectResponsibleUserId?: string;
+        preserveMonitorMaintenancePolicy?: boolean;
         companyGuard?: string;
         /**
          * Internal only. Optimistic concurrency token for PATCH /api/issues/:id.
@@ -14400,6 +14448,7 @@ export function issueService(
         workflowControlledAssignment,
         boardStageDecision,
         wikiHandoffMonitorWriteReason,
+        preserveMonitorMaintenancePolicy,
         workspaceSelectionActor,
         expectedExecutionPolicy,
         expectedExecutionStageId,
@@ -14710,10 +14759,12 @@ export function issueService(
           storedPolicyRaw !== null &&
           Array.isArray(storedPolicyRaw.stages) &&
           storedPolicyRaw.stages.length === 0;
-        const normalizedPolicy = normalizeIssueExecutionPolicy(incomingPolicyRaw, {
-          preserveMonitorExternalRef: true,
-          preserveEmptyPolicy: preserveExplicitEmptyPolicy,
-        });
+        const normalizedPolicy = preserveMonitorMaintenancePolicy
+          ? incomingPolicyRaw as unknown as IssueExecutionPolicy | null
+          : normalizeIssueExecutionPolicy(incomingPolicyRaw, {
+              preserveMonitorExternalRef: true,
+              preserveEmptyPolicy: preserveExplicitEmptyPolicy,
+            });
         const normalizedPolicyRecord = (normalizedPolicy as Record<string, unknown> | null) ?? null;
         issueData.executionPolicy = normalizedPolicyRecord;
         patch.executionPolicy = normalizedPolicyRecord;
@@ -17140,7 +17191,8 @@ export function issueService(
         }
 
         // Terminal assignment records who owned the work, not a live execution
-        // claim. Cleanup must preserve it; unfinished release still relinquishes it.
+        // claim. Cleanup preserves terminal and already-waiting ownership; other
+        // unfinished release relinquishes it.
         // Plain in_progress is the start-over reset of a checkout that never left
         // a waiting path. A scheduled monitor or active recovery-carrier park
         // means the card was already waiting, so release clears the lock without
@@ -17162,7 +17214,7 @@ export function issueService(
           .update(issues)
           .set({
             status: releaseStatus,
-            assigneeAgentId: isTerminal ? existing.assigneeAgentId : null,
+            assigneeAgentId: isTerminal || preserveInProgress ? existing.assigneeAgentId : null,
             checkoutRunId: null,
             executionRunId: null,
             executionAgentNameKey: null,

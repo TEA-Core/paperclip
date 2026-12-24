@@ -11,6 +11,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  environments,
   heartbeatRuns,
   issues,
   projects,
@@ -28,6 +29,7 @@ export type WarmTurnPrepareFixture = {
   issueId: string;
   projectId: string;
   userId: string;
+  environment: typeof environments.$inferSelect;
 };
 
 export type WarmTurnPrepareOverrides = {
@@ -74,6 +76,10 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
       membershipRole: "member",
     });
     await db.insert(projects).values({ id: projectId, companyId, name: "Warm cache project" });
+    const [environment] = await db.insert(environments).values({
+      name: `Warm cache sandbox ${companyId}`,
+      driver: "sandbox" as const,
+    }).returning();
     await db.insert(agents).values({
       id: agentId,
       companyId,
@@ -93,7 +99,7 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
       responsibleUserId: userId,
       issueNumber: 1,
     });
-    return { companyId, agentId, issueId, projectId, userId };
+    return { companyId, agentId, issueId, projectId, userId, environment };
   }
 
   async function runPrepare(
@@ -138,8 +144,8 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
         explicitTaskDirectory: false,
       },
       environment: {
-        selectedEnvironmentId: null,
-        selectedEnvironmentForConfig: null,
+        selectedEnvironmentId: f.environment.id,
+        selectedEnvironmentForConfig: f.environment as never,
         existingExecutionWorkspace: overrides?.existingExecutionWorkspace ?? null,
         resolvedInstanceSettings: await instanceSettingsService(db).get(),
         persistedNativeExecutionInput: null,

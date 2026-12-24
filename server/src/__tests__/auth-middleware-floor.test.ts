@@ -318,7 +318,7 @@ describePostgres("auth middleware and health per-request floor", () => {
       status: "ok",
       nativeRecovery: {},
     });
-    expect(warmHealth.waits).toBeLessThanOrEqual(2);
+    expect(warmHealth.waits, warmHealth.statements.map((entry) => entry.sql).join("\n---\n")).toBeLessThanOrEqual(2);
   });
 
   it("keeps board API key auth query on key_hash index under force_generic_plan", async () => {

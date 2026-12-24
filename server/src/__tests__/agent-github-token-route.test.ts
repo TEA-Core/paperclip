@@ -1,8 +1,10 @@
 import express from "express";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { issues, projectWorkspaces } from "@paperclipai/db";
+import { sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { agents, companies, createDb, issues, projects, projectWorkspaces } from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
 import { agentGitHubTokenRoutes } from "../routes/agent-github-tokens.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import {
@@ -18,6 +20,8 @@ import {
   resolveAppInstallationToken,
 } from "../services/github-credential.js";
 import type { AppInstallationTokenSecrets, GitHubTokenResolution } from "../services/github-credential.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import type { EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 vi.mock("../services/secrets.js", () => ({
   secretService: () => ({ getByName: vi.fn(), resolveSecretValue: vi.fn() }),
@@ -964,6 +968,7 @@ describe("resolveAppInstallationToken — wire encoding, name limits, response s
     { name: "a backslash in the repo", owner: "TEA-Core", repo: "x\\paperclip" },
     { name: "a trailing space in the owner", owner: "TEA-Core ", repo: "paperclip" },
     { name: "a newline in the repo", owner: "TEA-Core", repo: "paperclip\n" },
+    { name: "a control character in the repo", owner: "TEA-Core", repo: "paper\u0001clip" },
     { name: "a dot-dot repo segment", owner: "TEA-Core", repo: ".." },
     { name: "an owner over 39 characters", owner: "o".repeat(40), repo: "paperclip" },
     { name: "a repo over 100 characters", owner: "TEA-Core", repo: "r".repeat(101) },
@@ -1113,4 +1118,146 @@ describe("resolveAppInstallationToken — wire encoding, name limits, response s
     expect(res.body.token).toBe(FIXTURE_TOKEN);
     expect(calls.map((call) => call.redirect)).toEqual(["error", "error"]);
   });
+});
+
+describe("POST /api/agents/me/github/installation-tokens database scopes", () => {
+  const previousAdminUrl = process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
+  let tempDb: EmbeddedPostgresTestDatabase | null = null;
+  let db!: Db;
+  let setup: Promise<boolean> | null = null;
+
+  beforeEach(async (context) => {
+    process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = "postgresql://paperclip:paperclip@127.0.0.1:1/paperclip";
+    setup ??= (async () => {
+      const support = await getEmbeddedPostgresTestSupport({ localOnly: true });
+      if (!support.supported) return false;
+      tempDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-github-token-scope-", { localOnly: true });
+      db = createDb(tempDb.connectionString);
+      return true;
+    })();
+    if (!await setup) context.skip();
+  }, 30_000);
+
+  afterAll(async () => {
+    try {
+      await db?.$client.end({ timeout: 5 });
+      await tempDb?.cleanup();
+    } finally {
+      if (previousAdminUrl === undefined) delete process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
+      else process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = previousAdminUrl;
+    }
+  }, 60_000);
+
+  async function fixtureWrite<T>(write: () => Promise<T>): Promise<T> {
+    const connection = new URL(tempDb!.connectionString);
+    const [identity] = await db.execute<{ port: number; database: string }>(
+      sql`select inet_server_port() as port, current_database() as database`,
+    );
+    expect(identity.port).toBe(Number(connection.port));
+    expect(identity.database).toBe(connection.pathname.slice(1));
+    return write();
+  }
+
+  function createDatabaseApp(actor: Record<string, unknown>) {
+    const { deps, resolveToken } = fakeDeps();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      Object.assign(req, { actor });
+      next();
+    });
+    app.use("/api", agentGitHubTokenRoutes(db, deps));
+    app.use(errorHandler);
+    return { app, resolveToken };
+  }
+
+  it("does not authorize an agent through another agent's project with the same id prefix", async () => {
+    const companyId = randomUUID();
+    const ownProjectId = randomUUID();
+    const otherProjectId = randomUUID();
+    const agentId = "33333333-3333-4333-8333-333333333333";
+    const otherAgentId = "33333333-4444-4444-8444-444444444444";
+    await fixtureWrite(() => db.insert(companies).values({
+      id: companyId,
+      name: "Agent scope",
+      issuePrefix: companyId.slice(0, 8),
+    }));
+    await fixtureWrite(() => db.insert(agents).values([
+      { id: agentId, companyId, name: "Assigned agent" },
+      { id: otherAgentId, companyId, name: "Other agent" },
+    ]));
+    await fixtureWrite(() => db.insert(projects).values([
+      { id: ownProjectId, companyId, name: "Assigned project" },
+      { id: otherProjectId, companyId, name: "Other project" },
+    ]));
+    await fixtureWrite(() => db.insert(issues).values([
+      { companyId, projectId: ownProjectId, title: "Assigned issue", assigneeAgentId: agentId },
+      { companyId, projectId: otherProjectId, title: "Other issue", assigneeAgentId: otherAgentId },
+    ]));
+    await fixtureWrite(() => db.insert(projectWorkspaces).values({
+      companyId,
+      projectId: otherProjectId,
+      name: "Other project repository",
+      repoUrl: "https://github.com/owner/other-agent-repo",
+    }));
+    const { app, resolveToken } = createDatabaseApp(agentActor({ agentId, companyId }));
+
+    const res = await request(app)
+      .post("/api/agents/me/github/installation-tokens")
+      .send({ owner: "owner", repo: "other-agent-repo" });
+
+    expect(res.status).toBe(404);
+    expect(resolveToken).not.toHaveBeenCalled();
+  });
+
+  it("does not authorize the writer-Auditor through another company's workspace", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const otherProjectId = randomUUID();
+    await fixtureWrite(() => db.insert(companies).values([
+      { id: companyId, name: "Requesting company", issuePrefix: companyId.slice(0, 8) },
+      { id: otherCompanyId, name: "Other company", issuePrefix: otherCompanyId.slice(0, 8) },
+    ]));
+    await fixtureWrite(() => db.insert(projects).values({
+      id: otherProjectId,
+      companyId: otherCompanyId,
+      name: "Other company project",
+    }));
+    await fixtureWrite(() => db.insert(projectWorkspaces).values({
+      companyId: otherCompanyId,
+      projectId: otherProjectId,
+      name: "Other company repository",
+      repoUrl: "https://github.com/owner/other-company-repo",
+    }));
+    const { app, resolveToken } = createDatabaseApp(agentActor({
+      agentId: WRITER_AUDITOR_AGENT_ID,
+      companyId,
+    }));
+
+    const res = await request(app)
+      .post("/api/agents/me/github/installation-tokens")
+      .send({ owner: "owner", repo: "other-company-repo" });
+
+    expect(res.status).toBe(404);
+    expect(resolveToken).not.toHaveBeenCalled();
+  });
+
+  it("uses private local Postgres when an admin server is configured", async () => {
+    const previousAdminUrl = process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
+    process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = "postgresql://paperclip:paperclip@127.0.0.1:1/paperclip";
+    let configuredDb: EmbeddedPostgresTestDatabase | null = null;
+    try {
+      const support = await getEmbeddedPostgresTestSupport({ localOnly: true });
+      expect(support.supported).toBe(true);
+      configuredDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-github-token-local-only-", { localOnly: true });
+      const connection = new URL(configuredDb.connectionString);
+      expect(connection.hostname).toBe("127.0.0.1");
+      expect(connection.port).not.toBe("1");
+      expect(connection.pathname).toBe("/paperclip");
+    } finally {
+      if (previousAdminUrl === undefined) delete process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
+      else process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = previousAdminUrl;
+      await configuredDb?.cleanup();
+    }
+  }, 60_000);
 });

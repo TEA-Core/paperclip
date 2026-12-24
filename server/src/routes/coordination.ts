@@ -139,6 +139,7 @@ export function coordinationRoutes(
       agentId: actor.agentId,
       runId: actor.runId,
       agentApiKeyId: actor.agentApiKeyId,
+      boardApiKeyId: actor.boardApiKeyId,
       action,
       entityType,
       entityId,

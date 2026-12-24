@@ -123,7 +123,7 @@ const CHAT_ROUTES: ChatRoute[] = [
   { name: "resolve action", method: "post", path: `${base}/actions/a1/resolve`, body: { action: "approve" }, call: (s) => s.resolveAction, keyIndex: 4 },
   { name: "publish board message", method: "post", path: `${base}/conversations/c1/publications`, body: { body: "hi", idempotencyKey: "k", attachmentIds: [] }, call: (s) => s.publishBoardMessage, keyIndex: 6 },
   { name: "save GitHub configuration", method: "put", path: `${base}/github/configuration`, body: {}, call: () => github.saveConfiguration, keyIndex: 3 },
-  { name: "confirm GitHub identity", method: "post", path: `${base}/github/identity`, body: { connectionId: CONNECTION }, call: () => github.identity, keyIndex: 4 },
+  { name: "confirm GitHub identity", method: "post", path: `${base}/github/identity`, body: { connectionId: CONNECTION }, call: () => github.identity, keyIndex: 5 },
 ];
 
 beforeEach(() => {

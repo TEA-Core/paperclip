@@ -1910,9 +1910,10 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
     }
 
-    // With 0 edges and no preloaded facts: resolved in 1 single blocked-root pre-probe query (0 BFS/evidence round-trips, 0 workspace_operations!).
+    // With no edge, recovery action, carrier park, or executionRunId, the
+    // carrier-park snapshot plus zero-edge pre-probe resolves the root directly.
     expect(recordedQueries.some((q) => q.sql.includes("workspace_operations"))).toBe(false);
-    expect(recordedQueries).toHaveLength(1);
+    expect(recordedQueries).toHaveLength(2);
 
     // Now test with an open blocker and many historical closed liveness escalations:
     const blockerId = await insertIssue({

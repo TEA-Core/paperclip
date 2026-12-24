@@ -10,8 +10,8 @@ import {
   isDatadogConnection,
 } from "./index.js";
 
-const API_KEY = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
-const APP_KEY = "f1e2d3c4b5a6f1e2d3c4b5a6f1e2d3c4b5a6f1e2";
+const API_KEY = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"; // paperclip:allow-security secret-entropy: upstream synthetic test fixture, not a credential
+const APP_KEY = "f1e2d3c4b5a6f1e2d3c4b5a6f1e2d3c4b5a6f1e2"; // paperclip:allow-security secret-entropy: upstream synthetic test fixture, not a credential
 const AUTH_HEADERS = { Authorization: `Bearer ${API_KEY}:${APP_KEY}` };
 
 function jsonResponse(body: unknown, status = 200): Response {

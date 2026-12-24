@@ -3,6 +3,7 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
 import { projectRoutes } from "../routes/projects.js";
 
@@ -97,7 +98,7 @@ function createExecutionApp() {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => { (req as any).actor = boardActor(); next(); });
-  app.use("/api", executionWorkspaceRoutes({} as any));
+  app.use("/api", executionWorkspaceRoutes(makeRouteDbStub() as any));
   app.use(errorHandler);
   return app;
 }
@@ -106,7 +107,7 @@ function createProjectApp() {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => { (req as any).actor = boardActor(); next(); });
-  app.use("/api", projectRoutes({} as any));
+  app.use("/api", projectRoutes(makeRouteDbStub() as any));
   app.use(errorHandler);
   return app;
 }

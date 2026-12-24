@@ -17,6 +17,7 @@ import { createRunUsageRecorder, persistUsageReceipt, type UsageReceiptEnvelope 
 import * as usageReceipts from "./usage-receipts.js";
 import * as budgetTracing from "./budget-tracing.js";
 import { billingReconciliationService } from "./billing-reconciliation.js";
+import { createCostEventInTransaction } from "./costs.js";
 import { accountingIntegrityService } from "./accounting-integrity.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { recordLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
@@ -63,6 +64,18 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         provider: "test", biller: "test", model: "test", billingType: "metered_api", costUsd, costStatus: "reported",
         pricingProvenance: { source: "provider_reported", version: "test" } } };
   }
+
+  const capEvidences = [
+    { name: "supplementary character split by the former 925-unit cut", evidence: "p".repeat(924) + "\u{1F600}", count: Number.MAX_SAFE_INTEGER },
+    { name: "supplementary character before the former cut", evidence: "p".repeat(923) + "\u{1F600}", count: Number.MAX_SAFE_INTEGER },
+    { name: "supplementary character after the former cut", evidence: "p".repeat(925) + "\u{1F600}", count: Number.MAX_SAFE_INTEGER },
+    { name: "evidence of exactly 1000 units ending in a supplementary character", evidence: "p".repeat(998) + "\u{1F600}", count: Number.MAX_SAFE_INTEGER + 1 },
+    { name: "evidence of exactly 1000 code points ending past 1000 units", evidence: "p".repeat(998) + "\u{1F600}" + "x", count: Number.MAX_SAFE_INTEGER },
+    { name: "plain evidence of exactly 1000 characters", evidence: "x".repeat(1000), count: Number.MAX_SAFE_INTEGER },
+  ];
+  const capEvidenceCases = (["inputTokens", "cachedInputTokens", "cacheWriteTokens", "outputTokens"] as const)
+    .flatMap(field => capEvidences.map(({name, evidence, count}) => ({ field, name, evidence, count })));
+  const lateCapEvidenceCases = capEvidenceCases.filter(({ name }) => !name.includes("plain"));
 
   async function stoppedLegacy() {
     const sourceId = randomUUID(), processStartedAt = new Date(Date.now() - 1000), finishedAt = new Date();
@@ -353,6 +366,235 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: null });
   });
 
+  it("marks an aggregate token count at the cap as estimated", async () => {
+    const reportedInputTokens = Number.MAX_SAFE_INTEGER;
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
+      inputTokens: reportedInputTokens, cachedInputTokens: 0, outputTokens: 0,
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ inputTokens: Number.MAX_SAFE_INTEGER, costStatus: "estimated" });
+    expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
+  it("marks an aggregate token count above the cap as estimated", async () => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
+      inputTokens: Number.MAX_SAFE_INTEGER + 1, cachedInputTokens: 0, outputTokens: 0,
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ inputTokens: Number.MAX_SAFE_INTEGER, costStatus: "estimated" });
+    expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
+  it.each(capEvidenceCases)("preserves aggregate $field evidence byte-for-byte: $name", async ({ field, evidence, count }) => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.02,
+      inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, [field]: count,
+      pricingProvenance: { source: "provider_reported", version: "ra", evidence },
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ costStatus: "estimated" });
+    if (field !== "cacheWriteTokens") expect(charge[field]).toBe(Number.MAX_SAFE_INTEGER);
+    expect(charge.pricingProvenance).toMatchObject({ source: "provider_reported", version: "ra", tokenCountCapped: true });
+    expect(charge.pricingProvenance?.evidence).toBe(evidence);
+  });
+
+  it("preserves estimated status and provenance below the cap", async () => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
+      costStatus: "estimated", inputTokens: Number.MAX_SAFE_INTEGER - 1, cachedInputTokens: 0, outputTokens: 0,
+      pricingProvenance: { source: "rate_card", version: "rates-v1", evidence: "estimated from the rate card" },
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ costStatus: "estimated",
+      pricingProvenance: { source: "rate_card", version: "rates-v1", evidence: "estimated from the rate card" } });
+    expect(charge.pricingProvenance).not.toHaveProperty("tokenCountCapped");
+  });
+
+  it.each(["inputTokens", "cachedInputTokens", "outputTokens"] as const)("rejects an uncapped fractional %s count", async field => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
+      inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, [field]: 1.5,
+    } });
+    await expect(accountRunCost(db, owner.runId)).rejects.toThrow("Invalid cost receipt");
+    expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId))).toHaveLength(0);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, owner.runId));
+    expect(run.costAccountingPending).toBe(true);
+  });
+
+  it.each(["inputTokens", "cachedInputTokens", "cacheWriteTokens", "outputTokens"] as const)("propagates a capped aggregate %s count to per-model events", async field => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
+      inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, [field]: Number.MAX_SAFE_INTEGER,
+      usageByModel: [{ model: "test", costUsd: 0.01,
+        usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, [field]: Number.MAX_SAFE_INTEGER } }],
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ model: "test", costStatus: "estimated" });
+    if (field !== "cacheWriteTokens") expect(charge[field]).toBe(Number.MAX_SAFE_INTEGER);
+    expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
+  it("marks a per-model-only capped cache-write count as estimated", async () => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
+      inputTokens: 10, cachedInputTokens: 0, outputTokens: 2,
+      usageByModel: [{ model: "test", costUsd: 0.01,
+        usage: { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: Number.MAX_SAFE_INTEGER, outputTokens: 2 } }],
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ model: "test", costStatus: "estimated" });
+    expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
+  it("keeps aggregate capped metadata off uncapped model siblings", async () => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "aggregate", billingType: "metered_api", costUsd: 0.03,
+      inputTokens: 30, cachedInputTokens: 0, cacheWriteTokens: Number.MAX_SAFE_INTEGER, outputTokens: 3,
+      usageByModel: [
+        { model: "capped", costUsd: 0.01,
+          usage: { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: Number.MAX_SAFE_INTEGER, outputTokens: 1 } },
+        { model: "exact", costUsd: 0.02,
+          usage: { inputTokens: 20, cachedInputTokens: 0, cacheWriteTokens: 2, outputTokens: 2 } },
+      ],
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const charges = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charges.find(charge => charge.model === "capped")).toMatchObject({ costStatus: "estimated" });
+    expect(charges.find(charge => charge.model === "capped")?.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+    expect(charges.find(charge => charge.model === "exact")).toMatchObject({ costStatus: "reported" });
+    expect(charges.find(charge => charge.model === "exact")?.pricingProvenance).not.toHaveProperty("tokenCountCapped");
+  });
+
+  it("strips a provider-supplied capped marker from uncapped model siblings", async () => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "aggregate", billingType: "metered_api", costUsd: 0.03,
+      inputTokens: 30, cachedInputTokens: 0, cacheWriteTokens: Number.MAX_SAFE_INTEGER, outputTokens: 3,
+      pricingProvenance: { source: "provider_reported", version: "ra", tokenCountCapped: true },
+      usageByModel: [
+        { model: "capped", costUsd: 0.01,
+          usage: { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: Number.MAX_SAFE_INTEGER, outputTokens: 1 } },
+        { model: "exact", costUsd: 0.02,
+          usage: { inputTokens: 20, cachedInputTokens: 0, cacheWriteTokens: 2, outputTokens: 2 } },
+      ],
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const charges = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    const exact = charges.find(charge => charge.model === "exact");
+    expect(exact).toMatchObject({ costStatus: "reported" });
+    expect(exact?.pricingProvenance).toEqual({ source: "provider_reported", version: "ra" });
+    expect(charges.find(charge => charge.model === "capped")?.pricingProvenance)
+      .toEqual({ source: "provider_reported", version: "ra", tokenCountCapped: true });
+  });
+
+  it("keeps a capped model part unpriced when the split has no price status", async () => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "aggregate", billingType: "metered_api", costUsd: 0.03,
+      costStatus: "unpriced",
+      inputTokens: 30, cachedInputTokens: 0, cacheWriteTokens: Number.MAX_SAFE_INTEGER, outputTokens: 3,
+      usageByModel: [
+        { model: "capped", costUsd: 0.01,
+          usage: { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: Number.MAX_SAFE_INTEGER, outputTokens: 1 } },
+        { model: "exact", costUsd: 0.02,
+          usage: { inputTokens: 20, cachedInputTokens: 0, cacheWriteTokens: 2, outputTokens: 2 } },
+      ],
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const charges = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charges.find(charge => charge.model === "capped")).toMatchObject({ costStatus: "unpriced" });
+    expect(charges.find(charge => charge.model === "capped")?.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+    expect(charges.find(charge => charge.model === "exact")).toMatchObject({ costStatus: "unpriced" });
+  });
+
+  it.each(["inputTokens", "cachedInputTokens", "cacheWriteTokens", "outputTokens"] as const)("marks every model part when an aggregate %s cap is unassignable", async field => {
+    const lower = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+    const upper = Number.MAX_SAFE_INTEGER - lower;
+    const aggregateUsage = { inputTokens: 30, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 3,
+      [field]: Number.MAX_SAFE_INTEGER };
+    const firstUsage = { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1, [field]: lower };
+    const secondUsage = { inputTokens: 20, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 2, [field]: upper };
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "aggregate", billingType: "metered_api", costUsd: 0.03,
+      ...aggregateUsage,
+      usageByModel: [
+        { model: "first", costUsd: 0.01, usage: firstUsage },
+        { model: "second", costUsd: 0.02, usage: secondUsage },
+      ],
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const charges = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charges).toHaveLength(2);
+    expect(charges).toEqual(expect.arrayContaining([
+      expect.objectContaining({ model: "first", costStatus: "estimated" }),
+      expect.objectContaining({ model: "second", costStatus: "estimated" }),
+    ]));
+    for (const charge of charges) expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
+  it("preserves per-model evidence byte-for-byte when a supplementary character crosses the former cut", async () => {
+    const evidence = "p".repeat(924) + "\u{1F600}";
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api", costUsd: 0.01,
+      inputTokens: Number.MAX_SAFE_INTEGER, cachedInputTokens: 0, outputTokens: 0,
+      pricingProvenance: { source: "provider_reported", version: "ra", evidence },
+      usageByModel: [{ model: "test", costUsd: 0.01,
+        usage: { inputTokens: Number.MAX_SAFE_INTEGER, cachedInputTokens: 0, outputTokens: 0 } }],
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ model: "test", costStatus: "estimated" });
+    expect(charge.pricingProvenance).toMatchObject({ source: "provider_reported", version: "ra", tokenCountCapped: true });
+    expect(charge.pricingProvenance?.evidence).toBe(evidence);
+  });
+
+  it("keeps an unpriced capped token count unpriced", async () => {
+    const owner = await seed({ usageJson: {
+      accountingReceiptReady: true, provider: "test", model: "test", billingType: "metered_api",
+      costStatus: "unpriced", inputTokens: Number.MAX_SAFE_INTEGER, cachedInputTokens: 0, outputTokens: 0,
+    } });
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [charge] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(charge).toMatchObject({ inputTokens: Number.MAX_SAFE_INTEGER, costStatus: "unpriced" });
+    expect(charge.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
+  it.each([
+    { name: "omitted", provenance: { source: "provider_reported", version: "test" } },
+    { name: "true", provenance: { source: "provider_reported", version: "test", tokenCountCapped: true } },
+    { name: "false", provenance: { source: "provider_reported", version: "test", tokenCountCapped: false } },
+  ])("accepts a $name tokenCountCapped marker through cost event creation", async ({ provenance }) => {
+    const owner = await seed();
+    const event = await createCostEventInTransaction(db, owner.companyId, {
+      agentId: owner.agentId, heartbeatRunId: owner.runId, provider: "test", biller: "test", model: "test",
+      billingType: "metered_api", costStatus: "reported", inputTokens: 10, cachedInputTokens: 0, outputTokens: 2,
+      pricingProvenance: provenance, costCents: 2, occurredAt: new Date(),
+    }, [], undefined, { deferBudgetEvaluation: true });
+    expect(event.pricingProvenance).toEqual(provenance);
+    expect(await db.select().from(costEvents).where(eq(costEvents.companyId, owner.companyId))).toHaveLength(1);
+  });
+
+  it.each([
+    { name: "null", tokenCountCapped: null },
+    { name: "string", tokenCountCapped: "true" },
+    { name: "number", tokenCountCapped: 1 },
+    { name: "object", tokenCountCapped: {} },
+  ])("rejects a $name tokenCountCapped marker through cost event creation and writes no event", async ({ tokenCountCapped }) => {
+    const owner = await seed();
+    await expect(createCostEventInTransaction(db, owner.companyId, {
+      agentId: owner.agentId, heartbeatRunId: owner.runId, provider: "test", biller: "test", model: "test",
+      billingType: "metered_api", costStatus: "reported", inputTokens: 10, cachedInputTokens: 0, outputTokens: 2,
+      pricingProvenance: { source: "provider_reported", version: "test", tokenCountCapped } as never, costCents: 2, occurredAt: new Date(),
+    })).rejects.toThrow("Invalid cost receipt");
+    expect(await db.select().from(costEvents).where(eq(costEvents.companyId, owner.companyId))).toHaveLength(0);
+  });
+
   it("settles while company and agent accounting rows are held by unrelated writers", async () => {
     const owner = await seed();
     const [policy] = await db.insert(budgetPolicies).values({ companyId: owner.companyId, scopeType: "company",
@@ -548,6 +790,85 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, owner.runId)))[0].costAccountingPending).toBe(false);
   });
 
+  it("marks late usage capped at Number.MAX_SAFE_INTEGER as estimated", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0.02, Number.MAX_SAFE_INTEGER);
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const events = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    const growth = events.find(event => event.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
+    expect(growth).toMatchObject({ costStatus: "estimated" });
+    expect(growth?.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
+  it("keeps missing-price late usage unpriced below the cap", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0, 20);
+    late.receipt = { ...late.receipt, costUsd: null, costStatus: "reported" };
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const events = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    const growth = events.find(event => event.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
+    expect(growth).toMatchObject({ costStatus: "unpriced", costCents: 0 });
+  });
+
+  it("keeps unpriced late usage capped at Number.MAX_SAFE_INTEGER unpriced", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0, Number.MAX_SAFE_INTEGER);
+    late.receipt = { ...late.receipt, costUsd: null, costStatus: "reported" };
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const events = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    const growth = events.find(event => event.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
+    expect(growth).toMatchObject({ costStatus: "unpriced" });
+    expect(growth?.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+  });
+
+  it.each(lateCapEvidenceCases)("preserves late $field evidence byte-for-byte: $name", async ({ field, evidence }) => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0.02);
+    late.receipt = { ...late.receipt,
+      usage: { inputTokens: field === "cacheWriteTokens" ? 11 : 10, cachedInputTokens: 0, outputTokens: 2, [field]: Number.MAX_SAFE_INTEGER },
+      pricingProvenance: { source: "provider_reported", version: "test", evidence } };
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const events = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    const growth = events.find(event => event.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
+    expect(growth).toMatchObject({ costStatus: "estimated" });
+    expect(growth?.pricingProvenance).toMatchObject({ source: "provider_reported", version: "test", tokenCountCapped: true });
+    expect(growth?.pricingProvenance?.evidence).toBe(evidence);
+  });
+
+  it.each([
+    { name: "above-cap token count", count: Number.MAX_SAFE_INTEGER + 1, evidenceLength: 1 },
+    { name: "1001-character evidence", count: Number.MAX_SAFE_INTEGER, evidenceLength: 1001 },
+    { name: "fractional token count", count: 1.5, evidenceLength: 1 },
+  ])("rejects $name before late reconciliation", async ({ count, evidenceLength }) => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0.02);
+    late.receipt = { ...late.receipt,
+      usage: { inputTokens: count, cachedInputTokens: 0, outputTokens: 2 },
+      pricingProvenance: { source: "provider_reported", version: "test", evidence: "x".repeat(evidenceLength) } };
+    await expect(persistUsageReceipt(db, late)).rejects.toThrow();
+    expect(await accountRunCost(db, owner.runId)).toBe(false);
+    expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId))).toHaveLength(1);
+  });
+
   it.each(["cumulative first", "delta first"])("adds a later run's increment to a queued source total: %s", async order => {
     const sourceId = randomUUID();
     const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
@@ -627,6 +948,51 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(costAdjustments).where(eq(costAdjustments.costEventId, before.id))).toHaveLength(1);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, owner.runId)))[0].usageJson)
       .toMatchObject({ accountingLateReceiptPending: false, accountingReconciledReceiptId: late.id });
+  });
+
+  it("preserves capped estimation through a same-token late money correction", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01, Number.MAX_SAFE_INTEGER));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0.025, Number.MAX_SAFE_INTEGER);
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(event).toMatchObject({ costCents: 2.5, costStatus: "estimated" });
+    expect(event.pricingProvenance).toMatchObject({ source: "provider_reported", version: "test", tokenCountCapped: true });
+  });
+
+  it("preserves a stored capped marker through a same-token late money correction", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    const initial = receipt(owner, sourceId, 1, 0.01);
+    initial.receipt = { ...initial.receipt,
+      pricingProvenance: { source: "provider_reported", version: "test", tokenCountCapped: true } };
+    await persistUsageReceipt(db, initial);
+    await accountRunCost(db, owner.runId);
+    const [before] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(before.pricingProvenance).toMatchObject({ tokenCountCapped: true });
+    const late = receipt(owner, sourceId, 2, 0.025);
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(event).toMatchObject({ costCents: 2.5, costStatus: "estimated" });
+    expect(event.pricingProvenance).toEqual({ source: "provider_reported", version: "test", tokenCountCapped: true });
+  });
+
+  it("marks a same-price late cache-write cap as estimated", async () => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0 } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 0.01));
+    await accountRunCost(db, owner.runId);
+    const late = receipt(owner, sourceId, 2, 0.01);
+    late.receipt.usage = { ...late.receipt.usage!, cacheWriteTokens: Number.MAX_SAFE_INTEGER };
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    expect(event).toMatchObject({ costCents: 1, costStatus: "estimated" });
+    expect(event.pricingProvenance).toMatchObject({ source: "provider_reported", version: "test", tokenCountCapped: true });
   });
 
   it.each(["direct", "spool"])("does not revalue a corrected sequence3 from a late sequence2 via %s", async delivery => {

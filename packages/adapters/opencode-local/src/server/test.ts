@@ -257,11 +257,6 @@ export async function testEnvironment(
       try {
         await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, setupEnv);
         commandResolvable = true;
-        checks.push({
-          code: "opencode_command_resolvable",
-          level: "info",
-          message: `Command is executable: ${command}`,
-        });
       } catch (err) {
         checks.push({
           code: "opencode_command_unresolvable",
@@ -278,7 +273,7 @@ export async function testEnvironment(
             message: unsupportedOpenCodeV2CliVersionMessage(configuredCliVersion) });
         } else {
           const version = await probeOpenCodeCliVersion({ runId: `${runId}:opencode-version`, command,
-            target: runtimeTarget, cwd: runtimeCwd, env: runtimeEnv,
+            target: runtimeTarget, cwd: runtimeCwd, env: setupEnv,
             timeoutSec: asNumber(config.timeoutSec, 0), graceSec: 5 });
           if (!version.ok) {
             const refusal = openCodeVersionProbeRefusal(command, version);

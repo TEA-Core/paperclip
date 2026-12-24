@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agents, companies, companyMemberships, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { HttpError } from "../../../errors.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
@@ -389,6 +389,13 @@ describe.skipIf(!embeddedPostgresSupport.supported)("ntfy gateway governance", (
       .insert(companies)
       .values({ name: "ntfy Company B", issuePrefix: `NB${randomUUID().slice(0, 6)}` })
       .returning();
+    await db.insert(authUsers).values({
+      id: actor.actorId,
+      name: "ntfy operator",
+      email: "ntfy-operator@example.test",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
     await db.insert(companyMemberships).values([
       { companyId: companyA.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" },
       { companyId: companyB.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" },

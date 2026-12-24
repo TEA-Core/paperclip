@@ -588,7 +588,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
         "sessionParamsJson", "sessionDisplayId", "sessionId", "stateJson", "lastError", "goalCapabilityJson", "goalJson", "goalStatus", "goalDesiredState",
         "goalSourceId", "goalSourceCursor", "goalRevision", "goalObservedAt"],
       execution: ["nextAction"],
-      activity: ["details", "entity"],
+      activity: ["details", "entity", "boardApiKeyId"],
       operation: ["command", "cwd", "logStore", "logRef", "logSha256", "stdoutExcerpt", "stderrExcerpt", "metadata"],
     };
     const owner = createBoardApp(f.companyId, f.ownerUserId, { source: "cloud_tenant", isInstanceAdmin: true });

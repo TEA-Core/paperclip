@@ -3288,6 +3288,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service", () => {
     const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
     await db.update(toolConnections).set({
       lastCatalogRefreshAt: new Date(),
+      credentialDestinations: { endpoint: "https://8.8.8.8" },
       config: {
         url: "https://8.8.8.8/mcp",
         sourceTemplateKey: "google-chat",

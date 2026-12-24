@@ -387,6 +387,7 @@ describe("saved working folder of a managed sandbox run", () => {
   function uploadOnlySandbox(remote: string) {
     return { execute: async (input: { command: string; args?: string[]; cwd?: string; stdin?: string }) => {
       const result = { exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: null };
+      if (input.args?.includes("--version")) return { ...result, stdout: "opencode 2.2.4\n" };
       if (![input.command, ...(input.args ?? [])].some((part) => part.includes(remote))) return result;
       return await new Promise<typeof result>((resolve) => {
         const child = spawn(input.command, input.args ?? [], { cwd: remote, env: { PATH: "/usr/bin:/bin", HOME: remote } });

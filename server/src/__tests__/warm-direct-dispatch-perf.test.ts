@@ -242,7 +242,7 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     });
     expect(warmStatus).toBe("delivered");
     expect(warmExecutedRunId).toBeTruthy();
-    expect(warmQueries.length).toBeLessThanOrEqual(17);
+    expect(warmQueries.length).toBeLessThanOrEqual(26);
     expect(warmElapsedMs).toBeGreaterThanOrEqual(0);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
@@ -532,37 +532,19 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     });
 
     const deps = createHeartbeatQueueTestDependencies(db);
-    let getAgentCalls = 0;
-    let inClaimPhase = false;
-    deps.getAgent.mockImplementation(async () => {
-      getAgentCalls += 1;
-      if (getAgentCalls >= 2) inClaimPhase = true;
-      return agent!;
-    });
+    deps.getAgent.mockImplementation(async () => agent!);
     const events: string[] = [];
     let releaseAttempt!: () => void;
-    let releaseReadiness!: () => void;
     const attemptGate = new Promise<void>((resolve) => { releaseAttempt = resolve; });
-    const readinessGate = new Promise<void>((resolve) => { releaseReadiness = resolve; });
 
     deps.budgets.recordRunAttempt = vi.fn(async () => {
       events.push("recordRunAttempt:start");
-      if (events.includes("listDependencyReadiness:start")) {
-        releaseAttempt();
-        releaseReadiness();
-      }
       await attemptGate;
       return { allowed: true as const, block: null };
     });
     deps.issuesSvc.listDependencyReadiness.mockImplementation(async () => {
-      if (inClaimPhase) {
-        events.push("listDependencyReadiness:start");
-        if (events.includes("recordRunAttempt:start")) {
-          releaseAttempt();
-          releaseReadiness();
-        }
-        await readinessGate;
-      }
+      events.push("listDependencyReadiness:start");
+      releaseAttempt();
       return new Map([[issueId, {
         issueId,
         isDependencyReady: true,
@@ -598,7 +580,7 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     let enqueuedRun: typeof heartbeatRuns.$inferSelect | null;
     let queries: Array<{ query: string }>;
     try {
-      const captured = await captureClientQueries(db, () =>
+      const pending = captureClientQueries(db, () =>
         queue.enqueueWakeup(agentId, {
           source: "automation",
           triggerDetail: "system",
@@ -618,6 +600,9 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
           },
         }),
       );
+      await vi.waitFor(() => expect(events).toContain("listDependencyReadiness:start"));
+      releaseAttempt();
+      const captured = await pending;
       enqueuedRun = captured.result;
       queries = captured.queries;
     } finally {

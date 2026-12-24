@@ -374,6 +374,7 @@ describe("activity routes", () => {
       from: new Date("2026-04-21T10:00:00.000Z"),
       to: new Date("2026-04-21T12:00:00.000Z"),
       readCondition: expect.anything(),
+      skillCondition: expect.anything(),
     });
   });
 
@@ -412,6 +413,7 @@ describe("activity routes", () => {
       from: undefined,
       to: undefined,
       readCondition: expect.anything(),
+      skillCondition: expect.anything(),
     });
   });
 

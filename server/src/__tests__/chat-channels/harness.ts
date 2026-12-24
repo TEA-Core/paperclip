@@ -864,6 +864,7 @@ export function createChatChannelHarness() {
   async function waitForProcessedReceiptRemoval(
     endpointId: string,
     receipt: { threadId: string; messageId: string; emoji: string },
+    drive?: () => Promise<unknown>,
   ) {
     // Publication settlement only schedules this non-critical provider I/O.
     // A sweep skips an action already owned by a fresh processing worker.
@@ -890,19 +891,33 @@ export function createChatChannelHarness() {
     expect(removal.providerActionId).toBe(
       `receipt_reaction_remove:${removal.deliveryId}`,
     );
-    await vi.waitFor(async () => {
-      await expect(
-        db
-          .select({ status: chatActions.status })
-          .from(chatActions)
-          .where(
-            and(
-              eq(chatActions.endpointId, endpointId),
-              eq(chatActions.id, removal.id),
-            ),
+    const removalStatus = () =>
+      db
+        .select({ status: chatActions.status })
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.endpointId, endpointId),
+            eq(chatActions.id, removal.id),
           ),
-      ).resolves.toEqual([{ status: "processed" }]);
-    });
+        );
+    if (drive) {
+      // Drive the scheduled removal and the receipt sweep until the row
+      // settles. The outcome then depends on the work itself, not on a
+      // deferred task winning a race against a wall-clock polling budget.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const [row] = await removalStatus();
+        if (row?.status === "processed") return removal.id;
+        await drive();
+      }
+    } else {
+      await vi.waitFor(async () => {
+        await expect(removalStatus()).resolves.toEqual([
+          { status: "processed" },
+        ]);
+      });
+    }
+    await expect(removalStatus()).resolves.toEqual([{ status: "processed" }]);
     return removal.id;
   }
 

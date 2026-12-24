@@ -5363,7 +5363,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Shutdown may close admission while the queue scan is in flight; a run
       // not yet claimed stays queued for the next server (upstream #19238).
       if (isRunAdmissionClosed()) return [];
-      const invokability = await getAgentInvokability(agent);
+      const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
+      const invokability = evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents);
       if (!invokability.invokable) {
         if (attachSetupRequest) await attachQueuedSetupRequest(agent);
         if (shouldCancelRunsForNonInvokableAgent(invokability)) {
@@ -5394,10 +5395,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !(await canStartNewExternalBotWork(agent))) return [];
 
-      const dependencyReadiness = await listQueuedRunDependencyReadiness(
-        agent.companyId,
-        queuedRuns,
-      );
+      // One candidate needs no batch ordering read: claimQueuedRun performs
+      // the fresh authoritative dependency check before any start.
+      const dependencyReadiness: Awaited<ReturnType<typeof listQueuedRunDependencyReadiness>> = queuedRuns.length === 1
+        ? new Map()
+        : await listQueuedRunDependencyReadiness(agent.companyId, queuedRuns);
       const queuedIssueIds = [
         ...new Set(
           queuedRuns
@@ -5426,7 +5428,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             : sql`false`,
         );
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
-      const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
       const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
       // SUP-24563: a counted agent admits through the global live-run cap; an
       // external session (exempt) and a cap that is off take today's path.
@@ -5470,6 +5471,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const startClaimedNow = (claimedRun: typeof heartbeatRuns.$inferSelect) => {
         if (startedClaimIds.has(claimedRun.id)) return;
         startedClaimIds.add(claimedRun.id);
+        onClaimedRunPrefetch?.(claimedRun, agent);
         const execution = outsideAgentDispatch(() => executeRun(claimedRun.id)).catch((err) => {
           logger.error(
             { err, runId: claimedRun.id },
@@ -5521,7 +5523,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           let claimed: typeof heartbeatRuns.$inferSelect | null;
           try {
-            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots);
+            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots, { agent });
           } catch (err) {
             await start.release();
             if (isPermanentClaimRejection(err)) {

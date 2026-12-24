@@ -150,12 +150,16 @@ describeEmbeddedPostgres("touchedByUserId unfiltered participation candidates", 
         svc.list(companyId, {
           readCondition,
           touchedByUserId: userId,
+          sortField: "updated",
+          sortDir: "desc",
           limit: 50,
         }),
       );
       const defaultScan = await svc.list(companyId, {
         readCondition,
         touchedByUserId: userId,
+        sortField: "updated",
+        sortDir: "desc",
         limit: 50,
         touchedCandidates: "scan",
       });
@@ -369,12 +373,16 @@ describeEmbeddedPostgres("touchedByUserId unfiltered participation candidates", 
         svc.list(companyId, {
           readCondition,
           touchedByUserId: userId,
+          sortField: "updated",
+          sortDir: "desc",
           limit: 50,
         }),
       );
       const defaultScan = await svc.list(companyId, {
         readCondition,
         touchedByUserId: userId,
+        sortField: "updated",
+        sortDir: "desc",
         limit: 50,
         touchedCandidates: "scan",
       });

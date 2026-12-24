@@ -983,18 +983,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       (entry): entry is [string, string] => typeof entry[1] === "string",
     ),
   );
+  const initialSetupEnv = await adapterExecutionTargetSetupEnv(executionTarget, env, initialRuntimeEnv);
   await ensureAdapterExecutionTargetRuntimeCommandInstalled({
     runId,
     target: executionTarget,
     installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
     cwd,
-    env: initialRuntimeEnv,
+    env: initialSetupEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, initialRuntimeEnv, {
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, initialSetupEnv, {
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });
@@ -1009,7 +1010,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       command,
       target: executionTarget,
       cwd: effectiveExecutionCwd,
-      env: initialRuntimeEnv,
+      env: initialSetupEnv,
       timeoutSec,
       graceSec,
     });

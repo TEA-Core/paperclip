@@ -23,6 +23,11 @@ vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
   overrideAdapterExecutionTargetRemoteCwd: (target: unknown) => target,
   adapterExecutionTargetSessionIdentity: () => ({ kind: "local" }),
   adapterExecutionTargetSessionMatches: () => true,
+  adapterExecutionTargetSetupEnv: vi.fn(async (
+    _target: unknown,
+    _ownEnv: Record<string, string>,
+    localEnv: NodeJS.ProcessEnv,
+  ) => localEnv),
   adapterExecutionTargetUsesManagedHome: () => false,
   adapterExecutionTargetUsesPaperclipBridge: () => false,
   describeAdapterExecutionTarget: () => "local",

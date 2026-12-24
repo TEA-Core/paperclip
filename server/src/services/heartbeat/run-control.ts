@@ -3749,7 +3749,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
     }
     if (!promotionOnly) {
-      const completed = await getRun(run.id);
+      const [completed] = await db.select({
+        companyId: heartbeatRuns.companyId,
+        status: heartbeatRuns.status,
+        contextSnapshot: sql<Record<string, unknown> | null>`jsonb_build_object(
+          'issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
+          'taskId', ${heartbeatRuns.contextSnapshot}->'taskId'
+        )`,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
+      }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+      )).limit(1);
       const settledIssueId = readNonEmptyString(completed?.contextSnapshot?.issueId)
         ?? readNonEmptyString(completed?.contextSnapshot?.taskId) ?? completed?.nativeIssueId;
       if (completed?.status === "succeeded" && settledIssueId) {

@@ -2760,7 +2760,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     try {
       const client = app(f.companyId, "queue-owner", undefined, planDb);
       const issueQueryCounts: number[] = [];
-      for (const ref of [f.issueId, "QUE-1"]) {
+      for (const ref of [f.issueId, f.identifier]) {
         const captured = await captureClientQueries(planDb, () =>
           request(client).get(`/api/issues/${ref}/queued-comments`).expect(200),
         );
@@ -2776,7 +2776,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
       // Fail-closed 404 on unknown ref and wrong company
       await request(client).get(`/api/issues/${randomUUID()}/queued-comments`).expect(404);
       await request(app(randomUUID(), "queue-owner", undefined, planDb))
-        .get(`/api/issues/QUE-1/queued-comments`).expect(404);
+        .get(`/api/issues/${f.identifier}/queued-comments`).expect(404);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
@@ -2795,7 +2795,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     await db.update(issueComments).set({ body: `Hold secret ${secretValue}`, clientRequestId: randomUUID() }).where(eq(issueComments.id, f.commentIds[0]));
     await db.update(heartbeatRuns).set({ createdAt: new Date(), startedAt: new Date(), status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
 
-    const heldRes = await request(app(f.companyId)).get(`/api/issues/QUE-1/queued-comments`).expect(200);
+    const heldRes = await request(app(f.companyId)).get(`/api/issues/${f.identifier}/queued-comments`).expect(200);
     expect(heldRes.body.state).toBe("deferred");
     expect(heldRes.body.executionWait?.reason).toBe("heartbeat.daily_run_limit");
     expect(heldRes.body.entries.length).toBeGreaterThan(0);
