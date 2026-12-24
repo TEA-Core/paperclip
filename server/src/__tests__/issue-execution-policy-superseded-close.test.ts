@@ -226,6 +226,38 @@ describe("SUP-28073 superseded terminal encoding", () => {
     expect(result.workflowControlledAssignment).toBeUndefined();
   });
 
+  it("state without an approvalStatus subtree stays without it, not an empty object", () => {
+    const policy = twoStagePolicy();
+    const issue = pendingIssue(policy);
+    const result = applyIssueExecutionPolicyTransition({
+      issue,
+      policy,
+      requestedStatus: "cancelled",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "Superseded by sibling delivery.",
+      supersededCloseEligible: true,
+    });
+    const state = result.patch.executionState as Record<string, unknown>;
+    expect(state.approvalStatus).toBeUndefined();
+    expect(state.approvalStatus).not.toEqual({});
+    expect(result.decision?.outcome).toBe("cancelled");
+  });
+
+  it("comment with surrounding spaces is stored trimmed in the decision body", () => {
+    const policy = twoStagePolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: pendingIssue(policy),
+      policy,
+      requestedStatus: "cancelled",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "   Superseded by sibling delivery.   ",
+      supersededCloseEligible: true,
+    });
+    expect(result.decision?.body).toBe("Superseded by sibling delivery.");
+  });
+
   it("cancelled record grants no approval consumer anything", () => {
     const policy = twoStagePolicy();
     const result = applyIssueExecutionPolicyTransition({
