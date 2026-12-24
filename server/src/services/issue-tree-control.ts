@@ -622,6 +622,7 @@ export function issueTreeControlService(db: Db) {
   async function getActivePauseHoldGate(
     companyId: string,
     issueId: string,
+    options?: { allowBeyondOrdinaryDepth?: boolean },
   ): Promise<ActiveIssueTreePauseHoldGate | null> {
     const result = await db.execute<{
       id: string;
@@ -642,7 +643,7 @@ export function issueTreeControlService(db: Db) {
         from chain
         join issues parent on parent.id = chain.id and parent.company_id = ${companyId}::uuid
         where parent.parent_id is not null
-          and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
+          ${options?.allowBeyondOrdinaryDepth ? sql`` : sql`and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}`}
           and not (parent.parent_id = any(chain.path))
       )
       select

@@ -498,7 +498,7 @@ export async function enqueueWake(input: {
     eq(issues.id, input.issueId), eq(issues.companyId, input.companyId),
   )).for("update");
   const parked = (await issueTreeControlService(input.tx)
-    .getActivePauseHoldGate(input.companyId, input.issueId))?.recoveryCarrierPark;
+    .getActivePauseHoldGate(input.companyId, input.issueId, { allowBeyondOrdinaryDepth: true }))?.recoveryCarrierPark;
   const existing = await input.tx
     .select({ id: agentWakeupRequests.id })
     .from(agentWakeupRequests)

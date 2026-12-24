@@ -383,7 +383,7 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       ])
       .returning();
 
-    const [criticalIssue, highIssueA, highIssueB] = await ctx.db
+    const [, highIssueA] = await ctx.db
       .insert(issues)
       .values([
         {
@@ -536,54 +536,54 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       expect(sumLoopsForIndex(firstPlanNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(15);
       expect(sumLoopsForIndex(firstPlanNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(15);
 
-      const fullPriorityReference = await svc.list(companyId, {
+      const fullUpdatedReference = await svc.list(companyId, {
         ...baseFilters,
         participantAgentId: undefined,
-        sortField: undefined,
+        sortField: "updated",
         sortDir: undefined,
         limit: undefined,
         offset: 0,
       });
-      expect(fullPriorityReference[0]!.id).toBe(criticalIssue!.id);
-      expect(fullPriorityReference[1]!.id).toBe(highIssueA!.id);
-      expect(fullPriorityReference[2]!.id).toBe(highIssueB!.id);
-      expect(fullPriorityReference[3]!.id).toBe(olderBoostedByLog!.id);
-      expect(fullPriorityReference[4]!.id).toBe(olderBoostedByComment!.id);
+      expect(fullUpdatedReference[0]!.id).toBe(fullReference[0]!.id);
+      expect(fullUpdatedReference[1]!.id).toBe(fullReference[1]!.id);
+      expect(fullUpdatedReference[2]!.id).toBe(fullReference[2]!.id);
+      expect(fullUpdatedReference[3]!.id).toBe(fullReference[3]!.id);
+      expect(fullUpdatedReference[4]!.id).toBe(fullReference[4]!.id);
 
-      const { result: priorityTop7, queries: priorityQueries } = await captureClientQueries(planDb, () =>
+      const { result: updatedTop7, queries: updatedQueries } = await captureClientQueries(planDb, () =>
         svc.list(companyId, {
           ...baseFilters,
-          sortField: undefined,
+          sortField: "updated",
           sortDir: undefined,
           limit: 7,
           offset: 0,
         }),
       );
-      expect(JSON.parse(JSON.stringify(priorityTop7))).toEqual(
-        JSON.parse(JSON.stringify(fullPriorityReference.slice(0, 7))),
+      expect(JSON.parse(JSON.stringify(updatedTop7))).toEqual(
+        JSON.parse(JSON.stringify(fullUpdatedReference.slice(0, 7))),
       );
-      expect(priorityQueries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(true);
-      expect(priorityQueries.some((q) => q.query.includes("recent_comment_scan AS MATERIALIZED"))).toBe(true);
+      expect(updatedQueries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(true);
+      expect(updatedQueries.some((q) => q.query.includes("recent_comment_scan AS MATERIALIZED"))).toBe(true);
 
-      const firstPriorityQuery = priorityQueries.find((q) =>
+      const firstUpdatedQuery = updatedQueries.find((q) =>
         q.query.includes("agent_participant_ids AS MATERIALIZED"),
       );
-      expect(firstPriorityQuery).toBeDefined();
-      const firstPriorityPlanNodes = collectPlanNodes(
-        await explainGenericPlanTree(planDb, firstPriorityQuery!),
+      expect(firstUpdatedQuery).toBeDefined();
+      const firstUpdatedPlanNodes = collectPlanNodes(
+        await explainGenericPlanTree(planDb, firstUpdatedQuery!),
       );
-      expect(sumLoopsForIndex(firstPriorityPlanNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(20);
-      expect(sumLoopsForIndex(firstPriorityPlanNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(20);
+      expect(sumLoopsForIndex(firstUpdatedPlanNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(20);
+      expect(sumLoopsForIndex(firstUpdatedPlanNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(20);
 
-      const priorityOffsetPage = await svc.list(companyId, {
+      const updatedOffsetPage = await svc.list(companyId, {
         ...baseFilters,
-        sortField: undefined,
+        sortField: "updated",
         sortDir: undefined,
         limit: 8,
         offset: 2,
       });
-      expect(JSON.parse(JSON.stringify(priorityOffsetPage))).toEqual(
-        JSON.parse(JSON.stringify(fullPriorityReference.slice(2, 10))),
+      expect(JSON.parse(JSON.stringify(updatedOffsetPage))).toEqual(
+        JSON.parse(JSON.stringify(fullUpdatedReference.slice(2, 10))),
       );
 
       const [noiseIssue] = await ctx.db

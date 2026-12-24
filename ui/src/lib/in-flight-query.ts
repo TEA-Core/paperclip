@@ -5,7 +5,6 @@ import { queryKeys } from "./queryKeys";
 
 export interface QuerySessionOwner {
   account: string | null | undefined;
-  revoked: boolean;
 }
 
 export function getQuerySessionAccount(queryClient: QueryClient): string | null | undefined {
@@ -15,21 +14,16 @@ export function getQuerySessionAccount(queryClient: QueryClient): string | null 
 }
 
 export function captureQuerySessionOwner(queryClient: QueryClient): QuerySessionOwner {
-  return {
-    account: getQuerySessionAccount(queryClient),
-    revoked: false,
-  };
+  return { account: getQuerySessionAccount(queryClient) };
 }
 
 export function isQueryOwnerCurrent(queryClient: QueryClient, owner: QuerySessionOwner): boolean {
-  if (owner.revoked) return false;
   const current = getQuerySessionAccount(queryClient);
+  // A known account logging out or switching is never the current owner.
   if (owner.account !== undefined) return owner.account === current;
   if (current === undefined) return true;
-  if (current === null) {
-    owner.revoked = true;
-    return false;
-  }
+  // Pending identity may resolve to the anonymous local-board session. That is
+  // adoption of the first known identity, not revocation of a cached account.
   owner.account = current;
   return true;
 }
