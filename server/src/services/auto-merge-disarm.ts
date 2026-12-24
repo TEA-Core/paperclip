@@ -4,7 +4,7 @@ import { issues } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import {
-  clearAutoMergeDisarmRecord, disarmRecordEscalated, disableAutoMerge, fenceRevokedHead, INTERRUPTED_ARM_REASON,
+  clearAutoMergeDisarmRecord, dequeuePullRequest, disarmRecordEscalated, disableAutoMerge, fenceRevokedHead, INTERRUPTED_ARM_REASON,
   recordPendingAutoMergeDisarm, resolveGitHubTokenCandidatesForRepo, writeArmGate, type PendingAutoMergeDisarm,
 } from "./merge-arming.js";
 
@@ -107,9 +107,14 @@ async function attemptDisarm(
     const candidates = await resolveGitHubTokenCandidatesForRepo(db, row.companyId, record.owner, record.repo);
     tokens = candidates.map((candidate) => candidate.token);
     for (const token of tokens) {
-      const result = await disableAutoMerge(token, record.nodeId, { timeoutMs: disarmTiming.disableTimeoutMs });
-      if (result.success) { error = null; break; }
-      error = result.error ?? "unknown error";
+      const disabled = await disableAutoMerge(token, record.nodeId, { timeoutMs: disarmTiming.disableTimeoutMs });
+      if (!disabled.success) {
+        error = disabled.error ?? "unknown error";
+        continue;
+      }
+      const dequeued = await dequeuePullRequest(token, record.nodeId);
+      if (dequeued.success) { error = null; break; }
+      error = dequeued.error ?? "unknown merge-queue removal error";
     }
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);

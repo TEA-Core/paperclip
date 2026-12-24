@@ -4769,6 +4769,36 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.kind).toBe("armed");
     });
 
+    it("takes an accepted arm back when a merge hold appears during the enable call", async () => {
+      const issueId = await insertGateCard({ "grade-required": "true" });
+      let enableSeen = false;
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === GATE_COMMENTS_URL) {
+          return { ok: true, status: 200, json: async () => [gradeComment("GO")], headers: new Headers() } as unknown as Response;
+        }
+        if (url === GATE_PR_URL) {
+          return { ok: true, status: 200, json: async () => ({ node_id: "PR_node_id_12345", head: { ref: "SUP-42-branch", sha: GATE_HEAD }, state: "open", title: "Fix thing (SUP-42)" }), headers: new Headers() } as unknown as Response;
+        }
+        if (url === GRAPHQL_URL) {
+          const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+          if (query.includes("enablePullRequestAutoMerge")) {
+            enableSeen = true;
+            await db.update(issues).set({ kvLabels: { "merge-hold": "true", "grade-required": "true" } }).where(eq(issues.id, issueId));
+          }
+          return { ok: true, status: 200, json: async () => ({ data: {} }), headers: new Headers() } as unknown as Response;
+        }
+        if (url === POST_STATUS_URL(GATE_HEAD)) return { ok: true, status: 200, json: async () => ({}), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(enableSeen).toBe(true);
+      expect(outcome.message).toContain("failed:authority-revoked");
+      const graphqlBodies = mockGhFetch.mock.calls.filter(([url]) => url === GRAPHQL_URL).map(([, init]) => String(init?.body ?? ""));
+      expect(graphqlBodies.some((body) => body.includes("disablePullRequestAutoMerge"))).toBe(true);
+      expect(graphqlBodies.some((body) => body.includes("dequeuePullRequest"))).toBe(true);
+    });
+
     it("does not arm a draft PR and never marks it ready", async () => {
       const issueId = await insertGateCard();
       const draftPr = {

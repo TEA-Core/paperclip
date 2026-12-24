@@ -7800,14 +7800,17 @@ export async function armMergeOnApproval(
     };
   }
 
-  // Release-assurance gate: the newest trusted marker for the approved head
-  // decides. The approved head is the caller's verified head, else the card's
-  // published head. A grade-required card with no readable head fails closed.
-  {
-    const gateState = ownerRow.executionState as Record<string, unknown> | null;
+  const checkMergeGates = async (): Promise<string | null> => {
+    const [fresh] = await db
+      .select({ kvLabels: issues.kvLabels, executionState: issues.executionState })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, ownerRow.id)))
+      .limit(1);
+    if (!fresh) return "the card no longer exists";
+    const freshLabels = readMergeGateLabels(fresh.kvLabels as Record<string, string> | null);
+    const gateState = fresh.executionState as Record<string, unknown> | null;
     const gateApproval = gateState?.approvalStatus as Record<string, unknown> | null;
-    const gateHead = options.expectedHeadOid
-      ?? (typeof gateApproval?.publishedHeadSha === "string" ? gateApproval.publishedHeadSha : null);
+    const gateHead = options.expectedHeadOid ?? (typeof gateApproval?.publishedHeadSha === "string" ? gateApproval.publishedHeadSha : null);
     let signal: RaGradeSignal | "read-failed" = "read-failed";
     if (gateHead) {
       let commentsResult: RaGradeCommentsResult | null = null;
@@ -7818,25 +7821,30 @@ export async function armMergeOnApproval(
       }
       if (commentsResult?.ok) {
         signal = evaluateRaGradeSignal(commentsResult.comments, gateHead);
-      } else if (!gateLabels.gradeRequired) {
+      } else if (!freshLabels.gradeRequired) {
         logger.warn(
           { issueId: ownerRow.id, pr: pr.displayName, error: commentsResult?.error ?? "unknown" },
           "release-assurance marker read failed; arming without it (card does not require a grade)",
         );
       }
-    } else if (!gateLabels.gradeRequired) {
+    } else if (!freshLabels.gradeRequired) {
       logger.warn(
         { issueId: ownerRow.id, pr: pr.displayName },
         "release-assurance marker read skipped; no approved head is known (card does not require a grade)",
       );
     }
     const gateRefusal = mergeArmGateRefusal({
-      mergeHold: false,
-      gradeRequired: gateLabels.gradeRequired,
+      mergeHold: freshLabels.mergeHold,
+      gradeRequired: freshLabels.gradeRequired,
       signal,
       displayName: pr.displayName,
     });
-    if (gateRefusal) return gateRefusal;
+    return gateRefusal?.message ?? null;
+  };
+
+  const initialGateRefusal = await checkMergeGates();
+  if (initialGateRefusal) {
+    return { kind: initialGateRefusal.startsWith("failed:") ? "failed" : "skipped", message: initialGateRefusal };
   }
 
   for (const candidate of candidates) {
@@ -7876,23 +7884,26 @@ export async function armMergeOnApproval(
     const result = await enableAutoMerge(token, nodeId, {
       ...(options.expectedHeadOid ? { expectedHeadOid: options.expectedHeadOid } : {}),
       // Before the first attempt and before every retry.
-      beforeAttempt: authorityChanged,
+      beforeAttempt: async () => (await authorityChanged()) ?? await checkMergeGates(),
     });
     await armRecord.settleEnable(result);
     if (result.success) {
       // A revocation that committed while the call was in flight could not be seen before it: look again,
       // and take the arm back if the authority is no longer what was checked.
       // A recheck that cannot be completed is treated as a change: an arm that cannot be re-verified is taken back.
-      const changedDuringArm = await authorityChanged().catch((error) =>
+      const changedDuringArm = await (async () => (await authorityChanged()) ?? await checkMergeGates())().catch((error) =>
         `the authority could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
       if (changedDuringArm) {
         const disabled = await disableAutoMerge(token, nodeId);
-        if (disabled.success) await forget();
-        const kept = disabled.success ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, changedDuringArm, disabled.error);
+        const dequeued = disabled.success ? await dequeuePullRequest(token, nodeId) : { success: false, error: disabled.error };
+        const takenBack = disabled.success && dequeued.success;
+        if (takenBack) await forget();
+        const takeBackError = disabled.success ? dequeued.error : disabled.error;
+        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, changedDuringArm, takeBackError);
         return {
           kind: "failed",
           message: `failed:authority-revoked: ${pr.displayName} — ${changedDuringArm} while auto-merge was being enabled; ` +
-            (disabled.success ? "auto-merge was disabled again" : `auto-merge could NOT be disabled (${disabled.error ?? "unknown"}) and is STILL ENABLED${kept}`),
+            (takenBack ? "auto-merge was disabled and the pull request was dequeued" : `the merge arm could NOT be fully removed (${takeBackError ?? "unknown"})${kept}`),
         };
       }
       await forget();

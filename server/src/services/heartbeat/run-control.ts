@@ -3416,8 +3416,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 retryOfRunId: run.id,
                 currentStageId: executionState?.currentStageId ?? null,
                 currentStageType: executionState?.currentStageType ?? null,
-                reviewRecoveryInstruction:
-                  "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
+                reviewRecoveryInstruction: isGateWaitingCard(issue.kvLabels as Record<string, string> | null)
+                  ? "The previous reviewer run ended while this execution-review stage was still pending, but this review waits on an external gate. An approval is never the answer to a wait; record the hold and keep waiting for the gate."
+                  : "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
               },
               "normal_model",
             ),
