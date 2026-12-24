@@ -352,7 +352,7 @@ describe("activity routes", () => {
   });
 
   it("passes company activity action, actorType, from, and to filters through to the service", async () => {
-    mockActivityService.list.mockResolvedValue([]);
+    mockActivityService.listWithActorNames.mockResolvedValue([]);
 
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) =>
@@ -362,7 +362,7 @@ describe("activity routes", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mockActivityService.list).toHaveBeenCalledWith({
+    expect(mockActivityService.listWithActorNames).toHaveBeenCalledWith({
       companyId: "company-1",
       dashboardUserId: "user-1",
       agentId: "22222222-2222-4222-8222-222222222222",
@@ -379,7 +379,7 @@ describe("activity routes", () => {
   });
 
   it("splits comma-separated company activity action values before passing them to the service", async () => {
-    mockActivityService.list.mockResolvedValue([]);
+    mockActivityService.listWithActorNames.mockResolvedValue([]);
 
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) =>
@@ -387,13 +387,13 @@ describe("activity routes", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mockActivityService.list).toHaveBeenCalledWith(
+    expect(mockActivityService.listWithActorNames).toHaveBeenCalledWith(
       expect.objectContaining({ action: ["a", "b"] }),
     );
   });
 
   it("treats an empty company activity action comma-list as absent", async () => {
-    mockActivityService.list.mockResolvedValue([]);
+    mockActivityService.listWithActorNames.mockResolvedValue([]);
 
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) =>
@@ -401,7 +401,7 @@ describe("activity routes", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mockActivityService.list).toHaveBeenCalledWith({
+    expect(mockActivityService.listWithActorNames).toHaveBeenCalledWith({
       companyId: "company-1",
       dashboardUserId: "user-1",
       agentId: undefined,
@@ -494,7 +494,7 @@ describe("activity routes", () => {
   });
 
   it("lets an agent-scoped actor list company activity with the new filters without board access", async () => {
-    mockActivityService.list.mockResolvedValue([]);
+    mockActivityService.listWithActorNames.mockResolvedValue([]);
 
     const app = await createApp({
       type: "agent",
@@ -511,7 +511,7 @@ describe("activity routes", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mockActivityService.list).toHaveBeenCalledWith(
+    expect(mockActivityService.listWithActorNames).toHaveBeenCalledWith(
       expect.objectContaining({
         companyId: "company-1",
         action: ["issue.done_transition_guard_skipped"],
