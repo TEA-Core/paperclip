@@ -31,8 +31,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.ts";
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.ts";
-import { retainedIssueWorkspaceForRetry } from "../services/fresh-workspace-continuation.ts";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { cwdIsGitRepo } from "../services/summary-slot-workspace.ts";
+import { requestTaskRetry } from "../services/task-retry.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import { summarySlotService } from "../services/summary-slots.ts";
 
@@ -318,35 +319,62 @@ describeEmbeddedPostgres("heartbeat project summary workspace mode", () => {
     await expectSummaryRunSucceeded(seed, result);
   });
 
-  it("does not retain the summary folder for a Retry, so a retry starts a fresh attempt", async () => {
+  it("starts a fresh Git attempt in shared mode when a summary run is retried after a setup failure", async () => {
     const seed = await seedProjectSummary({
       enabled: true,
       defaultMode: "shared_workspace",
       allowIssueOverride: true,
     });
-    const generated = await summarySlotService(db).generate(
-      { companyId: seed.companyId, scopeKind: "project", slotKey: "header", scopeId: seed.projectId },
-      { userId: "responsible-user" },
-    );
-    const retained = await retainedIssueWorkspaceForRetry(db, {
+    const first = await generateAndInvoke(seed);
+    // Record the first run as failed in setup, then drive the real Retry flow.
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "setup_failed" })
+      .where(eq(heartbeatRuns.id, first.finished!.id));
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, first.issueId));
+    const receipt = await requestTaskRetry({
+      db,
       companyId: seed.companyId,
-      issueId: generated.generatingIssue.id,
-      agentId: seed.agentId,
-      successorRunId: randomUUID(),
-      cause: null,
-      source: {
-        id: randomUUID(),
-        resultJson: null,
-        status: "failed",
-        finishedAt: new Date(Date.now() - 60_000),
-        controllerLeaseExpiresAt: null,
-      },
-      evidence: null,
+      issueId: first.issueId,
+      actorId: "responsible-user",
+      actorSource: "local_implicit",
+      observedRunId: first.finished!.id,
+      idempotencyKey: randomUUID(),
     });
-    // The disclosed limit: the shared summary folder is never retained for a
-    // Retry, so the retry starts a fresh isolated attempt instead.
-    expect(retained).toBeNull();
+    expect(receipt.accepted).toBe(true);
+    const previousExperimental = await instanceSettingsService(db).getExperimental();
+    await instanceSettingsService(db).updateExperimental({
+      enableIsolatedWorkspaces: true,
+      enableIsolatedWorkspacesByDefault: true,
+    });
+    try {
+      await heartbeat.resumeTaskRetry(seed.companyId, receipt.requestId!);
+      await heartbeat.drainActiveRunExecutions();
+    } finally {
+      await instanceSettingsService(db).updateExperimental({
+        enableIsolatedWorkspaces: previousExperimental.enableIsolatedWorkspaces,
+        enableIsolatedWorkspacesByDefault: previousExperimental.enableIsolatedWorkspacesByDefault,
+      });
+    }
+    // The disclosed limit: the retry does not keep the dedicated folder. It
+    // starts a fresh attempt in a Git clone, while the card's recorded
+    // workspace mode stays shared_workspace.
+    const [issue] = await db.select().from(issues).where(eq(issues.id, first.issueId));
+    expect(issue?.executionWorkspaceId).toBeTruthy();
+    expect(issue?.executionWorkspaceId).not.toBe(first.boundWorkspaceId);
+    expect(issue?.executionWorkspaceSettings).toMatchObject({ mode: "shared_workspace" });
+    const [fresh] = await db.select().from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, issue!.executionWorkspaceId!));
+    expect(fresh?.cwd).toBeTruthy();
+    expect(fresh?.cwd).not.toBe(
+      (await db.select().from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, first.boundWorkspaceId)).then((rows) => rows[0]))?.cwd,
+    );
+    expect(await cwdIsGitRepo(fresh!.cwd!)).toBe(true);
+    const retryCalls = executeCalls.filter((call) =>
+      (call as { runId?: string }).runId !== undefined
+      && (call as { runId?: string }).runId !== first.finished!.id);
+    expect(retryCalls.length).toBeGreaterThan(0);
     await rm(seed.checkout, { recursive: true, force: true });
+    if (fresh?.cwd) await rm(path.dirname(fresh.cwd), { recursive: true, force: true });
   });
 
   it("runs a project summary in its dedicated folder when isolated + override-forbidden is set after generate", async () => {

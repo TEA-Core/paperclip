@@ -2657,9 +2657,7 @@ describeEmbeddedPostgres("summary slot service", () => {
         for (const dir of [summaryNonGitRoot(), companyDir]) {
           const info = await stat(dir);
           expect(info.gid).toBe(otherGid);
-          expect(info.mode & 0o2000).toBe(0o2000);
-          expect(info.mode & 0o0010).toBe(0o0010);
-          expect(info.mode & 0o0020).toBe(0);
+          expect(info.mode & 0o7777).toBe(0o2710);
         }
         const leaf = await stat(cwd);
         expect(leaf.gid).toBe(otherGid);
@@ -2683,9 +2681,7 @@ describeEmbeddedPostgres("summary slot service", () => {
       try {
         const parentInfo = await stat(companyDir);
         expect(parentInfo.gid).toBe(gid);
-        expect(parentInfo.mode & 0o2000).toBe(0o2000);
-        expect(parentInfo.mode & 0o0010).toBe(0o0010);
-        expect(parentInfo.mode & 0o0020).toBe(0);
+        expect(parentInfo.mode & 0o7777).toBe(0o2715);
         const leaf = await stat(cwd);
         expect(leaf.mode & 0o7777).toBe(0o2770);
       } finally {
@@ -2713,8 +2709,7 @@ describeEmbeddedPostgres("summary slot service", () => {
         const cwd = await provisionNonGitSummaryDirectory(companyId, issueId);
         const parentInfo = await stat(companyDir);
         expect(parentInfo.gid).toBe(gid);
-        expect(parentInfo.mode & 0o0010).toBe(0o0010);
-        expect(parentInfo.mode & 0o0020).toBe(0);
+        expect(parentInfo.mode & 0o7777).toBe(0o2710);
         const leaf = await stat(cwd);
         expect(leaf.gid).toBe(gid);
         expect(leaf.mode & 0o7777).toBe(0o2770);
