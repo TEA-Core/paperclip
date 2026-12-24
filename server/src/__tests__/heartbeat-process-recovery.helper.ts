@@ -13204,10 +13204,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(instruction).not.toContain("Submit the review decision now");
   });
 
-  it("escalates an execution-review participant whose interrupted run has spent its transient retry budget", async () => {
+  it("uses the gate-waiting notice when an interrupted review exhausts its retry budget", async () => {
     const { companyId, agentId, issueId, runId, wakeupRequestId } =
       await seedInReviewParticipantRunFixture();
     const finishedAt = new Date("2026-03-19T00:05:00.000Z");
+    await db.update(issues).set({ kvLabels: { "merge-hold": "true" } }).where(eq(issues.id, issueId));
     await db
       .update(heartbeatRuns)
       .set({
@@ -13256,6 +13257,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       cause: "execution_review_participant_recovery",
       previousOwnerAgentId: agentId,
     });
+    const comments = await selectRecoveryCommentsForIssue(issueId);
+    expect(comments).toEqual(expect.arrayContaining([
+      expect.objectContaining({ body: expect.stringContaining("waiting on an external gate") }),
+    ]));
+    expect(comments.some((comment) => comment.body.includes("did not finish the review"))).toBe(false);
     const again = await heartbeat.reconcileStrandedAssignedIssues();
     expect(again.escalated).toBe(0);
   });
@@ -13895,6 +13901,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       .update(issues)
       .set({
         assigneeAgentId: sourceAssigneeAgentId,
+        kvLabels: { "grade-required": "true" },
         executionState: {
           status: "pending",
           currentStageId: stageId,
@@ -13966,6 +13973,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.retryOfRunId, runId)),
     ).toHaveLength(0);
+    const comments = await selectRecoveryCommentsForIssue(issueId);
+    expect(comments).toEqual(expect.arrayContaining([
+      expect.objectContaining({ body: expect.stringContaining("waiting on an external gate") }),
+    ]));
+    expect(comments.some((comment) => comment.body.includes("did not finish the review"))).toBe(false);
   });
 
   it.each([

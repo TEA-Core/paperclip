@@ -291,6 +291,7 @@ import {
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
+  buildGateWaitingReviewRecoveryNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
   buildTodoStrandedParkNotice,
   withoutRetryInstruction,
@@ -298,7 +299,7 @@ import {
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
-import { reviewRecoveryInstruction } from "../merge-gate-labels.js";
+import { isGateWaitingCard, reviewRecoveryInstruction } from "../merge-gate-labels.js";
 import {
   TIMER_DISPATCH_SUPPRESSED_ACTION,
   TODO_STRANDED_ACTION,
@@ -908,6 +909,12 @@ function didAutomaticRecoveryFail(
       latestRun.status as (typeof UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
     )
   );
+}
+
+function buildExecutionReviewEscalationNotice(kvLabels: unknown) {
+  return isGateWaitingCard(kvLabels as Record<string, string> | null)
+    ? buildGateWaitingReviewRecoveryNoticeSeed(3)
+    : buildExecutionReviewParticipantRecoveryNoticeSeed();
 }
 
 function assignedWorkSweepOwnsFailedRun(
@@ -9199,7 +9206,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewEscalationNotice(issue.kvLabels),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             recoveryOwnerAgentId: participantAgentId,
             agentInvokability: agentInvokability,
@@ -9262,7 +9269,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewEscalationNotice(issue.kvLabels),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             boardEscalation: true,
           });
