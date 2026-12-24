@@ -1494,13 +1494,13 @@ describeEmbeddedPostgres("summary slot service", () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
       expect(writeWaitingForIssueLock).toBe(true);
-      releaseIssueLock();
-      await issueLockTransaction;
-
-      await expect(writePromise).rejects.toMatchObject({
+      const writeRejection = expect(writePromise).rejects.toMatchObject({
         status: 403,
         message: "Summary write must run from the linked generation task",
       });
+      releaseIssueLock();
+      await issueLockTransaction;
+      await writeRejection;
     });
 
     it("serializes concurrent writes for the same slot into sequential revisions instead of leaking a revision unique-index violation", async () => {
