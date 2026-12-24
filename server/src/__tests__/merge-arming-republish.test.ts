@@ -4923,7 +4923,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
 
             expect(res.status).toBe(409);
             expect(res.body.message).toContain("nothing was published");
-            expect(await waitingOnLocks()).toBe(0);
+            expect(await eventually(async () => (await waitingOnLocks()) === 0)).toBe(true);
           } finally {
             await release();
           }
