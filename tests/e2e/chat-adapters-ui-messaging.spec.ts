@@ -1561,7 +1561,30 @@ test.describe("Failed chat task and exact run retry", () => {
           .getByRole("button", { name: "Retry", exact: true })
           .filter({ visible: true });
         await expect(retry).toHaveCount(1);
+        // Wait on the retry response itself, not just the intercepted
+        // request: the request is recorded before the response is
+        // fulfilled, so polling requests alone lets the feedback
+        // assertions below start (and expire) before the browser has
+        // received the outcome they assert on.
+        const retryResponsePath = usesTaskRetry
+          ? `/api/issues/${issue.id}/retry`
+          : `/api/agents/${seed.agentId}/wakeup`;
+        const retryResponsePromise = page.waitForResponse((response) => {
+          const url = new URL(response.url());
+          return (
+            response.request().method() === "POST" &&
+            url.pathname === retryResponsePath
+          );
+        });
         await retry.click();
+        const retryResponse = await retryResponsePromise;
+        expect(retryResponse.status()).toBe(outcome === "denied" ? 409 : 202);
+        if (outcome === "denied") {
+          expect(await retryResponse.json()).toMatchObject({
+            error: denial,
+            details: { code: "chat_failed_run_retry_source_denied" },
+          });
+        }
         await expect.poll(() => requests.length).toBe(1);
         expect(requests[0]).toEqual(usesTaskRetry
           ? {
