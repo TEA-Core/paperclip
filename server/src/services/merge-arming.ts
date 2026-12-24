@@ -1175,6 +1175,7 @@ export interface PendingAutoMergeDisarm {
    * still open: the sweep writes the closing success until GitHub accepts it, and the record goes with it.
    */
   gateClosing?: boolean;
+  dequeueRequired?: boolean;
 }
 
 /** The reason a swept in-flight record is rewritten with: nothing says the authority changed, only that the arm was never settled. */
@@ -1467,10 +1468,12 @@ export async function keepAutoMergeDisarmPending(
   headSha: string | null,
   reason: string,
   error: string | null,
+  dequeueRequired = false,
 ): Promise<string> {
   const record: PendingAutoMergeDisarm = {
     owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha, reason,
     since: new Date().toISOString(), attempts: 1, lastError: error, lastAttemptAt: new Date().toISOString(), state: "pending",
+    dequeueRequired,
   };
   try {
     await recordPendingAutoMergeDisarm(db, companyId, issueId, record);
@@ -7639,6 +7642,7 @@ export async function undoMergeArm(
       since: new Date().toISOString(),
       attempts: 0,
       lastError: lastFailure.parts,
+      dequeueRequired: true,
     });
     return { kind: "failed", message: `failed:disarm-incomplete: ${pr.displayName} — ${lastFailure.parts}; the take-back is recorded and will be retried` };
   }
@@ -7966,7 +7970,7 @@ export async function armMergeOnApproval(
         const takenBack = disabled.success && dequeued.success;
         if (takenBack) await forget();
         const takeBackError = disabled.success ? dequeued.error : disabled.error;
-        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, changedDuringArm, takeBackError);
+        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, changedDuringArm, takeBackError, !authorityRevokedDuringArm);
         return {
           kind: "failed",
           message: `failed:authority-revoked: ${pr.displayName} — ${changedDuringArm} while auto-merge was being enabled; ` +

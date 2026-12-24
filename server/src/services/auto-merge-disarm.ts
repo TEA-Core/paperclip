@@ -4,7 +4,7 @@ import { issues } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import {
-  clearAutoMergeDisarmRecord, disarmRecordEscalated, disableAutoMerge, fenceRevokedHead, INTERRUPTED_ARM_REASON,
+  clearAutoMergeDisarmRecord, dequeuePullRequest, disarmRecordEscalated, disableAutoMerge, fenceRevokedHead, INTERRUPTED_ARM_REASON,
   recordPendingAutoMergeDisarm, resolveGitHubTokenCandidatesForRepo, writeArmGate, type PendingAutoMergeDisarm,
 } from "./merge-arming.js";
 
@@ -31,6 +31,7 @@ function readRecord(executionState: unknown): PendingAutoMergeDisarm | null {
     fencedAt: typeof r.fencedAt === "string" ? r.fencedAt : null,
     fenceError: typeof r.fenceError === "string" ? r.fenceError : null,
     gateClosing: r.gateClosing === true,
+    dequeueRequired: r.dequeueRequired === true,
   };
 }
 
@@ -107,9 +108,20 @@ async function attemptDisarm(
     const candidates = await resolveGitHubTokenCandidatesForRepo(db, row.companyId, record.owner, record.repo);
     tokens = candidates.map((candidate) => candidate.token);
     for (const token of tokens) {
-      const result = await disableAutoMerge(token, record.nodeId, { timeoutMs: disarmTiming.disableTimeoutMs });
-      if (result.success) { error = null; break; }
-      error = result.error ?? "unknown error";
+      const disabled = await disableAutoMerge(token, record.nodeId, { timeoutMs: disarmTiming.disableTimeoutMs });
+      if (!disabled.success) {
+        error = disabled.error ?? "unknown error";
+        continue;
+      }
+      if (record.dequeueRequired) {
+        const dequeued = await dequeuePullRequest(token, record.nodeId, { timeoutMs: disarmTiming.disableTimeoutMs });
+        if (!dequeued.success) {
+          error = dequeued.error ?? "unknown error";
+          continue;
+        }
+      }
+      error = null;
+      break;
     }
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);

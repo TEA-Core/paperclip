@@ -4936,6 +4936,36 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(bodies.some((b) => b.includes("dequeuePullRequest(input:"))).toBe(true);
     });
 
+    it("retries queue removal after an operator undo only disables auto-merge", async () => {
+      const issueId = await insertGateCard();
+      let dequeueAttempts = 0;
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === POST_STATUS_URL(GATE_HEAD)) {
+          return { ok: true, status: 200, json: async () => ({}), headers: new Headers() } as unknown as Response;
+        }
+        if (url !== GRAPHQL_URL) throw new Error(`unmocked ghFetch URL: ${url}`);
+        const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+        if (query.includes("dequeuePullRequest")) {
+          dequeueAttempts += 1;
+          if (dequeueAttempts === 1) {
+            return { ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({ data: { dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" } } }), headers: new Headers() } as unknown as Response;
+      });
+
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("failed");
+      const [pending] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(pending?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.dequeueRequired", true);
+
+      await expect(retryPendingAutoMergeDisarms(db)).resolves.toMatchObject({ checked: 1, disabled: 1, stillArmed: 0 });
+      expect(dequeueAttempts).toBe(2);
+      const [settled] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(settled?.executionState).not.toHaveProperty("approvalStatus.autoMergeDisarm");
+    });
+
     it.each(["disablePullRequestAutoMerge", "dequeuePullRequest"])("undo rotates token candidates when the first cannot perform %s", async (refusedMutation) => {
       const issueId = await insertGateCard();
       mockGetByName.mockImplementation(async (_companyId: string, name: string) => {
