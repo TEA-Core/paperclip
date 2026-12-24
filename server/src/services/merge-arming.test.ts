@@ -4993,6 +4993,29 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       await db.delete(activityLog).where(eq(activityLog.entityId, issueId));
     });
 
+    it("refuses an arm whose authority guard predates an operator undo", async () => {
+      const issueId = await insertGateCard();
+      const guard = await createAuthorityGuard(db, companyId, issueId, { requireApprovedLadder: true, headSha: GATE_HEAD });
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url !== GRAPHQL_URL) throw new Error(`unmocked ghFetch URL: ${url}`);
+        const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+        const data = query.includes("disablePullRequestAutoMerge")
+          ? { disablePullRequestAutoMerge: { clientMutationId: "d" } }
+          : { dequeuePullRequest: { clientMutationId: "q" } };
+        return { ok: true, status: 200, json: async () => ({ data }), headers: new Headers() } as unknown as Response;
+      });
+      await undoMergeArm(db, companyId, issueId);
+      gateRoutes([gradeComment("GO at head " + GATE_HEAD8)]);
+
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, {
+        expectedHeadOid: GATE_HEAD,
+        authorityGuard: guard,
+      });
+
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("skipped:authority-changed");
+    });
+
     it.each(["disablePullRequestAutoMerge", "dequeuePullRequest"])("undo rotates token candidates when the first cannot perform %s", async (refusedMutation) => {
       const issueId = await insertGateCard();
       mockGetByName.mockImplementation(async (_companyId: string, name: string) => {

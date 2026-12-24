@@ -7241,6 +7241,7 @@ export async function computeAuthorityFingerprint(db: Db, companyId: string, iss
     approval.approvedHeadSha ?? null,
     certificate,
     (approval.releaseConfirmation as { statusId?: unknown } | undefined)?.statusId ?? null,
+    approval.mergeArmDisarmedAt ?? null,
     decisions,
     agentStanding,
     memberRows,
@@ -7305,6 +7306,7 @@ export interface AuthorityGuard {
   readonly baseline: string;
   readonly requireApprovedLadder: boolean;
   readonly headSha: string | null;
+  readonly operatorDisarmAt?: string | null;
 }
 export async function createAuthorityGuard(
   db: Db,
@@ -7313,10 +7315,21 @@ export async function createAuthorityGuard(
   options: { requireApprovedLadder?: boolean; headSha?: string | null; baseline?: string } = {},
 ): Promise<AuthorityGuard> {
   const baseline = options.baseline ?? await computeAuthorityFingerprint(db, companyId, issueId, options.headSha);
+  const [baselineRow] = await db
+    .select({ executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+    .limit(1);
+  const baselineState = baselineRow?.executionState as Record<string, unknown> | null;
+  const baselineApproval = baselineState?.approvalStatus as Record<string, unknown> | null;
+  const operatorDisarmAt = typeof baselineApproval?.mergeArmDisarmedAt === "string"
+    ? baselineApproval.mergeArmDisarmedAt
+    : null;
   return {
     baseline,
     requireApprovedLadder: options.requireApprovedLadder === true,
     headSha: options.headSha ?? null,
+    operatorDisarmAt,
     async stillHolds() {
       const [fresh] = await db
         .select({ status: issues.status, executionPolicy: issues.executionPolicy, executionState: issues.executionState })
@@ -7551,6 +7564,7 @@ export interface MergeGateContext {
   expectedHeadOid?: string | null;
   /** The landing sweep passes true: a recorded operator undo blocks re-arming. A fresh approval arm passes false and clears the marker when it arms. */
   respectOperatorDisarm?: boolean;
+  operatorDisarmBaseline?: string | null;
 }
 
 /**
@@ -7571,7 +7585,12 @@ export async function evaluateMergeGate(ctx: MergeGateContext): Promise<string |
   const freshLabels = readMergeGateLabels(fresh.kvLabels as Record<string, string> | null);
   const gateState = fresh.executionState as Record<string, unknown> | null;
   const gateApproval = gateState?.approvalStatus as Record<string, unknown> | null;
-  if (ctx.respectOperatorDisarm && typeof gateApproval?.mergeArmDisarmedAt === "string" && gateApproval.mergeArmDisarmedAt) {
+  if (
+    ctx.respectOperatorDisarm
+    && typeof gateApproval?.mergeArmDisarmedAt === "string"
+    && gateApproval.mergeArmDisarmedAt
+    && gateApproval.mergeArmDisarmedAt !== ctx.operatorDisarmBaseline
+  ) {
     return `skipped:operator-disarmed: ${pr.displayName} — an operator undid this arm; nothing was re-armed`;
   }
   let gateHead = ctx.expectedHeadOid ?? (typeof gateApproval?.publishedHeadSha === "string" ? gateApproval.publishedHeadSha : null);
@@ -8006,6 +8025,8 @@ export async function armMergeOnApproval(
   const gateContext: MergeGateContext = {
     db, companyId, issueId: ownerRow.id, pr, candidates,
     expectedHeadOid: options.expectedHeadOid ?? null,
+    respectOperatorDisarm: true,
+    operatorDisarmBaseline: guard.operatorDisarmAt ?? null,
   };
   const checkMergeGates = async (): Promise<string | null> => evaluateMergeGate(gateContext);
 
