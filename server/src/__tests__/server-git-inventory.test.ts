@@ -92,7 +92,14 @@ const REPORTS_THE_ERROR: Record<string, number> = {
 type Syntax = { type: string; start: number; end: number; name?: string; id?: Syntax | null; init?: Syntax | null; body?: Syntax | null; local?: Syntax; block?: Syntax; handler?: Syntax | null; callee?: Syntax; object?: Syntax; property?: Syntax; arguments?: Syntax[]; param?: Syntax | null; params?: Syntax[]; argument?: Syntax | null; specifiers?: Syntax[]; imported?: Syntax; source?: Syntax; key?: Syntax; value?: unknown };
 const isSyntax = (value: unknown): value is Syntax => typeof value === "object" && value !== null && typeof (value as Syntax).type === "string";
 const partsOf = (syntax: Syntax) => Object.values(syntax).flatMap((value) => Array.isArray(value) ? value : [value]).filter(isSyntax);
-const everyPart = (syntax: Syntax): Syntax[] => [syntax, ...partsOf(syntax).flatMap(everyPart)];
+let everyPartCache = new WeakMap<Syntax, Syntax[]>();
+function everyPart(syntax: Syntax): Syntax[] {
+  const cached = everyPartCache.get(syntax);
+  if (cached) return cached;
+  const result = [syntax, ...partsOf(syntax).flatMap(everyPart)];
+  everyPartCache.set(syntax, result);
+  return result;
+}
 
 function fileOf(file: string, source: string): string {
   const place = source.startsWith(".") ? path.posix.join(path.posix.dirname(file), source) : source.replace(/^@paperclipai\/adapter-utils/, "packages/adapter-utils/src");
@@ -102,6 +109,9 @@ function fileOf(file: string, source: string): string {
 function findHiddenErrors(files: readonly string[], readText: (file: string) => string = read): string[] {
   const started = ["withServerGit", "withServerGitNetwork", "serverGit", "serverGitBytes", "withServerRepositoriesHeld", "cleanServerRepositories", "prepareServerRepository"];
   const entries = files.map((file) => {
+    // Keep at most one file's memoized AST walks alive. The parsed parts remain
+    // available below, but prior files' per-node walk arrays can be collected.
+    everyPartCache = new WeakMap<Syntax, Syntax[]>();
     const text = readText(file);
     const program = parseSync(file, text, { lang: "ts" }).program as unknown as Syntax;
     const parts = everyPart(program);
@@ -127,17 +137,20 @@ function findHiddenErrors(files: readonly string[], readText: (file: string) => 
       }
     }
   }
-  return entries.flatMap(({ file, text, parts, startsGit }) => parts.flatMap((part) => {
-    const method = part.type === "CallExpression" ? part.callee?.property?.name : null;
-    const [work, handler] = part.type === "TryStatement" ? [part.block, part.handler]
-      : method === "catch" ? [part.callee!.object, part.arguments![0]] : method === "then" ? [part.callee!.object, part.arguments![1]] : [];
-    if (!work || !handler || !everyPart(work).some(({ type, name }) => type === "Identifier" && startsGit.has(name!))) return [];
-    const shown = text.slice(handler.start, handler.end);
-    const caught = part.type === "TryStatement" ? part.handler!.param?.name : handler.params?.[0]?.name;
-    const passesOn = caught !== undefined && everyPart(handler).some((inner) => inner.type === "ThrowStatement" && inner.argument?.type === "Identifier" && inner.argument.name === caught);
-    const isCause = everyPart(handler).some((inner) => inner.type === "Property" && inner.key?.name === "cause" && isSyntax(inner.value) && inner.value.name === caught);
-    return passesOn || isCause || /\b(throwIfRepositoryUnavailable|ifGitFails|ifGitGivesNoResult|restorationFailureAt)\b/.test(shown) ? [] : [`${file}: ${shown.trim().replace(/\s+/g, " ")}`];
-  }));
+  return entries.flatMap(({ file, text, parts, startsGit }) => {
+    everyPartCache = new WeakMap<Syntax, Syntax[]>();
+    return parts.flatMap((part) => {
+      const method = part.type === "CallExpression" ? part.callee?.property?.name : null;
+      const [work, handler] = part.type === "TryStatement" ? [part.block, part.handler]
+        : method === "catch" ? [part.callee!.object, part.arguments![0]] : method === "then" ? [part.callee!.object, part.arguments![1]] : [];
+      if (!work || !handler || !everyPart(work).some(({ type, name }) => type === "Identifier" && startsGit.has(name!))) return [];
+      const shown = text.slice(handler.start, handler.end);
+      const caught = part.type === "TryStatement" ? part.handler!.param?.name : handler.params?.[0]?.name;
+      const passesOn = caught !== undefined && everyPart(handler).some((inner) => inner.type === "ThrowStatement" && inner.argument?.type === "Identifier" && inner.argument.name === caught);
+      const isCause = everyPart(handler).some((inner) => inner.type === "Property" && inner.key?.name === "cause" && isSyntax(inner.value) && inner.value.name === caught);
+      return passesOn || isCause || /\b(throwIfRepositoryUnavailable|ifGitFails|ifGitGivesNoResult|restorationFailureAt)\b/.test(shown) ? [] : [`${file}: ${shown.trim().replace(/\s+/g, " ")}`];
+    });
+  });
 }
 
 describe("starts of Git by the server", () => {

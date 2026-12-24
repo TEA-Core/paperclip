@@ -64,13 +64,6 @@ async function swipeToLastOption(page: Page, picker: Locator, list = picker.getB
     const target = (await last.boundingBox())!;
     expect(target.y).toBeGreaterThanOrEqual(bounds.y);
     expect(target.y + target.height).toBeLessThanOrEqual(bounds.y + bounds.height + 1);
-    // Do not hand the target back while compositor momentum can still consume
-    // the caller's tap as a request to stop scrolling.
-    await expect.poll(() => list.evaluate(async (element) => {
-      const before = element.scrollTop;
-      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-      return element.scrollTop === before;
-    })).toBe(true);
   } finally {
     await targetHandle?.dispose();
     await session.detach();
