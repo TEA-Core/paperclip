@@ -72,6 +72,15 @@ import {
   resolveLinkedPullRequestsWithState,
   writeCommitStatusWithRetry,
   withTransientReadRetry,
+  readMergeGateLabels,
+  isGateWaitingCard,
+  raGradeMarkerMatchesHead,
+  isRaGradeGo,
+  evaluateRaGradeSignal,
+  mergeArmGateRefusal,
+  fetchPullRequestComments,
+  dequeuePullRequest,
+  undoMergeArm,
   type NoPrBranchAnchor,
 } from "./merge-arming.js";
 // SUP-16140 (relocation of the SUP-16081 fix #2 route-level guard regression from
@@ -345,6 +354,93 @@ describe("ladderIsTerminallyApproved", () => {
     expect(ladderIsTerminallyApproved(policy, undefined)).toBe(false);
     expect(ladderIsTerminallyApproved(policy, { completedStageIds: [A, B] })).toBe(false);
     expect(ladderIsTerminallyApproved(undefined, undefined)).toBe(false);
+  });
+});
+
+// The explicit per-card merge gate: kvLabels signals, the trusted RA marker
+// read, and the refusal matrix. Pure, so these run without a database.
+describe("merge-arm gate labels and RA marker parsing", () => {
+  const HEAD = "215e62f52c5251fdd87ea0a284a93159be6f1c5b";
+  const marker = (verdict: string, head8 = "215e62f5") =>
+    `<!-- ra-grade:${head8} -->\n**Release assurance: ${verdict}**\n\nbody`;
+
+  it("reads the two gate labels only when set to true", () => {
+    expect(readMergeGateLabels({ "merge-hold": "true" })).toEqual({ mergeHold: true, gradeRequired: false });
+    expect(readMergeGateLabels({ "grade-required": "true" })).toEqual({ mergeHold: false, gradeRequired: true });
+    expect(readMergeGateLabels({ "merge-hold": "false", "grade-required": "yes" })).toEqual({ mergeHold: false, gradeRequired: false });
+    expect(readMergeGateLabels(null)).toEqual({ mergeHold: false, gradeRequired: false });
+    expect(isGateWaitingCard({ "grade-required": "true" })).toBe(true);
+    expect(isGateWaitingCard({})).toBe(false);
+  });
+
+  it("matches a marker only for the approved head", () => {
+    expect(raGradeMarkerMatchesHead(marker("GO"), HEAD)).toBe(true);
+    expect(raGradeMarkerMatchesHead(marker("GO", "deadbeef"), HEAD)).toBe(false);
+    expect(raGradeMarkerMatchesHead("no marker here", HEAD)).toBe(false);
+  });
+
+  it("reads GO only from the bold header, including stated residuals", () => {
+    expect(isRaGradeGo(marker("GO at head 215e62f5"))).toBe(true);
+    expect(isRaGradeGo(marker("GO WITH STATED RESIDUALS at head 215e62f5"))).toBe(true);
+    expect(isRaGradeGo("<!-- ra-grade:215e62f5 -->\n**Release assurance grade: GO with stated residuals**")).toBe(true);
+    expect(isRaGradeGo(marker("NO-GO at head 215e62f5"))).toBe(false);
+    expect(isRaGradeGo(marker("HOLD pending the grade"))).toBe(false);
+    expect(isRaGradeGo("<!-- ra-grade:215e62f5 -->\nRelease assurance: GO (not bold)")).toBe(false);
+    expect(isRaGradeGo("<!-- ra-grade:215e62f5 -->\n**Some other header: GO**")).toBe(false);
+  });
+
+  it("takes the most recently updated trusted marker; untrusted authors are ignored", () => {
+    const comments = [
+      { body: marker("GO"), authorAssociation: "MEMBER", updatedAt: "2026-12-24T01:00:00Z" },
+      { body: marker("NO-GO"), authorAssociation: "NONE", updatedAt: "2026-12-24T03:00:00Z" },
+      { body: marker("HOLD"), authorAssociation: "COLLABORATOR", updatedAt: "2026-12-24T02:00:00Z" },
+    ];
+    expect(evaluateRaGradeSignal(comments, HEAD)).toBe("not-go");
+    expect(evaluateRaGradeSignal([comments[0]!], HEAD)).toBe("go");
+    expect(evaluateRaGradeSignal([], HEAD)).toBe("none");
+    // An edited grade replaces the earlier one: newest GO wins over older NO-GO.
+    const edited = [
+      { body: marker("NO-GO"), authorAssociation: "OWNER", updatedAt: "2026-12-24T01:00:00Z" },
+      { body: marker("GO"), authorAssociation: "OWNER", updatedAt: "2026-12-24T04:00:00Z" },
+    ];
+    expect(evaluateRaGradeSignal(edited, HEAD)).toBe("go");
+  });
+
+  it("refuses per the gate matrix and leaves unsignalled cards untouched", () => {
+    const base = { displayName: "TEA-Core/paperclip#1" };
+    expect(mergeArmGateRefusal({ ...base, mergeHold: true, gradeRequired: false, signal: "go" })?.message).toContain("skipped:merge-held");
+    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "not-go" })?.message).toContain("skipped:ra-grade-refused");
+    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: true, signal: "none" })?.message).toContain("skipped:ra-grade-missing");
+    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: true, signal: "read-failed" })).toEqual({
+      kind: "failed",
+      message: expect.stringContaining("failed:ra-grade-unreadable"),
+    });
+    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "read-failed" })).toBeNull();
+    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "none" })).toBeNull();
+    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: true, signal: "go" })).toBeNull();
+  });
+
+  it("fails the comment read closed on HTTP errors and succeeds on a list", async () => {
+    mockGhFetch.mockResolvedValueOnce({ ok: false, status: 502, json: async () => ({}) } as unknown as Response);
+    await expect(fetchPullRequestComments("tok", OWNER, REPO, 42)).resolves.toMatchObject({ ok: false, status: 502 });
+    mockGhFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => [{ body: marker("GO"), author_association: "MEMBER", updated_at: "2026-12-24T01:00:00Z" }],
+    } as unknown as Response);
+    await expect(fetchPullRequestComments("tok", OWNER, REPO, 42)).resolves.toMatchObject({ ok: true });
+  });
+
+  it("dequeues with the dequeue mutation and treats not-queued as success", async () => {
+    mockGhFetch.mockResolvedValueOnce({
+      ok: true, status: 200, json: async () => ({ data: { dequeuePullRequest: { clientMutationId: "x" } } }),
+    } as unknown as Response);
+    await expect(dequeuePullRequest("tok", "PR_node")).resolves.toMatchObject({ success: true });
+    expect(String(mockGhFetch.mock.calls.at(-1)?.[1]?.body ?? "")).toContain("dequeuePullRequest");
+    mockGhFetch.mockResolvedValueOnce({
+      ok: true, status: 200, json: async () => ({ errors: [{ message: "Pull request is not in the merge queue" }] }),
+    } as unknown as Response);
+    await expect(dequeuePullRequest("tok", "PR_node")).resolves.toMatchObject({ success: true });
   });
 });
 
@@ -4565,6 +4661,125 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       );
       expect(armingOutcome.kind).toBe("skipped");
       expect(armingOutcome.message).toBe("skipped:no-pr: No linked pull request found");
+    });
+  });
+
+  // The arm gate: a final approval must not arm when the card is held, when a
+  // trusted RA marker for the head is not a GO, or when a grade-required card
+  // has no GO. Drafts are never armed. The undo takes the arm back in one step.
+  describe("merge-arm gate (labels, RA markers, draft, undo)", () => {
+    const GATE_PR_URL = `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`;
+    const GATE_COMMENTS_URL = `https://api.github.com/repos/${OWNER}/${REPO}/issues/42/comments?per_page=100&page=1`;
+    const GATE_HEAD = "cafe" + "0".repeat(35) + "1";
+    const GATE_HEAD8 = GATE_HEAD.slice(0, 8);
+    const GRAPHQL_URL = "https://api.github.com/graphql";
+
+    async function insertGateCard(labels: Record<string, string> = {}) {
+      const issueId = await insertIssue();
+      await db
+        .update(issues)
+        .set({
+          executionPolicy: {
+            mode: "normal",
+            stages: [{ id: "stage-a", type: "review", approvalsNeeded: 1 }],
+          },
+          executionState: {
+            completedStageIds: ["stage-a"],
+            lastDecisionOutcome: "approved",
+            approvalStatus: { publishedHeadSha: GATE_HEAD },
+          },
+          kvLabels: labels,
+        })
+        .where(eq(issues.id, issueId));
+      await insertMention(issueId);
+      return issueId;
+    }
+
+    const gradeComment = (verdict: string, association = "MEMBER", updated = "2026-12-24T01:00:00Z") => ({
+      body: `<!-- ra-grade:${GATE_HEAD8} -->\n**Release assurance: ${verdict}**`,
+      author_association: association,
+      updated_at: updated,
+      created_at: updated,
+    });
+
+    const armDecision = { stageId: "stage-a", stageType: "review", outcome: "approved", body: "LGTM" } as const;
+
+    function gateRoutes(comments: unknown, graphqlBody: unknown = { data: { enablePullRequestAutoMerge: { clientMutationId: "m" } } }) {
+      installRoutes([
+        { url: GATE_COMMENTS_URL, body: comments },
+        { url: GATE_PR_URL, body: { node_id: "PR_node_id_12345", head: { ref: "SUP-42-branch", sha: GATE_HEAD }, state: "open", title: "Fix thing (SUP-42)" } },
+        { url: GRAPHQL_URL, body: graphqlBody },
+        { url: POST_STATUS_URL(GATE_HEAD), body: {} },
+      ]);
+    }
+
+    it("refuses to arm a merge-held card before any GitHub write", async () => {
+      const issueId = await insertGateCard({ "merge-hold": "true" });
+      installRoutes([]);
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("skipped:merge-held");
+    });
+
+    it("refuses when the newest trusted marker for the head is not a GO, on any card", async () => {
+      const issueId = await insertGateCard();
+      gateRoutes([gradeComment("NO-GO at head " + GATE_HEAD8)]);
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("skipped:ra-grade-refused");
+    });
+
+    it("refuses a grade-required card with no GO marker, and fails closed when the read fails", async () => {
+      const issueId = await insertGateCard({ "grade-required": "true" });
+      gateRoutes([]);
+      const missing = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(missing.message).toContain("skipped:ra-grade-missing");
+
+      installRoutes([{ url: GATE_COMMENTS_URL, ok: false, status: 502, body: {} }]);
+      const unreadable = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(unreadable.kind).toBe("failed");
+      expect(unreadable.message).toContain("failed:ra-grade-unreadable");
+    });
+
+    it("arms a grade-required card when the newest trusted marker is a GO", async () => {
+      const issueId = await insertGateCard({ "grade-required": "true" });
+      gateRoutes([
+        gradeComment("NO-GO at head " + GATE_HEAD8, "MEMBER", "2026-12-24T01:00:00Z"),
+        gradeComment("GO WITH STATED RESIDUALS at head " + GATE_HEAD8, "MEMBER", "2026-12-24T02:00:00Z"),
+      ]);
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(outcome.kind).toBe("armed");
+    });
+
+    it("does not arm a draft PR and never marks it ready", async () => {
+      const issueId = await insertGateCard();
+      const draftPr = {
+        id: "x", owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345",
+        headRefName: "SUP-42-branch", displayName: `${OWNER}/${REPO}#42`,
+        title: "Fix thing (SUP-42)", cachedState: "open", lastErrorCode: null,
+        reviewDecision: null, draft: true,
+      };
+      installRoutes([]);
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, draftPr, { expectedHeadOid: GATE_HEAD });
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("skipped:draft");
+    });
+
+    it("undo disables auto-merge and dequeues in one step", async () => {
+      const issueId = await insertGateCard();
+      const bodies: string[] = [];
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === GRAPHQL_URL) {
+          bodies.push(String(init?.body ?? ""));
+          return { ok: true, status: 200, json: async () => ({ data: {} }), headers: new Headers() } as unknown as Response;
+        }
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("removed from the merge queue");
+      expect(bodies.some((b) => b.includes("disablePullRequestAutoMerge"))).toBe(true);
+      expect(bodies.some((b) => b.includes("dequeuePullRequest"))).toBe(true);
     });
   });
 

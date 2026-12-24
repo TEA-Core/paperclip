@@ -7322,6 +7322,273 @@ export async function createAuthorityGuard(
   };
 }
 
+/**
+ * Explicit per-card merge gate (kvLabels, set through the issue PATCH surface).
+ * `merge-hold` says the card must not be merged or is parked on a declared wait
+ * for an external gate; `grade-required` says the approved head needs a
+ * release-assurance GO before it may be armed. The `paperclip.` prefix is
+ * reserved and cannot be written through the label API, so these keys are
+ * plain writable labels. Residual: anyone who can PATCH the card can remove
+ * a label, so the labels are an operator signal, not an authorization boundary.
+ */
+export const MERGE_HOLD_LABEL = "merge-hold";
+export const GRADE_REQUIRED_LABEL = "grade-required";
+
+export function readMergeGateLabels(kvLabels: Record<string, string> | null | undefined): {
+  mergeHold: boolean;
+  gradeRequired: boolean;
+} {
+  return {
+    mergeHold: kvLabels?.[MERGE_HOLD_LABEL] === "true",
+    gradeRequired: kvLabels?.[GRADE_REQUIRED_LABEL] === "true",
+  };
+}
+
+/** True when the card declares a wait on an external merge gate. */
+export function isGateWaitingCard(kvLabels: Record<string, string> | null | undefined): boolean {
+  const labels = readMergeGateLabels(kvLabels);
+  return labels.mergeHold || labels.gradeRequired;
+}
+
+/** A PR comment as the RA-grade read consumes it. */
+export interface RaGradeComment {
+  body: string;
+  authorAssociation: string | null;
+  updatedAt: string | null;
+}
+
+/** Associations whose `ra-grade:` markers are trusted. */
+export const RA_GRADE_TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+const RA_GRADE_MARKER = /<!--\s*ra-grade:([0-9a-f]{8})\s*-->/i;
+
+/**
+ * True when the comment carries the RA marker for this head (first 8 chars of
+ * the head SHA, lowercase). Markers for other heads are not this head's grade.
+ */
+export function raGradeMarkerMatchesHead(body: string, headSha: string): boolean {
+  const match = RA_GRADE_MARKER.exec(body);
+  return match !== null && match[1]!.toLowerCase() === headSha.slice(0, 8).toLowerCase();
+}
+
+/**
+ * True only when the marker comment's bold Release-assurance header grades the
+ * head GO (including GO WITH STATED RESIDUALS). Any other header — NO-GO,
+ * HOLD, ESCALATE, or a header shape this cannot read — is not a GO.
+ */
+export function isRaGradeGo(body: string): boolean {
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("**Release assurance")) continue;
+    const header = /^\*\*Release assurance[^:]*:\s*([^*]+?)(?:\*\*|$)/.exec(trimmed);
+    if (!header) return false;
+    const verdict = header[1]!.trim().toUpperCase();
+    return /^GO(?=\s|$)/.test(verdict);
+  }
+  return false;
+}
+
+export type RaGradeSignal = "go" | "not-go" | "none";
+
+/**
+ * The grade signal for one head from its PR comments: the most recently
+ * updated trusted marker for the head decides. No trusted marker is "none".
+ */
+export function evaluateRaGradeSignal(comments: RaGradeComment[], headSha: string): RaGradeSignal {
+  let newest: RaGradeComment | null = null;
+  for (const comment of comments) {
+    if (!comment.authorAssociation || !RA_GRADE_TRUSTED_ASSOCIATIONS.has(comment.authorAssociation)) continue;
+    if (!raGradeMarkerMatchesHead(comment.body, headSha)) continue;
+    if (!newest || (comment.updatedAt ?? "") >= (newest.updatedAt ?? "")) newest = comment;
+  }
+  if (!newest) return "none";
+  return isRaGradeGo(newest.body) ? "go" : "not-go";
+}
+
+export interface RaGradeCommentsResult {
+  ok: boolean;
+  comments: RaGradeComment[];
+  status: number;
+  error: string | null;
+}
+
+const RA_GRADE_MAX_PAGES = 10;
+
+/**
+ * Reads every issue comment on the PR (the comments endpoint covers PRs).
+ * Fails closed: a non-2xx page, a non-array body, or more pages than the cap
+ * is a failed read, never a partial pass.
+ */
+export async function fetchPullRequestComments(
+  token: string,
+  owner: string,
+  repo: string,
+  number: number,
+): Promise<RaGradeCommentsResult> {
+  const comments: RaGradeComment[] = [];
+  for (let page = 1; page <= RA_GRADE_MAX_PAGES; page++) {
+    const url = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments?per_page=100&page=${page}`;
+    let response: Response;
+    try {
+      response = await ghFetch(url, {
+        headers: {
+          accept: "application/vnd.github+json",
+          authorization: `Bearer ${token}`,
+          "user-agent": "paperclip-merge-arming",
+          "x-github-api-version": "2022-11-28",
+        },
+      });
+    } catch {
+      return { ok: false, comments: [], status: 0, error: "network_error" };
+    }
+    if (!response.ok) {
+      return { ok: false, comments: [], status: response.status, error: `HTTP ${response.status}` };
+    }
+    const body = (await response.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+    if (!Array.isArray(body)) {
+      return { ok: false, comments: [], status: response.status, error: "unexpected comment list body" };
+    }
+    for (const item of body) {
+      comments.push({
+        body: typeof item.body === "string" ? item.body : "",
+        authorAssociation: typeof item.author_association === "string" ? item.author_association : null,
+        updatedAt: typeof item.updated_at === "string" ? item.updated_at : null,
+      });
+    }
+    if (body.length < 100) return { ok: true, comments, status: response.status, error: null };
+  }
+  return { ok: false, comments: [], status: 0, error: "comment list exceeded the page cap" };
+}
+
+/**
+ * The arm-gate refusal for one approval, or null when the arm may proceed.
+ * A trusted non-GO marker refuses every card; a missing GO or an unreadable
+ * marker set refuses only a grade-required card (fail closed). A read failure
+ * on any other card is left to the caller to log — it does not block the arm.
+ */
+export function mergeArmGateRefusal(input: {
+  mergeHold: boolean;
+  gradeRequired: boolean;
+  signal: RaGradeSignal | "read-failed";
+  displayName: string;
+}): { kind: "skipped" | "failed"; message: string } | null {
+  const { mergeHold, gradeRequired, signal, displayName } = input;
+  if (mergeHold) {
+    return {
+      kind: "skipped",
+      message: `skipped:merge-held: ${displayName} — the card is held from merging (merge-hold label); nothing was armed`,
+    };
+  }
+  if (signal === "not-go") {
+    return {
+      kind: "skipped",
+      message: `skipped:ra-grade-refused: ${displayName} — the newest trusted release-assurance marker for this head is not a GO; nothing was armed`,
+    };
+  }
+  if (gradeRequired && signal === "none") {
+    return {
+      kind: "skipped",
+      message: `skipped:ra-grade-missing: ${displayName} — the card requires a release-assurance grade (grade-required label) and no trusted GO marker covers this head; nothing was armed`,
+    };
+  }
+  if (gradeRequired && signal === "read-failed") {
+    return {
+      kind: "failed",
+      message: `failed:ra-grade-unreadable: ${displayName} — the release-assurance marker read failed on a grade-required card; refusing to arm`,
+    };
+  }
+  return null;
+}
+
+/** Removes a PR from the merge queue. Distinct from disabling auto-merge: a queued PR stays queued until dequeued. */
+export async function dequeuePullRequest(
+  token: string,
+  nodeId: string,
+): Promise<{ success: boolean; error: string | null; status: number }> {
+  const query = `mutation { dequeuePullRequest(input: { id: "${nodeId}" }) { clientMutationId } }`;
+  try {
+    const response = await ghFetch(GITHUB_GRAPHQL_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ query }),
+    });
+    const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    const errors = body?.errors as Array<{ message?: string }> | undefined;
+    if (!response.ok) {
+      return { success: false, error: errors?.[0]?.message ?? `HTTP ${response.status}`, status: response.status };
+    }
+    if (errors && errors.length > 0) {
+      const message = errors[0]?.message ?? "";
+      if (/not (?:currently )?in (?:the )?merge queue|is not in the merge queue/i.test(message)) {
+        return { success: true, error: null, status: response.status };
+      }
+      return { success: false, error: message, status: response.status };
+    }
+    return { success: true, error: null, status: response.status };
+  } catch {
+    return { success: false, error: "network_error", status: 0 };
+  }
+}
+
+/**
+ * The one supported undo of an arm: disable auto-merge AND remove the PR from
+ * the merge queue, in one call. A partial failure records a pending disarm so
+ * the existing sweep keeps retrying the take-back.
+ */
+export async function undoMergeArm(
+  db: Db,
+  companyId: string,
+  issueId: string,
+): Promise<ArmingOutcome> {
+  const linkedPRs = await resolveLinkedPullRequests(db, companyId, issueId);
+  if (linkedPRs.length === 0) {
+    return { kind: "skipped", message: "skipped:no-pr: No linked pull request found; nothing to undo" };
+  }
+  if (linkedPRs.length > 1) {
+    const prList = linkedPRs.map((pr) => pr.displayName).join(", ");
+    return { kind: "skipped", message: `skipped:ambiguous: Multiple linked PRs (${linkedPRs.length}): ${prList}; refusing to guess which arm to undo` };
+  }
+  const pr = linkedPRs[0]!;
+  const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, pr.owner, pr.repo);
+  if (candidates.length === 0) {
+    return { kind: "failed", message: `failed:auth_required: No GitHub token resolvable for ${pr.owner}/${pr.repo}` };
+  }
+  for (const candidate of candidates) {
+    let nodeId = pr.nodeId;
+    if (!nodeId) {
+      const nodeIdResult = await fetchGitHubNodeId(candidate.token, pr.owner, pr.repo, pr.number);
+      if (!nodeIdResult.ok || !nodeIdResult.nodeId) {
+        if ((nodeIdResult.status === 401 || nodeIdResult.status === 403) && candidate !== candidates[candidates.length - 1]) continue;
+        return { kind: "failed", message: `failed:node_id_missing: Could not resolve GitHub node ID for linked PR (HTTP ${nodeIdResult.status})` };
+      }
+      nodeId = nodeIdResult.nodeId;
+    }
+    const disabled = await disableAutoMerge(candidate.token, nodeId);
+    const dequeued = await dequeuePullRequest(candidate.token, nodeId);
+    if (disabled.success && dequeued.success) {
+      await clearAutoMergeDisarmRecord(db, companyId, issueId);
+      return { kind: "skipped", message: `disarmed: Auto-merge disabled and ${pr.displayName} removed from the merge queue` };
+    }
+    const parts = [
+      disabled.success ? null : `auto-merge disable failed (${disabled.error ?? "unknown"})`,
+      dequeued.success ? null : `merge-queue removal failed (${dequeued.error ?? "unknown"})`,
+    ].filter(Boolean).join("; ");
+    await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+      owner: pr.owner,
+      repo: pr.repo,
+      number: pr.number,
+      nodeId,
+      headSha: null,
+      reason: `operator undo of the merge arm: ${parts}`,
+      since: new Date().toISOString(),
+      attempts: 0,
+      lastError: parts,
+    });
+    return { kind: "failed", message: `failed:disarm-incomplete: ${pr.displayName} — ${parts}; the take-back is recorded and will be retried` };
+  }
+  return { kind: "failed", message: "failed:internal: exhausted GitHub token candidates" };
+}
+
 export async function armMergeOnApproval(
   db: Db,
   companyId: string,
@@ -7447,7 +7714,7 @@ export async function armMergeOnApproval(
   }
 
   let ownerRow:
-    | { id: string; executionPolicy: unknown; executionState: unknown }
+    | { id: string; executionPolicy: unknown; executionState: unknown; kvLabels: unknown }
     | undefined;
   for (const candidateIdentifier of candidateIdentifiers) {
     const [candidateRow] = await db
@@ -7456,6 +7723,7 @@ export async function armMergeOnApproval(
         status: issues.status,
         executionPolicy: issues.executionPolicy,
         executionState: issues.executionState,
+        kvLabels: issues.kvLabels,
       })
       .from(issues)
       .where(
@@ -7491,6 +7759,26 @@ export async function armMergeOnApproval(
     };
   }
 
+  // A draft PR is never armed and never marked ready here: readiness is owned
+  // by the carrier-promotion path, not by an approval.
+  if (pr.draft === true) {
+    return {
+      kind: "skipped",
+      message: `skipped:draft: ${pr.displayName} is a draft pull request; nothing was armed`,
+    };
+  }
+
+  // The explicit per-card gate: a hold label refuses before any GitHub read.
+  const gateLabels = readMergeGateLabels(ownerRow.kvLabels as Record<string, string> | null);
+  if (gateLabels.mergeHold) {
+    return mergeArmGateRefusal({
+      mergeHold: true,
+      gradeRequired: gateLabels.gradeRequired,
+      signal: "none",
+      displayName: pr.displayName,
+    })!;
+  }
+
   // Right now, before anything is sent: a card whose authority already differs from what the caller checked.
   const changedAtStart = await authorityChanged();
   if (changedAtStart) {
@@ -7510,6 +7798,45 @@ export async function armMergeOnApproval(
       kind: "failed",
       message: `failed:auth_required: No GitHub token resolvable for ${pr.owner}/${pr.repo} (scope=null, secretName=null)`,
     };
+  }
+
+  // Release-assurance gate: the newest trusted marker for the approved head
+  // decides. The approved head is the caller's verified head, else the card's
+  // published head. A grade-required card with no readable head fails closed.
+  {
+    const gateState = ownerRow.executionState as Record<string, unknown> | null;
+    const gateApproval = gateState?.approvalStatus as Record<string, unknown> | null;
+    const gateHead = options.expectedHeadOid
+      ?? (typeof gateApproval?.publishedHeadSha === "string" ? gateApproval.publishedHeadSha : null);
+    let signal: RaGradeSignal | "read-failed" = "read-failed";
+    if (gateHead) {
+      let commentsResult: RaGradeCommentsResult | null = null;
+      for (const candidate of candidates) {
+        commentsResult = await fetchPullRequestComments(candidate.token, pr.owner, pr.repo, pr.number);
+        if (commentsResult.ok) break;
+        if (commentsResult.status !== 401 && commentsResult.status !== 403) break;
+      }
+      if (commentsResult?.ok) {
+        signal = evaluateRaGradeSignal(commentsResult.comments, gateHead);
+      } else if (!gateLabels.gradeRequired) {
+        logger.warn(
+          { issueId: ownerRow.id, pr: pr.displayName, error: commentsResult?.error ?? "unknown" },
+          "release-assurance marker read failed; arming without it (card does not require a grade)",
+        );
+      }
+    } else if (!gateLabels.gradeRequired) {
+      logger.warn(
+        { issueId: ownerRow.id, pr: pr.displayName },
+        "release-assurance marker read skipped; no approved head is known (card does not require a grade)",
+      );
+    }
+    const gateRefusal = mergeArmGateRefusal({
+      mergeHold: false,
+      gradeRequired: gateLabels.gradeRequired,
+      signal,
+      displayName: pr.displayName,
+    });
+    if (gateRefusal) return gateRefusal;
   }
 
   for (const candidate of candidates) {

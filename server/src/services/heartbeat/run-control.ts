@@ -231,6 +231,7 @@ import {
   shouldBlockReviewParticipantRecovery,
 } from "./fork-helpers.js";
 import { isUuidLike } from "@paperclipai/shared";
+import { isGateWaitingCard } from "../merge-arming.js";
 import {
   type ProviderResourceDisposition,
 } from "../environment-runtime.js";
@@ -1630,6 +1631,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     latestRun: Pick<typeof heartbeatRuns.$inferSelect, "error" | "errorCode" | "status"> | null | undefined;
     deferralRetriesExhausted?: boolean;
     preLaunchRetriesExhausted?: boolean;
+    gateWaiting?: boolean;
   }): StrandedRecoveryNoticeSeed {
     // SUP-16813: the pre-launch allocation retry cap fired. Say so explicitly - the
     // reviewer is not the fault, the workspace/allocation kept failing before the adapter
@@ -1648,6 +1650,24 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       };
     }
     if (input.deferralRetriesExhausted) {
+      // A card held for an external gate (merge-hold / grade-required label) is
+      // waiting, not stalled: an approval is not the answer to a wait, and the
+      // arm refusal makes a demanded approval harmless. Name the wait instead
+      // of demanding a verdict.
+      if (input.gateWaiting) {
+        return {
+          body:
+            "Paperclip re-armed the pending execution-review participant up to the deferral limit " +
+            `(${EXECUTION_REVIEW_PARTICIPANT_DEFERRAL_RETRY_LIMIT} attempts). The reviewer ran to completion and ` +
+            "commented each time but recorded no decision, because this card is waiting on an external gate " +
+            "(a merge-hold or grade-required label is set): the review is parked on that gate, not stalled, and " +
+            "an approval is not the answer to a wait. Moving it to `blocked` with a source-scoped recovery action " +
+            "so the recovery owner can clear the wait when the external gate lands, restore the review stage, or " +
+            "record an intentional manual resolution.",
+          title: "Review waiting on an external gate",
+          tone: "danger",
+        };
+      }
       return {
         body:
           "Paperclip re-armed the pending execution-review participant up to the deferral limit " +
@@ -3352,6 +3372,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               latestRun: run,
               deferralRetriesExhausted: reviewDeferralRetriesExhausted,
               preLaunchRetriesExhausted: reviewPreLaunchRetriesExhausted,
+              gateWaiting: isGateWaitingCard(issue.kvLabels as Record<string, string> | null),
             }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
           };
