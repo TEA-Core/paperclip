@@ -848,7 +848,7 @@
     "packages/shared/src/worktree-initialization-identity.test.ts": "2c717f85a2a91e521325bcdebbc878644891adf4",
     "packages/shared/src/worktree-initialization-identity.ts": "db787f4d844cad6f5be226175a0a6af5c550ef38",
     "packages/shared/src/worktree-initialization-manifest.test.ts": "3a02a9afdfee0bac307c6b484b464a4c2ca2992f",
-    "packages/shared/src/worktree-initialization-manifest.ts": "e74a7331ed71421b54116cea4d07775e66f77359",
+    "packages/shared/src/worktree-initialization-manifest.ts": "7d5861a34a52658af4298843333ca74e55ab08df",
     "packages/shared/src/worktree-port-registry.test.ts": "ad52c4b3e552378929b56448b216144b00c44c9f",
     "packages/shared/src/worktree-port-registry.ts": "4c3a0a2b40d0598fe057ab9f9f0cc9ce2974a5b0",
     "packages/shared/src/worktree-seed-source.test.ts": "dfeacc18b8b35fae26520692a36249c9f0e04029",
