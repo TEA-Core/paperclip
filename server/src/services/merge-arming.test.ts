@@ -876,6 +876,14 @@ function installRoutes(
         } as unknown as Response;
       }
     }
+    if (/\/issues\/\d+\/comments\?per_page=100&page=1$/.test(url)) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [],
+        headers: new Headers(),
+      } as unknown as Response;
+    }
     throw new Error(`unmocked ghFetch URL: ${url}`);
   });
 }
@@ -4676,6 +4684,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
           executionState: {
             completedStageIds: ["stage-a"],
             lastDecisionOutcome: "approved",
+            approvalStatus: { publishedHeadSha: APPROVED_HEAD },
           },
         })
         .where(eq(issues.id, issueId));
