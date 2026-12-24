@@ -110,10 +110,10 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
   const state = (kind: string, id: string) => db.select().from(decisionRetention).where(and(
     eq(decisionRetention.companyId, companyId), eq(decisionRetention.sourceKind, kind), eq(decisionRetention.sourceId, id)))
     .then(rows => rows[0] ?? null);
-  async function settle(timeout = 30_000) {
+  async function settle(timeout = 15_000) {
     await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); }, { timeout });
   }
-  async function quiet(timeout = 30_000) {
+  async function quiet(timeout = 15_000) {
     await settle(timeout); expect(coordinator!.nextWakeAt()).toBeNull();
     const select = vi.spyOn(db, "select"), execute = vi.spyOn(db, "execute"), transaction = vi.spyOn(db, "transaction");
     statements.length = 0;
