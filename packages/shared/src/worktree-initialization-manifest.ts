@@ -1,5 +1,5 @@
 /**
- * Worktree state manifest contract (`seed-manifest.json` beside the active config).
+ * Worktree state manifest contract (`.paperclip/seed-manifest.json`).
  *
  * Two generations share the file name:
  *
