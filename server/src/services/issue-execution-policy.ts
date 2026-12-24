@@ -128,6 +128,15 @@ type TransitionInput = {
    * the `unexecuted_review_stage` refusal. Absent counts as empty.
    */
   decisionApprovedStageIds?: readonly string[];
+  /**
+   * SUP-28073: the route proved this repository_delivery card carries no
+   * pull_request work product of its own and no published merge stamp, so a
+   * review-stage participant's `cancelled` write may record the superseded terminal
+   * encoding (decision outcome `cancelled`) instead of the changes_requested
+   * coercion. Absent or false keeps today's behaviour. Never set by board
+   * override paths.
+   */
+  supersededCloseEligible?: boolean;
 };
 
 export type ReviewEscalationSignal = {
@@ -2290,6 +2299,57 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           },
         );
       }
+      // SUP-28073: post-create supersession terminal encoding. The active
+      // review-stage participant (never a board override) closes a superseded card
+      // as `cancelled`: the decision row records outcome `cancelled` — not
+      // approved, not changes_requested — so no approval consumer (merge
+      // stamp, ladder, durable-approval close, blocker release as landed)
+      // can read it as an approval, and the return assignee is not woken.
+      // Eligibility (repository_delivery, no own PR work product, no
+      // published merge stamp) is proved by the route; ineligible cards keep the
+      // changes_requested coercion below. Later stages are never marked
+      // passed: completedStageIds is carried over untouched.
+      if (
+        requestedStatus === "cancelled" &&
+        activeStage.type === "review" &&
+        !input.allowBoardOverride &&
+        input.supersededCloseEligible === true
+      ) {
+        if (!input.commentBody?.trim()) {
+          throw unprocessable(`Closing a superseded review stage as cancelled requires a comment naming the superseding delivery. ${STAGE_DECISION_COMMENT_HINT}`);
+        }
+        patch.executionState = {
+          status: COMPLETED_STATUS,
+          currentStageId: null,
+          currentStageAttemptId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: existingState?.returnAssignee ?? null,
+          deliveryAuthor: existingState?.deliveryAuthor ?? null,
+          reviewRequest: null,
+          completedStageIds: [...(existingState?.completedStageIds ?? [])],
+          skippedStageIds: mergeSkippedStageIds(existingState),
+          lastDecisionId: existingState?.lastDecisionId ?? null,
+          lastDecisionOutcome: "cancelled",
+          monitor: existingState?.monitor ?? null,
+          changesRequestedCount: existingState?.changesRequestedCount ?? 0,
+          approvalStatus: existingState?.approvalStatus,
+          delivery: existingState?.delivery,
+          childCarrierClaim: existingState?.childCarrierClaim,
+          ...carriedStallFields(existingState, null),
+        };
+        return {
+          patch,
+          decision: {
+            stageId: activeStage.id,
+            stageType: activeStage.type,
+            outcome: "cancelled",
+            body: input.commentBody.trim(),
+          },
+        };
+      }
+
       if (requestedStatus === "done") {
         if (!input.commentBody?.trim()) {
           throw unprocessable(`Approving a review or approval stage requires a comment. ${STAGE_DECISION_COMMENT_HINT}`);
