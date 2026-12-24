@@ -7504,8 +7504,8 @@ export async function fetchPullRequestComments(
 /**
  * The arm-gate refusal for one approval, or null when the arm may proceed.
  * A trusted non-GO marker refuses every card; a missing GO refuses a
- * grade-required card; an unreadable marker set refuses only a
- * grade-required card because only that card requires proof of a GO.
+ * grade-required card; an unreadable marker set refuses every card,
+ * because a merge is irreversible and a failed read can hide a HOLD.
  */
 export function mergeArmGateRefusal(input: {
   mergeHold: boolean;
@@ -7532,7 +7532,7 @@ export function mergeArmGateRefusal(input: {
       message: `skipped:ra-grade-missing: ${displayName} — the card requires a release-assurance grade (grade-required label) and no trusted GO marker covers this head; nothing was armed`,
     };
   }
-  if (gradeRequired && signal === "read-failed") {
+  if (signal === "read-failed") {
     return {
       kind: "skipped",
       message: `skipped:ra-grade-unreadable: ${displayName} — the release-assurance marker read failed; nothing was armed. Re-approve the card to retry the read`,
@@ -7866,12 +7866,25 @@ export async function armMergeOnApproval(
     const freshLabels = readMergeGateLabels(fresh.kvLabels as Record<string, string> | null);
     const gateState = fresh.executionState as Record<string, unknown> | null;
     const gateApproval = gateState?.approvalStatus as Record<string, unknown> | null;
-    const gateHead = options.expectedHeadOid ?? (typeof gateApproval?.publishedHeadSha === "string" ? gateApproval.publishedHeadSha : null);
+    let gateHead = options.expectedHeadOid ?? (typeof gateApproval?.publishedHeadSha === "string" ? gateApproval.publishedHeadSha : null);
+    // No recorded approved head: read markers for the PR's live head instead.
+    // A live head that cannot be read stays a failed read, never a pass.
+    if (!gateHead) {
+      for (const candidate of candidates) {
+        const live = await fetchPullRequestHeadSha(candidate.token, pr.owner, pr.repo, pr.number);
+        if (live.ok && live.headSha) { gateHead = live.headSha; break; }
+        if (live.status !== 401 && live.status !== 403) break;
+      }
+    }
     let signal: RaGradeSignal | "read-failed" = "read-failed";
     if (gateHead) {
       let commentsResult: RaGradeCommentsResult | null = null;
       for (const candidate of candidates) {
         commentsResult = await fetchPullRequestComments(candidate.token, pr.owner, pr.repo, pr.number);
+        // One immediate re-read on a failed read; no retry subsystem.
+        if (!commentsResult.ok && commentsResult.status !== 401 && commentsResult.status !== 403) {
+          commentsResult = await fetchPullRequestComments(candidate.token, pr.owner, pr.repo, pr.number);
+        }
         if (commentsResult.ok) break;
         if (commentsResult.status !== 401 && commentsResult.status !== 403) break;
       }

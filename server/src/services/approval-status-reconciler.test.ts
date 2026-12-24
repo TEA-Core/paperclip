@@ -96,7 +96,13 @@ vi.mock("./github-fetch.js", () => ({
     if (typeof url === "string" && /\/statuses\//.test(url) && init?.method === "POST" && String(init.body ?? "").includes('"paperclip/arm-gate"')) {
       return Promise.resolve({ ok: true, status: 201, json: async () => ({ id: 9000 }) } as unknown as Response);
     }
-    return mockGhFetch(url, init);
+    // A fake that does not model the RA marker read serves an empty comment list.
+    return Promise.resolve(mockGhFetch(url, init)).catch((error: unknown) => {
+      if (typeof url === "string" && /\/issues\/\d+\/comments/.test(url) && /unmocked|unexpected/i.test(String((error as Error)?.message))) {
+        return { ok: true, status: 200, json: async () => [], headers: new Headers() } as unknown as Response;
+      }
+      throw error;
+    });
   },
   gitHubApiBase: (hostname: string) =>
     hostname === "github.com" ? "https://api.github.com" : `https://${hostname}/api/v3`,

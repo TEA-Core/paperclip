@@ -127,10 +127,29 @@ vi.mock("./github-fetch.js", () => ({
         });
       }
     }
+    // A generic fake that answers every URL with a GraphQL-shaped body does not
+    // model the RA marker read; for the comments endpoint that means no comments.
+    if (typeof url === "string" && /\/issues\/\d+\/comments/.test(url)) {
+      return Promise.resolve(mockGhFetch(url, init)).then(async (response) => {
+        if (!response.ok) return response;
+        const body = await response.json().catch(() => null);
+        if (Array.isArray(body)) {
+          return { ok: true, status: response.status, json: async () => body, headers: new Headers() } as unknown as Response;
+        }
+        return { ok: true, status: response.status, json: async () => [], headers: new Headers() } as unknown as Response;
+      }).catch(() => {
+        // The fake does not model the comment read at all; serve an empty list.
+        return { ok: true, status: 200, json: async () => [], headers: new Headers() } as unknown as Response;
+      });
+    }
     // An arm that names no head reads the PR's live head for the arm gate; a test whose fake does not model that read gets one.
     return Promise.resolve(mockGhFetch(url, init)).catch((error: unknown) => {
       if (typeof url === "string" && /\/pulls\/\d+$/.test(url) && /unmocked|unexpected/i.test(String((error as Error)?.message))) {
         return { ok: true, status: 200, json: async () => ({ head: { sha: "c".repeat(40), ref: "live-head" }, state: "open", draft: false, merged: false }) } as unknown as Response;
+      }
+      // A fake that does not model the RA marker read serves an empty comment list.
+      if (typeof url === "string" && /\/issues\/\d+\/comments/.test(url) && /unmocked|unexpected/i.test(String((error as Error)?.message))) {
+        return { ok: true, status: 200, json: async () => [], headers: new Headers() } as unknown as Response;
       }
       throw error;
     });
@@ -429,7 +448,10 @@ describe("merge-arm gate labels and RA marker parsing", () => {
       kind: "skipped",
       message: expect.stringContaining("skipped:ra-grade-unreadable"),
     });
-    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "read-failed" })).toBeNull();
+    expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "read-failed" })).toEqual({
+      kind: "skipped",
+      message: expect.stringContaining("skipped:ra-grade-unreadable"),
+    });
     expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: false, signal: "none" })).toBeNull();
     expect(mergeArmGateRefusal({ ...base, mergeHold: false, gradeRequired: true, signal: "go" })).toBeNull();
   });
@@ -4811,7 +4833,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.message).toContain("skipped:ra-grade-refused");
     });
 
-    it("refuses missing or unreadable required grades without imposing that requirement on ordinary cards", async () => {
+    it("refuses missing or unreadable grades, and refuses an ordinary card when the marker read fails", async () => {
       const issueId = await insertGateCard({ "grade-required": "true" });
       gateRoutes([]);
       const missing = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
@@ -4830,7 +4852,8 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
         { url: POST_STATUS_URL(GATE_HEAD), body: {} },
       ]);
       const ordinaryUnreadable = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
-      expect(ordinaryUnreadable.kind).toBe("armed");
+      expect(ordinaryUnreadable.kind).toBe("skipped");
+      expect(ordinaryUnreadable.message).toContain("skipped:ra-grade-unreadable");
     });
 
     it("arms a grade-required card when the newest trusted marker is a GO", async () => {
