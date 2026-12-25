@@ -1907,4 +1907,16 @@ describe("supersededByPullRequest name bounds", () => {
     expect(issueSupersededPullRequestSchema.safeParse({ ...declaration, owner: " " }).success).toBe(false);
     expect(issueSupersededPullRequestSchema.safeParse({ ...declaration, repo: "\t" }).success).toBe(false);
   });
+
+  it.each(["owner", "repo"] as const)("refuses a non-string %s", (member) => {
+    for (const value of [7, false, null]) {
+      const sent = { ...declaration, [member]: value };
+
+      expect(issueSupersededPullRequestSchema.safeParse(sent).success, `${member}: ${String(value)}`).toBe(false);
+      expect(
+        updateIssueSchema.safeParse({ status: "cancelled", supersededByPullRequest: sent }).success,
+        `${member}: ${String(value)} on the update`,
+      ).toBe(false);
+    }
+  });
 });
