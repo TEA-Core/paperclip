@@ -764,7 +764,8 @@ describe("worktree helpers", () => {
   it("ensure-seeded seeds the state beside a uid-scoped config under its worktree root", async () => {
     const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-ensure-seeded-uid-scoped-"));
     const sourceConfigPath = path.join(tempRoot, "source", "config.json");
-    const targetRoot = path.join(tempRoot, "worktree");
+    // The default managed location: `.paperclip` is in the path twice.
+    const targetRoot = path.join(tempRoot, "repo", ".paperclip", "worktrees", "branch");
     const scopedConfigPath = path.join(targetRoot, ".paperclip", "uid-1001", "config.json");
     const scopedEnvPath = path.join(path.dirname(scopedConfigPath), ".env");
     const targetPaths = resolveWorktreeLocalPaths({
@@ -2581,6 +2582,32 @@ describe("worktree helpers", () => {
     }
   });
 
+  // A link such as /home -> /var/home gives two paths of which one ends with the other.
+  it.each(["the link target ends with the given path", "the given path ends with the link target"] as const)(
+    "rejects a reseed target config below a linked directory where %s",
+    async (variant) => {
+      const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-link-suffix-"));
+      const linkPath = path.join(tempRoot, "link");
+      const own = ["repo", ".paperclip", `uid-${RUNNING_UID}`, "config.json"];
+      const intoReal = variant === "the link target ends with the given path";
+      const linkTarget = intoReal ? path.join(tempRoot, "real", linkPath) : path.parse(tempRoot).root;
+      const scopedConfigPath = intoReal ? path.join(linkPath, ...own) : path.join(linkPath, tempRoot, ...own);
+      const realConfigPath = intoReal ? path.join(linkTarget, ...own) : path.join(tempRoot, ...own);
+      try {
+        fs.mkdirSync(path.dirname(realConfigPath), { recursive: true });
+        fs.writeFileSync(realConfigPath, "{}\n");
+        fs.symlinkSync(linkTarget, linkPath);
+        const before = listTree(tempRoot);
+
+        await expect(worktreeReseedCommand({ fromConfig: path.join(tempRoot, "source.json"), toConfig: scopedConfigPath, yes: true }))
+          .rejects.toThrow(`Reseed target config must be a canonical path and cannot use a symlink alias: ${scopedConfigPath}.`);
+        expect(listTree(tempRoot)).toEqual(before);
+      } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
   // Fewer than three directories below the filesystem root, the path is a proper suffix
   // of the expected path, so only a comparison of the whole path refuses it.
   it.each([["config.json"], [`uid-${RUNNING_UID}`, "config.json"]])("rejects a reseed target config directly below the filesystem root: %j %j", async (...parts) => {
@@ -2626,9 +2653,9 @@ describe("worktree helpers", () => {
     }
   });
 
-  it("resolves the running user's own directory in a worktree under <repo>/.paperclip/worktrees", () => {
+  it.each([[".paperclip", "worktrees", "branch"], [".paperclip", "uid-5", "branch"]])("resolves the running user's own directory in a worktree under <repo>/%s/%s", (...parent) => {
     const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-managed-"));
-    const worktreeRoot = path.join(tempRoot, "repo", ".paperclip", "worktrees", "branch");
+    const worktreeRoot = path.join(tempRoot, "repo", ...parent);
     const configPath = path.join(worktreeRoot, ".paperclip", `uid-${RUNNING_UID}`, "config.json");
     try {
       fs.mkdirSync(path.dirname(configPath), { recursive: true });
@@ -2724,6 +2751,7 @@ describe("worktree helpers", () => {
     { variant: "uid directory with the running uid zero-padded", relativePath: [".paperclip", `uid-0${RUNNING_UID}`, "config.json"] },
     { variant: "filename with a config.json suffix", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "old-config.json"] },
     { variant: "state parent with a .paperclip suffix", relativePath: ["my.paperclip", `uid-${RUNNING_UID}`, "config.json"] },
+    { variant: "filename that is the start of config.json", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "config.js"] },
     { variant: "filename with another character for the dot", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "config-json"] },
     { variant: "state parent in different case", relativePath: [".Paperclip", `uid-${RUNNING_UID}`, "config.json"] },
   ] as const)("rejects a $variant as an explicit reseed target", ({ relativePath }) => {
@@ -2865,6 +2893,7 @@ describe("worktree helpers", () => {
     { variant: "short uid directory", relativePath: [".paperclip", "uid-501", "config.json"], stateRoot: [] },
     { variant: "uid directory without digits", relativePath: [".paperclip", "uid-", "config.json"], stateRoot: [".paperclip"] },
     { variant: "uid directory in different case", relativePath: [".paperclip", "UID-1000", "config.json"], stateRoot: [".paperclip"] },
+    { variant: "uid directory below another directory of .paperclip", relativePath: [".paperclip", "other", "uid-1001", "config.json"], stateRoot: [".paperclip", "other"] },
   ] as const)("keeps the state root one level above a $variant", ({ relativePath, stateRoot }) => {
     const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-state-root-"));
     const worktreeRoot = path.join(tempRoot, "repo");

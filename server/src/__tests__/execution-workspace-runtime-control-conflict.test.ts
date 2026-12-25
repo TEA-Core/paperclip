@@ -178,10 +178,13 @@ async function createApp(actorType: "agent" | "board" = "agent") {
 
 function createRegisteredRepairFixture(
   prefix: string,
-  options: { targetInstanceId?: string; withCli?: boolean; scoped?: boolean } = {},
+  options: { targetInstanceId?: string; withCli?: boolean; scoped?: boolean; managedLocation?: boolean } = {},
 ) {
-  const workspaceCwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   const baseCwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}base-`)));
+  // Paperclip creates a managed worktree in `<repo>/.paperclip/worktrees/<branch>` by default.
+  const worktreeParentDir = options.managedLocation ? path.join(baseCwd, ".paperclip", "worktrees") : os.tmpdir();
+  fs.mkdirSync(worktreeParentDir, { recursive: true });
+  const workspaceCwd = fs.realpathSync(fs.mkdtempSync(path.join(worktreeParentDir, prefix)));
   const canonicalConfigDir = path.join(workspaceCwd, ".paperclip");
   // A scoped fixture holds the repairable state in the uid-scoped directory the
   // running uid resolves, and leaves the canonical directory to another instance.
@@ -663,10 +666,11 @@ describe("execution workspace runtime control conflict and failure reconciliatio
     }
   });
 
-  it("uses the recorded instance pointer consistently for readiness, handoff, and repair", async () => {
+  it.each([false, true])("uses the recorded instance pointer consistently for readiness, handoff, and repair (default worktree location: %s)", async (managedLocation) => {
     const recordedInstanceId = "recorded-repair-instance";
     // The workspace name holds "uid-", as a branch name can: only the state directory selects the target option.
     const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-success-", {
+      managedLocation,
       targetInstanceId: recordedInstanceId,
     });
     try {
@@ -799,6 +803,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
   it.each([
     { variant: "state_directory", reason: "seed_manifest_malformed" },
     { variant: "config", reason: "source_registration_invalid" },
+    { variant: "workspace", reason: "source_registration_invalid" },
   ] as const)(
     "rejects a uid-scoped repair target whose $variant is a symlink to state outside the workspace",
     async ({ variant, reason }) => {
@@ -809,6 +814,10 @@ describe("execution workspace runtime control conflict and failure reconciliatio
           const outsideState = path.join(outsideDir, "state");
           fs.renameSync(fixture.configDir, outsideState);
           fs.symlinkSync(outsideState, fixture.configDir);
+        } else if (variant === "workspace") {
+          const outsideWorkspace = path.join(outsideDir, "workspace");
+          fs.renameSync(fixture.workspaceCwd, outsideWorkspace);
+          fs.symlinkSync(outsideWorkspace, fixture.workspaceCwd);
         } else {
           const outsideConfig = path.join(outsideDir, "config.json");
           fs.renameSync(path.join(fixture.configDir, "config.json"), outsideConfig);
@@ -835,6 +844,27 @@ describe("execution workspace runtime control conflict and failure reconciliatio
       }
     },
   );
+
+  it("fails repair when the verified manifest names another source than the registered base workspace", async () => {
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-other-source-");
+    try {
+      const otherConfigPath = path.join(fixture.workspaceCwd, "other", "config.json");
+      fs.mkdirSync(path.dirname(otherConfigPath), { recursive: true });
+      fs.writeFileSync(otherConfigPath, "{}\n");
+      mockEnsurePersistedExecutionWorkspaceAvailable.mockResolvedValue({ cwd: fixture.workspaceCwd });
+      mockStartRuntimeServices.mockResolvedValue([{ id: "service-1", status: "running", healthStatus: "healthy" }]);
+      mockVerifiedReseed({ ...fixture, sourceConfigPath: otherConfigPath });
+
+      const res = await request(await createApp())
+        .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
+        .send({});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockStartRuntimeServices).not.toHaveBeenCalled();
+    } finally {
+      removeRegisteredRepairFixture(fixture);
+    }
+  });
 
   it("returns 422 with a stable reason when the uid-scoped verified manifest names another instance", async () => {
     const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-scoped-wrong-instance-", { scoped: true });
