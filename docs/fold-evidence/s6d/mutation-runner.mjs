@@ -69,37 +69,90 @@ const suites = {
   "personal-responsibility": server(["src/__tests__/issue-agent-mutation-ownership-routes.test.ts"]),
   "queued-comments": server(["src/__tests__/issue-queued-comments-routes.test.ts"]),
   "conversation-receipts": server(["src/__tests__/conversation-decision-receipts-perf.test.ts"]),
-  "server-typecheck": ["--filter", "@paperclipai/server", "typecheck"],
   "gemini-skills": [
     "--filter", "@paperclipai/adapter-gemini-local", "exec", "vitest", "run", "--maxWorkers", "1",
     "src/server/skills-dir.test.ts",
   ],
 };
 
-function run(id, args) {
+function assertionReport(jsonPath) {
+  try {
+    const report = JSON.parse(readFileSync(jsonPath, "utf8"));
+    const testResults = Array.isArray(report.testResults) ? report.testResults : [];
+    const assertions = testResults.flatMap((test) => Array.isArray(test.assertionResults) ? test.assertionResults : []);
+    const failed = assertions.filter((assertion) => assertion.status === "failed")
+      .map((assertion) => assertion.fullName ?? assertion.title)
+      .filter((name) => typeof name === "string" && name.length > 0);
+    const total = Number.isFinite(report.numTotalTests)
+      ? report.numTotalTests
+      : assertions.length;
+    return { total, failed };
+  } catch {
+    return null;
+  }
+}
+
+function run(label, args) {
   return new Promise((resolve) => {
-    const child = spawn(process.env.PNPM_BIN ?? "pnpm", args, {
+    const jsonPath = path.join(output, `${label}.json`);
+    const logPath = path.join(output, `${label}.log`);
+    const child = spawn(process.env.PNPM_BIN ?? "pnpm", [
+      ...args,
+      "--testTimeout", "120000",
+      "--hookTimeout", "120000",
+      "--fsModuleCache",
+      "--reporter=json",
+      `--outputFile=${jsonPath}`,
+    ], {
       cwd: root,
       env: { ...process.env, CI: "1", NO_COLOR: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const chunks = [];
+    let timedOut = false;
+    let spawnFailed = false;
     child.stdout.on("data", (chunk) => chunks.push(chunk));
     child.stderr.on("data", (chunk) => chunks.push(chunk));
-    const timer = setTimeout(() => child.kill("SIGKILL"), 300_000);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, Number(process.env.MUTATION_TIMEOUT_MS ?? 300_000));
     child.on("error", (error) => {
+      spawnFailed = true;
       clearTimeout(timer);
       chunks.push(Buffer.from(String(error)));
-      writeFileSync(path.join(output, `${id}.log`), Buffer.concat(chunks));
-      resolve(-1);
+      writeFileSync(logPath, Buffer.concat(chunks));
+      resolve({ code: -1, signal: null, timedOut, spawnFailed, jsonPath, logPath });
     });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
-      chunks.push(Buffer.from(`\nMUTANT_EXIT code=${code} signal=${signal}\n`));
-      writeFileSync(path.join(output, `${id}.log`), Buffer.concat(chunks));
-      resolve(code ?? -1);
+      chunks.push(Buffer.from(`\nMUTANT_EXIT code=${code} signal=${signal} timedOut=${timedOut}\n`));
+      writeFileSync(logPath, Buffer.concat(chunks));
+      resolve({ code, signal, timedOut, spawnFailed, jsonPath, logPath });
     });
   });
+}
+
+function baselineOutcome(execution) {
+  if (execution.spawnFailed) return { status: "baseline-spawn-failure", usable: false };
+  if (execution.timedOut) return { status: "baseline-timeout", usable: false };
+  const report = assertionReport(execution.jsonPath);
+  if (!report) return { status: "baseline-unusable", usable: false };
+  if (report.total === 0) return { status: "baseline-refused", usable: false };
+  if (report.failed.length > 0) return { status: "baseline-red", usable: false, failed: report.failed };
+  if (execution.code !== 0) return { status: "baseline-unusable", usable: false };
+  return { status: "baseline-green", usable: true, total: report.total };
+}
+
+function mutationOutcome(execution) {
+  if (execution.spawnFailed) return { status: "spawn-failure" };
+  if (execution.timedOut) return { status: "timeout" };
+  const report = assertionReport(execution.jsonPath);
+  if (!report) return { status: "unusable" };
+  if (report.total === 0) return { status: "refused" };
+  if (report.failed.length > 0) return { status: "detected", detectors: report.failed };
+  if (execution.code === 0) return { status: "survivor" };
+  return { status: "non-assertion-exit", exitCode: execution.code, signal: execution.signal };
 }
 
 const selectedRoster = process.env.ONLY
@@ -107,33 +160,71 @@ const selectedRoster = process.env.ONLY
   : roster;
 if (process.env.ONLY && selectedRoster.length !== 1) throw new Error(`Unknown ONLY mutation: ${process.env.ONLY}`);
 const results = [];
+const baselines = new Map();
 for (const mutation of selectedRoster) {
   const file = path.join(root, mutation.file);
   const original = readFileSync(file, "utf8");
   const occurrences = original.split(mutation.old).length - 1;
   if (occurrences !== 1) {
     results.push({ id: mutation.id, status: "invalid-roster", occurrences });
+    writeFileSync(path.join(output, "results.json"), JSON.stringify(results, null, 2) + "\n");
     continue;
   }
-  let code = -1;
+  const suite = suites[mutation.suite];
+  if (!suite) {
+    results.push({ id: mutation.id, status: "invalid-suite", suite: mutation.suite });
+    writeFileSync(path.join(output, "results.json"), JSON.stringify(results, null, 2) + "\n");
+    continue;
+  }
+  const args = [...suite, ...(mutation.testName ? ["-t", mutation.testName] : [])];
+  const baselineKey = `${mutation.suite}:${mutation.testName ?? ""}`;
+  if (!baselines.has(baselineKey)) {
+    const label = `baseline-${baselineKey.replace(/[^A-Za-z0-9_.-]+/g, "-")}`;
+    const execution = await run(label, args);
+    const outcome = baselineOutcome(execution);
+    baselines.set(baselineKey, outcome);
+    console.log(`${label}: ${outcome.status.toUpperCase()}`);
+  }
+  const baseline = baselines.get(baselineKey);
+  if (!baseline.usable) {
+    results.push({
+      id: mutation.id,
+      file: mutation.file,
+      suite: mutation.suite,
+      testName: mutation.testName ?? null,
+      status: baseline.status,
+      baseline,
+      expected: mutation.expected ?? null,
+    });
+    writeFileSync(path.join(output, "results.json"), JSON.stringify(results, null, 2) + "\n");
+    console.log(`${mutation.id}: ${baseline.status.toUpperCase()}`);
+    continue;
+  }
+
+  let execution;
   try {
     writeFileSync(file, original.replace(mutation.old, mutation.new));
-    code = await run(mutation.id, suites[mutation.suite]);
+    execution = await run(mutation.id, args);
   } finally {
     writeFileSync(file, original);
     if (readFileSync(file, "utf8") !== original) throw new Error(`restore failed: ${mutation.id}`);
   }
+  const outcome = mutationOutcome(execution);
   results.push({
     id: mutation.id,
     file: mutation.file,
     suite: mutation.suite,
-    status: code === 0 ? "survivor" : "detected",
-    exitCode: code,
+    testName: mutation.testName ?? null,
+    ...outcome,
+    exitCode: execution.code,
+    baseline,
     expected: mutation.expected ?? null,
   });
   writeFileSync(path.join(output, "results.json"), JSON.stringify(results, null, 2) + "\n");
-  console.log(`${mutation.id}: ${code === 0 ? "SURVIVOR" : "DETECTED"}`);
+  console.log(`${mutation.id}: ${outcome.status.toUpperCase()}${outcome.detectors ? ` — ${outcome.detectors[0]}` : ""}`);
 }
 writeFileSync(path.join(output, "results.json"), JSON.stringify(results, null, 2) + "\n");
 console.log(`MUTATION_TOTAL=${results.length}`);
+console.log(`MUTATION_DETECTED=${results.filter((result) => result.status === "detected").length}`);
 console.log(`MUTATION_SURVIVORS=${results.filter((result) => result.status === "survivor").length}`);
+console.log(`MUTATION_UNUSABLE=${results.filter((result) => !["detected", "survivor"].includes(result.status)).length}`);

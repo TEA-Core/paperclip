@@ -587,6 +587,31 @@ describe("SUP-14303 duplicate same-agent run first-write refusal", () => {
     });
   });
 
+  it("allows an ordinary same-agent write when the actor run belongs to another issue", async () => {
+    const otherIssueId = "88888888-8888-4888-8888-888888888888";
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue({ status: "todo", executionRunId: holderRunId }),
+    );
+    mockHeartbeatService.getRun.mockImplementation(async (runId: string) =>
+      runId === holderRunId
+        ? holderRunRow("running")
+        : runId === duplicateRunId
+          ? { ...duplicateRunRow(), contextSnapshot: { issueId: otherIssueId } }
+          : null,
+    );
+
+    const res = await request(await createApp(duplicateActor()))
+      .patch(`/api/issues/${issueId}`)
+      .send({ title: "Ordinary write from a run assigned elsewhere" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.details?.code).not.toBe("orphaned_duplicate_run");
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      issueId,
+      expect.objectContaining({ title: "Ordinary write from a run assigned elsewhere" }),
+    );
+  });
+
   it("refuses a duplicate same-agent run's first comment with a 409 orphaned_duplicate_run", async () => {
     mockIssueService.getById.mockResolvedValue(
       makeIssue({ status: "in_progress", executionRunId: holderRunId }),

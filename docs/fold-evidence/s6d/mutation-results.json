@@ -1,0 +1,903 @@
+[
+  {
+    "id": "A1-cache-empty-inversion",
+    "file": "ui/src/lib/agent-detail-query.ts",
+    "suite": "agent-cache",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "AgentDetail canonical agent redirect keeps the run page mounted so retry feedback survives the UUID-to-url-key redirect",
+      "AgentDetail canonical agent redirect keeps a newer canonical cache entry instead of overwriting it with the UUID lookup",
+      "AgentDetail canonical agent redirect refreshes an older canonical cache entry with the newer UUID lookup",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention fires agentsApi.get only once across detail + sidebar observers and seeded useAgentLifecycleStatus",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention seeds urlKey alias when sidebar mounts first by UUID so UUID-to-slug redirect reuses cache without refetching",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention seeds lifecycle cache from fetchAgentDetailWithAliases and avoids duplicate UUID fetches on mount or stale revisit",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention keeps a newer cached alias record when an older lookup completes",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention starts a fresh detail fetch on invalidation after save and prevents a late pre-save response from overwriting cache",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention propagates UUID invalidation staleness to slug aliases without firing a duplicate fetch on paired save invalidations",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention coalesces concurrent slug/companyId vs undefined fetches, seeds both companyId and null alias keys, and avoids duplicate UUID fetches",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention does not coalesce shortname fetches across different companies even when null-scoped cache holds another company's agent",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention defers overview, heartbeat, skills, and metadata queries until /agents/:slug redirects to /agents/:slug/overview with zero aborted requests",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention reads warm view=list company skills cache on AgentDetail overview without fetching"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 19
+    },
+    "expected": null
+  },
+  {
+    "id": "A2-cache-newer-less-than",
+    "file": "ui/src/lib/agent-detail-query.ts",
+    "suite": "agent-cache",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "AgentDetail and RoutineDetail duplicate-fetch prevention keeps a newer cached alias record when an older lookup completes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 19
+    },
+    "expected": null
+  },
+  {
+    "id": "A3-cache-always-overwrite",
+    "file": "ui/src/lib/agent-detail-query.ts",
+    "suite": "agent-cache",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "AgentDetail canonical agent redirect keeps a newer canonical cache entry instead of overwriting it with the UUID lookup",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention keeps a newer cached alias record when an older lookup completes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 19
+    },
+    "expected": null
+  },
+  {
+    "id": "A4-cache-cached-time-zero",
+    "file": "ui/src/lib/agent-detail-query.ts",
+    "suite": "agent-cache",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "AgentDetail canonical agent redirect keeps a newer canonical cache entry instead of overwriting it with the UUID lookup",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention keeps a newer cached alias record when an older lookup completes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 19
+    },
+    "expected": null
+  },
+  {
+    "id": "A5-cache-lookup-time-max",
+    "file": "ui/src/lib/agent-detail-query.ts",
+    "suite": "agent-cache",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "AgentDetail canonical agent redirect keeps a newer canonical cache entry instead of overwriting it with the UUID lookup",
+      "AgentDetail and RoutineDetail duplicate-fetch prevention keeps a newer cached alias record when an older lookup completes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 19
+    },
+    "expected": null
+  },
+  {
+    "id": "A6-cache-equal-overwrite",
+    "file": "ui/src/lib/agent-detail-query.ts",
+    "suite": "agent-cache",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "AgentDetail canonical agent redirect keeps a newer canonical cache entry instead of overwriting it with the UUID lookup"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 19
+    },
+    "expected": null
+  },
+  {
+    "id": "B1-inbox-user-direction",
+    "file": "ui/src/hooks/useInboxMineIssues.ts",
+    "suite": "inbox-identity",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "Inbox toolbar refreshes a fresh cached Mine list when returning to an earlier account",
+      "Inbox toolbar cannot reuse another account's private parent caption in a cached Mine fallback"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 102
+    },
+    "expected": null
+  },
+  {
+    "id": "B2-inbox-disable-active",
+    "file": "ui/src/hooks/useInboxMineIssues.ts",
+    "suite": "inbox-identity",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "Inbox toolbar refreshes a fresh cached Mine list when returning to an earlier account",
+      "Inbox toolbar cannot reuse another account's private parent caption in a cached Mine fallback"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 102
+    },
+    "expected": null
+  },
+  {
+    "id": "B3-inbox-fetch-direction",
+    "file": "ui/src/hooks/useInboxMineIssues.ts",
+    "suite": "inbox-identity",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "Inbox toolbar refreshes a fresh cached Mine list when returning to an earlier account",
+      "Inbox toolbar cannot reuse another account's private parent caption in a cached Mine fallback"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 102
+    },
+    "expected": null
+  },
+  {
+    "id": "B4-inbox-remove-invalidation",
+    "file": "ui/src/hooks/useInboxMineIssues.ts",
+    "suite": "inbox-identity",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "Inbox toolbar refreshes a fresh cached Mine list when returning to an earlier account",
+      "Inbox toolbar cannot reuse another account's private parent caption in a cached Mine fallback"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 102
+    },
+    "expected": null
+  },
+  {
+    "id": "B5-inbox-keep-previous-identity",
+    "file": "ui/src/hooks/useInboxMineIssues.ts",
+    "suite": "inbox-identity",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "Inbox toolbar refreshes a fresh cached Mine list when returning to an earlier account"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 102
+    },
+    "expected": null
+  },
+  {
+    "id": "B6-inbox-require-both-identities",
+    "file": "ui/src/hooks/useInboxMineIssues.ts",
+    "suite": "inbox-identity",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "Inbox toolbar refreshes a fresh cached Mine list when returning to an earlier account",
+      "Inbox toolbar cannot reuse another account's private parent caption in a cached Mine fallback"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 102
+    },
+    "expected": null
+  },
+  {
+    "id": "B7-inbox-redundant-deps",
+    "file": "ui/src/hooks/useInboxMineIssues.ts",
+    "suite": "inbox-identity",
+    "testName": null,
+    "status": "survivor",
+    "exitCode": 0,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 102
+    },
+    "expected": "equivalent candidate: queryKey already changes with companyId and userId"
+  },
+  {
+    "id": "C1-issues-company-direction",
+    "file": "ui/src/pages/Issues.tsx",
+    "suite": "issues-cache",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "Issues page index query cache reuse keeps same-company rows with an updating indicator during uncached filter switches and reuses cached filters",
+      "Issues page index query cache reuse clears placeholder rows immediately when switching companies",
+      "Issues page index query cache reuse keeps the updating indicator and aria-busy when an uncached filter switch pauses offline"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 6
+    },
+    "expected": null
+  },
+  {
+    "id": "C2-issues-placeholder-inversion",
+    "file": "ui/src/pages/Issues.tsx",
+    "suite": "issues-cache",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "Issues page index query cache reuse keeps same-company rows with an updating indicator during uncached filter switches and reuses cached filters",
+      "Issues page index query cache reuse clears placeholder rows immediately when switching companies",
+      "Issues page index query cache reuse keeps the updating indicator and aria-busy when an uncached filter switch pauses offline"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 6
+    },
+    "expected": null
+  },
+  {
+    "id": "C3-issues-ignore-company",
+    "file": "ui/src/pages/Issues.tsx",
+    "suite": "issues-cache",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "Issues page index query cache reuse clears placeholder rows immediately when switching companies"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 6
+    },
+    "expected": null
+  },
+  {
+    "id": "D1-duplicate-remove-context",
+    "file": "server/src/routes/issues.ts",
+    "suite": "cross-issue",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "canonical issue routes structured coordination parity enforces resultSchemaRef with 422 result_schema_validation_failed when an agent transitions to done, while allowing in_review stage yields and board overrides"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 2
+    },
+    "expected": null
+  },
+  {
+    "id": "D2-duplicate-holder-direction",
+    "file": "server/src/routes/issues.ts",
+    "suite": "duplicate-run",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's first comment with a 409 orphaned_duplicate_run",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is todo",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is in_progress",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is blocked",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is in_review"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 16
+    },
+    "expected": null
+  },
+  {
+    "id": "D3-duplicate-actor-direction",
+    "file": "server/src/routes/issues.ts",
+    "suite": "duplicate-run",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "SUP-14303 duplicate same-agent run first-write refusal allows an ordinary same-agent write when the actor run belongs to another issue",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's first comment with a 409 orphaned_duplicate_run",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is todo",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is in_progress",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is blocked",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is in_review"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 16
+    },
+    "expected": null
+  },
+  {
+    "id": "D4-duplicate-holder-missing",
+    "file": "server/src/routes/issues.ts",
+    "suite": "duplicate-run",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's first comment with a 409 orphaned_duplicate_run",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is todo",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is in_progress",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is blocked",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is in_review"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 16
+    },
+    "expected": null
+  },
+  {
+    "id": "D5-duplicate-actor-missing",
+    "file": "server/src/routes/issues.ts",
+    "suite": "duplicate-run",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's first comment with a 409 orphaned_duplicate_run",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is todo",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is in_progress",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is blocked",
+      "SUP-14303 duplicate same-agent run first-write refusal refuses a duplicate same-agent run's PATCH when the issue status is in_review"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 16
+    },
+    "expected": null
+  },
+  {
+    "id": "D6-duplicate-context-and",
+    "file": "server/src/routes/issues.ts",
+    "suite": "duplicate-run",
+    "testName": "allows an ordinary same-agent write when the actor run belongs to another issue",
+    "status": "detected",
+    "detectors": [
+      "SUP-14303 duplicate same-agent run first-write refusal allows an ordinary same-agent write when the actor run belongs to another issue"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 16
+    },
+    "expected": null
+  },
+  {
+    "id": "E1-websocket-origin-direction",
+    "file": "server/src/realtime/live-events-ws.ts",
+    "suite": "websocket-origin",
+    "testName": null,
+    "status": "survivor",
+    "exitCode": 0,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 15
+    },
+    "expected": "equivalent candidate: both forms reject missing and untrusted origins; trusted origins still pass"
+  },
+  {
+    "id": "E2-websocket-orphan-refusal",
+    "file": "server/src/realtime/live-events-ws.ts",
+    "suite": "websocket-orphan",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "issue activity broadcast visibility rejects a key without a responsible user and keeps the reader feed identifier-only"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 12
+    },
+    "expected": null
+  },
+  {
+    "id": "F1-native-ignore-finished-admission",
+    "file": "server/src/services/heartbeat/workspace-preparation.ts",
+    "suite": "hosted-recovery",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "saved folders on a hosted instance an earlier task in a shared folder lets a run that a restart interrupted finish where its sandbox got the files",
+      "saved folders on a hosted instance an earlier task in its own worktree lets a run that a restart interrupted finish where its sandbox got the files"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 50
+    },
+    "expected": null
+  },
+  {
+    "id": "F2-native-ignore-host-floor",
+    "file": "server/src/services/heartbeat/workspace-preparation.ts",
+    "suite": "hosted-recovery",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "same-run retry that fails before its provider starts records the leased workspace, releases the claim and continues with the saved files (run_output)",
+      "same-run retry that fails before its provider starts keeps the claim while recording its workspace fails, and continues with the files afterwards (run_output)",
+      "same-run retry that fails before its provider starts stays stopped when a person stops it while it prepares (run_output)"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 50
+    },
+    "expected": null
+  },
+  {
+    "id": "F3-native-ignore-recovery-binding",
+    "file": "server/src/services/heartbeat/workspace-preparation.ts",
+    "suite": "hosted-recovery",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "saved folders on a hosted instance an earlier task in a shared folder continues, stays there, and still runs after going back to the earlier release",
+      "saved folders on a hosted instance an earlier task in a shared folder continues on a Retry (reuse_issue_workspace)",
+      "saved folders on a hosted instance an earlier task in a shared folder continues on a Retry (fresh_isolated_workspace)",
+      "saved folders on a hosted instance an earlier task in a shared folder continues a task that works in another task's folder",
+      "saved folders on a hosted instance an earlier task in a shared folder continues a finished task that is opened again",
+      "saved folders on a hosted instance an earlier task in its own worktree continues, stays there, and still runs after going back to the earlier release",
+      "saved folders on a hosted instance an earlier task in its own worktree continues on a Retry (reuse_issue_workspace)",
+      "saved folders on a hosted instance an earlier task in its own worktree continues on a Retry (fresh_isolated_workspace)",
+      "saved folders on a hosted instance an earlier task in its own worktree continues a task that works in another task's folder",
+      "saved folders on a hosted instance an earlier task in its own worktree continues a finished task that is opened again",
+      "saved folders on a hosted instance continues after a Retry, a follow-up and another Retry, for an earlier task in a shared folder",
+      "saved folders on a hosted instance continues after a Retry, a follow-up and another Retry, for an earlier task in its own worktree",
+      "saved folders on a hosted instance tells the person about the earlier folder after an interruption, for a task in a shared folder",
+      "saved folders on a hosted instance tells the person about the earlier folder after an interruption, for a task in its own worktree",
+      "saved folders on a hosted instance never uses settings the task left behind when .git in the task's own folder is now an unfinished repository",
+      "saved folders on a hosted instance never uses settings the task left behind when .git in the task's own folder is now a file",
+      "saved folders on a hosted instance never uses settings the task left behind when .git in the task's own folder is now nothing",
+      "saved folders on a hosted instance never uses settings the task left behind when .git in the task's own folder is now a link",
+      "saved folders on a hosted instance an ordinary task without a saved folder takes the same path with the setting on, with no project",
+      "saved folders on a hosted instance an ordinary task without a saved folder takes the same path with the setting on, with a managed project",
+      "saved folders on a hosted instance an ordinary task without a saved folder takes the same path with the setting on, with its own worktree",
+      "saved folders on a hosted instance continues an earlier task with a saved folder for worktrees",
+      "saved folders on a hosted instance continues an earlier task with a repository on the server as the project's source",
+      "saved folders on a hosted instance continues an earlier task with a repository on the server, in its own worktree",
+      "saved folders on a hosted instance continues an earlier task with a saved setup command"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 50
+    },
+    "expected": null
+  },
+  {
+    "id": "F4-native-or-host-floor",
+    "file": "server/src/services/heartbeat/workspace-preparation.ts",
+    "suite": "hosted-recovery",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "same-run retry that fails before its provider starts does not hold the run for the rest of its lease (workspace_selection)",
+      "same-run retry that fails before its provider starts does not hold the run for the rest of its lease (run_output)",
+      "same-run retry that fails before its provider starts records the leased workspace, releases the claim and continues with the saved files (workspace_selection)",
+      "same-run retry that fails before its provider starts records the leased workspace, releases the claim and continues with the saved files (run_output)",
+      "same-run retry that fails before its provider starts keeps the claim while recording its workspace fails, and continues with the files afterwards (workspace_selection)",
+      "same-run retry that fails before its provider starts keeps the claim while recording its workspace fails, and continues with the files afterwards (run_output)",
+      "same-run retry that fails before its provider starts stays stopped when a person stops it while it prepares (run_output)",
+      "saved folders on a hosted instance an earlier task in a shared folder continues, stays there, and still runs after going back to the earlier release",
+      "saved folders on a hosted instance an earlier task in a shared folder continues on a Retry (reuse_issue_workspace)",
+      "saved folders on a hosted instance an earlier task in a shared folder continues on a Retry (fresh_isolated_workspace)",
+      "saved folders on a hosted instance an earlier task in a shared folder continues a task that works in another task's folder",
+      "saved folders on a hosted instance an earlier task in a shared folder continues a finished task that is opened again",
+      "saved folders on a hosted instance an earlier task in a shared folder lets a run that a restart interrupted finish where its sandbox got the files",
+      "saved folders on a hosted instance an earlier task in a shared folder does not let a run use the earlier folder when another folder was recorded when it started",
+      "saved folders on a hosted instance an earlier task in a shared folder does not let a run use the earlier folder when another run's record is named",
+      "saved folders on a hosted instance an earlier task in a shared folder does not let a run use the earlier folder when nothing was recorded",
+      "saved folders on a hosted instance an earlier task in its own worktree continues, stays there, and still runs after going back to the earlier release",
+      "saved folders on a hosted instance an earlier task in its own worktree continues on a Retry (reuse_issue_workspace)",
+      "saved folders on a hosted instance an earlier task in its own worktree continues on a Retry (fresh_isolated_workspace)",
+      "saved folders on a hosted instance an earlier task in its own worktree continues a task that works in another task's folder",
+      "saved folders on a hosted instance an earlier task in its own worktree continues a finished task that is opened again",
+      "saved folders on a hosted instance an earlier task in its own worktree lets a run that a restart interrupted finish where its sandbox got the files",
+      "saved folders on a hosted instance an earlier task in its own worktree does not let a run use the earlier folder when another folder was recorded when it started",
+      "saved folders on a hosted instance an earlier task in its own worktree does not let a run use the earlier folder when another run's record is named",
+      "saved folders on a hosted instance an earlier task in its own worktree does not let a run use the earlier folder when nothing was recorded",
+      "saved folders on a hosted instance reopens a finished task whose folder belongs to its agent when a person asks for it",
+      "saved folders on a hosted instance continues after a Retry, a follow-up and another Retry, for an earlier task in a shared folder",
+      "saved folders on a hosted instance continues after a Retry, a follow-up and another Retry, for an earlier task in its own worktree",
+      "saved folders on a hosted instance tells the person about the earlier folder after an interruption, for a task in a shared folder",
+      "saved folders on a hosted instance tells the person about the earlier folder after an interruption, for a task in its own worktree",
+      "saved folders on a hosted instance never uses settings the task left behind when .git in the task's own folder is now an unfinished repository",
+      "saved folders on a hosted instance never uses settings the task left behind when .git in the task's own folder is now a file",
+      "saved folders on a hosted instance never uses settings the task left behind when .git in the task's own folder is now nothing",
+      "saved folders on a hosted instance never uses settings the task left behind when .git in the task's own folder is now a link",
+      "saved folders on a hosted instance an ordinary task without a saved folder is refused in the same way when .git in its folder is a link",
+      "saved folders on a hosted instance an ordinary task without a saved folder takes the same path with the setting on, with no project",
+      "saved folders on a hosted instance an ordinary task without a saved folder takes the same path with the setting on, with a managed project",
+      "saved folders on a hosted instance an ordinary task without a saved folder takes the same path with the setting on, with its own worktree",
+      "saved folders on a hosted instance continues an earlier task with a saved folder for worktrees",
+      "saved folders on a hosted instance continues an earlier task with a repository on the server as the project's source",
+      "saved folders on a hosted instance continues an earlier task with a repository on the server, in its own worktree",
+      "saved folders on a hosted instance continues an earlier task with a saved setup command"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 50
+    },
+    "expected": null
+  },
+  {
+    "id": "G1-pause-gate-remove-cycle-guard",
+    "file": "server/src/services/issue-tree-control.ts",
+    "suite": "tree-cycle",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "issueTreeControlService walks pause-hold ancestry beyond 15 levels for checkout and interaction waives"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 28
+    },
+    "expected": null
+  },
+  {
+    "id": "G2-pause-list-remove-cycle-guard",
+    "file": "server/src/services/issue-tree-control.ts",
+    "suite": "tree-cycle",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "issueTreeControlService finds an active pause through a cyclic ancestor chain without looping"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 28
+    },
+    "expected": null
+  },
+  {
+    "id": "H1-provider-best-effort-tx-log",
+    "file": "server/src/services/ai-provider-plugin.ts",
+    "suite": "activity-guard",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "logActivity transaction guard has no best-effort logActivity call on a transaction handle"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 1
+    },
+    "expected": null
+  },
+  {
+    "id": "J1-terminal-remove-node",
+    "file": "server/src/services/issues.ts",
+    "suite": "terminal-sample",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "bounded issue summaries short-circuits plain blocked tasks in summaries while preserving exact blocker-attention parity across relations, children, approvals, interactions, and active runs/wakes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 29
+    },
+    "expected": null
+  },
+  {
+    "id": "J2-terminal-drop-identifier",
+    "file": "server/src/services/issues.ts",
+    "suite": "terminal-sample",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "bounded issue summaries short-circuits plain blocked tasks in summaries while preserving exact blocker-attention parity across relations, children, approvals, interactions, and active runs/wakes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 29
+    },
+    "expected": null
+  },
+  {
+    "id": "J3-terminal-root-id",
+    "file": "server/src/services/issues.ts",
+    "suite": "terminal-sample",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "bounded issue summaries short-circuits plain blocked tasks in summaries while preserving exact blocker-attention parity across relations, children, approvals, interactions, and active runs/wakes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 29
+    },
+    "expected": null
+  },
+  {
+    "id": "J4-terminal-drop-sample",
+    "file": "server/src/services/issues.ts",
+    "suite": "terminal-sample",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "bounded issue summaries short-circuits plain blocked tasks in summaries while preserving exact blocker-attention parity across relations, children, approvals, interactions, and active runs/wakes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 29
+    },
+    "expected": null
+  },
+  {
+    "id": "K1-publication-access-context",
+    "file": "server/src/routes/issues.ts",
+    "suite": "publication",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "GET /api/issues/:id/publication-close-eligibility sets only deliveryIdentity when a parsed delivery block is present",
+      "GET /api/issues/:id/publication-close-eligibility performs zero writes while reporting every binding at once"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 15
+    },
+    "expected": null
+  },
+  {
+    "id": "L1-remove-checkbox-kind",
+    "file": "server/src/services/issue-interaction-kinds.ts",
+    "suite": "interaction-kinds",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "built-in agents blocks closing a routine issue while a pending request_checkbox_confirmation gate would be expired by the close"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 55
+    },
+    "expected": null
+  },
+  {
+    "id": "L2-remove-item-verdict-kind",
+    "file": "server/src/services/issue-interaction-kinds.ts",
+    "suite": "interaction-kinds",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "built-in agents blocks closing a routine issue while a pending request_item_verdicts gate would be expired by the close"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 55
+    },
+    "expected": null
+  },
+  {
+    "id": "L3-remove-question-kind",
+    "file": "server/src/services/issue-interaction-kinds.ts",
+    "suite": "interaction-kinds",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "built-in agents blocks closing a routine issue while a pending ask_user_questions gate would be expired by the close"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 55
+    },
+    "expected": null
+  },
+  {
+    "id": "M1-remove-personal-responsibility-precondition",
+    "file": "server/src/routes/issues.ts",
+    "suite": "personal-responsibility",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "agent issue mutation checkout ownership keeps the original responsible user's personal project when a private patch triggers a workflow-controlled assignment"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 311
+    },
+    "expected": null
+  },
+  {
+    "id": "M2-queue-remove-created-by-agent",
+    "file": "server/src/services/issue-queued-comment-queue.ts",
+    "suite": "queued-comments",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "issue queued-comment routes preserves creator and conversation identity for queue authorization and held-message reads"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 162
+    },
+    "expected": null
+  },
+  {
+    "id": "M3-queue-remove-conversation-user",
+    "file": "server/src/services/issue-queued-comment-queue.ts",
+    "suite": "queued-comments",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "issue queued-comment routes preserves creator and conversation identity for queue authorization and held-message reads",
+      "issue queued-comment routes serves empty queued-comments for UUID and identifier without full issue, labels, active-run, or redaction queries, and keeps auth/redaction/held parity"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 162
+    },
+    "expected": null
+  },
+  {
+    "id": "M4-receipt-remove-created-by-agent",
+    "file": "server/src/services/conversation-decision-receipts.ts",
+    "suite": "conversation-receipts",
+    "testName": null,
+    "status": "survivor",
+    "exitCode": 0,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 15
+    },
+    "expected": "equivalent candidate if the named receipt baseline stays green: the extra selected field is not consumed by the authorized conversation contract"
+  },
+  {
+    "id": "N1-probe-terminal-status",
+    "file": "server/src/services/issue-blocker-attention-probe.ts",
+    "suite": "terminal-sample",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "bounded issue summaries short-circuits plain blocked tasks in summaries while preserving exact blocker-attention parity across relations, children, approvals, interactions, and active runs/wakes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 29
+    },
+    "expected": null
+  },
+  {
+    "id": "N2-probe-drop-fast-sample",
+    "file": "server/src/services/issues.ts",
+    "suite": "terminal-sample",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "bounded issue summaries short-circuits plain blocked tasks in summaries while preserving exact blocker-attention parity across relations, children, approvals, interactions, and active runs/wakes"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 29
+    },
+    "expected": null
+  },
+  {
+    "id": "O1-gemini-tmp-not-accessible",
+    "file": "packages/adapters/gemini-local/src/server/skills.ts",
+    "suite": "gemini-skills",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "buildGeminiSkillsDir agent-uid accessibility (SUP-13486) grants the agent child group access to the mkdtemp root and the skills dir"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 2
+    },
+    "expected": null
+  },
+  {
+    "id": "O2-gemini-target-not-accessible",
+    "file": "packages/adapters/gemini-local/src/server/skills.ts",
+    "suite": "gemini-skills",
+    "testName": null,
+    "status": "detected",
+    "detectors": [
+      "buildGeminiSkillsDir agent-uid accessibility (SUP-13486) grants the agent child group access to the mkdtemp root and the skills dir"
+    ],
+    "exitCode": 1,
+    "baseline": {
+      "status": "baseline-green",
+      "usable": true,
+      "total": 2
+    },
+    "expected": null
+  }
+]
