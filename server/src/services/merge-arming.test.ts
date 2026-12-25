@@ -960,6 +960,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
 
     await db.delete(externalObjectMentions);
     await db.delete(externalObjects);
+    await db.delete(activityLog);
     await db.delete(issues);
     await db.delete(executionWorkspaces);
     await db.delete(projects);
@@ -975,6 +976,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
   afterEach(async () => {
     await db.delete(externalObjectMentions);
     await db.delete(externalObjects);
+    await db.delete(activityLog);
     await db.delete(issues);
     await db.delete(executionWorkspaces);
     await db.delete(projects);
@@ -5163,17 +5165,8 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(pending?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.headSha", GATE_HEAD);
 
       const advancedHead = "b".repeat(40);
-      const statusHeads: string[] = [];
       mockGhFetch.mockReset();
       mockGhFetch.mockImplementation(async (url: string) => {
-        if (url === POST_STATUS_URL(GATE_HEAD)) {
-          statusHeads.push(GATE_HEAD);
-          return { ok: true, status: 201, json: async () => ({}), headers: new Headers() } as unknown as Response;
-        }
-        if (url === POST_STATUS_URL(advancedHead)) {
-          statusHeads.push(advancedHead);
-          return { ok: true, status: 201, json: async () => ({}), headers: new Headers() } as unknown as Response;
-        }
         if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) {
           return { ok: true, status: 200, json: async () => ({ node_id: "PR_node_id_12345", head: { sha: advancedHead } }), headers: new Headers() } as unknown as Response;
         }
@@ -5181,7 +5174,9 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       });
 
       await expect(retryPendingAutoMergeDisarms(db)).resolves.toMatchObject({ checked: 1, disabled: 1 });
-      expect(statusHeads).toEqual([GATE_HEAD]);
+      expect(armGateFake.writes).toEqual([
+        expect.objectContaining({ url: POST_STATUS_URL(GATE_HEAD), state: "success", accepted: true }),
+      ]);
     });
 
     it("a successful undo keeps a pending gate-closing record for the sweep", async () => {
