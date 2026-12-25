@@ -8693,28 +8693,6 @@ export function recoveryService(
             status: source.status,
             fromStatuses: [source.status],
           });
-          // A gate-waiting card escalated here still owes the operator the
-          // gate-state comment: the review is parked on the gate, not stalled.
-          if (isGateWaitingCard(issue.kvLabels as Record<string, string> | null)) {
-            const gateAction = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
-            const gateNotice = buildStrandedRecoveryEscalationNotice({
-              seed: buildGateWaitingReviewRecoveryNoticeSeed(3),
-              recoveryCause: "legacy_execution_requires_reconciliation",
-              recoveryActionId: gateAction?.id ?? null,
-              recoveryOwner: null,
-              sourceRun: {
-                id: source.id,
-                agentId: source.agentId,
-                status: source.status,
-                errorCode: source.errorCode ?? null,
-              },
-            });
-            await issuesSvc.addComment(issue.id, gateNotice.body, {}, {
-              authorType: "system",
-              presentation: gateNotice.presentation,
-              metadata: gateNotice.metadata,
-            });
-          }
           result.escalated += 1;
           result.issueIds.push(issue.id);
           return;

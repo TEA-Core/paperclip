@@ -13901,7 +13901,6 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       .update(issues)
       .set({
         assigneeAgentId: sourceAssigneeAgentId,
-        kvLabels: { "grade-required": "true" },
         executionState: {
           status: "pending",
           currentStageId: stageId,
@@ -13974,10 +13973,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         .where(eq(heartbeatRuns.retryOfRunId, runId)),
     ).toHaveLength(0);
     const comments = await selectRecoveryCommentsForIssue(issueId);
-    expect(comments).toEqual(expect.arrayContaining([
-      expect.objectContaining({ body: expect.stringContaining("waiting on an external gate") }),
-    ]));
     expect(comments.some((comment) => comment.body.includes("did not finish the review"))).toBe(false);
+    expect(comments.some((comment) => comment.body.includes("Submit the review decision"))).toBe(false);
   });
 
   it.each([
