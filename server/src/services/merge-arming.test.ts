@@ -6537,7 +6537,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
           const original = await disarmRecord(issueId);
           const newerSince = new Date(Date.parse(String(original?.since)) + 1).toISOString();
           await recordPendingAutoMergeDisarm(db, companyId, issueId, {
-            ...(original as PendingAutoMergeDisarm),
+            ...(original as unknown as PendingAutoMergeDisarm),
             since: newerSince,
             reason: "operator undo during an in-flight arm",
             dequeueRequired: true,
