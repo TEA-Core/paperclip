@@ -2551,6 +2551,8 @@ describeEmbeddedPostgres("summary slot service", () => {
         ["folder", { cwd: null }],
         ["no owner", { sourceIssueId: null }],
         ["sibling namespace", { cwd: `${summaryNonGitRoot()}-old/${issueId}` }],
+        ["parent escape", { cwd: `${summaryNonGitRoot()}/../${issueId}` }],
+        ["elsewhere namespace", { cwd: `/srv/paperclip-summary-nongit/${issueId}` }],
       ];
       for (const [label, patch] of wrongFieldCases) {
         await db.update(executionWorkspaces).set({
@@ -2577,6 +2579,14 @@ describeEmbeddedPostgres("summary slot service", () => {
       }).where(eq(executionWorkspaces.id, workspace.id));
       await expect(isProjectSummaryWorkspaceReuse(db, randomUUID(), issue)).resolves.toBe(false);
       await expect(isProjectSummaryWorkspaceReuse(db, companyId, issue)).resolves.toBe(true);
+      // A folder directly under the namespace root is still inside it.
+      await db.update(executionWorkspaces).set({
+        cwd: `${summaryNonGitRoot()}/${issueId}`,
+      }).where(eq(executionWorkspaces.id, workspace.id));
+      await expect(isProjectSummaryWorkspaceReuse(db, companyId, issue)).resolves.toBe(true);
+      await db.update(executionWorkspaces).set({
+        cwd: summaryNonGitDirectory(companyId, issueId),
+      }).where(eq(executionWorkspaces.id, workspace.id));
       // Another card's row must not be recognized through this card's binding:
       // the card is bound to a plain row while a marked row exists alongside.
       const [plainRow] = await db.insert(executionWorkspaces).values({
@@ -2973,6 +2983,112 @@ describeEmbeddedPostgres("summary slot service", () => {
         const parentInfo = await stat(companyDir);
         expect(parentInfo.gid).toBe(gid);
         expect(parentInfo.mode & 0o7777).toBe(0o2710);
+      } finally {
+        process.env.PATH = previousPath;
+        await rm(companyDir, { recursive: true, force: true });
+        await rm(binDir, { recursive: true, force: true });
+      }
+    });
+
+    it("leaves parent folders unchanged when the group change is refused", async () => {
+      await mkdir(summaryNonGitRoot(), { recursive: true });
+      const rootModeBefore = (await stat(summaryNonGitRoot())).mode & 0o7777;
+      await chmod(summaryNonGitRoot(), 0o755);
+      const companyId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(companyDir, 0o755);
+      const handle = await open(tmpdir(), "r");
+      const prototype = Object.getPrototypeOf(handle) as {
+        chown: (...args: unknown[]) => Promise<void>;
+      };
+      await handle.close();
+      vi.spyOn(prototype, "chown").mockRejectedValue(
+        Object.assign(new Error("EPERM"), { code: "EPERM" }),
+      );
+      try {
+        await provisionNonGitSummaryDirectory(companyId, randomUUID(), {
+          sharedGroupOwnership: {
+            resolveGid: async () => process.getgid!() + 1,
+            warn: () => {},
+          },
+        });
+        for (const folder of [summaryNonGitRoot(), companyDir]) {
+          expect((await stat(folder)).mode & 0o7777).toBe(0o755);
+        }
+      } finally {
+        vi.restoreAllMocks();
+        await chmod(summaryNonGitRoot(), rootModeBefore);
+        await rm(companyDir, { recursive: true, force: true });
+      }
+    });
+
+    it("does not wait for a group lookup that never answers", async () => {
+      const binDir = await mkdtemp(path.join(tmpdir(), "summary-getent-hung-"));
+      await writeFile(path.join(binDir, "getent"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+      const companyId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(summaryNonGitRoot(), 0o755);
+      await chmod(companyDir, 0o755);
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+      try {
+        await provisionNonGitSummaryDirectory(companyId, randomUUID());
+        expect((await stat(companyDir)).mode & 0o7777).toBe(0o755);
+      } finally {
+        process.env.PATH = previousPath;
+        await rm(companyDir, { recursive: true, force: true });
+        await rm(binDir, { recursive: true, force: true });
+      }
+    }, 14_000);
+
+    it("repairs summary parents when the group lookup takes 4 seconds", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const binDir = await mkdtemp(path.join(tmpdir(), "summary-getent-4s-"));
+      await writeFile(
+        path.join(binDir, "getent"),
+        `#!/bin/sh\nsleep 4\necho "agents:x:${gid}:"\n`,
+        { mode: 0o755 },
+      );
+      const companyId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(summaryNonGitRoot(), 0o755);
+      await chmod(companyDir, 0o755);
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+      try {
+        await provisionNonGitSummaryDirectory(companyId, randomUUID());
+        expect((await stat(companyDir)).mode & 0o7777).toBe(0o2715);
+      } finally {
+        process.env.PATH = previousPath;
+        await rm(companyDir, { recursive: true, force: true });
+        await rm(binDir, { recursive: true, force: true });
+      }
+    }, 14_000);
+
+    it("repairs summary parents when the group has 300 members", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const members = Array.from({ length: 300 }, (_, index) => `member${index}`).join(",");
+      const binDir = await mkdtemp(path.join(tmpdir(), "summary-getent-300-"));
+      await writeFile(
+        path.join(binDir, "getent"),
+        `#!/bin/sh\necho "agents:x:${gid}:${members}"\n`,
+        { mode: 0o755 },
+      );
+      const companyId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(summaryNonGitRoot(), 0o755);
+      await chmod(companyDir, 0o755);
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+      try {
+        await provisionNonGitSummaryDirectory(companyId, randomUUID());
+        expect((await stat(companyDir)).mode & 0o7777).toBe(0o2715);
       } finally {
         process.env.PATH = previousPath;
         await rm(companyDir, { recursive: true, force: true });
