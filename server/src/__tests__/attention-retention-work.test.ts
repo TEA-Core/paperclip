@@ -110,26 +110,11 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
   const state = (kind: string, id: string) => db.select().from(decisionRetention).where(and(
     eq(decisionRetention.companyId, companyId), eq(decisionRetention.sourceKind, kind), eq(decisionRetention.sourceId, id)))
     .then(rows => rows[0] ?? null);
-  async function settle() {
-    // A coordinator pass is real database work fired by fake scheduler timers.
-    // It keeps both idle holds (the run and its settled-transaction intent) for
-    // its whole duration, so one wall-clock poll deadline fails a slow but
-    // progressing pass on a loaded runner. Retry the poll while the pass keeps
-    // issuing SQL or tracked work keeps turning over; a pass that makes no
-    // progress for a whole poll window still fails with the same assertion.
-    for (;;) {
-      const generation = idleWorkSnapshot().generation;
-      const statementCount = statements.length;
-      try {
-        await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); }, { timeout: 15_000 });
-        return;
-      } catch (error) {
-        if (idleWorkSnapshot().generation === generation && statements.length === statementCount) throw error;
-      }
-    }
+  async function settle(timeout = 15_000) {
+    await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); }, { timeout });
   }
-  async function quiet() {
-    await settle(); expect(coordinator!.nextWakeAt()).toBeNull();
+  async function quiet(timeout = 15_000) {
+    await settle(timeout); expect(coordinator!.nextWakeAt()).toBeNull();
     const select = vi.spyOn(db, "select"), execute = vi.spyOn(db, "execute"), transaction = vi.spyOn(db, "transaction");
     statements.length = 0;
     await vi.advanceTimersByTimeAsync(300_000);
@@ -766,7 +751,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
         expect(finalizedBatch.attention.get(rootId)?.blockingTreeLive).toBe(false);
         await archived("blocker_attention", rootId, 90_000);
       }
-      await quiet();
+      await quiet(90_000);
       expect(loadedScopes.length).toBeGreaterThan(0);
       expect(loadedScopes.every(scope => scope?.companyId === companyId && scope.sourceKind === "blocker_attention")).toBe(true);
       expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(2);
