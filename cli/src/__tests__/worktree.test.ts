@@ -2626,6 +2626,36 @@ describe("worktree helpers", () => {
     }
   });
 
+  it("resolves the running user's own directory in a worktree under <repo>/.paperclip/worktrees", () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-managed-"));
+    const worktreeRoot = path.join(tempRoot, "repo", ".paperclip", "worktrees", "branch");
+    const configPath = path.join(worktreeRoot, ".paperclip", `uid-${RUNNING_UID}`, "config.json");
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, "{}\n");
+      expect(resolveWorktreeReseedTargetConfig(configPath)).toEqual({ rootPath: worktreeRoot, configPath, label: "branch", isCurrent: false });
+      expect(resolveWorktreeStateConfigRoot(configPath)).toBe(worktreeRoot);
+      expect(resolveWorktreeStateConfigRoot(path.join(worktreeRoot, ".paperclip", "config.json"))).toBe(worktreeRoot);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the directory that resolveWorktreeStateDir names where the platform reports no uid", () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-fallback-uid-"));
+    const configPath = path.join(tempRoot, "repo", ".paperclip", "uid--1", "config.json");
+    const getuid = Object.getOwnPropertyDescriptor(process, "getuid")!;
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, "{}\n");
+      Object.defineProperty(process, "getuid", { ...getuid, value: undefined });
+      expect(resolveWorktreeReseedTargetConfig(configPath)).toMatchObject({ configPath });
+    } finally {
+      Object.defineProperty(process, "getuid", getuid);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("rejects the uid-0 directory where the platform reports no uid", () => {
     const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-no-uid-"));
     const configPath = path.join(tempRoot, "repo", ".paperclip", "uid-0", "config.json");
@@ -2694,6 +2724,7 @@ describe("worktree helpers", () => {
     { variant: "uid directory with the running uid zero-padded", relativePath: [".paperclip", `uid-0${RUNNING_UID}`, "config.json"] },
     { variant: "filename with a config.json suffix", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "old-config.json"] },
     { variant: "state parent with a .paperclip suffix", relativePath: ["my.paperclip", `uid-${RUNNING_UID}`, "config.json"] },
+    { variant: "filename with another character for the dot", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "config-json"] },
     { variant: "state parent in different case", relativePath: [".Paperclip", `uid-${RUNNING_UID}`, "config.json"] },
   ] as const)("rejects a $variant as an explicit reseed target", ({ relativePath }) => {
     const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-layout-"));

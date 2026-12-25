@@ -665,7 +665,8 @@ describe("execution workspace runtime control conflict and failure reconciliatio
 
   it("uses the recorded instance pointer consistently for readiness, handoff, and repair", async () => {
     const recordedInstanceId = "recorded-repair-instance";
-    const fixture = createRegisteredRepairFixture("paperclip-route-repair-success-", {
+    // The workspace name holds "uid-", as a branch name can: only the state directory selects the target option.
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-success-", {
       targetInstanceId: recordedInstanceId,
     });
     try {
