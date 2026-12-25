@@ -2548,6 +2548,7 @@ describeEmbeddedPostgres("summary slot service", () => {
         ["provider", { providerType: "git_worktree" }],
         ["owner", { sourceIssueId: otherIssueId }],
         ["namespace", { cwd: path.join(tmpdir(), "outside-summary-namespace", issueId) }],
+        ["folder", { cwd: null }],
       ];
       for (const [label, patch] of wrongFieldCases) {
         await db.update(executionWorkspaces).set({
@@ -2716,6 +2717,112 @@ describeEmbeddedPostgres("summary slot service", () => {
       } finally {
         process.env.PATH = previousPath;
         await rm(path.join(summaryNonGitRoot(), companyId), { recursive: true, force: true });
+        await rm(binDir, { recursive: true, force: true });
+      }
+    });
+
+    it("provisions a unique summary folder with shared group ownership", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      const cwd = await provisionNonGitSummaryDirectory(companyId, issueId, {
+        unique: true,
+        sharedGroupOwnership: { resolveGid: async () => gid, warn: () => {} },
+      });
+      try {
+        const info = await stat(cwd);
+        expect(info.gid).toBe(gid);
+        expect(info.mode & 0o7777).toBe(0o2770);
+      } finally {
+        await rm(path.join(summaryNonGitRoot(), companyId), { recursive: true, force: true });
+      }
+    });
+
+    it("keeps summary parents at the exact repaired mode across two folders in one company", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const companyId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      for (const issueId of [randomUUID(), randomUUID()]) {
+        await provisionNonGitSummaryDirectory(companyId, issueId, {
+          sharedGroupOwnership: { resolveGid: async () => gid, warn: () => {} },
+        });
+        const parentInfo = await stat(companyDir);
+        expect(parentInfo.gid).toBe(gid);
+        expect(parentInfo.mode & 0o7777).toBe(0o2715);
+      }
+      await rm(companyDir, { recursive: true, force: true });
+    });
+
+    it("does not leak folder handles across ten provisions", async () => {
+      if (process.platform !== "linux") return;
+      const { readdir } = await import("node:fs/promises");
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      await provisionNonGitSummaryDirectory(companyId, `${issueId}-warmup`, {
+        sharedGroupOwnership: {
+          resolveGid: async () => (typeof process.getgid === "function" ? process.getgid() : 0),
+          warn: () => {},
+        },
+      });
+      const before = (await readdir("/proc/self/fd")).length;
+      for (let index = 0; index < 10; index += 1) {
+        await provisionNonGitSummaryDirectory(companyId, `${issueId}-${index}`, {
+          sharedGroupOwnership: {
+            resolveGid: async () => (typeof process.getgid === "function" ? process.getgid() : 0),
+            warn: () => {},
+          },
+        });
+      }
+      const after = (await readdir("/proc/self/fd")).length;
+      expect(after).toBe(before);
+      await rm(path.join(summaryNonGitRoot(), companyId), { recursive: true, force: true });
+    });
+
+    it("does not repair summary parents when the server uid does not own them", async () => {
+      const realGetuid = typeof process.getuid === "function" ? process.getuid.bind(process) : null;
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (!realGetuid || gid == null) return;
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(companyDir, 0o755);
+      (process as unknown as { getuid: () => number }).getuid = () => realGetuid() + 1;
+      try {
+        await provisionNonGitSummaryDirectory(companyId, issueId, {
+          sharedGroupOwnership: { resolveGid: async () => gid, warn: () => {} },
+        });
+        const parentInfo = await stat(companyDir);
+        expect(parentInfo.mode & 0o7777).toBe(0o755);
+      } finally {
+        (process as unknown as { getuid: () => number }).getuid = realGetuid;
+        await rm(companyDir, { recursive: true, force: true });
+      }
+    });
+
+    it("does not repair summary parents when the group lookup fails", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const binDir = await mkdtemp(path.join(tmpdir(), "summary-getent-fail-"));
+      await writeFile(path.join(binDir, "getent"), "#!/bin/sh\nexit 2\n", { mode: 0o755 });
+      const companyId = randomUUID();
+      const issueId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(companyDir, 0o755);
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+      try {
+        await provisionNonGitSummaryDirectory(companyId, issueId);
+        const parentInfo = await stat(companyDir);
+        // A failed lookup must not become gid 0: no repair at all.
+        expect(parentInfo.gid).toBe(gid);
+        expect(parentInfo.mode & 0o7777).toBe(0o755);
+      } finally {
+        process.env.PATH = previousPath;
+        await rm(companyDir, { recursive: true, force: true });
         await rm(binDir, { recursive: true, force: true });
       }
     });
