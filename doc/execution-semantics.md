@@ -260,13 +260,10 @@ be completed and the last recorded decision to be approved; a pending post-merge
 stage does not delay that stamp. The review workflow follows stage order and
 waits for post-merge stages before closing `done`.
 
-Approval does not arm the delivery pull request while the card's `merge-hold`
-label is `true`. A `grade-required` value of `true` additionally requires the
-newest trusted `ra-grade:<head8>` pull-request comment for the approved head to
-be a release-assurance GO. A trusted non-GO marker, or an unreadable marker set,
-also leaves the pull request unarmed. Review recovery treats either label as a
-declared external-gate wait and does not demand a verdict when deferrals are
-exhausted.
+Review recovery treats a `merge-hold` or `grade-required` label set to `true`
+as a declared external-gate wait and does not demand a verdict when deferrals
+are exhausted. See [Delivery identity](../docs/delivery-identity.md#merge-constraints-require-explicit-labels)
+for the merge-arming policy those labels enforce.
 
 An issue's creator and its assignee never hold a reviewer or approver seat.
 Every caller-driven create and update path refuses a write that breaks this
