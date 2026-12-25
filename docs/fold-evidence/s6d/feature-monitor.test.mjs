@@ -99,6 +99,8 @@ test("published monitor CLI exits 1 when flags are true but the behavior probe i
   await fixture({ ...allOff, enableDreamdataConnector: true }, "/api/companies/company-1/tools/gallery", async (options) => {
     const cli = await runMonitorCli(options);
     assert.equal(cli.code, 1);
-    assert.match(cli.stderr, /Dreamdata probe HTTP 404/);
+    assert.equal(cli.stdout, "");
+    assert.equal(cli.stderr, '{"ok":false,"error":"Dreamdata probe HTTP 404"}\n');
+    assert.deepEqual(JSON.parse(cli.stderr), { ok: false, error: "Dreamdata probe HTTP 404" });
   });
 });
