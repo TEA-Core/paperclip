@@ -5396,6 +5396,109 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(approval?.autoMergeDisarm).toMatchObject({ state: "in_flight", since });
     });
 
+    it("an undo leaves a foreign pull request's in-flight record alone and closes its own gate", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 99, nodeId: "PR_other", headSha: "f".repeat(40),
+        reason: "arm in flight", since: new Date().toISOString(),
+        attempts: 0, lastError: null, state: "in_flight", token: "arm-token-9", dequeueRequired: true,
+      });
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === GRAPHQL_URL) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.message).toContain("disarmed:");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ number: 42, gateClosing: true });
+    });
+
+    it("a tick during an undo's node id read still sees the in-flight record", async () => {
+      const issueId = await insertIssue();
+      await db.update(issues).set({
+        executionState: {
+          lastDecisionId: "decision-1",
+          approvalStatus: {
+            finalDelivery: { owner: OWNER, repo: REPO, number: 42, headSha: GATE_HEAD, decisionId: "decision-1", displayName: `${OWNER}/${REPO}#42` },
+          },
+        },
+      }).where(eq(issues.id, issueId));
+      const since = new Date().toISOString();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "arm in flight", since,
+        attempts: 0, lastError: null, state: "in_flight", token: "arm-token-1", dequeueRequired: true,
+      });
+      let releaseRead!: () => void;
+      const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) {
+          await readGate;
+          return { ok: true, status: 200, json: async () => ({ node_id: "PR_node_id_12345" }), headers: new Headers() } as unknown as Response;
+        }
+        if (url === GRAPHQL_URL) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const undoing = undoMergeArm(db, companyId, issueId);
+      // Let the undo reach its node id read, then tick: the in-flight record
+      // must still be there, inside its grace, so the tick waits.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await expect(retryPendingAutoMergeDisarms(db)).resolves.toMatchObject({ checked: 0, disabled: 0 });
+      const [mid] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(((mid?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>)?.autoMergeDisarm).toMatchObject({ state: "in_flight", since });
+      releaseRead();
+      await expect(undoing).resolves.toMatchObject({ kind: "skipped" });
+    });
+
+    it("an undo whose disable fails during an in-flight arm keeps the in-flight record", async () => {
+      const issueId = await insertGateCard();
+      const since = new Date().toISOString();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "arm in flight", since,
+        attempts: 0, lastError: null, state: "in_flight", token: "arm-token-1", dequeueRequired: true,
+      });
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === GRAPHQL_URL) return { ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("failed");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ state: "in_flight", since });
+    });
+
+    it("a merged pull request's tick clear keeps a newer record", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "take-back owed", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: "x", state: "pending", dequeueRequired: true,
+      });
+      const newerSince = new Date().toISOString();
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === GRAPHQL_URL) {
+          const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+          if (query.includes("disablePullRequestAutoMerge")) {
+            await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+              owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+              reason: "operator undo of the merge arm", since: newerSince,
+              attempts: 0, lastError: null, state: "pending", dequeueRequired: true,
+            });
+            return { ok: false, status: 422, json: async () => ({ errors: [{ message: "Pull request has been merged" }] }), headers: new Headers() } as unknown as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({ data: { dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
+        }
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      await retryPendingAutoMergeDisarms(db);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ since: newerSince });
+    });
+
     it("a gate-closing tick clear keeps a newer record", async () => {
       const issueId = await insertGateCard();
       await recordPendingAutoMergeDisarm(db, companyId, issueId, {
