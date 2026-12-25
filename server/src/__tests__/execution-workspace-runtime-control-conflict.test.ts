@@ -801,12 +801,14 @@ describe("execution workspace runtime control conflict and failure reconciliatio
     }
   });
 
-  it("repairs the canonical state when the running uid's own state directory holds no .env", async () => {
+  it.each([[[]], [["config.json"]]])("repairs the canonical state when the running uid's own state directory holds no .env, only %j", async (files) => {
     const fixture = createRegisteredRepairFixture("paperclip-route-repair-empty-uid-dir-");
     try {
       const { resolveManagedWorkspaceIdentity } = await import("../services/managed-workspace-identity.js");
-      // The provisioner creates this directory before it writes the `.env`.
-      fs.mkdirSync(path.join(fixture.configDir, `uid-${process.getuid?.() ?? -1}`));
+      // The provisioner creates this directory and its config before it writes the `.env`.
+      const ownDir = path.join(fixture.configDir, `uid-${process.getuid?.() ?? -1}`);
+      fs.mkdirSync(ownDir);
+      for (const file of files) fs.writeFileSync(path.join(ownDir, file), "{}\n");
       expect(resolveManagedWorkspaceIdentity({
         workspaceCwd: fixture.workspaceCwd,
         executionWorkspaceId,
@@ -828,6 +830,32 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         "--to", fixture.workspaceCwd,
         "--seed-mode", "full", "--yes", "--backup-target",
       ]);
+    } finally {
+      removeRegisteredRepairFixture(fixture);
+    }
+  });
+
+  it("returns 422 when the uid-scoped state has no seed manifest, also when the canonical state has one", async () => {
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-scoped-no-manifest-", { scoped: true });
+    try {
+      // The provisioner leaves this layout: a fresh uid-scoped state beside a seeded canonical one.
+      const manifestPath = path.join(fixture.configDir, "seed-manifest.json");
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      fs.rmSync(manifestPath);
+      fs.writeFileSync(path.join(fixture.canonicalConfigDir, "seed-manifest.json"), JSON.stringify({ ...manifest, targetInstanceId: "canonical-target" }));
+
+      const res = await request(await createApp())
+        .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
+        .send({});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body).toMatchObject({
+        code: "workspace_repair_precondition_failed",
+        reason: "seed_manifest_malformed",
+        repairPhase: "precondition_validation",
+      });
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(mockStopRuntimeServicesForExecutionWorkspace).not.toHaveBeenCalled();
     } finally {
       removeRegisteredRepairFixture(fixture);
     }
@@ -878,8 +906,8 @@ describe("execution workspace runtime control conflict and failure reconciliatio
     },
   );
 
-  it.each([false, true])("fails repair when the verified manifest names another source than the registered base workspace (default worktree location: %s)", async (managedLocation) => {
-    const fixture = createRegisteredRepairFixture("paperclip-route-repair-other-source-", { managedLocation });
+  it.each([{}, { managedLocation: true }, { scoped: true }])("fails repair when the verified manifest names another source than the registered base workspace (layout: %j)", async (layout) => {
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-other-source-", layout);
     try {
       const otherConfigPath = path.join(fixture.workspaceCwd, "other", "config.json");
       fs.mkdirSync(path.dirname(otherConfigPath), { recursive: true });

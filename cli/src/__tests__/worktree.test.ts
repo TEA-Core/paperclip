@@ -2468,6 +2468,29 @@ describe("worktree helpers", () => {
     }
   });
 
+  it("keeps the env file and the instance beside a target config that links to another worktree", () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-linked-config-"));
+    const [stateDir, otherStateDir] = ["repo", "other"].map((name) => path.join(tempRoot, name, ".paperclip")) as [string, string];
+    try {
+      for (const [dir, instanceId] of [[stateDir, "own"], [otherStateDir, "other"]] as const) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, ".env"), `PAPERCLIP_HOME=/tmp/paperclip-worktrees\nPAPERCLIP_INSTANCE_ID=${instanceId}\n`);
+      }
+      const configPath = path.join(stateDir, "config.json");
+      fs.writeFileSync(path.join(otherStateDir, "config.json"), "{}\n");
+      fs.symlinkSync(path.join(otherStateDir, "config.json"), configPath);
+
+      expect(resolveWorktreeReseedTargetPaths({ configPath, rootPath: path.dirname(stateDir) })).toMatchObject({
+        instanceId: "own",
+        repoConfigDir: stateDir,
+        configPath,
+        envPath: path.join(stateDir, ".env"),
+      });
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("rejects reseed targets without worktree env metadata", () => {
     const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-missing-"));
     const worktreeRoot = path.join(tempRoot, "repo");
@@ -2583,16 +2606,19 @@ describe("worktree helpers", () => {
   });
 
   // A link such as /home -> /var/home gives two paths of which one ends with the other.
-  it.each(["the link target ends with the given path", "the given path ends with the link target"] as const)(
+  it.each(["the link target ends with the given path", "the given path ends with the link target", "the two names differ by an invisible character"] as const)(
     "rejects a reseed target config below a linked directory where %s",
     async (variant) => {
       const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-link-suffix-"));
-      const linkPath = path.join(tempRoot, "link");
+      const invisible = variant === "the two names differ by an invisible character";
+      const linkPath = path.join(tempRoot, invisible ? "link\u200d" : "link");
       const own = ["repo", ".paperclip", `uid-${RUNNING_UID}`, "config.json"];
       const intoReal = variant === "the link target ends with the given path";
-      const linkTarget = intoReal ? path.join(tempRoot, "real", linkPath) : path.parse(tempRoot).root;
-      const scopedConfigPath = intoReal ? path.join(linkPath, ...own) : path.join(linkPath, tempRoot, ...own);
-      const realConfigPath = intoReal ? path.join(linkTarget, ...own) : path.join(tempRoot, ...own);
+      const linkTarget = invisible
+        ? path.join(tempRoot, "link")
+        : intoReal ? path.join(tempRoot, "real", linkPath) : path.parse(tempRoot).root;
+      const scopedConfigPath = invisible || intoReal ? path.join(linkPath, ...own) : path.join(linkPath, tempRoot, ...own);
+      const realConfigPath = invisible || intoReal ? path.join(linkTarget, ...own) : path.join(tempRoot, ...own);
       try {
         fs.mkdirSync(path.dirname(realConfigPath), { recursive: true });
         fs.writeFileSync(realConfigPath, "{}\n");
@@ -2752,6 +2778,7 @@ describe("worktree helpers", () => {
     { variant: "filename with a config.json suffix", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "old-config.json"] },
     { variant: "state parent with a .paperclip suffix", relativePath: ["my.paperclip", `uid-${RUNNING_UID}`, "config.json"] },
     { variant: "uid directory with an invisible character", relativePath: [".paperclip", `uid-${RUNNING_UID}\u200d`, "config.json"] },
+    { variant: "filename with a trailing space", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "config.json "] },
     { variant: "filename that is the start of config.json", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "config.js"] },
     { variant: "filename with another character for the dot", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "config-json"] },
     { variant: "state parent in different case", relativePath: [".Paperclip", `uid-${RUNNING_UID}`, "config.json"] },
