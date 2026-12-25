@@ -253,6 +253,10 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
       }
       const recovered = await readOutcome(f);
       expect(recovered.followUps.filter(run => run.contextSnapshot?.previousRunId === f.runId)).toHaveLength(1);
+      // Durable follow-up visibility and the backend factory witness are not
+      // one transaction. Once the row exists, bound the remaining test-only wait
+      // instead of racing the factory's in-memory observation.
+      await vi.waitFor(() => expect(followUps).toHaveLength(1), { timeout: 5_000, interval: 20 });
       expect(followUps[0]).toEqual({ cwd: workspace.host, saved: true });
     } finally {
       preparationFault.current = null;

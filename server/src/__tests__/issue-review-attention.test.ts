@@ -1617,7 +1617,18 @@ describeEmbeddedPostgres("issue review attention", () => {
       await tx.unsafe("DEALLOCATE review_attention_bundle");
       return JSON.stringify(plan);
     });
-    expect(genericPlanJson).toContain("heartbeat_runs_company_active_status_created_idx");
+    // Statistics and row counts may change which valid index wins. Pin the
+    // performance floor, not PostgreSQL's index choice: no sequential scan of
+    // heartbeat_runs, while the tracedQueryCount assertion above still requires
+    // exactly one consolidated query.
+    const containsHeartbeatSeqScan = (node: unknown): boolean => {
+      if (Array.isArray(node)) return node.some(containsHeartbeatSeqScan);
+      if (!node || typeof node !== "object") return false;
+      const plan = node as Record<string, unknown>;
+      if (plan["Node Type"] === "Seq Scan" && plan["Relation Name"] === "heartbeat_runs") return true;
+      return Object.values(plan).some(containsHeartbeatSeqScan);
+    };
+    expect(containsHeartbeatSeqScan(JSON.parse(genericPlanJson))).toBe(false);
     expect(genericPlanJson).toContain("agent_wakeup_requests_active_status_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_company_active_null_issue_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_tool_action_delivery_uq");
