@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import type { WorkspaceReadinessProbeResult } from "@paperclipai/shared";
+import { deriveWorktreeInstanceId } from "../services/workspace-instance-cleanup.js";
 import {
   isManagedWorkspaceInstance,
   resetManagedWorkspaceInstanceCacheForTests,
@@ -655,7 +656,8 @@ describe("probeManagedWorkspaceReadiness", () => {
       companyId: "company-1",
       env: { PAPERCLIP_WORKSPACE_HANDOFF_SECRET: "root" },
     };
-    expect(resolveManagedWorkspaceIdentity(complete)).not.toBeNull();
+    // Without an instance pointer the id is derived from the worktree path itself.
+    expect(resolveManagedWorkspaceIdentity(complete)?.instanceId).toBe(deriveWorktreeInstanceId(complete.workspaceCwd));
     expect(resolveManagedWorkspaceIdentity({ ...complete, companyId: null })).toBeNull();
     expect(resolveManagedWorkspaceIdentity({ ...complete, executionWorkspaceId: null })).toBeNull();
     expect(resolveManagedWorkspaceIdentity({ ...complete, workspaceCwd: null })).toBeNull();

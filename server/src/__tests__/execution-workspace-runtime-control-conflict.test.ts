@@ -689,12 +689,11 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         healthStatus: "healthy",
       }]);
       mockSpawn.mockImplementation((_command: string, args: string[], options: { env?: NodeJS.ProcessEnv }) => {
-        expect(args).toEqual(expect.arrayContaining([
+        expect(args.slice(args.indexOf("worktree"))).toEqual([
           "worktree", "reseed", "--from-config", fixture.sourceConfigPath,
           "--to", fixture.workspaceCwd,
           "--seed-mode", "full", "--yes", "--backup-target",
-        ]));
-        expect(args).not.toContain("--to-config");
+        ]);
         expect(options.env).toMatchObject({
           PAPERCLIP_SEED_EXPECTED_COMPANY_ID: "company-1",
           PAPERCLIP_WORKSPACE_BASE_CWD: fixture.baseCwd,
@@ -778,12 +777,11 @@ describe("execution workspace runtime control conflict and failure reconciliatio
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockSpawn).toHaveBeenCalledTimes(1);
       const args = mockSpawn.mock.calls[0]![1] as string[];
-      expect(args).toEqual(expect.arrayContaining([
+      expect(args.slice(args.indexOf("worktree"))).toEqual([
         "worktree", "reseed", "--from-config", fixture.sourceConfigPath,
         "--to-config", path.join(fixture.configDir, "config.json"),
         "--seed-mode", "full", "--yes", "--backup-target",
-      ]));
-      expect(args).not.toContain("--to");
+      ]);
       expect(JSON.parse(fs.readFileSync(path.join(fixture.configDir, "seed-manifest.json"), "utf8")))
         .toMatchObject({ state: "verified", targetInstanceId: scopedInstanceId });
       expect(fs.existsSync(path.join(fixture.canonicalConfigDir, "seed-manifest.json"))).toBe(false);

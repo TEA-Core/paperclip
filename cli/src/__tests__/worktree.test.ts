@@ -88,9 +88,10 @@ const OTHER_UID = RUNNING_UID === 1001 ? 1002 : 1001;
 // spelled with a leading zero stands in.
 const ZERO_UID_DIR = RUNNING_UID === 0 ? "uid-00" : "uid-0";
 
-// Every regular file under `root` with its contents, to prove a refusal wrote nothing.
-// Walks real directories only, by `lstat`: a link is neither followed nor listed, so
-// a link that leads back into the tree cannot turn the walk into a loop.
+// Every regular file under `root` with its contents, and every link by its target, to
+// prove a refusal wrote nothing. Walks real directories only, by `lstat`: a link is
+// listed but never followed, so a link that leads back into the tree cannot turn the
+// walk into a loop.
 function listTree(root: string): Array<[string, string]> {
   const files: Array<[string, string]> = [];
   const walk = (dir: string): void => {
@@ -98,6 +99,7 @@ function listTree(root: string): Array<[string, string]> {
       const filePath = path.join(dir, name);
       const stats = fs.lstatSync(filePath);
       if (stats.isDirectory()) walk(filePath);
+      else if (stats.isSymbolicLink()) files.push([path.relative(root, filePath), `-> ${fs.readlinkSync(filePath)}`]);
       else if (stats.isFile()) files.push([path.relative(root, filePath), fs.readFileSync(filePath, "utf8")]);
     }
   };
