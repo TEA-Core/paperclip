@@ -7766,7 +7766,7 @@ export async function undoMergeArm(
   if (candidates.length === 0) {
     return { kind: "failed", message: `failed:auth_required: No GitHub token resolvable for ${pr.owner}/${pr.repo}` };
   }
-  const pendingOperatorUndo: PendingAutoMergeDisarm = {
+  let pendingOperatorUndo: PendingAutoMergeDisarm = {
     owner: pr.owner,
     repo: pr.repo,
     number: pr.number,
@@ -7798,21 +7798,20 @@ export async function undoMergeArm(
   if (!nodeId) {
     return { kind: "failed", message: "failed:node_id_missing: Could not resolve GitHub node ID for linked PR" };
   }
-  const existing = (card?.executionState as Record<string, unknown> | null)?.approvalStatus as Record<string, unknown> | null;
-  const pending = existing?.autoMergeDisarm as PendingAutoMergeDisarm | undefined;
   if (nodeId !== pendingOperatorUndo.nodeId) {
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, { ...pendingOperatorUndo, nodeId });
+    pendingOperatorUndo = { ...pendingOperatorUndo, nodeId };
+    await recordPendingAutoMergeDisarm(db, companyId, issueId, pendingOperatorUndo);
   }
   let lastFailure: string | null = null;
   for (const candidate of candidates) {
     const disabled = await disableAutoMerge(candidate.token, nodeId);
     const dequeued = await dequeuePullRequest(candidate.token, nodeId);
     if (disabled.success && dequeued.success) {
-      // Every record shape keeps a gate-closing record: the sweep still
-      // owes the closing write for the arm gate. Only a card with no
-      // record at all is cleared outright.
-      if (pending) await recordPendingAutoMergeDisarm(db, companyId, issueId, { ...pending, gateClosing: true });
-      else await clearAutoMergeDisarmRecord(db, companyId, issueId);
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        ...pendingOperatorUndo,
+        reason: "operator undo succeeded; the arm gate is still open",
+        gateClosing: true,
+      });
       return { kind: "skipped", message: `disarmed: Auto-merge disabled and ${pr.displayName} removed from the merge queue` };
     }
     const parts = [

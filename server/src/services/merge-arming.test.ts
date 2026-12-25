@@ -4958,6 +4958,9 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(durableIntentSeen).toBe(true);
       expect(bodies.some((b) => b.includes("disablePullRequestAutoMerge"))).toBe(true);
       expect(bodies.some((b) => b.includes("dequeuePullRequest(input:"))).toBe(true);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(row?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.gateClosing", true);
+      expect(row?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.nodeId", "PR_node_id_12345");
     });
 
     it("retries queue removal after an operator undo only disables auto-merge", async () => {
@@ -5049,7 +5052,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(callsByToken.get("Bearer token-second")?.some((query) => query.includes("disablePullRequestAutoMerge"))).toBe(true);
       expect(callsByToken.get("Bearer token-second")?.some((query) => query.includes("dequeuePullRequest"))).toBe(true);
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
-      expect(row?.executionState).not.toHaveProperty("approvalStatus.autoMergeDisarm");
+      expect(row?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.gateClosing", true);
     });
 
     it.each(["disablePullRequestAutoMerge", "dequeuePullRequest"])("undo retains a pending disarm when %s returns malformed success", async (malformedMutation) => {
@@ -5176,10 +5179,10 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(record?.mergeArmDisarmedAt).toBeTruthy();
     });
 
-    it("a successful undo converts a plain pending disarm record into a gate-closing one", async () => {
+    it("a successful undo replaces a stale pending disarm with its gate-closing record", async () => {
       const issueId = await insertGateCard();
       await recordPendingAutoMergeDisarm(db, companyId, issueId, {
-        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        owner: OWNER, repo: REPO, number: 99, nodeId: "PR_stale", headSha: "f".repeat(40),
         reason: "take-back owed", since: new Date().toISOString(),
         attempts: 1, lastError: "x", state: "pending",
       });
@@ -5191,7 +5194,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.message).toContain("disarmed:");
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
-      expect((approval?.autoMergeDisarm as Record<string, unknown>)?.gateClosing).toBe(true);
+      expect(approval?.autoMergeDisarm).toMatchObject({ number: 42, nodeId: "PR_node_id_12345", gateClosing: true });
     });
 
     it("undo keeps the marker and a dequeue-owed record when the node id read fails", async () => {
