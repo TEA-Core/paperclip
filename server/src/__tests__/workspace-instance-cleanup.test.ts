@@ -491,7 +491,8 @@ describe("worktree instance cleanup", () => {
 describe("readWorktreeInstanceId", () => {
   it("reads the canonical pointer by default and the scoped pointer for an explicit state directory", async () => {
     const root = await makeTempRoot("paperclip-instance-pointer-");
-    const workspacePath = path.join(root, "repo");
+    // The default managed location: `.paperclip` is in the path twice.
+    const workspacePath = path.join(root, "repo", ".paperclip", "worktrees", "branch");
     const canonicalDir = path.join(workspacePath, ".paperclip");
     const scopedDir = path.join(canonicalDir, "uid-1001");
     await fs.mkdir(scopedDir, { recursive: true });

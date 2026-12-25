@@ -2751,6 +2751,7 @@ describe("worktree helpers", () => {
     { variant: "uid directory with the running uid zero-padded", relativePath: [".paperclip", `uid-0${RUNNING_UID}`, "config.json"] },
     { variant: "filename with a config.json suffix", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "old-config.json"] },
     { variant: "state parent with a .paperclip suffix", relativePath: ["my.paperclip", `uid-${RUNNING_UID}`, "config.json"] },
+    { variant: "uid directory with an invisible character", relativePath: [".paperclip", `uid-${RUNNING_UID}\u200d`, "config.json"] },
     { variant: "filename that is the start of config.json", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "config.js"] },
     { variant: "filename with another character for the dot", relativePath: [".paperclip", `uid-${RUNNING_UID}`, "config-json"] },
     { variant: "state parent in different case", relativePath: [".Paperclip", `uid-${RUNNING_UID}`, "config.json"] },
