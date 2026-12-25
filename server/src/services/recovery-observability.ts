@@ -351,6 +351,7 @@ export function recoveryObservabilityService(db: Db) {
         weekStart,
         runs,
         recoveryActions,
+        recoveryActionRows: actionsByWeek.get(weekStart) ?? 0,
         ratePercent: runs > 0 ? round2((recoveryActions / runs) * 100) : 0,
       };
     });

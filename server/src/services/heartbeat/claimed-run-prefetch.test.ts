@@ -197,7 +197,7 @@ describe("claimed-run-prefetch", () => {
 
     expect(arrived).toBe(3);
     expect(appliedPlanWake).toBe(true);
-    expect(result.identity.id).toBe("id-ctx");
+    expect(result.identity).toMatchObject({ id: "id-ctx" });
     expect(result.workspaceAndTrust).toEqual({ trust: "standard" });
     expect(result.earlySshAuth).toBe("isolated");
   });

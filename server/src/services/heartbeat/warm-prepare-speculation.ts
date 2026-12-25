@@ -270,7 +270,7 @@ export function resolveWarmPrepareInputState(input: {
   const warmInputDigest = warmEligible
     ? computeWarmTurnPrepareInputDigest({
         responsibleUserId,
-        selectedEnvironmentId,
+        selectedEnvironmentId: selectedEnvironmentId ?? null,
         selectedEnvironmentForConfig,
         aiBinding: input.aiBinding,
         sourceWorkspaceConfig: input.sourceWorkspaceConfig,
@@ -401,7 +401,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     key: warmCacheKey,
     inputDigest: warmState.warmInputDigest,
     wakeCommentIds: warmState.wakeCommentIds,
-    selectedEnvironmentId,
+    selectedEnvironmentId: selectedEnvironmentId ?? null,
     storedSkillVersions: warmState.normalizedStoredSkillVersions,
     savedShadowedSkills: warmState.savedShadowedSkills,
     runId: run.id,

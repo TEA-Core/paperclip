@@ -18,7 +18,7 @@ export function agentObservabilityRoutes(db: Db, options: { deploymentMode?: str
     return { companyId, userId: getActorInfo(req).actorId, boardApiKeyId: getActorInfo(req).boardApiKeyId };
   }
   async function assertManageAccess(req: Request) {
-    assertObservabilityBoardAccess(req);
+    const { companyId } = assertObservabilityBoardAccess(req);
     if (!(await canManageAiConnections(db, req, companyId))) {
       throw forbidden("Manage connections permission is required");
     }

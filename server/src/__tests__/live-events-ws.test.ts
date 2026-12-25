@@ -3,7 +3,6 @@ import http, { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
 import type { Duplex } from "node:stream";
-import { WebSocket } from "ws";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LiveEvent } from "@paperclipai/shared";
 import { authorizeUpgrade, setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
@@ -24,6 +23,7 @@ const { WebSocket } = require("ws") as {
   WebSocket: new (url: string) => EventEmitter & {
     send(data: string): void;
     close(): void;
+    terminate(): void;
   };
 };
 

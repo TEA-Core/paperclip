@@ -3,8 +3,7 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { createDb, companies, plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
-import { createDb, controllerInstances, plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
+import { createDb, companies, controllerInstances, plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createPluginJobScheduler } from "../services/plugin-job-scheduler.js";
@@ -105,7 +104,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await start(); await quiet();
     const reads = vi.spyOn(db, "select");
     for (const job of jobs.slice(0, 15)) {
-      const run = await pluginJobStore(db).createRun({ jobId: job.id, pluginId, trigger: "manual" });
+      const run = await pluginJobStore(db).createRun({ jobId: job.id, pluginId, companyId, trigger: "manual" });
       await pluginJobStore(db).markRunning(run.id);
       await pluginJobStore(db).completeRun(run.id, { status: "succeeded" });
       await vi.advanceTimersByTimeAsync(1100);
@@ -288,7 +287,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 
   it("preserves a completion committed while unregister waits on the discovered run", async () => {
     const row = await job("finishing", "");
-    const run = await pluginJobStore(db).createRun({ jobId: row.id, pluginId, trigger: "manual" });
+    const run = await pluginJobStore(db).createRun({ jobId: row.id, pluginId, companyId, trigger: "manual" });
     await pluginJobStore(db).markRunning(run.id);
     await start(); await quiet();
     let release!: () => void, locked!: () => void;
@@ -390,7 +389,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await settled(); expect(coordinator!.nextWakeAt()! > Date.now()).toBe(true);
   });
   it("does not replay an unresolved run left by another process", async () => {
-    const row = await due(); await pluginJobStore(db).createRun({ jobId: row.id, pluginId, trigger: "schedule" });
+    const row = await due(); await pluginJobStore(db).createRun({ jobId: row.id, pluginId, companyId, trigger: "schedule" });
     await start(); await quiet(); expect(rpc).not.toHaveBeenCalled();
     const [run] = await runs(); await pluginJobStore(db).completeRun(run.id, { status: "cancelled" }); await completed();
   });
@@ -492,9 +491,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const store = pluginJobStore(db);
     const declarations = [{ jobKey: "concurrent-sync", displayName: "Concurrent Sync", schedule: "*/5 * * * *" }];
     await Promise.all([
-      store.syncJobDeclarations(pluginId, declarations),
-      store.syncJobDeclarations(pluginId, declarations),
-      store.syncJobDeclarations(pluginId, declarations),
+      store.syncJobDeclarations(pluginId, declarations, [companyId]),
+      store.syncJobDeclarations(pluginId, declarations, [companyId]),
+      store.syncJobDeclarations(pluginId, declarations, [companyId]),
     ]);
     const rows = await store.listJobs(pluginId);
     expect(rows).toHaveLength(1);
@@ -503,10 +502,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     // Preserves nextRunAt when schedule is unchanged and resets it when schedule changes.
     const savedNext = new Date(Date.now() + 300_000);
     await store.updateRunTimestamps(rows[0]!.id, new Date(0), savedNext);
-    await store.syncJobDeclarations(pluginId, declarations);
+    await store.syncJobDeclarations(pluginId, declarations, [companyId]);
     expect((await store.getJobById(rows[0]!.id))?.nextRunAt?.getTime()).toBe(savedNext.getTime());
 
-    await store.syncJobDeclarations(pluginId, [{ jobKey: "concurrent-sync", displayName: "Concurrent Sync", schedule: "0 * * * *" }]);
+    await store.syncJobDeclarations(pluginId, [{ jobKey: "concurrent-sync", displayName: "Concurrent Sync", schedule: "0 * * * *" }], [companyId]);
     const updated = await store.getJobById(rows[0]!.id);
     expect(updated?.schedule).toBe("0 * * * *");
     expect(updated?.nextRunAt).toBeNull();

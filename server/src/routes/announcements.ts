@@ -5,7 +5,6 @@ import { ANNOUNCEMENT_ANIMATION_CSP, announcementIdSchema, currentAnnouncementQu
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { assertAuthenticated, assertBoard, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { assertAuthenticated, assertBoard, hasCompanyAccess } from "./authz.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { announcementService } from "../services/announcements.js";
 import { announcementFeedService, type AnnouncementFeedOptions } from "../services/announcement-feed.js";

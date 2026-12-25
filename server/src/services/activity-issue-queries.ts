@@ -380,7 +380,7 @@ export function buildMatchedRunsForIssuesSubquery(input: {
   const uniqueSelectedRunIds = input.selectedRunIds ? [...new Set(input.selectedRunIds)] : undefined;
   const hasSelectedRunIds = Boolean(uniqueSelectedRunIds && uniqueSelectedRunIds.length > 0);
   const limitClause =
-    !(selectedRunIds && selectedRunIds.length > 0)
+    !(uniqueSelectedRunIds && uniqueSelectedRunIds.length > 0)
       ? sql` limit ${sqlPositiveIntLiteral(input.limitPerIssue ?? 100)}`
       : sql``;
   const selectedFilter =

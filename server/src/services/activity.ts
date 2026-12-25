@@ -22,6 +22,7 @@ import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
+  heartbeatRunEvents,
   agentWakeupRequests,
   agents,
   authUsers,

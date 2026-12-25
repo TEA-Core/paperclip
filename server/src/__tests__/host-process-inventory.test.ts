@@ -82,7 +82,6 @@ const FIXED = [
   "server/src/services/server-git.ts",
   "server/src/services/shared-group-ownership.ts",
   "server/src/services/skill-source-git-snapshot.ts",
-  "server/src/services/smoke-lab.ts",
   "server/src/services/summary-slot-workspace.ts",
   "server/src/services/systemd-notify.ts",
   "server/src/services/workspace-compaction.ts",

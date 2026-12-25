@@ -158,8 +158,6 @@ import {
 import { ResponsibleUserDenialNotice } from "../components/ResponsibleUserDenialNotice";
 import { RunWorkspaceRecoverySurface } from "../components/RunWorkspaceRecoverySurface";
 import { RunnerInspector } from "../components/RunnerInspector";
-import { HoneycombRunLink } from "../components/HoneycombRunLink";
-import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import {
   ProviderTraceStatusBadge,
   runRequestedProviderTrace,

@@ -110,7 +110,6 @@ import { logActivity, logActivityInTransaction, publishActivity, type ActivityPu
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { isTransactionHandle } from "./db-handle.js";
-import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
 const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];

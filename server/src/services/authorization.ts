@@ -225,6 +225,7 @@ type AuthorizationDecisionInput = {
 };
 
 type DecideReadsOptions = {
+  requireExistingIssues?: boolean;
   wrapDecision?: (
     resource: ReadAuthorizationResource,
     run: () => Promise<AuthorizationDecision>,
@@ -1194,7 +1195,7 @@ const authorizationDecideSingleAgentIssuesStatement = preparedStatements(
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
         checkoutRunId: issues.checkoutRunId,
-        status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+        status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId, createdByAgentId: issues.createdByAgentId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
         readable: issuePrivacyConditionForShape(shape),
@@ -1698,6 +1699,7 @@ function createAuthorizationService(
                   privacyRootIssueId: row.privacyRootIssueId,
                   responsibleUserId: row.responsibleUserId,
                   createdByUserId: row.createdByUserId,
+                  createdByAgentId: row.createdByAgentId,
                   readable: row.readable,
                 };
                 const projectSnapshot = row.projectId && row.projectCompanyId !== null && row.projectVisibility !== null
@@ -1737,6 +1739,7 @@ function createAuthorizationService(
                 privacyRootIssueId: row.privacyRootIssueId,
                 responsibleUserId: row.responsibleUserId,
                 createdByUserId: row.createdByUserId,
+                createdByAgentId: row.createdByAgentId,
                 readable: row.readable,
               };
               const projectSnapshot = row.projectId && row.projectCompanyId !== null && row.projectVisibility !== null

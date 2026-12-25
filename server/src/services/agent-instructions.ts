@@ -1200,7 +1200,7 @@ export function agentInstructionsService(db?: Db) {
       await persistDurableAgentFiles(tx, owner, root);
       return materialized;
     });
-    if (fileDatesCache) invalidateManagedFileDates(fileDatesCache, agent.companyId, agent.id);
+    if (fileDatesCache) fileDatesCache.invalidateAgent(agent.companyId, agent.id);
     return result;
   }
 

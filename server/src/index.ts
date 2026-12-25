@@ -367,6 +367,7 @@ export function logStartupHostRestartSweepFailure(err: unknown): void {
     recoverySweepErrorLogSummary(err),
     "startup host-restart strand sweep failed - it runs again on the next startup",
   );
+}
 const LOCAL_BOARD_USER_ID = "local-board";
 const LOCAL_BOARD_USER_EMAIL = "local@paperclip.local";
 const LOCAL_BOARD_USER_NAME = "Local user";

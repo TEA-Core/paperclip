@@ -338,6 +338,15 @@ export function createRunSecretRedactionRegistry(db: Db) {
     return { values: await valuesForRuns(rows), credentialConnectionName: rows[0]?.credentialConnectionName ?? null };
   }
 
+  const hasRegisteredSecretRedactionsFor = (alias: string) => {
+    const col = sql.raw(`${alias}.context_snapshot`);
+    return sql`case
+      when jsonb_typeof(${col} -> 'paperclipSecretRedactions') = 'array'
+      then jsonb_array_length(${col} -> 'paperclipSecretRedactions') > 0
+      else false
+    end`;
+  };
+
   async function valuesForIssues(companyId: string, issueIds: string[]) {
     if (issueIds.length === 0) return new Map<string, string[]>();
     const rows = await db.select({ contextSnapshot: registrySnapshot })

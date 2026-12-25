@@ -651,11 +651,6 @@ export async function createApp(
     (req as unknown as { rawBody: Buffer }).rawBody = buf;
   };
 
-  // Browser analytics on Paperclip Cloud only. Mounted before every body
-  // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
-  const posthogProxy = resolvePostHogProxyMount(process.env);
-  if (posthogProxy) app.use(posthogProxy.path, posthogProxy.router);
-
   // First of everything, so the whole request is under the clock: the release routes answer within their
   // deadline even when the body is slow or authentication is stuck (a stuck board-key lookup is cancelled, a browser-session lookup abandoned).
   app.use(releaseRequestClock({ totalMs: DEFAULT_RELEASE_DEADLINES.totalMs }));

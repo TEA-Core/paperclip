@@ -780,6 +780,7 @@ export function createPostgresRunDispatchAdapter(
       executionRunId: string | null;
       checkoutRunId: string | null;
       executionState: unknown;
+      completedAt: Date | null;
     } | null,
   ): Promise<QueuedRunFacts> {
     const dbOrTx = (tx as Db | undefined) ?? db;
@@ -1731,6 +1732,7 @@ export function createPostgresRunDispatchAdapter(
                   executionRunId: issues.executionRunId,
                   checkoutRunId: issues.checkoutRunId,
                   executionState: issues.executionState,
+                  completedAt: issues.completedAt,
                 })
                 .from(issues)
                 .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))

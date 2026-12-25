@@ -2134,6 +2134,7 @@ const support = await getEmbeddedPostgresTestSupport();
             scheduledRetryReason: null,
             scheduledRetryAttempt: 0,
             contextSnapshot: {},
+            createdAt: runRow!.createdAt,
           },
           agent: {
             id: agentRow!.id,
@@ -2146,6 +2147,7 @@ const support = await getEmbeddedPostgresTestSupport();
             freshWorkspace: null,
             issueRef: {
               id: issueRow!.id,
+              identifier: issueRow!.identifier,
               projectWorkspaceId: issueRow!.projectWorkspaceId,
               executionWorkspaceId: issueRow!.executionWorkspaceId,
               executionWorkspacePreference: issueRow!.executionWorkspacePreference,

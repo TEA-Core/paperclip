@@ -1554,6 +1554,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       companyId: agentWakeupRequests.companyId,
       agentId: agentWakeupRequests.agentId,
       issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
+      payload: agentWakeupRequests.payload,
     })
       .from(agentWakeupRequests)
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),

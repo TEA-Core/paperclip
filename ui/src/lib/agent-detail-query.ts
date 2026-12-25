@@ -546,34 +546,19 @@ export function fetchAgentDetailWithAliases(
       for (const ref of seedRefs) {
         for (const cKey of seedCompanyKeys) {
           if (ref === agentRef && cKey === requestedCompanyKey) continue;
-          queryClient.setQueryData(agentDetailQueryKey(ref, cKey), data, { updatedAt });
+          queryClient.setQueryData<AgentDetail>(agentDetailQueryKey(ref, cKey), (cached) => {
+            if (cached === undefined) return data;
+            const cachedAt = new Date(cached.updatedAt).getTime();
+            const lookupAt = new Date(data.updatedAt).getTime();
+            return lookupAt > cachedAt ? data : undefined;
+          }, { updatedAt });
         }
       }
       if (data.id) {
         queryClient.setQueryData(agentLifecycleQueryKey(data.id, data.companyId), data, { updatedAt });
       }
       return data;
-    }
-    const companyKey = companyId ?? data.companyId ?? null;
-    const requestedCompanyKey = companyId ?? null;
-    const seedCompanyKeys = companyKey !== null ? [companyKey, null] : [null];
-    const seedRefs = [data.id, data.urlKey].filter((ref): ref is string => Boolean(ref));
-    for (const ref of seedRefs) {
-      for (const cKey of seedCompanyKeys) {
-        if (ref === agentRef && cKey === requestedCompanyKey) continue;
-        queryClient.setQueryData<AgentDetail>(agentDetailQueryKey(ref, cKey), (cached) => {
-          if (cached === undefined) return data;
-          const cachedAt = new Date(cached.updatedAt).getTime();
-          const lookupAt = new Date(data.updatedAt).getTime();
-          return lookupAt > cachedAt ? data : undefined;
-        });
-      }
-    }
-    if (data.id) {
-      queryClient.setQueryData(agentLifecycleQueryKey(data.id, data.companyId), data);
-    }
-    return data;
-  });
+    });
 
     tracked = request.finally(() => {
       if (inFlightMap.get(key) === tracked) {

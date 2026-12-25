@@ -165,7 +165,7 @@ import {
   buildHeartbeatRunStopMetadata,
   mergeHeartbeatRunStopMetadata,
 } from "../heartbeat-stop-metadata.js";
-import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../non-retryable-preflight-failure-codes.js";
+import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import {
   classifyRunLiveness,
   type RunLivenessClassificationInput,

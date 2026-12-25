@@ -6043,7 +6043,7 @@ async function readIssueBlockerAttentionBatch(
       }
       const edges = edgesByIssueId.get(row.issueId) ?? [];
       if (edges.some((edge) => edge.blockerIssueId === row.blockerIssueId)) continue;
-      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId });
+      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId, kind: "explicit" });
       edgesByIssueId.set(row.issueId, edges);
       edgeCount += 1;
     }
@@ -11671,7 +11671,7 @@ export function issueService(
 
     enrichIssueWithLabels: async <T extends IssueListInputRow>(row: T) => {
       const [enriched] = await withIssueLabels(db, [row]);
-      return enriched as T & Pick<IssueWithLabels, "kvLabels" | "labels" | "labelIds" | "watchdog">;
+      return enriched as unknown as T & Pick<IssueWithLabels, "kvLabels" | "labels" | "labelIds" | "watchdog">;
     },
 
     getByIdForUpdate: async (id: string, dbOrTx: any) => {

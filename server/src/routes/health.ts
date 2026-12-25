@@ -322,6 +322,7 @@ export function healthRoutes(
     // keep their existing response shape byte-identical.
     const sweepLivenessDetails = isSweepLivenessArmed()
       ? { sweepLiveness: sweepLivenessTracker.snapshot() }
+      : {};
     const processIdentity = exposeFullDetails
       ? {
           processRole: resolveHealthProcessRole(runtimeEnv),

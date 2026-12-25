@@ -219,8 +219,6 @@ export function pluginJobStore(db: PluginJobDatabase) {
             }
           }
         }
-        const sortedAllKeys = [...new Set([...declaredByKey.keys(), ...existingByKey.keys()])].sort();
-
         // Pause rows that no longer correspond to a declared job in an enabled
         // company. Covers three cases at once: the job was dropped from the
         // manifest, the company was disabled, and legacy rows with no company.
@@ -231,30 +229,9 @@ export function pluginJobStore(db: PluginJobDatabase) {
 
           if (!stillDeclared && existing.status !== "paused") {
             await db
-              .insert(pluginJobs)
-              .values({
-                pluginId,
-                jobKey,
-                schedule,
-                status: "active",
-              })
-              .onConflictDoUpdate({
-                target: [pluginJobs.pluginId, pluginJobs.jobKey],
-                set: {
-                  schedule,
-                  nextRunAt: sql`case when ${pluginJobs.schedule} = ${schedule} then ${pluginJobs.nextRunAt} else null end`,
-                  status: sql`case when ${pluginJobs.status} = 'paused' then 'active' else ${pluginJobs.status} end`,
-                  updatedAt: new Date(),
-                },
-              });
-          } else {
-            const existing = existingByKey.get(jobKey);
-            if (existing && existing.status !== "paused") {
-              await db
-                .update(pluginJobs)
-                .set({ status: "paused", updatedAt: new Date() })
-                .where(eq(pluginJobs.id, existing.id));
-            }
+              .update(pluginJobs)
+              .set({ status: "paused", updatedAt: new Date() })
+              .where(eq(pluginJobs.id, existing.id));
           }
         }
       });
