@@ -115,7 +115,7 @@ describeEmbeddedPostgres("merge-arming disarm route", () => {
   });
 
   it("rejects a caller whose own user has no membership even when another user owns the company", async () => {
-    const seeded = await seed("member");
+    const seeded = await seed(null);
     await db.insert(companyMemberships).values({
       companyId: seeded.companyId, principalType: "user", principalId: "user-other-owner", status: "active", membershipRole: "owner",
     });
@@ -123,6 +123,17 @@ describeEmbeddedPostgres("merge-arming disarm route", () => {
     const res = await request(app()).post(`/api/issues/${seeded.issueId}/merge-arming/disarm`).send({});
     expect(res.status).toBe(403);
     expect(mockUndoMergeArm).not.toHaveBeenCalled();
+  });
+
+  it("records the real outcome in the activity row when the undo fails", async () => {
+    const seeded = await seed("owner");
+    currentActor = boardActor(seeded);
+    mockUndoMergeArm.mockResolvedValue({ kind: "failed", message: "failed:node_id_missing: no id" });
+    const res = await request(app()).post(`/api/issues/${seeded.issueId}/merge-arming/disarm`).send({});
+    expect(res.status).toBe(502);
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, seeded.issueId));
+    const row = activity.find((entry) => entry.action === "issue.merge_arming_disarmed");
+    expect((row?.details as Record<string, unknown>)?.outcome).toBe("failed");
   });
 
   it("rejects a suspended company owner", async () => {

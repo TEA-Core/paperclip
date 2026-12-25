@@ -2052,6 +2052,31 @@ describe("createDoneCloseLandingBackstopService", () => {
         mockGateCommentFailure.value = false;
       });
 
+      it("takes the arm back when the gate recheck hits a comment entry it cannot read", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          mockGateComments.value = [null] as never;
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
+      });
+
+      it("does not arm when the comment answer is not a list", async () => {
+        const service = armingFixture();
+        mockGateComments.value = { message: "not a list" } as never;
+        const counts = await service.sweep();
+        expect(mockEnableAutoMerge).not.toHaveBeenCalled();
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
+      });
+
       it("keeps the take-back record when the dequeue fails after a gate change", async () => {
         const service = armingFixture();
         mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
