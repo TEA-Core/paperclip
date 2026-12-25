@@ -169,8 +169,15 @@ test.describe("native chat adapter UI", () => {
     await installChatControlPlaneMock(page, slack, seed, { enableChatConnectors: true, managedSlack: true });
     let available = false;
     await page.route("**/chat-slack/setup-options", async route => {
-      if (available) return route.fallback();
-      await route.fulfill({ json: { managedAvailable: false, defaultMethod: "automatic", workspaces: [] } });
+      await route.fulfill({
+        json: available
+          ? {
+              managedAvailable: true,
+              defaultMethod: "managed",
+              workspaces: [{ grantId: "11111111-1111-4111-8111-111111111111", workspaceId: "TE2E", workspaceName: "Paperclip", userId: "UINSTALLER" }],
+            }
+          : { managedAvailable: false, defaultMethod: "automatic", workspaces: [] },
+      });
     });
     await page.goto(`/${seed.prefix}/apps/chat/connect?provider=slack&purpose=chat&resume=endpoint-slack`);
     await expect(page.getByText("Managed Slack setup is unavailable. Try again later.")).toBeVisible();
