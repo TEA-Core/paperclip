@@ -4292,7 +4292,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     // Sessions this request opened (they carry a name of their own) that are still alive.
     const requestBackends = async () => {
       const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity
-        where application_name like 'paperclip-request-%' and application_name <> 'paperclip-request-cancel'`);
+        where datname = current_database()
+          and application_name like 'paperclip-request-%' and application_name <> 'paperclip-request-cancel'`);
       return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
     };
     const eventually = async (check: () => Promise<boolean>, ms = 3000) => {
@@ -4371,7 +4372,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       expect(res.body.outcome).toBe("failed");
       expect(res.body.message).toContain("deadline");
       expect(await eventually(async () => (await requestBackends()) === 0)).toBe(true);
-      const sleeping = await db.execute(sql`select count(*)::int as n from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`);
+      const sleeping = await db.execute(sql`select count(*)::int as n from pg_stat_activity where datname = current_database() and query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`);
       expect(Number((sleeping as unknown as Array<{ n: number }>)[0]?.n)).toBe(0);
     }, 20_000);
 
@@ -4388,7 +4389,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         expect(res.body.outcome).toBe("failed");
         expect(res.body.message).toContain("deadline");
         expect(statusWrites()).toEqual([]);
-        const waiting = async () => Number(((await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted`)) as unknown as Array<{ n: number }>)[0]?.n);
+        const waiting = async () => Number(((await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())`)) as unknown as Array<{ n: number }>)[0]?.n);
         expect(await eventually(async () => (await waiting()) === 0)).toBe(true);
       } finally {
         await release();
@@ -4518,7 +4519,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     };
     const waitingOnLocks = async () => {
       const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity
-        where wait_event_type = 'Lock' and pid <> pg_backend_pid()`);
+        where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()`);
       return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
     };
 
@@ -4629,7 +4630,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         const sleeper = (async () => await scope.db.execute(sql`select pg_sleep(30)`))().catch(() => "cancelled");
         await new Promise((resolve) => setTimeout(resolve, 100));
         await scope.cancel();
-        const alive = Number(((await db.execute(sql`select count(*)::int as n from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`)) as unknown as Array<{ n: number }>)[0]?.n);
+        const alive = Number(((await db.execute(sql`select count(*)::int as n from pg_stat_activity where datname = current_database() and query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`)) as unknown as Array<{ n: number }>)[0]?.n);
         expect(alive).toBe(0);
         expect(await sleeper).toBe("cancelled");
       }
@@ -4707,7 +4708,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
           if (!ghCalls) expect(mockGhFetch).not.toHaveBeenCalled();
           // Nothing of the request is still waiting on the server while the lock is still held.
           expect(await eventually(async () => (await waitingOnLocks()) === 0)).toBe(true);
-          const sleeping = async () => Number(((await db.execute(sql`select count(*)::int as n from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`)) as unknown as Array<{ n: number }>)[0]?.n);
+          const sleeping = async () => Number(((await db.execute(sql`select count(*)::int as n from pg_stat_activity where datname = current_database() and query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`)) as unknown as Array<{ n: number }>)[0]?.n);
           expect(await eventually(async () => (await sleeping()) === 0)).toBe(true);
           if (mode === "direct") expect(await eventually(async () => (await requestBackends()) === 0)).toBe(true);
         } finally {
@@ -4884,7 +4885,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
               }
             }
           }
-          const advisory = Number(((await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory'`)) as unknown as Array<{ n: number }>)[0]?.n);
+          const advisory = Number(((await db.execute(sql`select count(*)::int as n from pg_locks
+            where locktype = 'advisory' and database = (select oid from pg_database where datname = current_database())`)) as unknown as Array<{ n: number }>)[0]?.n);
           expect(cells).toBe(336);
           expect(mismatches).toEqual([]);
           expect(advisory).toBe(0);
