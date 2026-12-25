@@ -5209,10 +5209,10 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(record?.mergeArmDisarmedAt).toBeTruthy();
     });
 
-    it("a successful undo replaces a stale pending disarm with its gate-closing record", async () => {
+    it("a successful undo replaces its own stale pending disarm with a gate-closing record", async () => {
       const issueId = await insertGateCard();
       await recordPendingAutoMergeDisarm(db, companyId, issueId, {
-        owner: OWNER, repo: REPO, number: 99, nodeId: "PR_stale", headSha: "f".repeat(40),
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
         reason: "take-back owed", since: new Date().toISOString(),
         attempts: 1, lastError: "x", state: "pending",
       });
@@ -5428,12 +5428,13 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect((approval?.autoMergeDisarm as Record<string, unknown>).since).not.toBe(since);
     });
 
-    it("an undo leaves a foreign pull request's in-flight record alone and closes its own gate", async () => {
+    it("an undo always advances an existing pending record's generation", async () => {
       const issueId = await insertGateCard();
+      const since = new Date().toISOString();
       await recordPendingAutoMergeDisarm(db, companyId, issueId, {
-        owner: OWNER, repo: REPO, number: 99, nodeId: "PR_other", headSha: "f".repeat(40),
-        reason: "arm in flight", since: new Date().toISOString(),
-        attempts: 0, lastError: null, state: "in_flight", token: "arm-token-9", dequeueRequired: true,
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "take-back owed", since,
+        attempts: 1, lastError: "x", state: "pending", dequeueRequired: true,
       });
       mockGhFetch.mockImplementation(async (url: string) => {
         if (url === GRAPHQL_URL) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
@@ -5443,7 +5444,23 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.message).toContain("disarmed:");
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
-      expect(approval?.autoMergeDisarm).toMatchObject({ number: 42, gateClosing: true });
+      expect(Date.parse(String((approval?.autoMergeDisarm as Record<string, unknown>).since))).toBeGreaterThan(Date.parse(since));
+    });
+
+    it("an undo leaves a foreign pull request's in-flight record alone", async () => {
+      const issueId = await insertGateCard();
+      const since = new Date().toISOString();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 99, nodeId: "PR_other", headSha: "f".repeat(40),
+        reason: "arm in flight", since,
+        attempts: 0, lastError: null, state: "in_flight", token: "arm-token-9", dequeueRequired: true,
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.message).toContain("skipped:disarm-pending:");
+      expect(mockGhFetch).not.toHaveBeenCalled();
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ number: 99, since, dequeueRequired: true });
     });
 
     it("a tick during an undo's node id read still sees the in-flight record", async () => {

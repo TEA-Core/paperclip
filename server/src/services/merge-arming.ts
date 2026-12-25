@@ -7689,19 +7689,28 @@ async function recordPendingOperatorUndo(
   db: Db,
   companyId: string,
   issueId: string,
+  expectedSince: string | null,
   record: PendingAutoMergeDisarm,
-): Promise<void> {
+): Promise<boolean> {
   const patch = JSON.stringify({
     mergeArmDisarmedAt: new Date().toISOString(),
     autoMergeDisarm: record,
   });
-  await db
+  const updated = await db
     .update(issues)
     .set({
       executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
         coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) || ${patch}::jsonb)`,
     })
-    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    .where(and(
+      eq(issues.companyId, companyId),
+      eq(issues.id, issueId),
+      expectedSince === null
+        ? sql`${issues.executionState} -> 'approvalStatus' -> 'autoMergeDisarm' is null`
+        : sql`${issues.executionState} -> 'approvalStatus' -> 'autoMergeDisarm' ->> 'since' = ${expectedSince}`,
+    ))
+    .returning({ id: issues.id });
+  return updated.length > 0;
 }
 
 /**
@@ -7816,6 +7825,12 @@ export async function undoMergeArm(
     && existingRecord.owner === pr.owner && existingRecord.repo === pr.repo && existingRecord.number === pr.number
     ? existingRecord
     : undefined;
+  if (existingRecord && !existingForPr) {
+    return {
+      kind: "skipped",
+      message: `skipped:disarm-pending: A take-back for ${existingRecord.owner}/${existingRecord.repo}#${existingRecord.number} already owns this card; refusing to replace it`,
+    };
+  }
   // An undo during an in-flight arm must not close the gate: the enable can
   // still land after the undo answers. While the arm may still be running
   // (the same grace the disarm sweep waits out), the take-back stays owed
@@ -7826,6 +7841,11 @@ export async function undoMergeArm(
   if (candidates.length === 0) {
     return { kind: "failed", message: `failed:auth_required: No GitHub token resolvable for ${pr.owner}/${pr.repo}` };
   }
+  const parsedExistingSince = Date.parse(existingForPr?.since ?? "");
+  const operatorUndoSince = new Date(Math.max(
+    Date.now(),
+    Number.isNaN(parsedExistingSince) ? 0 : parsedExistingSince + 1,
+  )).toISOString();
   let pendingOperatorUndo: PendingAutoMergeDisarm = {
     owner: pr.owner,
     repo: pr.repo,
@@ -7833,24 +7853,29 @@ export async function undoMergeArm(
     nodeId: pr.nodeId ?? "",
     headSha: existingForPr?.headSha ?? armedHeadSha,
     reason: "operator undo of the merge arm",
-    since: new Date().toISOString(),
+    since: operatorUndoSince,
     attempts: 0,
     lastError: null,
     dequeueRequired: true,
   };
   if (inFlightUnsettled && existingForPr) {
-    const parsedSince = Date.parse(existingForPr.since);
     pendingOperatorUndo = {
       ...existingForPr,
-      since: new Date(Math.max(Date.now(), Number.isNaN(parsedSince) ? 0 : parsedSince + 1)).toISOString(),
+      since: operatorUndoSince,
       dequeueRequired: true,
       reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles",
     };
-    await recordPendingOperatorUndo(db, companyId, issueId, pendingOperatorUndo);
-  } else {
-    await recordPendingOperatorUndo(db, companyId, issueId, pendingOperatorUndo);
   }
-  const operatorUndoSince = pendingOperatorUndo.since;
+  const recorded = await recordPendingOperatorUndo(
+    db,
+    companyId,
+    issueId,
+    existingRecord?.since ?? null,
+    pendingOperatorUndo,
+  );
+  if (!recorded) {
+    return { kind: "skipped", message: "skipped:disarm-record-changed: A newer take-back already owns this card; retry the undo after it settles" };
+  }
   let nodeId = pr.nodeId;
   for (const candidate of candidates) {
     if (nodeId) break;
