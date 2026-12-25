@@ -14,7 +14,7 @@ import type {
   IssueMonitorScheduledBy,
 } from "@paperclipai/shared";
 import { gitCommitShaSchema, issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
-import { conflict, unprocessable } from "../errors.js";
+import { conflict, unprocessable, type HttpError } from "../errors.js";
 import { latestDecisionPerStage, resolveSelfApprovalPrincipals } from "./approval-status-reconciler.js";
 import { resolveCallerSeat, seatAuthorityNextAction } from "./seat-authority-refusal.js";
 
@@ -131,13 +131,73 @@ type TransitionInput = {
   /**
    * SUP-28073: the route proved this repository_delivery card carries no
    * pull_request work product of its own and no published merge stamp, so a
-   * review-stage participant's `cancelled` write may record the superseded terminal
-   * encoding (decision outcome `cancelled`) instead of the changes_requested
-   * coercion. Absent or false keeps today's behaviour. Never set by board
-   * override paths.
+   * review-stage participant's `cancelled` write is a superseded close. It
+   * records the superseded terminal encoding (decision outcome `cancelled`)
+   * only with a verified `supersededDeliveryProof`; otherwise it is refused
+   * and never falls back to the changes_requested coercion. Absent or false
+   * keeps today's behaviour. Never set by board override paths.
    */
   supersededCloseEligible?: boolean;
+  /**
+   * The route's verification of the declared delivering pull request
+   * (`supersededByPullRequest`). Read only on a superseded close.
+   */
+  supersededDeliveryProof?: SupersededDeliveryProof;
 };
+
+/**
+ * Why the route could not verify a declared superseding pull request.
+ * `declaration_missing`: the update named none. `card_repository_unresolvable`:
+ * the card has no github.com delivery repository. `other_repository`: the
+ * declaration names another repository. `not_linked_to_sibling_or_parent`: the
+ * parent and no sibling of this card in this company records the pull request
+ * as a `pull_request` work product. `not_merged`: GitHub reports it open or
+ * closed without a merge. `github_unreadable`: GitHub gave no readable answer.
+ */
+export type SupersededDeliveryProofFailure =
+  | "declaration_missing"
+  | "card_repository_unresolvable"
+  | "other_repository"
+  | "not_linked_to_sibling_or_parent"
+  | "not_merged"
+  | "github_unreadable";
+
+/** The route's verification of a `supersededByPullRequest` declaration. */
+export type SupersededDeliveryProof =
+  | { verified: true }
+  | { verified: false; reason: SupersededDeliveryProofFailure; cardRepository?: string };
+
+/** Error code of the refusal a superseded close gets without a verified proof. */
+export const SUPERSEDED_DELIVERY_PROOF_UNVERIFIED_CODE = "superseded_delivery_proof_unverified";
+
+const SUPERSEDED_DELIVERY_PROOF_FINDINGS: Record<SupersededDeliveryProofFailure, string> = {
+  declaration_missing: "No delivering pull request was declared.",
+  card_repository_unresolvable:
+    "This card has no github.com delivery repository, so no pull request can be proven to be its superseding delivery.",
+  other_repository: "The declared pull request is in another repository.",
+  not_linked_to_sibling_or_parent:
+    "Neither the parent nor any sibling card of this company records the declared pull request as its pull request.",
+  not_merged: "GitHub reports the declared pull request as open or closed without a merge.",
+  github_unreadable: "GitHub gave no readable answer for the declared pull request.",
+};
+
+/**
+ * The refusal that replaces the changes_requested coercion for a superseded
+ * close whose delivery proof is missing or unverifiable. It names the field to
+ * send and what the server will accept.
+ */
+function supersededDeliveryProofRefusal(proof: SupersededDeliveryProof | undefined): HttpError {
+  const reason: SupersededDeliveryProofFailure = proof?.verified === false ? proof.reason : "declaration_missing";
+  const cardRepository = proof?.verified === false ? proof.cardRepository : undefined;
+  const repository = cardRepository ? ` (${cardRepository})` : "";
+  return unprocessable(
+    `Closing this superseded review stage as cancelled requires proof that another card delivered the work. `
+      + `${SUPERSEDED_DELIVERY_PROOF_FINDINGS[reason]} `
+      + `Send supersededByPullRequest with the owner, repo and pullRequestNumber of a pull request that is merged on GitHub, `
+      + `is in this card's repository${repository}, and is recorded as a pull request on a sibling or the parent card of this company.`,
+    { code: SUPERSEDED_DELIVERY_PROOF_UNVERIFIED_CODE, reason, ...(cardRepository ? { cardRepository } : {}) },
+  );
+}
 
 export type ReviewEscalationSignal = {
   escalatedToUserId: string;
@@ -2306,15 +2366,22 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       // stamp, ladder, durable-approval close, blocker release as landed)
       // can read it as an approval, and the return assignee is not woken.
       // Eligibility (repository_delivery, no own PR work product, no
-      // published merge stamp) is proved by the route; ineligible cards keep the
-      // changes_requested coercion below. Later stages are never marked
-      // passed: completedStageIds is carried over untouched.
+      // published merge stamp) and the delivery proof (the declared merged
+      // pull request of a sibling or the parent card) are proved by the route.
+      // A superseded close without a verified proof is refused here: it must
+      // not fall back to the changes_requested coercion, which would wake the
+      // return assignee over work another card delivered. Ineligible cards keep
+      // that coercion. Later stages are never marked passed: completedStageIds
+      // is carried over untouched.
       if (
         requestedStatus === "cancelled" &&
         activeStage.type === "review" &&
         !input.allowBoardOverride &&
         input.supersededCloseEligible === true
       ) {
+        if (input.supersededDeliveryProof?.verified !== true) {
+          throw supersededDeliveryProofRefusal(input.supersededDeliveryProof);
+        }
         if (!input.commentBody?.trim()) {
           throw unprocessable(`Closing a superseded review stage as cancelled requires a comment naming the superseding delivery. ${STAGE_DECISION_COMMENT_HINT}`);
         }

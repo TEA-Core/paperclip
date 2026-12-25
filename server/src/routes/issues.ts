@@ -373,6 +373,14 @@ import {
 import { recordedLostFutureMonitorCheck, redactIssueCommentBody } from "../services/issues.js";
 import { isValidGitBranchName } from "../services/execution-workspace-branch-ownership.js";
 import { toIssueWorkProduct } from "../services/work-products.js";
+import {
+  createPullRequestMergeDetailsResolver,
+  extractGitHubPullRequestReferences,
+  type GitHubPullRequestReference,
+  type PullRequestMergeDetails,
+} from "../services/github-pull-request-merge.js";
+import { withGitHubReadDeadline } from "../services/github-read-deadline.js";
+import { isGitHubDotCom } from "../services/github-fetch.js";
 import type { WorkProductLinkAuthor } from "../services/work-product-links.js";
 import {
   carrierArmBlock,
@@ -680,6 +688,7 @@ import {
   foldExecutionStateAgentIds,
   type MissingApprovalStageGap,
   type ReviewEscalationSignal,
+  type SupersededDeliveryProof,
 } from "../services/issue-execution-policy.js";
 import { resolveSummaryGenerationReturnAssignee } from "../services/summary-slots.js";
 import { applyReviewEscalationDecision } from "../services/issue-stage-decision.js";
@@ -1167,6 +1176,32 @@ export function prDeliverySignature(input: {
     }
   }
   return null;
+}
+
+/**
+ * True when a `pull_request` work product row names the given GitHub pull
+ * request, read from its url, externalId, or metadata the way
+ * `refreshPullRequestWorkProductMetadata` reads them.
+ */
+function workProductNamesPullRequest(
+  row: { url: string | null; externalId: string | null; metadata: Record<string, unknown> | null },
+  pullRequest: { owner: string; repo: string; number: number },
+): boolean {
+  const metadata = row.metadata ?? {};
+  const repository = typeof metadata.repository === "string"
+    ? metadata.repository
+    : typeof metadata.repo === "string" ? metadata.repo : null;
+  const number = metadata.prNumber ?? metadata.number;
+  return extractGitHubPullRequestReferences([
+    row.url,
+    row.externalId,
+    metadata.url,
+    repository && typeof number === "number" ? `${repository}#${number}` : null,
+  ]).some((reference) =>
+    reference.number === pullRequest.number
+    && reference.owner.toLowerCase() === pullRequest.owner.toLowerCase()
+    && reference.repo.toLowerCase() === pullRequest.repo.toLowerCase()
+  );
 }
 
 const attachmentArtifactMetadataInputSchema = z
@@ -7783,6 +7818,7 @@ export function issueRoutes(
   const recoveryActionsSvc = issueRecoveryActionService(db);
   const executionWorkspacesSvc = executionWorkspaceService(db, { pluginWorkerManager: opts.pluginWorkerManager });
   const workProductsSvc = workProductService(db);
+  const resolvePullRequestDetails = createPullRequestMergeDetailsResolver(db);
   const prDeliverySvc = prDeliveryService(db);
   const activitySvc = activityService(db);
   const issueRunPresence = issueRunPresenceService(db, {
@@ -25043,6 +25079,9 @@ export function issueRoutes(
       monitor: monitorAliasRaw,
       // SUP-24233: request-level board override, not an issue column.
       durableApprovalCloseOverride,
+      // Request-level declaration of the superseding delivery, not an issue
+      // column; only a superseded close reads it.
+      supersededByPullRequest: requestedSupersededPullRequest,
       ...updateFields
     } = req.body;
     if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
@@ -26018,7 +26057,8 @@ export function issueRoutes(
     // SUP-28073: superseded-close eligibility, proved here (the transition
     // engine is pure). Only a non-board `cancelled` write is considered; the
     // card must require repository delivery, carry no pull_request work
-    // product of its own, and have no already-published merge stamp.
+    // product of its own, and have no already-published merge stamp. The
+    // delivery proof below is the second half of that eligibility.
     const isSupersededCloseEligible = async (
       executor: Db,
       issue: typeof existing,
@@ -26039,12 +26079,90 @@ export function issueRoutes(
         .then((rows) => rows[0] ?? null);
       return ownPr === null;
     };
+    // The declared pull request must be in the card's delivery repository (a
+    // control-plane fact, like deliveryIdentity.repo) and recorded as a
+    // `pull_request` work product of the parent or a sibling card in the same
+    // company. Database facts only: the issue-row lock rechecks them.
+    const locateSupersededDelivery = async (
+      executor: Db,
+      issue: typeof existing,
+      declared: { owner: string; repo: string; pullRequestNumber: number },
+    ): Promise<{ reference: GitHubPullRequestReference } | SupersededDeliveryProof> => {
+      const context = await resolveIssueRepoContext(executor, issue);
+      const cardRepo = context?.repoUrl ? parseRepoUrl(context.repoUrl) : null;
+      if (!cardRepo || !isGitHubDotCom(cardRepo.hostname)) {
+        return { verified: false, reason: "card_repository_unresolvable" };
+      }
+      const cardRepository = `${cardRepo.owner}/${cardRepo.repo}`;
+      if (
+        cardRepo.owner.toLowerCase() !== declared.owner.toLowerCase() ||
+        cardRepo.repo.toLowerCase() !== declared.repo.toLowerCase()
+      ) {
+        return { verified: false, reason: "other_repository", cardRepository };
+      }
+      if (!issue.parentId) {
+        return { verified: false, reason: "not_linked_to_sibling_or_parent", cardRepository };
+      }
+      const linked = await executor
+        .select({
+          url: issueWorkProducts.url,
+          externalId: issueWorkProducts.externalId,
+          metadata: issueWorkProducts.metadata,
+        })
+        .from(issueWorkProducts)
+        .innerJoin(issueRows, eq(issueRows.id, issueWorkProducts.issueId))
+        .where(and(
+          eq(issueRows.companyId, issue.companyId),
+          eq(issueWorkProducts.companyId, issue.companyId),
+          eq(issueWorkProducts.type, "pull_request"),
+          or(
+            eq(issueRows.id, issue.parentId),
+            and(eq(issueRows.parentId, issue.parentId), ne(issueRows.id, issue.id)),
+          ),
+        ));
+      const reference: GitHubPullRequestReference = {
+        host: "github.com",
+        owner: cardRepo.owner,
+        repo: cardRepo.repo,
+        number: declared.pullRequestNumber,
+      };
+      return linked.some((row) => workProductNamesPullRequest(row, reference))
+        ? { reference }
+        : { verified: false, reason: "not_linked_to_sibling_or_parent", cardRepository };
+    };
+    // The merged state comes from GitHub once, before the write: a merged pull
+    // request cannot be unmerged, so the issue-row lock rechecks only the
+    // database facts. Any unreadable answer refuses the close.
+    const verifySupersededDeliveryMerged = async (
+      companyId: string,
+      reference: GitHubPullRequestReference,
+    ): Promise<SupersededDeliveryProof> => {
+      let details: PullRequestMergeDetails;
+      try {
+        details = await withGitHubReadDeadline((signal) => resolvePullRequestDetails(companyId, reference, signal));
+      } catch {
+        return { verified: false, reason: "github_unreadable" };
+      }
+      if (details.state === "merged") return { verified: true };
+      return { verified: false, reason: details.state === "open" ? "not_merged" : "github_unreadable" };
+    };
+    const proveSupersededDelivery = async (
+      issue: typeof existing,
+      declared: typeof requestedSupersededPullRequest,
+    ): Promise<SupersededDeliveryProof> => {
+      if (!declared) return { verified: false, reason: "declaration_missing" };
+      const located = await locateSupersededDelivery(db, issue, declared);
+      return "reference" in located ? verifySupersededDeliveryMerged(issue.companyId, located.reference) : located;
+    };
     const supersededCloseEligible =
       requestedTransitionStatus === "cancelled" &&
       req.actor.type !== "board" &&
       updateFields.deliveryRequirement === undefined
       ? await isSupersededCloseEligible(db, existing)
       : false;
+    const supersededDeliveryProof = supersededCloseEligible
+      ? await proveSupersededDelivery(existing, requestedSupersededPullRequest)
+      : undefined;
     const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
       ? { patch: {} }
       : applyIssueExecutionPolicyTransition({
@@ -26078,6 +26196,7 @@ export function issueRoutes(
         requestedStatus: requestedTransitionStatus,
       }),
       supersededCloseEligible,
+      supersededDeliveryProof,
       decidedStageIds: durableApprovals?.stageIds,
       decisionApprovedStageIds: durableApprovals?.decisionApprovedStageIds,
       decidedStagesHeadSha: durableApprovalBinding && "proof" in durableApprovalBinding ? durableApprovalBinding.proof.headSha : undefined,
@@ -27567,7 +27686,9 @@ export function issueRoutes(
         locked &&
         (
           updateFields.deliveryRequirement !== undefined ||
-          !(await isSupersededCloseEligible(tx as unknown as Db, locked))
+          !(await isSupersededCloseEligible(tx as unknown as Db, locked)) ||
+          !requestedSupersededPullRequest ||
+          !("reference" in (await locateSupersededDelivery(tx as unknown as Db, locked, requestedSupersededPullRequest)))
         )
       ) {
         throw conflict(

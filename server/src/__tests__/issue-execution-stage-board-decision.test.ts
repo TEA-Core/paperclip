@@ -25,6 +25,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
+import type * as GitHubExternalObjectProvider from "../services/github-external-object-provider.js";
+import type { CrossIssueInfluenceKind } from "../services/cross-issue-influence-limit.js";
 import {
   BOARD_STAGE_OVERRIDE_ECHO_WINDOW_SECONDS,
   findBoardStageOverrideEchoComment,
@@ -51,6 +53,44 @@ vi.mock("../services/merge-arming.js", async (importOriginal) => {
         pr: { owner: "TEA-Core", repo: "paperclip", number: 42 },
       };
     },
+  };
+});
+
+// The superseded-close proof reads the declared pull request through the
+// server's own GitHub read path. Only the network and the credential are
+// faked: the real resolver maps the responses below to a merge state.
+const githubPullRequests = vi.hoisted(() => ({
+  bodies: new Map<string, Record<string, unknown>>(),
+  unreadable: false as false | "error" | "hang",
+  reads: [] as string[],
+  /** The company each GitHub read asked a credential for. */
+  credentialCompanies: [] as string[],
+}));
+
+vi.mock("../services/github-external-object-provider.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof GitHubExternalObjectProvider>();
+  const createProvider = actual.createGitHubExternalObjectProvider;
+  return {
+    ...actual,
+    createGitHubExternalObjectProvider: (
+      db: Parameters<typeof createProvider>[0],
+      opts?: Parameters<typeof createProvider>[1],
+    ) => createProvider(db, opts ?? {
+      credentialProvider: (companyId: string) => {
+        githubPullRequests.credentialCompanies.push(companyId);
+        return { token: "gho_test", source: "company_secret", secretName: null };
+      },
+      fetch: async (url: string) => {
+        if (url === "https://api.github.com/graphql") {
+          return Response.json({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+        }
+        githubPullRequests.reads.push(url);
+        if (githubPullRequests.unreadable === "error") throw new Error("GitHub could not be reached");
+        if (githubPullRequests.unreadable === "hang") return new Promise<Response>(() => {});
+        const body = githubPullRequests.bodies.get(url);
+        return body ? Response.json(body) : Response.json({ message: "Not Found" }, { status: 404 });
+      },
+    }),
   };
 });
 
@@ -205,6 +245,8 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     noEligibleParticipant?: boolean;
     /** Back the card with a GitHub repo so the final delivery preflight runs. */
     repoBacked?: boolean;
+    /** Give the review card this parent card, inserted first in the same company. */
+    parentId?: string;
     deliveryRequirement?: "repository_delivery" | "record_only";
     pullRequestStatus?: "open" | "merged";
     publishedHeadSha?: string;
@@ -380,6 +422,16 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         providerRef: "/tmp/test",
       });
     }
+    if (opts.parentId) {
+      await db.insert(issues).values({
+        id: opts.parentId,
+        companyId,
+        identifier: "SUP-15805-2",
+        title: "Parent card",
+        status: "todo",
+        priority: "medium",
+      });
+    }
     await db.insert(issues).values({
       id: issueId,
       companyId,
@@ -387,6 +439,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       issueNumber: 1,
       title: "Board stage decision target",
       ...(executionWorkspaceId ? { executionWorkspaceId } : {}),
+      ...(opts.parentId ? { parentId: opts.parentId } : {}),
       status: opts.issueStatus ?? "in_review",
       priority: "medium",
       deliveryRequirement: opts.deliveryRequirement ?? "repository_delivery",
@@ -428,16 +481,209 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
   describe("PATCH superseded close eligibility", () => {
     const reviewerRunId = "77777777-7777-4777-8777-777777777777";
+    const parentIssueId = "a0000000-0000-4000-8000-000000000000";
+    const siblingIssueId = "a0000000-0000-4000-8000-000000000001";
+    const unrelatedIssueId = "a0000000-0000-4000-8000-000000000002";
+    const otherCompanyId = "b0000000-0000-4000-8000-000000000000";
+    const deliveringPullRequest = { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 1488 };
+    const deliveringPullRequestRead = "https://api.github.com/repos/TEA-Core/paperclip/pulls/1488";
+    const closeComment = "Superseded by delivery on the default branch.";
+
+    /** The finding the refusal names for each reason, as the engine words it. */
+    const proofFindings: Record<string, string> = {
+      declaration_missing: "No delivering pull request was declared.",
+      card_repository_unresolvable: "This card has no github.com delivery repository",
+      other_repository: "The declared pull request is in another repository.",
+      not_linked_to_sibling_or_parent:
+        "Neither the parent nor any sibling card of this company records the declared pull request",
+      not_merged: "GitHub reports the declared pull request as open or closed without a merge.",
+      github_unreadable: "GitHub gave no readable answer for the declared pull request.",
+    };
+
+    beforeEach(() => {
+      githubPullRequests.bodies.clear();
+      githubPullRequests.reads.length = 0;
+      githubPullRequests.credentialCompanies.length = 0;
+      githubPullRequests.unreadable = false;
+    });
 
     function closeRequest(
       issueId: string,
-      comment = "Superseded by delivery on the default branch.",
+      comment = closeComment,
       patch: Record<string, unknown> = {},
     ) {
       return request(app)
         .patch(`/api/issues/${issueId}`)
         .send({ status: "cancelled", comment, ...patch });
     }
+
+    function supersededCloseRequest(issueId: string, patch: Record<string, unknown> = {}) {
+      return closeRequest(issueId, closeComment, { supersededByPullRequest: deliveringPullRequest, ...patch });
+    }
+
+    async function seatReviewer(companyId: string, reviewerAgentId: string) {
+      await db.insert(heartbeatRuns).values({
+        id: reviewerRunId,
+        companyId,
+        agentId: reviewerAgentId,
+        status: "running",
+      });
+      currentActor = {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId,
+        source: "agent_key",
+        runId: reviewerRunId,
+      } as Express.Request["actor"];
+    }
+
+    function stubPullRequest(
+      body: Record<string, unknown>,
+      pullRequest: { owner: string; repo: string; pullRequestNumber: number } = deliveringPullRequest,
+    ) {
+      githubPullRequests.bodies.set(
+        `https://api.github.com/repos/${pullRequest.owner}/${pullRequest.repo}/pulls/${pullRequest.pullRequestNumber}`,
+        body,
+      );
+    }
+
+    function mergedPullRequest() {
+      return {
+        title: "Deliver the superseded work",
+        state: "closed",
+        merged: true,
+        merged_at: "2026-12-23T10:00:00Z",
+        merge_commit_sha: "c".repeat(40),
+        draft: false,
+        head: { ref: "SUP-2-branch", sha: "d".repeat(40), repo: { full_name: "TEA-Core/paperclip" } },
+        base: { ref: "main" },
+      };
+    }
+
+    async function seedCard(issueId: string, companyId: string, identifier: string, fields: { parentId?: string } = {}) {
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        identifier,
+        title: "Delivering card",
+        status: "done",
+        priority: "medium",
+        ...fields,
+      });
+    }
+
+    /** Record `pullRequest` as a `pull_request` work product of an existing card. */
+    async function linkPullRequest(
+      companyId: string,
+      issueId: string,
+      pullRequest: { owner: string; repo: string; pullRequestNumber: number } = deliveringPullRequest,
+    ) {
+      const url = `https://github.com/${pullRequest.owner}/${pullRequest.repo}/pull/${pullRequest.pullRequestNumber}`;
+      await db.insert(issueWorkProducts).values({
+        companyId,
+        issueId,
+        type: "pull_request",
+        provider: "github",
+        externalId: `${pullRequest.owner}/${pullRequest.repo}#${pullRequest.pullRequestNumber}`,
+        title: "Delivering pull request",
+        url,
+        status: "merged",
+      });
+    }
+
+    function readDecisions(issueId: string) {
+      return db
+        .select()
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, issueId));
+    }
+
+    async function expectRefused(response: { status: number; body: Record<string, unknown> }, reason: string) {
+      expect(response.status, JSON.stringify(response.body)).toBe(422);
+      expect(response.body.code).toBe("superseded_delivery_proof_unverified");
+      expect(response.body.details).toMatchObject({ reason });
+      expect(response.body.error).toContain(proofFindings[reason]!);
+      expect(response.body.error).toContain("Send supersededByPullRequest with the owner, repo and pullRequestNumber");
+      expect(response.body.error).toContain("merged on GitHub");
+      expect(response.body.error).toContain("sibling or the parent card of this company");
+    }
+
+    /**
+     * Nothing moved off the pending stage and nobody was woken for the card.
+     * The update route observes a write by a run that is not checked out on
+     * the card before it can refuse: `kinds` are the cross-issue influence
+     * observations it wrote, and they are the only activity rows the request
+     * leaves. The reviewer run these rows seat has no card in its context.
+     */
+    async function expectNothingRecorded(
+      issueId: string,
+      kinds: readonly CrossIssueInfluenceKind[] = ["update", "comment"],
+    ) {
+      expect(await readDecisions(issueId)).toHaveLength(0);
+      const [issue] = await db
+        .select({ status: issues.status, companyId: issues.companyId, identifier: issues.identifier })
+        .from(issues)
+        .where(eq(issues.id, issueId));
+      expect(issue?.status).toBe("in_review");
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
+      expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+
+      const [run] = await db
+        .select({ agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, reviewerRunId));
+      const activity = await db
+        .select({
+          companyId: activityLog.companyId,
+          actorType: activityLog.actorType,
+          actorId: activityLog.actorId,
+          agentId: activityLog.agentId,
+          runId: activityLog.runId,
+          responsibleUserId: activityLog.responsibleUserId,
+          action: activityLog.action,
+          entityType: activityLog.entityType,
+          entityId: activityLog.entityId,
+          details: activityLog.details,
+        })
+        .from(activityLog)
+        .where(eq(activityLog.entityId, issueId))
+        .orderBy(activityLog.createdAt);
+      expect(activity).toEqual(
+        kinds.map((kind, index) => ({
+          companyId: issue?.companyId,
+          actorType: "agent",
+          actorId: run?.agentId,
+          agentId: run?.agentId,
+          runId: reviewerRunId,
+          responsibleUserId: null,
+          action: "issue.cross_issue_influence_observed",
+          entityType: "issue",
+          entityId: issueId,
+          details: {
+            kind,
+            sourceIssueId: null,
+            targetIssueId: issueId,
+            targetIssueIdentifier: issue?.identifier ?? null,
+            count: index + 1,
+            cap: 20,
+            mode: "enforce",
+            enforceAt: "2026-08-11T00:00:00.000Z",
+            allowed: true,
+          },
+        })),
+      );
+    }
+
+    type LockTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+    /** A repo-backed review card under a parent, whose sibling delivered through the merged pull request. */
+    const seededSupersededClose = async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId);
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+      return { companyId, issueId };
+    };
 
     async function closeAndReadDecision(opts: SeedOptions = {}) {
       // These assertions concern the decision encoding, not agent wake
@@ -448,61 +694,391 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         ...opts,
         returnAssigneeUserId: USER_ID,
       });
-      await db.insert(heartbeatRuns).values({
-        id: reviewerRunId,
-        companyId,
-        agentId: reviewerAgentId,
-        status: "running",
-      });
-      currentActor = {
-        type: "agent",
-        agentId: reviewerAgentId,
-        companyId,
-        source: "agent_key",
-        runId: reviewerRunId,
-      } as Express.Request["actor"];
+      await seatReviewer(companyId, reviewerAgentId);
 
       const response = await closeRequest(issueId);
-      const [decision] = await db
-        .select()
-        .from(issueExecutionDecisions)
-        .where(eq(issueExecutionDecisions.issueId, issueId));
+      const [decision] = await readDecisions(issueId);
       return { response, decision };
     }
 
-    it("accepts a repository_delivery card with no pull request or published stamp", async () => {
-      const { response, decision } = await closeAndReadDecision();
+    it.each<[string, string, boolean]>([
+      ["sibling", siblingIssueId, true],
+      ["parent", parentIssueId, false],
+    ])("accepts a merged pull request that GitHub confirms on the %s card", async (_label, deliveringIssueId, seedDeliveringCard) => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      if (seedDeliveringCard) await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, deliveringIssueId);
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+      const [decision] = await readDecisions(issueId);
 
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(response.body.status).toBe("cancelled");
       expect(decision?.outcome).toBe("cancelled");
+      expect(githubPullRequests.reads).toContain(deliveringPullRequestRead);
+      expect(githubPullRequests.credentialCompanies).toContain(companyId);
+    });
+
+    it("matches the declaration and the link to the card's repository in any letter case", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId);
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId, {
+        supersededByPullRequest: { owner: "tea-core", repo: "PAPERCLIP", pullRequestNumber: 1488 },
+      });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect((await readDecisions(issueId))[0]?.outcome).toBe("cancelled");
+      expect(githubPullRequests.reads).toContain(deliveringPullRequestRead);
+    });
+
+    it.each([
+      // Capitals on the card's repository name; the link row is lower case.
+      ["capitals on the card, a url", "PaperClip", { url: "https://github.com/tea-core/paperclip/pull/1488" }],
+      ["capitals on the card, an externalId", "PaperClip", { url: null as string | null, externalId: "TEA-Core/paperclip#1488" }],
+      [
+        "capitals on the card, metadata",
+        "PaperClip",
+        { url: null as string | null, externalId: null as string | null, metadata: { repository: "tea-core/paperclip", prNumber: 1488 } },
+      ],
+      // Capitals on the link row; the card's repository name is lower case.
+      ["capitals on the link, a url", "paperclip", { url: "https://github.com/TEA-Core/PaperClip/pull/1488", externalId: null as string | null }],
+      ["capitals on the link, an externalId", "paperclip", { url: null as string | null, externalId: "TEA-Core/PaperClip#1488" }],
+      [
+        "capitals on the link, metadata",
+        "paperclip",
+        { url: null as string | null, externalId: null as string | null, metadata: { repo: "TEA-Core/PaperClip", number: 1488 } },
+      ],
+    ])("matches the card's repository name and the sibling link across letter case: %s", async (_label, cardRepo, columns) => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await db.update(executionWorkspaces).set({ repoUrl: `https://github.com/TEA-Core/${cardRepo}` });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId);
+      await db.update(issueWorkProducts).set(columns).where(eq(issueWorkProducts.issueId, siblingIssueId));
+      stubPullRequest(mergedPullRequest(), { owner: "TEA-Core", repo: cardRepo, pullRequestNumber: 1488 });
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect((await readDecisions(issueId))[0]?.outcome).toBe("cancelled");
+      expect(githubPullRequests.reads).toContain(`https://api.github.com/repos/TEA-Core/${cardRepo}/pulls/1488`);
+    });
+
+    it("trims the declared owner and repo before matching them", async () => {
+      const { issueId } = await seededSupersededClose();
+
+      const response = await supersededCloseRequest(issueId, {
+        supersededByPullRequest: { owner: "  TEA-Core ", repo: "\tpaperclip\n", pullRequestNumber: 1488 },
+      });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect((await readDecisions(issueId))[0]?.outcome).toBe("cancelled");
+    });
+
+    it("accepts a one-character owner and repository", async () => {
+      const short = { owner: "a", repo: "r", pullRequestNumber: 73 };
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await db.update(executionWorkspaces).set({ repoUrl: "https://github.com/a/r" });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId, short);
+      stubPullRequest(mergedPullRequest(), short);
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId, { supersededByPullRequest: short });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect((await readDecisions(issueId))[0]?.outcome).toBe("cancelled");
+      expect(githubPullRequests.reads).toEqual(["https://api.github.com/repos/a/r/pulls/73"]);
+    });
+
+    it.each([
+      ["zero", { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 0 }],
+      ["a negative number", { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: -1 }],
+      ["a fraction", { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 1.5 }],
+      ["a string", { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: "1488" }],
+      ["a blank owner", { owner: " ", repo: "paperclip", pullRequestNumber: 1488 }],
+      ["a blank repo", { owner: "TEA-Core", repo: " ", pullRequestNumber: 1488 }],
+      ["an owner that is a number", { owner: 7, repo: "paperclip", pullRequestNumber: 1488 }],
+      ["an owner that is false", { owner: false, repo: "paperclip", pullRequestNumber: 1488 }],
+      ["an owner that is null", { owner: null, repo: "paperclip", pullRequestNumber: 1488 }],
+      ["a repo that is a number", { owner: "TEA-Core", repo: 7, pullRequestNumber: 1488 }],
+      ["a repo that is false", { owner: "TEA-Core", repo: false, pullRequestNumber: 1488 }],
+      ["a repo that is null", { owner: "TEA-Core", repo: null, pullRequestNumber: 1488 }],
+      ["no repo", { owner: "TEA-Core", pullRequestNumber: 1488 }],
+      ["no owner", { repo: "paperclip", pullRequestNumber: 1488 }],
+      ["no pull request number", { owner: "TEA-Core", repo: "paperclip" }],
+      ["an unknown key", { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 1488, merged: true }],
+    ])("refuses a declaration with %s before any verification", async (_label, declaration) => {
+      const { issueId } = await seededSupersededClose();
+
+      const response = await supersededCloseRequest(issueId, { supersededByPullRequest: declaration });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(400);
+      // The schema refuses the body before the route observes the write.
+      await expectNothingRecorded(issueId, []);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a close that names no delivering pull request and leaves only the influence observations", async () => {
+      const wakeups: string[] = [];
+      const localApp = createApp({
+        executionStageWakeupEnqueue: async (agentId: string) => {
+          wakeups.push(agentId);
+          return { id: "wakeup-test" } as never;
+        },
+      });
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId);
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await request(localApp)
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "cancelled", comment: closeComment });
+      await expectRefused(response, "declaration_missing");
+
+      await expectNothingRecorded(issueId);
+      expect(wakeups).toEqual([]);
+      expect(githubPullRequests.reads).toEqual([]);
     });
 
     it("requires the stage holder to explain the superseding delivery", async () => {
-      const { companyId, issueId, reviewerAgentId } = await seedIssue();
-      await db.insert(heartbeatRuns).values({
-        id: reviewerRunId,
-        companyId,
-        agentId: reviewerAgentId,
-        status: "running",
-      });
-      currentActor = {
-        type: "agent",
-        agentId: reviewerAgentId,
-        companyId,
-        source: "agent_key",
-        runId: reviewerRunId,
-      } as Express.Request["actor"];
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await linkPullRequest(companyId, parentIssueId);
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
 
-      const response = await closeRequest(issueId, "   ");
+      const response = await closeRequest(issueId, "   ", { supersededByPullRequest: deliveringPullRequest });
 
       expect(response.status, JSON.stringify(response.body)).toBe(422);
       expect(response.body.error).toContain("requires a comment naming the superseding delivery");
-      const decisions = await db
-        .select()
-        .from(issueExecutionDecisions)
-        .where(eq(issueExecutionDecisions.issueId, issueId));
-      expect(decisions).toHaveLength(0);
+      expect(await readDecisions(issueId)).toHaveLength(0);
+    });
+
+    it.each<[string, Record<string, unknown> | null, string]>([
+      ["open", { state: "open", merged: false, merged_at: null }, "not_merged"],
+      ["closed without a merge", { state: "closed", merged: false, merged_at: null }, "not_merged"],
+      ["unknown to GitHub", null, "github_unreadable"],
+    ])("refuses a pull request GitHub reports %s", async (_label, body, reason) => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId);
+      if (body) stubPullRequest({ ...mergedPullRequest(), ...body });
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, reason);
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toContain(deliveringPullRequestRead);
+    });
+
+    it("refuses when the GitHub read fails", async () => {
+      const { issueId } = await seededSupersededClose();
+      githubPullRequests.unreadable = "error";
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "github_unreadable");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toContain(deliveringPullRequestRead);
+    });
+
+    it("refuses a GitHub read that never answers instead of holding the update open", async () => {
+      const { issueId } = await seededSupersededClose();
+      githubPullRequests.unreadable = "hang";
+      const startedAt = Date.now();
+
+      const response = await supersededCloseRequest(issueId);
+
+      expect(Date.now() - startedAt).toBeLessThan(15_000);
+      await expectRefused(response, "github_unreadable");
+      await expectNothingRecorded(issueId);
+    }, 20_000);
+
+    it("refuses a pull request in another repository before any GitHub read", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      const elsewhere = { owner: "TEA-Core", repo: "paperclip-fork", pullRequestNumber: 7 };
+      await linkPullRequest(companyId, siblingIssueId, elsewhere);
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId, { supersededByPullRequest: elsewhere });
+
+      await expectRefused(response, "other_repository");
+      expect(response.body.details).toMatchObject({ cardRepository: "TEA-Core/paperclip" });
+      expect(response.body.error).toContain("is in this card's repository (TEA-Core/paperclip)");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a card whose delivery repository is not on github.com before any GitHub read", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await db.update(executionWorkspaces).set({ repoUrl: "https://github.acme.test/TEA-Core/paperclip" });
+      await linkPullRequest(companyId, parentIssueId);
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "card_repository_unresolvable");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a declaration from another owner even when the repository name matches", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      const elsewhere = { owner: "Other-Owner", repo: "paperclip", pullRequestNumber: 1488 };
+      await linkPullRequest(companyId, siblingIssueId, elsewhere);
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId, { supersededByPullRequest: elsewhere });
+
+      await expectRefused(response, "other_repository");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a sibling link from another owner when the declaration names the card repository", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId, { ...deliveringPullRequest, owner: "Other-Owner" });
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a sibling link from another repository when the declaration names the card repository", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId, { ...deliveringPullRequest, repo: "paperclip-fork" });
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a sibling link to another pull request number", async () => {
+      const { companyId, issueId } = await seededSupersededClose();
+      await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, siblingIssueId));
+      await linkPullRequest(companyId, siblingIssueId, { ...deliveringPullRequest, pullRequestNumber: 7 });
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a merged pull request linked to an unrelated card before any GitHub read", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(unrelatedIssueId, companyId, "SUP-15805-4");
+      await linkPullRequest(companyId, unrelatedIssueId);
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("accepts a sibling link that names the pull request beside links to other pull requests", async () => {
+      const { companyId, issueId } = await seededSupersededClose();
+      await linkPullRequest(companyId, siblingIssueId, { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 7 });
+
+      const response = await supersededCloseRequest(issueId);
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect((await readDecisions(issueId))[0]?.outcome).toBe("cancelled");
+    });
+
+    it.each([
+      ["a url", { externalId: null as string | null }],
+      ["an externalId", { url: null as string | null }],
+      ["an externalId in another letter case", { url: null as string | null, externalId: "tea-core/PAPERCLIP#1488" }],
+      ["metadata repository and prNumber", { url: null as string | null, externalId: null as string | null, metadata: { repository: "TEA-Core/paperclip", prNumber: 1488 } }],
+      ["metadata repo and number", { url: null as string | null, externalId: null as string | null, metadata: { repo: "TEA-Core/paperclip", number: 1488 } }],
+      ["a metadata url", { url: null as string | null, externalId: null as string | null, metadata: { url: "https://github.com/TEA-Core/paperclip/pull/1488" } }],
+    ])("accepts a sibling link recorded only as %s", async (_label, columns) => {
+      const { issueId } = await seededSupersededClose();
+      await db.update(issueWorkProducts).set(columns).where(eq(issueWorkProducts.issueId, siblingIssueId));
+
+      const response = await supersededCloseRequest(issueId);
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect((await readDecisions(issueId))[0]?.outcome).toBe("cancelled");
+    });
+
+    it("refuses a link row recorded under another company before any GitHub read", async () => {
+      const { issueId } = await seededSupersededClose();
+      await db.insert(companies).values({ id: otherCompanyId, name: "Other Co", issuePrefix: "OTH" });
+      await db.update(issueWorkProducts).set({ companyId: otherCompanyId }).where(eq(issueWorkProducts.issueId, siblingIssueId));
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a card with no parent and no sibling before any GitHub read", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3");
+      await linkPullRequest(companyId, siblingIssueId);
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a merged pull request linked to another company's card before any GitHub read", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await db.insert(companies).values({ id: otherCompanyId, name: "Other Co", issuePrefix: "OTH" });
+      await db.update(issues).set({ companyId: otherCompanyId }).where(eq(issues.id, parentIssueId));
+      await linkPullRequest(companyId, parentIssueId);
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("leaves an ordinary cancellation of an eligible card untouched", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ noExecutionState: true });
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await closeRequest(issueId);
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body.status).toBe("cancelled");
+      expect(await readDecisions(issueId)).toHaveLength(0);
+      expect(githubPullRequests.reads).toEqual([]);
     });
 
     it.each([
@@ -510,11 +1086,12 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       ["open pull request", { pullRequestStatus: "open" as const }],
       ["merged pull request", { pullRequestStatus: "merged" as const }],
       ["published stamp", { publishedHeadSha: HEAD_A }],
-    ])("refuses the superseded encoding for %s", async (_label, options) => {
+    ])("keeps the changes_requested coercion for %s", async (_label, options) => {
       const { response, decision } = await closeAndReadDecision(options);
 
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(decision?.outcome).toBe("changes_requested");
+      expect(githubPullRequests.reads).toEqual([]);
     });
 
     it.each([
@@ -525,29 +1102,10 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         ...seedOptions,
         returnAssigneeUserId: USER_ID,
       });
-      await db.insert(heartbeatRuns).values({
-        id: reviewerRunId,
-        companyId,
-        agentId: reviewerAgentId,
-        status: "running",
-      });
-      currentActor = {
-        type: "agent",
-        agentId: reviewerAgentId,
-        companyId,
-        source: "agent_key",
-        runId: reviewerRunId,
-      } as Express.Request["actor"];
+      await seatReviewer(companyId, reviewerAgentId);
 
-      const response = await closeRequest(
-        issueId,
-        "Superseded by delivery on the default branch.",
-        { deliveryRequirement: "repository_delivery" },
-      );
-      const [decision] = await db
-        .select()
-        .from(issueExecutionDecisions)
-        .where(eq(issueExecutionDecisions.issueId, issueId));
+      const response = await supersededCloseRequest(issueId, { deliveryRequirement: "repository_delivery" });
+      const [decision] = await readDecisions(issueId);
 
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(decision?.outcome).toBe("changes_requested");
@@ -560,22 +1118,18 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       });
       currentActor = boardActor(companyId, { source: "mcp_oauth" });
 
-      const response = await closeRequest(issueId);
-      const decisions = await db
-        .select()
-        .from(issueExecutionDecisions)
-        .where(eq(issueExecutionDecisions.issueId, issueId));
+      const response = await supersededCloseRequest(issueId);
 
       expect(response.status, JSON.stringify(response.body)).toBe(403);
       expect(response.body.code).toBe("MCP_REVIEW_REQUIRED");
-      expect(decisions).toHaveLength(0);
+      expect(await readDecisions(issueId)).toHaveLength(0);
     });
 
     it.each([
-      ["delivery requirement", async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0], issueId: string) => {
+      ["delivery requirement", async (tx: LockTx, issueId: string) => {
         await tx.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, issueId));
       }],
-      ["pull request", async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0], issueId: string, companyId: string) => {
+      ["pull request", async (tx: LockTx, issueId: string, companyId: string) => {
         await tx.insert(issueWorkProducts).values({
           companyId,
           issueId,
@@ -586,27 +1140,20 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
           status: "open",
         });
       }],
+      ["delivering link", async (tx: LockTx) => {
+        await tx.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, siblingIssueId));
+      }],
+      ["delivery repository", async (tx: LockTx) => {
+        await tx.update(executionWorkspaces).set({ repoUrl: "https://github.com/TEA-Core/paperclip-fork" });
+      }],
     ])("refuses a concurrent %s change after preflight", async (_label, mutate) => {
-      const { companyId, issueId, reviewerAgentId } = await seedIssue();
-      await db.insert(heartbeatRuns).values({
-        id: reviewerRunId,
-        companyId,
-        agentId: reviewerAgentId,
-        status: "running",
-      });
-      currentActor = {
-        type: "agent",
-        agentId: reviewerAgentId,
-        companyId,
-        source: "agent_key",
-        runId: reviewerRunId,
-      } as Express.Request["actor"];
+      const { companyId, issueId } = await seededSupersededClose();
       let responsePromise: Promise<{ status: number; body: Record<string, unknown> }> | null = null;
 
       await db.transaction(async (tx) => {
         const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid()::int as pid`);
         await tx.execute(sql`select id from issues where id = ${issueId} for update`);
-        responsePromise = closeRequest(issueId).then((response) => response);
+        responsePromise = supersededCloseRequest(issueId).then((response) => response);
         await vi.waitFor(async () => {
           const [activity] = await db.execute<{ blocked: boolean }>(sql`
             select exists (
@@ -622,11 +1169,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       const response = await responsePromise!;
       expect(response.status, JSON.stringify(response.body)).toBe(409);
       expect(response.body.code).toBe("superseded_close_eligibility_conflict");
-      const decisions = await db
-        .select()
-        .from(issueExecutionDecisions)
-        .where(eq(issueExecutionDecisions.issueId, issueId));
-      expect(decisions).toHaveLength(0);
+      await expectNothingRecorded(issueId);
     });
   });
 
