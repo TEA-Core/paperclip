@@ -4,7 +4,7 @@ import { issues } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import {
-  clearAutoMergeDisarmRecord, dequeuePullRequest, disarmRecordEscalated, disableAutoMerge, fenceRevokedHead, INTERRUPTED_ARM_REASON,
+  clearAutoMergeDisarmRecord, dequeuePullRequest, disarmRecordEscalated, disableAutoMerge, fenceRevokedHead, fetchGitHubNodeId, INTERRUPTED_ARM_REASON,
   recordPendingAutoMergeDisarm, resolveGitHubTokenCandidatesForRepo, writeArmGate, type PendingAutoMergeDisarm,
 } from "./merge-arming.js";
 
@@ -107,7 +107,19 @@ async function attemptDisarm(
   try {
     const candidates = await resolveGitHubTokenCandidatesForRepo(db, row.companyId, record.owner, record.repo);
     tokens = candidates.map((candidate) => candidate.token);
-    for (const token of tokens) {
+    if (!record.nodeId) {
+      for (const candidate of candidates) {
+        const resolved = await fetchGitHubNodeId(candidate.token, record.owner, record.repo, record.number);
+        if (resolved.ok && resolved.nodeId) {
+          record = { ...record, nodeId: resolved.nodeId };
+          await recordPendingAutoMergeDisarm(db, row.companyId, row.id, record);
+          break;
+        }
+        error = `node id read failed (HTTP ${resolved.status})`;
+        if (resolved.status !== 401 && resolved.status !== 403) break;
+      }
+    }
+    for (const token of record.nodeId ? tokens : []) {
       const disabled = await disableAutoMerge(token, record.nodeId, { timeoutMs: disarmTiming.disableTimeoutMs });
       if (!disabled.success) {
         error = disabled.error ?? "unknown error";

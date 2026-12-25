@@ -7766,9 +7766,19 @@ export async function undoMergeArm(
   if (candidates.length === 0) {
     return { kind: "failed", message: `failed:auth_required: No GitHub token resolvable for ${pr.owner}/${pr.repo}` };
   }
-  // The durable undo is recorded BEFORE the node-id read: if that read
-  // fails, the card still carries the marker and a dequeue-owed record.
-  await recordMergeArmDisarmed(db, companyId, issueId);
+  const pendingOperatorUndo: PendingAutoMergeDisarm = {
+    owner: pr.owner,
+    repo: pr.repo,
+    number: pr.number,
+    nodeId: pr.nodeId ?? "",
+    headSha: null,
+    reason: "operator undo of the merge arm",
+    since: new Date().toISOString(),
+    attempts: 0,
+    lastError: null,
+    dequeueRequired: true,
+  };
+  await recordPendingOperatorUndo(db, companyId, issueId, pendingOperatorUndo);
   let nodeId = pr.nodeId;
   for (const candidate of candidates) {
     if (nodeId) break;
@@ -7779,10 +7789,9 @@ export async function undoMergeArm(
     }
     if ((nodeIdResult.status === 401 || nodeIdResult.status === 403) && candidate !== candidates[candidates.length - 1]) continue;
     await recordPendingAutoMergeDisarm(db, companyId, issueId, {
-      owner: pr.owner, repo: pr.repo, number: pr.number, nodeId: "",
-      headSha: null, reason: "operator undo of the merge arm: node id could not be resolved",
-      since: new Date().toISOString(), attempts: 0,
-      lastError: `node id read failed (HTTP ${nodeIdResult.status})`, dequeueRequired: true,
+      ...pendingOperatorUndo,
+      reason: "operator undo of the merge arm: node id could not be resolved",
+      lastError: `node id read failed (HTTP ${nodeIdResult.status})`,
     });
     return { kind: "failed", message: `failed:node_id_missing: Could not resolve GitHub node ID for linked PR (HTTP ${nodeIdResult.status})` };
   }
@@ -7791,19 +7800,9 @@ export async function undoMergeArm(
   }
   const existing = (card?.executionState as Record<string, unknown> | null)?.approvalStatus as Record<string, unknown> | null;
   const pending = existing?.autoMergeDisarm as PendingAutoMergeDisarm | undefined;
-  const pendingOperatorUndo: PendingAutoMergeDisarm = {
-    owner: pr.owner,
-    repo: pr.repo,
-    number: pr.number,
-    nodeId,
-    headSha: null,
-    reason: "operator undo of the merge arm",
-    since: new Date().toISOString(),
-    attempts: 0,
-    lastError: null,
-    dequeueRequired: true,
-  };
-  await recordPendingOperatorUndo(db, companyId, issueId, pendingOperatorUndo);
+  if (nodeId !== pendingOperatorUndo.nodeId) {
+    await recordPendingAutoMergeDisarm(db, companyId, issueId, { ...pendingOperatorUndo, nodeId });
+  }
   let lastFailure: string | null = null;
   for (const candidate of candidates) {
     const disabled = await disableAutoMerge(candidate.token, nodeId);

@@ -5215,6 +5215,32 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
       expect(approval?.mergeArmDisarmedAt).toBeTruthy();
       expect((approval?.autoMergeDisarm as Record<string, unknown>)?.dequeueRequired).toBe(true);
+
+      const mutations: string[] = [];
+      mockGhFetch.mockReset();
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) {
+          return { ok: true, status: 200, json: async () => ({ node_id: "PR_node_id_12345", head: { sha: GATE_HEAD } }), headers: new Headers() } as unknown as Response;
+        }
+        if (url === GRAPHQL_URL) {
+          const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+          mutations.push(query);
+          const data = query.includes("disablePullRequestAutoMerge")
+            ? { disablePullRequestAutoMerge: { clientMutationId: "d" } }
+            : { dequeuePullRequest: { clientMutationId: "q" } };
+          return { ok: true, status: 200, json: async () => ({ data }), headers: new Headers() } as unknown as Response;
+        }
+        if (url === POST_STATUS_URL(GATE_HEAD)) {
+          return { ok: true, status: 201, json: async () => ({}), headers: new Headers() } as unknown as Response;
+        }
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+
+      await expect(retryPendingAutoMergeDisarms(db)).resolves.toMatchObject({ checked: 1, disabled: 1, stillArmed: 0 });
+      expect(mutations.some((query) => query.includes("PR_node_id_12345") && query.includes("disablePullRequestAutoMerge"))).toBe(true);
+      expect(mutations.some((query) => query.includes("PR_node_id_12345") && query.includes("dequeuePullRequest"))).toBe(true);
+      const [settled] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(settled?.executionState).not.toHaveProperty("approvalStatus.autoMergeDisarm");
     });
 
     it("undo refuses when the card links multiple PRs", async () => {
