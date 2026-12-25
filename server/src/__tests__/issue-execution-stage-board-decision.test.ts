@@ -610,9 +610,10 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     /**
      * Nothing moved off the pending stage and nobody was woken for the card.
-     * The update route observes an agent's write on the card before it can
-     * refuse: `kinds` are the cross-issue influence observations it wrote, and
-     * they are the only activity rows the request leaves.
+     * The update route observes a write by a run that is not checked out on
+     * the card before it can refuse: `kinds` are the cross-issue influence
+     * observations it wrote, and they are the only activity rows the request
+     * leaves. The reviewer run these rows seat has no card in its context.
      */
     async function expectNothingRecorded(
       issueId: string,
