@@ -16282,7 +16282,7 @@ export function issueRoutes(
 
     // Only a completed disarm is a success. A skip undid nothing, so the
     // operator must not read it as one: answer 409 for a skip.
-    res.status(outcome.kind === "failed" ? 502 : outcome.kind === "skipped" && !outcome.message.startsWith("disarmed:") ? 409 : 200).json({
+    res.status(outcome.kind === "failed" ? 502 : outcome.kind === "skipped" ? 409 : 200).json({
       outcome: outcome.kind,
       message: outcome.message,
     });

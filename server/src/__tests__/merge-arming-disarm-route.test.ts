@@ -145,12 +145,12 @@ describeEmbeddedPostgres("merge-arming disarm route", () => {
     const seeded = await seed("owner");
     currentActor = boardActor(seeded);
     mockUndoMergeArm.mockResolvedValue({
-      kind: "skipped",
+      kind: "disarmed",
       message: "disarmed: Auto-merge disabled and TEA-Core/paperclip#1 removed from the merge queue",
     });
     const res = await request(app()).post(`/api/issues/${seeded.issueId}/merge-arming/disarm`).send({});
     expect(res.status).toBe(200);
-    expect(res.body.outcome).toBe("skipped");
+    expect(res.body.outcome).toBe("disarmed");
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, seeded.issueId));
     expect(comments.some((row) => row.body.includes("[Merge-arming] disarmed:"))).toBe(true);
     const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, seeded.issueId));
@@ -161,7 +161,7 @@ describeEmbeddedPostgres("merge-arming disarm route", () => {
     const seeded = await seed("admin");
     currentActor = boardActor(seeded);
     mockUndoMergeArm.mockResolvedValue({
-      kind: "skipped",
+      kind: "disarmed",
       message: "disarmed: Auto-merge disabled and TEA-Core/paperclip#1 removed from the merge queue",
     });
     const res = await request(app()).post(`/api/issues/${seeded.issueId}/merge-arming/disarm`).send({});

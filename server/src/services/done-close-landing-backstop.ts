@@ -1855,7 +1855,7 @@ export function createDoneCloseLandingBackstopService(
         if (disabled.success && dequeued.success) await armRecord.forget();
         // An accepted arm that could not be turned off stays on the card and is retried every reconciler tick.
         const takenBack = disabled.success && dequeued.success;
-        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, issueId, pr, nodeId, authorizedHeadSha, armRecord.since, takeBackReason, disabled.success ? dequeued.error : disabled.error, Boolean(gateChanged));
+        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, issueId, pr, nodeId, authorizedHeadSha, armRecord.generation, takeBackReason, disabled.success ? dequeued.error : disabled.error, Boolean(gateChanged));
         const where = { companyId, pr: `${pr.owner}/${pr.repo}#${pr.number}`, changed: takeBackReason, disabled: disabled.success, disableError: disabled.error, kept };
         if (takenBack) {
           logger.warn(where, "done-close backstop: re-enqueue taken back — the card's authority changed while auto-merge was being enabled");

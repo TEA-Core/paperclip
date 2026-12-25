@@ -4958,7 +4958,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
         throw new Error(`unmocked ghFetch URL: ${url}`);
       });
       const outcome = await undoMergeArm(db, companyId, issueId);
-      expect(outcome.kind).toBe("skipped");
+      expect(outcome.kind).toBe("disarmed");
       expect(outcome.message).toContain("removed from the merge queue");
       expect(durableIntentSeen).toBe(true);
       expect(bodies.some((b) => b.includes("disablePullRequestAutoMerge"))).toBe(true);
@@ -5052,7 +5052,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
 
       const outcome = await undoMergeArm(db, companyId, issueId);
 
-      expect(outcome.kind).toBe("skipped");
+      expect(outcome.kind).toBe("disarmed");
       expect(outcome.message).toContain("removed from the merge queue");
       expect(callsByToken.get("Bearer token-first")?.some((query) => query.includes(refusedMutation))).toBe(true);
       expect(callsByToken.get("Bearer token-second")?.some((query) => query.includes("disablePullRequestAutoMerge"))).toBe(true);
@@ -5416,6 +5416,8 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
         reason: "arm in flight", since,
         attempts: 0, lastError: null, state: "in_flight", token: "arm-token-1", dequeueRequired: true,
       });
+      const [before] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const beforeGeneration = ((((before?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>)?.autoMergeDisarm as Record<string, unknown>).generation);
       mockGhFetch.mockImplementation(async (url: string) => {
         if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) return { ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response;
         throw new Error(`unmocked ghFetch URL: ${url}`);
@@ -5425,7 +5427,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
       expect(approval?.autoMergeDisarm).toMatchObject({ state: "in_flight", dequeueRequired: true });
-      expect((approval?.autoMergeDisarm as Record<string, unknown>).since).not.toBe(since);
+      expect((approval?.autoMergeDisarm as Record<string, unknown>).generation).not.toBe(beforeGeneration);
     });
 
     it("an undo always advances an existing pending record's generation", async () => {
@@ -5436,6 +5438,8 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
         reason: "take-back owed", since,
         attempts: 1, lastError: "x", state: "pending", dequeueRequired: true,
       });
+      const [before] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const beforeGeneration = ((((before?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>)?.autoMergeDisarm as Record<string, unknown>).generation);
       mockGhFetch.mockImplementation(async (url: string) => {
         if (url === GRAPHQL_URL) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
         throw new Error(`unmocked ghFetch URL: ${url}`);
@@ -5444,7 +5448,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.message).toContain("disarmed:");
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
-      expect(Date.parse(String((approval?.autoMergeDisarm as Record<string, unknown>).since))).toBeGreaterThan(Date.parse(since));
+      expect((approval?.autoMergeDisarm as Record<string, unknown>).generation).not.toBe(beforeGeneration);
     });
 
     it("an undo leaves a foreign pull request's in-flight record alone", async () => {
@@ -5497,9 +5501,9 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       const [mid] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const midRecord = ((mid?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>)?.autoMergeDisarm as Record<string, unknown>;
       expect(midRecord).toMatchObject({ state: "in_flight", dequeueRequired: true });
-      expect(midRecord.since).not.toBe(since);
+      expect(midRecord.generation).toEqual(expect.any(String));
       releaseRead();
-      await expect(undoing).resolves.toMatchObject({ kind: "skipped" });
+      await expect(undoing).resolves.toMatchObject({ kind: "disarmed" });
     });
 
     it("an undo whose disable fails during an in-flight arm keeps the in-flight record", async () => {
@@ -5642,9 +5646,11 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
         owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
         reason: "arm in flight", since, attempts: 0, lastError: null, state: "in_flight",
       });
+      const [seeded] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const generation = String(((((seeded?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>)?.autoMergeDisarm as Record<string, unknown>).generation));
       await keepAutoMergeDisarmPending(db, companyId, issueId,
         { owner: OWNER, repo: REPO, number: 42 }, "PR_node_id_12345", GATE_HEAD,
-        since, "the merge gates changed while auto-merge was being enabled", "merge-queue removal failed (HTTP 502)", true);
+        generation, "the merge gates changed while auto-merge was being enabled", "merge-queue removal failed (HTTP 502)", true);
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
       expect(approval?.autoMergeDisarm).toMatchObject({ dequeueRequired: true, state: "pending", nodeId: "PR_node_id_12345" });
@@ -5656,13 +5662,20 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       const undoSince = new Date().toISOString();
       await recordPendingAutoMergeDisarm(db, companyId, issueId, {
         owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "arm in flight", since: armSince,
+        attempts: 0, lastError: null, state: "in_flight",
+      });
+      const [arm] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const armGeneration = String(((((arm?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>)?.autoMergeDisarm as Record<string, unknown>).generation));
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
         reason: "operator undo during an in-flight arm", since: undoSince,
         attempts: 0, lastError: null, state: "in_flight", dequeueRequired: true,
       });
 
       await keepAutoMergeDisarmPending(db, companyId, issueId,
         { owner: OWNER, repo: REPO, number: 42 }, "PR_node_id_12345", GATE_HEAD,
-        armSince, "authority changed", "HTTP 502", false);
+        armGeneration, "authority changed", "HTTP 502", false);
 
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
