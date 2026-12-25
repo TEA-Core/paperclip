@@ -908,6 +908,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
       await expectRefused(response, "other_repository");
       expect(response.body.details).toMatchObject({ cardRepository: "TEA-Core/paperclip" });
+      expect(response.body.error).toContain("is in this card's repository (TEA-Core/paperclip)");
       await expectNothingRecorded(issueId);
       expect(githubPullRequests.reads).toEqual([]);
     });
