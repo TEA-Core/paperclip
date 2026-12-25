@@ -2481,8 +2481,10 @@ parent or a sibling card of the same company records it as a `pull_request`
 work product. The free comment is never parsed for the proof. A missing or
 unverifiable proof is refused with 422 `superseded_delivery_proof_unverified`
 (`details.reason` names the fact that failed) and never falls back to the
-`changes_requested` decision: nothing is recorded and the return assignee is
-not woken. A non-empty comment is still required. Paperclip
+`changes_requested` decision. A refusal changes no issue, decision, comment
+or wake, so the return assignee is not woken. The cross-issue influence
+observations that the update route records for every agent write are still
+recorded. A non-empty comment is still required. Paperclip
 records a `cancelled` stage-decision outcome, preserves the completed-stage
 set, and does not wake the return assignee or expose the decision as an
 approval. A `record_only` card, any own pull-request work product (open or

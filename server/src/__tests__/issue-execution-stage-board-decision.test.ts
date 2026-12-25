@@ -26,6 +26,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import type * as GitHubExternalObjectProvider from "../services/github-external-object-provider.js";
+import type { CrossIssueInfluenceKind } from "../services/cross-issue-influence-limit.js";
 import {
   BOARD_STAGE_OVERRIDE_ECHO_WINDOW_SECONDS,
   findBoardStageOverrideEchoComment,
@@ -607,13 +608,69 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       expect(response.body.error).toContain("sibling or the parent card of this company");
     }
 
-    /** Nothing moved off the pending stage and nobody was woken for the card. */
-    async function expectNothingRecorded(issueId: string) {
+    /**
+     * Nothing moved off the pending stage and nobody was woken for the card.
+     * The update route observes an agent's write on the card before it can
+     * refuse: `kinds` are the cross-issue influence observations it wrote, and
+     * they are the only activity rows the request leaves.
+     */
+    async function expectNothingRecorded(
+      issueId: string,
+      kinds: readonly CrossIssueInfluenceKind[] = ["update", "comment"],
+    ) {
       expect(await readDecisions(issueId)).toHaveLength(0);
-      const [issue] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+      const [issue] = await db
+        .select({ status: issues.status, companyId: issues.companyId, identifier: issues.identifier })
+        .from(issues)
+        .where(eq(issues.id, issueId));
       expect(issue?.status).toBe("in_review");
       expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
       expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+
+      const [run] = await db
+        .select({ agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, reviewerRunId));
+      const activity = await db
+        .select({
+          companyId: activityLog.companyId,
+          actorType: activityLog.actorType,
+          actorId: activityLog.actorId,
+          agentId: activityLog.agentId,
+          runId: activityLog.runId,
+          responsibleUserId: activityLog.responsibleUserId,
+          action: activityLog.action,
+          entityType: activityLog.entityType,
+          entityId: activityLog.entityId,
+          details: activityLog.details,
+        })
+        .from(activityLog)
+        .where(eq(activityLog.entityId, issueId))
+        .orderBy(activityLog.createdAt);
+      expect(activity).toEqual(
+        kinds.map((kind, index) => ({
+          companyId: issue?.companyId,
+          actorType: "agent",
+          actorId: run?.agentId,
+          agentId: run?.agentId,
+          runId: reviewerRunId,
+          responsibleUserId: null,
+          action: "issue.cross_issue_influence_observed",
+          entityType: "issue",
+          entityId: issueId,
+          details: {
+            kind,
+            sourceIssueId: null,
+            targetIssueId: issueId,
+            targetIssueIdentifier: issue?.identifier ?? null,
+            count: index + 1,
+            cap: 20,
+            mode: "enforce",
+            enforceAt: "2026-08-11T00:00:00.000Z",
+            allowed: true,
+          },
+        })),
+      );
     }
 
     type LockTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -740,11 +797,12 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       const response = await supersededCloseRequest(issueId, { supersededByPullRequest: declaration });
 
       expect(response.status, JSON.stringify(response.body)).toBe(400);
-      await expectNothingRecorded(issueId);
+      // The schema refuses the body before the route observes the write.
+      await expectNothingRecorded(issueId, []);
       expect(githubPullRequests.reads).toEqual([]);
     });
 
-    it("refuses a close that names no delivering pull request and records nothing", async () => {
+    it("refuses a close that names no delivering pull request and leaves only the influence observations", async () => {
       const wakeups: string[] = [];
       const localApp = createApp({
         executionStageWakeupEnqueue: async (agentId: string) => {
@@ -1033,7 +1091,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       const response = await responsePromise!;
       expect(response.status, JSON.stringify(response.body)).toBe(409);
       expect(response.body.code).toBe("superseded_close_eligibility_conflict");
-      expect(await readDecisions(issueId)).toHaveLength(0);
+      await expectNothingRecorded(issueId);
     });
   });
 
