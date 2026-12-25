@@ -5,7 +5,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import {
   clearAutoMergeDisarmRecordSince, dequeuePullRequest, disarmRecordEscalated, disableAutoMerge, fenceRevokedHead, fetchGitHubNodeId, INTERRUPTED_ARM_REASON,
-  recordPendingAutoMergeDisarm, resolveGitHubTokenCandidatesForRepo, writeArmGate, type PendingAutoMergeDisarm,
+  recordPendingAutoMergeDisarmSince, resolveGitHubTokenCandidatesForRepo, writeArmGate, type PendingAutoMergeDisarm,
 } from "./merge-arming.js";
 
 // A tick deletes only the record it read: a newer take-back recorded while
@@ -90,7 +90,7 @@ async function attemptDisarm(
       });
       return "disabled";
     }
-    await recordPendingAutoMergeDisarm(db, row.companyId, row.id, { ...record, attempts: record.attempts + 1, lastError: closed.error, lastAttemptAt: new Date().toISOString() });
+    await recordPendingAutoMergeDisarmSince(db, row.companyId, row.id, record.since, { ...record, attempts: record.attempts + 1, lastError: closed.error, lastAttemptAt: new Date().toISOString() });
     logger.error({ ...gateWhere, error: closed.error, attempts: record.attempts + 1 }, "arm gate could not be closed: the arm is settled but the head stays unmergeable until the closing status is written; it will be retried");
     return "still-armed";
   }
@@ -101,7 +101,7 @@ async function attemptDisarm(
     // process sent is accepted by GitHub after the grace (its calls are aborted after ENABLE_ATTEMPT_TIMEOUT_MS each, ENABLE_WORST_CASE_MS in all).
     if (Date.now() - Date.parse(record.since) < disarmTiming.inFlightGraceMs) return "waiting";
     record = { ...record, state: "pending", reason: INTERRUPTED_ARM_REASON };
-    await recordPendingAutoMergeDisarm(db, row.companyId, row.id, record);
+    await recordPendingAutoMergeDisarmSince(db, row.companyId, row.id, record.since, record);
   }
   const where = { issueId: row.id, identifier: row.identifier, pr: `${record.owner}/${record.repo}#${record.number}`, since: record.since };
   let error: string | null = "no GitHub token candidate";
@@ -114,7 +114,7 @@ async function attemptDisarm(
         const resolved = await fetchGitHubNodeId(candidate.token, record.owner, record.repo, record.number);
         if (resolved.ok && resolved.nodeId) {
           record = { ...record, nodeId: resolved.nodeId };
-          await recordPendingAutoMergeDisarm(db, row.companyId, row.id, record);
+          await recordPendingAutoMergeDisarmSince(db, row.companyId, row.id, record.since, record);
           break;
         }
         error = `node id read failed (HTTP ${resolved.status})`;
@@ -146,7 +146,7 @@ async function attemptDisarm(
     // sweep goes on with `gateClosing` and the head stays unmergeable).
     const closed = await writeArmGate(tokens, record, "closed");
     if (!closed.written) {
-      await recordPendingAutoMergeDisarm(db, row.companyId, row.id, { ...record, attempts: record.attempts + 1, lastError: closed.error, lastAttemptAt: new Date().toISOString(), gateClosing: true, reason: "auto-merge is off; the arm gate is still open" });
+      await recordPendingAutoMergeDisarmSince(db, row.companyId, row.id, record.since, { ...record, attempts: record.attempts + 1, lastError: closed.error, lastAttemptAt: new Date().toISOString(), gateClosing: true, reason: "auto-merge is off; the arm gate is still open" });
       logger.error({ ...where, error: closed.error }, "pending auto-merge disarm: GitHub confirmed auto-merge is off but the arm gate could not be closed; the head stays unmergeable until it is");
       return "still-armed";
     }
@@ -165,7 +165,7 @@ async function attemptDisarm(
   if (moot && !/\bmerged\b/i.test(error)) {
     const closed = await writeArmGate(tokens, record, "closed");
     if (!closed.written) {
-      await recordPendingAutoMergeDisarm(db, row.companyId, row.id, { ...record, attempts, lastError: closed.error, lastAttemptAt: new Date().toISOString(), gateClosing: true, reason: "the PR is closed; the arm gate is still open" });
+      await recordPendingAutoMergeDisarmSince(db, row.companyId, row.id, record.since, { ...record, attempts, lastError: closed.error, lastAttemptAt: new Date().toISOString(), gateClosing: true, reason: "the PR is closed; the arm gate is still open" });
       logger.error({ ...where, error: closed.error }, "pending auto-merge disarm: the PR is closed but the arm gate could not be closed; the head stays unmergeable until it is");
       return "still-armed";
     }
@@ -179,7 +179,7 @@ async function attemptDisarm(
   const fence = fencing ? await fenceRevokedHead(tokens, record) : null;
   const fenceFields = fence ? (fence.fenced ? { fencedAt: new Date().toISOString(), fenceError: null } : { fenceError: fence.error }) : {};
   if (moot) await clearRecord(db, row.companyId, row.id, record.since);
-  else await recordPendingAutoMergeDisarm(db, row.companyId, row.id, { ...record, attempts, lastError: error, lastAttemptAt: new Date().toISOString(), ...fenceFields, ...(escalating ? { escalatedAt: new Date().toISOString() } : {}) });
+  else await recordPendingAutoMergeDisarmSince(db, row.companyId, row.id, record.since, { ...record, attempts, lastError: error, lastAttemptAt: new Date().toISOString(), ...fenceFields, ...(escalating ? { escalatedAt: new Date().toISOString() } : {}) });
   if (fence?.fenced) {
     logger.warn({ ...where, attempts }, "pending auto-merge disarm: the head's paperclip/approved is now failure, so the armed PR cannot merge while the take-back is retried");
     await logActivity(db, {

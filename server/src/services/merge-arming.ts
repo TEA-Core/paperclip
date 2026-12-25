@@ -1378,6 +1378,27 @@ export async function recordPendingAutoMergeDisarm(db: Db, companyId: string, is
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
 }
 
+export async function recordPendingAutoMergeDisarmSince(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  expectedSince: string,
+  record: PendingAutoMergeDisarm,
+): Promise<void> {
+  const patch = JSON.stringify({ autoMergeDisarm: record });
+  await db
+    .update(issues)
+    .set({
+      executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
+        coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) || ${patch}::jsonb)`,
+    })
+    .where(and(
+      eq(issues.companyId, companyId),
+      eq(issues.id, issueId),
+      sql`${RECORD_PATH} ->> 'since' = ${expectedSince}`,
+    ));
+}
+
 /** True for the outcome of an arm that `openArmRecord` refused: nothing was sent to GitHub. */
 export function isArmRecordRefusal(message: string): boolean {
   return /^(?:failed:disarm-record-unavailable|skipped:arm-in-progress|failed:disarm-escalated|failed:disarm-backlog-full|failed:arm-gate-unavailable):/.test(message);
@@ -7813,14 +7834,16 @@ export async function undoMergeArm(
     dequeueRequired: true,
   };
   if (inFlightUnsettled && existingForPr) {
-    await recordPendingOperatorUndo(db, companyId, issueId, {
+    pendingOperatorUndo = {
       ...existingForPr,
       dequeueRequired: true,
       reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles",
-    });
+    };
+    await recordPendingOperatorUndo(db, companyId, issueId, pendingOperatorUndo);
   } else {
     await recordPendingOperatorUndo(db, companyId, issueId, pendingOperatorUndo);
   }
+  const operatorUndoSince = pendingOperatorUndo.since;
   let nodeId = pr.nodeId;
   for (const candidate of candidates) {
     if (nodeId) break;
@@ -7830,7 +7853,7 @@ export async function undoMergeArm(
       break;
     }
     if ((nodeIdResult.status === 401 || nodeIdResult.status === 403) && candidate !== candidates[candidates.length - 1]) continue;
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, inFlightUnsettled && existingForPr
+    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, inFlightUnsettled && existingForPr
       ? { ...existingForPr, dequeueRequired: true, lastError: `node id read failed (HTTP ${nodeIdResult.status})`, reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles" }
       : {
           ...pendingOperatorUndo,
@@ -7844,7 +7867,7 @@ export async function undoMergeArm(
   }
   if (nodeId !== pendingOperatorUndo.nodeId) {
     pendingOperatorUndo = { ...pendingOperatorUndo, nodeId };
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, pendingOperatorUndo);
+    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, pendingOperatorUndo);
   }
   let lastFailure: string | null = null;
   for (const candidate of candidates) {
@@ -7852,13 +7875,13 @@ export async function undoMergeArm(
     const dequeued = await dequeuePullRequest(candidate.token, nodeId);
     if (disabled.success && dequeued.success) {
       if (inFlightUnsettled && existingForPr) {
-        await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, {
           ...existingForPr,
           dequeueRequired: true,
           reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles",
         });
       } else {
-        await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, {
           ...pendingOperatorUndo,
           reason: "operator undo succeeded; the arm gate is still open",
           gateClosing: true,
@@ -7877,7 +7900,7 @@ export async function undoMergeArm(
     break;
   }
   if (lastFailure) {
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, inFlightUnsettled && existingForPr
+    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, inFlightUnsettled && existingForPr
       ? { ...existingForPr, dequeueRequired: true, lastError: lastFailure, reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles" }
       : {
           ...pendingOperatorUndo,

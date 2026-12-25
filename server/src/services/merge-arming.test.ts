@@ -5369,6 +5369,36 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(approval?.autoMergeDisarm).toMatchObject({ since: newerSince });
     });
 
+    it("a failed disarm tick does not overwrite a newer record", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "take-back owed", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: "x", state: "pending", dequeueRequired: true,
+      });
+      const newerSince = new Date().toISOString();
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === GRAPHQL_URL) {
+          const query = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+          if (query.includes("disablePullRequestAutoMerge")) {
+            await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+              owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+              reason: "newer operator undo", since: newerSince,
+              attempts: 0, lastError: null, state: "pending", dequeueRequired: true,
+            });
+            return { ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response;
+          }
+        }
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+
+      await retryPendingAutoMergeDisarms(db);
+
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ since: newerSince, reason: "newer operator undo", attempts: 0 });
+    });
+
     it("an undo that cannot read the node id leaves an in-flight record untouched", async () => {
       const issueId = await insertIssue();
       await db.update(issues).set({
