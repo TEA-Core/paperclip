@@ -14,4 +14,4 @@ The production ledger contains 244 `repair` rows and seven `restamp` rows. Clean
 
 Seven upstream SQL migrations are byte-identical after renumbering to fork `0587`–`0593`. The final snapshot set is exactly `0572`, `0573`, `0586`, `0591`, and `0593`. Migration `0589` retains its captain-approved conditional scope: Main must capture the preimage, record a full pre-deploy database dump, and prove restore before deployment.
 
-The landed report-lock proof remains byte-identical. No reporting-policy admission, live production migration, deployment, enablement of an experimental switch, or deliberately broken-feature monitor is claimed by this evidence.
+The captain vouched on 2026-12-25 at 04:48Z for exactly lock SHA-256 `8d0d3326609b2fc0925efdfe9260481026e88c90598590baebfc1c5495e44c5d`. The trusted reviewed-lock record and generated SDK registry pin admit that hash without changing lockfile bytes. No live production migration, deployment, or experimental-switch enablement is claimed; the deliberately broken-feature monitor ran only against loopback fixtures.
