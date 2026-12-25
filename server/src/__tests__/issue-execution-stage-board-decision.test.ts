@@ -927,6 +927,60 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       expect(githubPullRequests.reads).toEqual([]);
     });
 
+    it("refuses a declaration from another owner even when the repository name matches", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      const elsewhere = { owner: "Other-Owner", repo: "paperclip", pullRequestNumber: 1488 };
+      await linkPullRequest(companyId, siblingIssueId, elsewhere);
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId, { supersededByPullRequest: elsewhere });
+
+      await expectRefused(response, "other_repository");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a sibling link from another owner when the declaration names the card repository", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId, { ...deliveringPullRequest, owner: "Other-Owner" });
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a sibling link from another repository when the declaration names the card repository", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId, { ...deliveringPullRequest, repo: "paperclip-fork" });
+      stubPullRequest(mergedPullRequest());
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
+    it("refuses a sibling link to another pull request number", async () => {
+      const { companyId, issueId } = await seededSupersededClose();
+      await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, siblingIssueId));
+      await linkPullRequest(companyId, siblingIssueId, { ...deliveringPullRequest, pullRequestNumber: 7 });
+
+      const response = await supersededCloseRequest(issueId);
+
+      await expectRefused(response, "not_linked_to_sibling_or_parent");
+      await expectNothingRecorded(issueId);
+      expect(githubPullRequests.reads).toEqual([]);
+    });
+
     it("refuses a merged pull request linked to an unrelated card before any GitHub read", async () => {
       const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
       await seedCard(unrelatedIssueId, companyId, "SUP-15805-4");
