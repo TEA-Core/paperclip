@@ -2604,6 +2604,61 @@ describe("worktree helpers", () => {
     }
   });
 
+  it("resolves the running user's own directory in a worktree at the filesystem root", async () => {
+    const rootPath = path.parse(process.cwd()).root;
+    const configPath = path.join(rootPath, ".paperclip", `uid-${RUNNING_UID}`, "config.json");
+    const regularFile = fs.lstatSync(fileURLToPath(import.meta.url));
+    vi.resetModules();
+    vi.doMock("node:fs", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:fs")>();
+      return {
+        ...actual,
+        realpathSync: Object.assign((target: string) => target === configPath ? target : actual.realpathSync(target), actual.realpathSync),
+        lstatSync: (target: string) => target === configPath ? regularFile : actual.lstatSync(target),
+      };
+    });
+    try {
+      const { resolveWorktreeReseedTargetConfig: resolveTarget } = await import("../commands/worktree.js");
+      expect(resolveTarget(configPath)).toMatchObject({ rootPath, configPath });
+    } finally {
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
+  });
+
+  it("rejects the uid-0 directory where the platform reports no uid", () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-no-uid-"));
+    const configPath = path.join(tempRoot, "repo", ".paperclip", "uid-0", "config.json");
+    const getuid = Object.getOwnPropertyDescriptor(process, "getuid")!;
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, "{}\n");
+      Object.defineProperty(process, "getuid", { ...getuid, value: undefined });
+      expect(() => resolveWorktreeReseedTargetConfig(configPath)).toThrow("must be the running user's own state directory");
+    } finally {
+      Object.defineProperty(process, "getuid", getuid);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a --to-config value that starts with a dash as a path", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "paperclip-worktree-reseed-target-dash-"));
+    const relativePath = path.join("-repo", ".paperclip", `uid-${OTHER_UID}`, "config.json");
+    const originalCwd = process.cwd();
+    try {
+      fs.mkdirSync(path.dirname(path.join(tempRoot, relativePath)), { recursive: true });
+      fs.writeFileSync(path.join(tempRoot, relativePath), "{}\n");
+      process.chdir(tempRoot);
+      const program = new Command().exitOverride();
+      registerWorktreeCommands(program);
+      await expect(program.parseAsync(["worktree", "reseed", "--from-config", "source.json", "--to-config", relativePath, "--yes"], { from: "user" }))
+        .rejects.toThrow("must be the running user's own state directory");
+    } finally {
+      process.chdir(originalCwd);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     { variant: "missing", message: /^Reseed target config not found at / },
     { variant: "directory", message: /^Reseed target config is not a regular file at / },
