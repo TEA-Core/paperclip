@@ -8,7 +8,7 @@ This list is pinned through reviewed head `b88770d5383b4c136bf63b6a545ce97624983
 |---|---|
 | `48f006035d59e01fa9f2803df776896df2df56fc` | Original true merge: stacked 6c `112c1fc423af7403e7f91645cddacc381c559ce1` plus upstream `e0649ffc3e679a3915c73adb6ac0adc39fd1595d`; all 118 conflicts resolved here. |
 | `7fcbbd11381d782831282f47beadf88ffcc5f43c` | Carrier of landed 6c/fold tip `ac9f0e76302a851a5a4e00570734d0428ded38a1`; 15 conflicts resolved in the merge. |
-| `bf95be2c9d30266c822d00e39d4b2e31cfdde939` | Conflict-only carrier of `0eea8444e3d1426ae264ce1543e1c4e3740b63d2`; one GitHub review-publication test changed. |
+| `bf95be2c9d30266c822d00e39d4b2e31cfdde939` | Carrier of `0eea8444e3d1426ae264ce1543e1c4e3740b63d2`; merge-tree reproduction had zero conflicts and one GitHub review-publication test changed. |
 | `356263255b873f162497dc97070ba620e5e4bdc2` | Carrier of `0afdc9708ca344270b4af3d868351c3cb5d540f8`; generated source-SDK registry resolved to the merged constants blob. |
 | `f384ceabf4d462fb0c45425d67ec43384f29f8ec` | Carrier of test-only fold tip `f3622a07ddf1599e4814eee1f9d0cbaf2ef87114`; recovery suite and server typecheck rerun. |
 

@@ -1,37 +1,23 @@
 # Fold slice 6d mutation evidence
 
-The fixed pre-result roster is [`mutation-roster.json`](mutation-roster.json): 47 explicit one-line or one-block mutations across hand-integrated cache, identity, authorization, WebSocket, recovery, pause-hold, interaction, query-projection and adapter filesystem logic. [`mutation-runner.mjs`](mutation-runner.mjs) is the harness that executed that roster; its path overrides are environment variables only and do not change mutation or test selection semantics.
+The 47 source inputs remain listed in [`mutation-roster.json`](mutation-roster.json). The author mutation runner and author result file are removed: neither the earlier 45/two/zero nor the later 44/three/zero aggregate is a release-assurance-qualified result.
 
-## Reproduction
+## Release-assurance scoped qualification
 
-Use a disposable checkout. The runner writes one mutant at a time and restores the original bytes in `finally`, but an interrupted process can leave the checkout modified. Do not point it at a live worktree.
+Release assurance independently qualified **22 named detections**:
 
-```sh
-git clone --no-hardlinks . /tmp/paperclip-s6d-mutation
-evidence="$(mktemp -d)"
-cp docs/fold-evidence/s6d/mutation-roster.json "$evidence/mutation-roster.json"
-docker run --rm --cpus=4 --memory=8g \
-  -v /tmp/paperclip-s6d-mutation:/work \
-  -v "$evidence:/evidence" \
-  node:24.22.3-trixie \
-  bash -lc 'corepack enable && pnpm --dir /work install --frozen-lockfile && node /evidence/mutation-runner.mjs'
-```
+`A1`, `A2`, `A3`, `A4`, `A5`, `A6`, `B1`, `B2`, `B3`, `B4`, `B5`, `B6`, `C1`, `C2`, `C3`, `D1`, `D2`, `D3`, `D6`, `E2`, `G1`, `M2`.
 
-The harness serializes all 47 mutants in that one container, writes one log per mutant, and writes `mutation-results/results.json` after every case. `ONLY=<id>` selects exactly one roster row; `RESULTS_DIR=<name>` selects a separate output directory. `REPO_ROOT`, `EVIDENCE_ROOT`, and `PNPM_BIN` override the default `/work`, `/evidence`, and `pnpm` locations. Each test command has a 300-second timeout and uses one Vitest worker.
+Release assurance reported **three selected-suite survivors**:
 
-The database-backed cases require the embedded-PostgreSQL prerequisites used by the server test suite. Dependency installation and any required binary download are setup, not green test evidence.
+- `B7` — memoized query identity already changes with company/user, while active/client dependencies remain.
+- `E1` — retained origin checks reject nonmissing untrusted origins and missing origins; trusted origins pass.
+- `M4` — the selected field has no consumer in the receipt service; the 15-case baseline and variant were green. Universal outside-caller equivalence is not claimed.
 
-## Baseline-qualified accounting
+Release assurance left **22 rows unqualified or not run**:
 
-The earlier **45 detected / two equivalent / zero open** accounting is withdrawn: the prior runner treated every nonzero exit as detection. The current runner first executes a pristine named-test baseline once per suite/test selection. A red, refused, timed-out, spawned-failed or otherwise unusable baseline disqualifies the dependent rows. A mutant is **detected** only when Vitest JSON reports at least one named failed assertion. Timeout, spawn failure, refusal, non-assertion exit and invalid roster/suite outcomes remain separate and unusable.
+`D4`, `D5`, `F1`, `F2`, `F3`, `F4`, `G2`, `H1`, `J1`, `J2`, `J3`, `J4`, `K1`, `L1`, `L2`, `L3`, `M1`, `M3`, `N1`, `N2`, `O1`, `O2`.
 
-D6 is explicitly mapped to `allows an ordinary same-agent write when the actor run belongs to another issue`: clean code permits the ordinary HTTP write, while the conjunction mutation refuses it with 409. M4 uses the named conversation-receipt suite rather than a non-test typecheck exit.
+These are mixed full-suite and narrower scoped selections, not a replacement full-47 qualification. Unqualified does not mean failed, and no zero-open claim is made. D6's committed detector is the ordinary same-agent write whose actor run belongs to another issue: clean source returns 200 and the conjunction variant returns 409.
 
-The strict closing-round rerun completed all 47 rows with green pristine baselines. [`mutation-results.json`](mutation-results.json) records every outcome and detector name: **44 detected, three source-equivalent survivors, zero unusable outcomes, and zero open survivors**. The focused result validator also requires D6's new test name and rejects any other accounting.
-
-- `B7-inbox-redundant-deps`: selected suite green; source-equivalent because memoized `queryKey` already changes with company/user identity, while `active` and `client` remain dependencies.
-- `E1-websocket-origin-direction`: selected suite green; source-equivalent because the preceding check rejects nonmissing untrusted origins, the retained later check rejects missing origins, and trusted origins pass both forms.
-- `M4-receipt-remove-created-by-agent`: named receipt baseline and mutation green; source-equivalent because the extra selected field is absent from the authorized conversation type and has no consumer in the service.
-- The G2 cycle candidate has a real embedded-PostgreSQL cycle detector; only its closing-round named assertion result counts in the new accounting.
-
-The six automatic-history Retry cases in `server/src/__tests__/task-retry-automatic-history.test.ts` reconcile the changed Retry outcomes with real PostgreSQL and a listening loopback endpoint. They are additional regression coverage, not extra mutation-roster rows or claimed equivalents.
+The six automatic-history Retry cases in `server/src/__tests__/task-retry-automatic-history.test.ts` are separate regression coverage, not mutation-roster rows or claimed equivalents.
