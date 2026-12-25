@@ -22,6 +22,7 @@ import {
   issueExecutionMonitorPolicySchema,
   issueExecutionPolicySchema,
   issueExecutionStateSchema,
+  issueSupersededPullRequestSchema,
   resolveIssueRecoveryActionSchema,
   respondIssueThreadInteractionSchema,
   stalledReviewDecisionSchema,
@@ -1887,5 +1888,23 @@ describe("structured parity fields on canonical issue and comment validators", (
         expectedExecutionStageAttemptId: attemptId,
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("supersededByPullRequest name bounds", () => {
+  const declaration = { owner: "a", repo: "r", pullRequestNumber: 73 };
+
+  it("accepts a one-character owner and a one-character repository", () => {
+    expect(issueSupersededPullRequestSchema.parse(declaration)).toEqual(declaration);
+    expect(issueSupersededPullRequestSchema.safeParse({ ...declaration, repo: "paperclip" }).success).toBe(true);
+    expect(issueSupersededPullRequestSchema.safeParse({ ...declaration, owner: "TEA-Core" }).success).toBe(true);
+    expect(
+      updateIssueSchema.parse({ status: "cancelled", supersededByPullRequest: declaration }).supersededByPullRequest,
+    ).toEqual(declaration);
+  });
+
+  it("refuses a name that is empty once trimmed", () => {
+    expect(issueSupersededPullRequestSchema.safeParse({ ...declaration, owner: " " }).success).toBe(false);
+    expect(issueSupersededPullRequestSchema.safeParse({ ...declaration, repo: "\t" }).success).toBe(false);
   });
 });

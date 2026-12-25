@@ -780,6 +780,22 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       expect((await readDecisions(issueId))[0]?.outcome).toBe("cancelled");
     });
 
+    it("accepts a one-character owner and repository", async () => {
+      const short = { owner: "a", repo: "r", pullRequestNumber: 73 };
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ repoBacked: true, parentId: parentIssueId });
+      await db.update(executionWorkspaces).set({ repoUrl: "https://github.com/a/r" });
+      await seedCard(siblingIssueId, companyId, "SUP-15805-3", { parentId: parentIssueId });
+      await linkPullRequest(companyId, siblingIssueId, short);
+      stubPullRequest(mergedPullRequest(), short);
+      await seatReviewer(companyId, reviewerAgentId);
+
+      const response = await supersededCloseRequest(issueId, { supersededByPullRequest: short });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect((await readDecisions(issueId))[0]?.outcome).toBe("cancelled");
+      expect(githubPullRequests.reads).toEqual(["https://api.github.com/repos/a/r/pulls/73"]);
+    });
+
     it.each([
       ["zero", { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 0 }],
       ["a negative number", { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: -1 }],
