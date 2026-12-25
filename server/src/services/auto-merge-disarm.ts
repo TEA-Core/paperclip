@@ -78,7 +78,14 @@ async function attemptDisarm(
   };
   // Only the arm gate is left open (the arm is settled): write the closing success; the record goes with it.
   if (record.gateClosing) {
-    const closed = await writeArmGate(await tokensFor(), record, "closed");
+    const tokens = await tokensFor();
+    const [current] = await db
+      .select({ generation: sql<string | null>`${issues.executionState} -> 'approvalStatus' -> 'autoMergeDisarm' ->> 'generation'` })
+      .from(issues)
+      .where(and(eq(issues.companyId, row.companyId), eq(issues.id, row.id)))
+      .limit(1);
+    if ((current?.generation ?? null) !== generation) return "none";
+    const closed = await writeArmGate(tokens, record, "closed");
     const gateWhere = { issueId: row.id, identifier: row.identifier, pr: `${record.owner}/${record.repo}#${record.number}`, since: record.since };
     if (closed.written) {
       await clearRecord(db, row.companyId, row.id, generation);

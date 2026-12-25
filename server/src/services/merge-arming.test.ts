@@ -5670,6 +5670,35 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(approval?.autoMergeDisarm).toMatchObject({ since: newerSince });
     });
 
+    it("a gate-closing tick does not close the gate after an operator undo replaces its generation", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "operator undo succeeded; the arm gate is still open", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: null, state: "pending", gateClosing: true, dequeueRequired: true,
+      });
+      const newerSince = new Date().toISOString();
+      let replaced = false;
+      mockResolveSecretValue.mockImplementation(async () => {
+        if (!replaced) {
+          replaced = true;
+          await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+            owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+            reason: "operator undo of the merge arm", since: newerSince,
+            attempts: 0, lastError: null, state: "pending", dequeueRequired: true,
+          });
+        }
+        return GITHUB_TOKEN;
+      });
+
+      await retryPendingAutoMergeDisarms(db);
+
+      expect(armGateFake.writes.filter((write) => write.state === "success")).toEqual([]);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ since: newerSince, dequeueRequired: true });
+    });
+
     it("an undo disarms when the arm record's owner is spelled in lower case", async () => {
       const issueId = await insertIssue();
       await db.update(issues).set({
