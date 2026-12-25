@@ -7776,8 +7776,13 @@ export async function undoMergeArm(
   }
   const pr = linkedPRs[0]!;
   const existingRecord = approvalStatus?.autoMergeDisarm as PendingAutoMergeDisarm | undefined;
+  // Owner and repo compare without letter case, as the rest of this file
+  // does: the detector stores linked pull requests in lower case while the
+  // approval certificate keeps the project URL's spelling.
   const existingForPr = existingRecord
-    && existingRecord.owner === pr.owner && existingRecord.repo === pr.repo && existingRecord.number === pr.number
+    && existingRecord.owner.toLowerCase() === pr.owner.toLowerCase()
+    && existingRecord.repo.toLowerCase() === pr.repo.toLowerCase()
+    && existingRecord.number === pr.number
     ? existingRecord
     : undefined;
   if (existingRecord && !existingForPr) {
