@@ -114,6 +114,17 @@ describeEmbeddedPostgres("merge-arming disarm route", () => {
     expect(mockUndoMergeArm).not.toHaveBeenCalled();
   });
 
+  it("rejects a caller whose own user has no membership even when another user owns the company", async () => {
+    const seeded = await seed("member");
+    await db.insert(companyMemberships).values({
+      companyId: seeded.companyId, principalType: "user", principalId: "user-other-owner", status: "active", membershipRole: "owner",
+    });
+    currentActor = boardActor(seeded);
+    const res = await request(app()).post(`/api/issues/${seeded.issueId}/merge-arming/disarm`).send({});
+    expect(res.status).toBe(403);
+    expect(mockUndoMergeArm).not.toHaveBeenCalled();
+  });
+
   it("rejects a suspended company owner", async () => {
     const seeded = await seed(null);
     await db.insert(companyMemberships).values({
