@@ -34,7 +34,7 @@ import {
   type ApprovalStatusReconcilerTickSummary,
   type CandidateRow,
 } from "./approval-status-reconciler.js";
-import { clearAutoMergeDisarmRecord, recordPendingAutoMergeDisarm } from "./merge-arming.js";
+import { clearAutoMergeDisarmRecord, recordPendingAutoMergeDisarm, undoMergeArm } from "./merge-arming.js";
 import { disarmTiming } from "./auto-merge-disarm.js";
 
 // SUP-15851 C1: `latestDecisionPerStage` is a pure helper (rows in, one Map by
@@ -893,6 +893,49 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
       expect(summary.rearmed).toBe(receipt ? 1 : 0);
       expect(postStatusCalls()).toHaveLength(receipt ? 1 : 0);
       if (!receipt) expect(summary.skippedDetails.some((detail) => detail.includes("delivery-receipt-missing"))).toBe(true);
+    });
+
+    it("an operator undo still disarms a reconciler arm whose record is spelled in lower case", async () => {
+      const issueId = await insertIssue({
+        executionState: approvedState({
+          lastDecisionId: "decision-42",
+          approvalStatus: {
+            approvedHeadSha: NEW_HEAD,
+            approvedAt: APPROVED_AT,
+            finalDelivery: {
+              owner: "TEA-Core", repo: "paperclip", number: 42, headSha: NEW_HEAD,
+              displayName: "TEA-Core/paperclip#42", decisionId: "decision-42",
+            },
+          },
+        }),
+      });
+      await insertDecision(issueId);
+      await insertMention(issueId);
+      await seedDeliveryIdentity(issueId, "some-branch-name", "https://github.com/TEA-Core/paperclip");
+      // The enable answers 502: it may have applied, so the arm record stays.
+      installRoutes([
+        { url: PR_URL, body: { ...OPEN_PR_BODY, head: { ref: "some-branch-name", sha: NEW_HEAD } } },
+        { url: COMBINED_STATUS_URL, body: { state: "pending", statuses: [] } },
+        { url: POST_STATUS_URL, body: { id: 12345 } },
+        { url: GRAPHQL_URL, body: { errors: [{ message: "boom" }] }, status: 502 },
+      ]);
+      await runApprovalStatusReconcilerTick(db);
+      const [armed] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const armedApproval = (armed?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      const armedRecord = armedApproval?.autoMergeDisarm as Record<string, unknown> | undefined;
+      expect(armedRecord).toBeTruthy();
+      // In production the detector-spelled record is what the arm leaves:
+      // the same record with the owner in lower case.
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        ...(armedRecord as never),
+        owner: "tea-core",
+      } as never);
+      installRoutes([
+        { url: PR_URL, body: { ...OPEN_PR_BODY, node_id: "PR_node_id_12345", head: { ref: "some-branch-name", sha: NEW_HEAD } } },
+        { url: GRAPHQL_URL, body: { data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } } },
+      ]);
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("disarmed");
     });
 
     it("publishes and re-arms the decision-bound PR when the certified head is unchanged", async () => {

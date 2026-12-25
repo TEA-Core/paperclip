@@ -35,6 +35,7 @@ const mockFetchHeadApprovedStatusViaTokenCandidates = vi.hoisted(() => vi.fn());
 // ejection predicate. Default below is "no ejection" so pre-existing re-enqueue
 // tests keep their old behaviour.
 const mockFetchLastMergeQueueEjectionViaTokenCandidates = vi.hoisted(() => vi.fn());
+const mockKeepDisarmPending = vi.hoisted(() => vi.fn());
 const mockVerifyMergedPullRequestOnBaseBranch = vi.hoisted(() => vi.fn());
 const mockResolveCardDeliveryBaseRef = vi.hoisted(() => vi.fn());
 vi.mock("./merge-arming.js", async (importOriginal) => {
@@ -53,6 +54,10 @@ vi.mock("./merge-arming.js", async (importOriginal) => {
     fetchHeadApprovedStatusViaTokenCandidates: mockFetchHeadApprovedStatusViaTokenCandidates,
     fetchLastMergeQueueEjectionViaTokenCandidates: mockFetchLastMergeQueueEjectionViaTokenCandidates,
     verifyMergedPullRequestOnBaseBranch: mockVerifyMergedPullRequestOnBaseBranch,
+    keepAutoMergeDisarmPending: (...args: unknown[]) => {
+      mockKeepDisarmPending(...args);
+      return (orig.keepAutoMergeDisarmPending as (...a: unknown[]) => unknown)(...args);
+    },
     resolveCardDeliveryBaseRef: mockResolveCardDeliveryBaseRef,
   };
 });
@@ -561,7 +566,8 @@ beforeEach(() => {
   mockDisableAutoMerge.mockReset();
   mockForgetArm.mockReset().mockResolvedValue(undefined);
   mockSettleEnable.mockReset().mockResolvedValue(undefined);
-  mockOpenArmRecord.mockReset().mockResolvedValue({ ok: true, since: "2026-12-25T00:00:00.000Z", forget: mockForgetArm, settleEnable: mockSettleEnable });
+  mockKeepDisarmPending.mockReset();
+  mockOpenArmRecord.mockReset().mockResolvedValue({ ok: true, since: "2026-12-25T00:00:00.000Z", generation: "arm-gen-1", forget: mockForgetArm, settleEnable: mockSettleEnable });
   mockFetchGitHubNodeId.mockReset();
   mockFetchHeadViaTokenCandidates.mockReset();
   mockFetchHeadApprovedStatusViaTokenCandidates.mockReset();
@@ -2061,6 +2067,11 @@ describe("createDoneCloseLandingBackstopService", () => {
         expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
         expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
         expect(mockForgetArm).not.toHaveBeenCalled();
+        // The failed take-back is kept, fenced to the arm's own generation,
+        // with the dequeue still owed.
+        expect(mockKeepDisarmPending).toHaveBeenCalledTimes(1);
+        expect(mockKeepDisarmPending.mock.calls[0]?.[6]).toBe("arm-gen-1");
+        expect(mockKeepDisarmPending.mock.calls[0]?.[9]).toBe(true);
         expect(counts.reenqueued).toBe(0);
         mockGateComments.value = [];
         mockDequeueFails.value = false;
