@@ -7738,7 +7738,11 @@ export async function undoMergeArm(
     .from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
     .limit(1);
-  const certified = card ? readCertifiedFinalDelivery(card.executionState as Record<string, unknown> | null) : undefined;
+  const executionState = card?.executionState as Record<string, unknown> | null;
+  const certified = readCertifiedFinalDelivery(executionState);
+  const approvalStatus = executionState?.approvalStatus as Record<string, unknown> | null | undefined;
+  const armedHeadSha = certified?.headSha
+    ?? (typeof approvalStatus?.publishedHeadSha === "string" ? approvalStatus.publishedHeadSha : null);
   const linkedPRs = certified
     ? [{
         id: `${certified.owner}/${certified.repo}#${certified.number}`,
@@ -7771,7 +7775,7 @@ export async function undoMergeArm(
     repo: pr.repo,
     number: pr.number,
     nodeId: pr.nodeId ?? "",
-    headSha: null,
+    headSha: armedHeadSha,
     reason: "operator undo of the merge arm",
     since: new Date().toISOString(),
     attempts: 0,

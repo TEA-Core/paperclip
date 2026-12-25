@@ -4961,6 +4961,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       expect(row?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.gateClosing", true);
       expect(row?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.nodeId", "PR_node_id_12345");
+      expect(row?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.headSha", GATE_HEAD);
     });
 
     it("retries queue removal after an operator undo only disables auto-merge", async () => {
@@ -5158,6 +5159,29 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.message).toContain("disarmed:");
       expect(bodies.some((b) => b.includes("disablePullRequestAutoMerge"))).toBe(true);
       expect(bodies.some((b) => b.includes("dequeuePullRequest(input:"))).toBe(true);
+      const [pending] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(pending?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm.headSha", GATE_HEAD);
+
+      const advancedHead = "b".repeat(40);
+      const statusHeads: string[] = [];
+      mockGhFetch.mockReset();
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === POST_STATUS_URL(GATE_HEAD)) {
+          statusHeads.push(GATE_HEAD);
+          return { ok: true, status: 201, json: async () => ({}), headers: new Headers() } as unknown as Response;
+        }
+        if (url === POST_STATUS_URL(advancedHead)) {
+          statusHeads.push(advancedHead);
+          return { ok: true, status: 201, json: async () => ({}), headers: new Headers() } as unknown as Response;
+        }
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) {
+          return { ok: true, status: 200, json: async () => ({ node_id: "PR_node_id_12345", head: { sha: advancedHead } }), headers: new Headers() } as unknown as Response;
+        }
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+
+      await expect(retryPendingAutoMergeDisarms(db)).resolves.toMatchObject({ checked: 1, disabled: 1 });
+      expect(statusHeads).toEqual([GATE_HEAD]);
     });
 
     it("a successful undo keeps a pending gate-closing record for the sweep", async () => {
