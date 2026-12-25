@@ -927,7 +927,7 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
       // In production the detector-spelled record is what the arm leaves:
       // the same record with the owner in lower case.
       await recordPendingAutoMergeDisarm(db, companyId, issueId, {
-        ...(armedRecord as never),
+        ...(armedRecord as Record<string, unknown>),
         owner: "tea-core",
       } as never);
       installRoutes([
