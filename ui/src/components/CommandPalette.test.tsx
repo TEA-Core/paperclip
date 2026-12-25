@@ -225,11 +225,11 @@ describe("CommandPalette", () => {
     container.remove();
   });
 
-  it("loads ten compact tasks for the empty palette and still searches by query", async () => {
+  it("uses cached compact tasks for the empty palette and still searches by query", async () => {
     const recentTask = { id: "issue-1", identifier: "PAP-1", title: "Recent task" };
     mockIssuesApi.listCompact.mockResolvedValue([recentTask]);
     const { root } = renderWithQueryClient(<CommandPalette />, container, (queryClient) => {
-      queryClient.setQueryData([...queryKeys.issues.list("company-1"), "compact", 10], [recentTask]);
+      queryClient.setQueryData([...queryKeys.issues.list("company-1"), "command-palette", 10], [recentTask]);
     });
 
     act(() => {
@@ -237,19 +237,21 @@ describe("CommandPalette", () => {
     });
 
     await waitForAssertion(() => {
-      expect(mockIssuesApi.listCompact).toHaveBeenCalledWith("company-1", { limit: 10 });
+      expect(mockIssuesApi.listCompact).not.toHaveBeenCalled();
       expect(container.textContent).toContain("Recent task");
     });
 
     act(() => {
       container.querySelector('button[aria-label="Set query"]')!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
+    await new Promise((resolve) => setTimeout(resolve, 300));
     await waitForAssertion(() => {
-      expect(mockIssuesApi.list).toHaveBeenCalledWith("company-1", {
+      expect(mockIssuesApi.listCompact).toHaveBeenCalledWith("company-1", {
         q: "pull/3303",
         limit: 10,
+        projection: "index",
         includeRoutineExecutions: true,
-      });
+      }, { signal: expect.any(AbortSignal) });
     });
 
     act(() => root.unmount());
@@ -269,12 +271,14 @@ describe("CommandPalette", () => {
       setQueryButton!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
 
+    await new Promise((resolve) => setTimeout(resolve, 300));
     await waitForAssertion(() => {
-      expect(mockIssuesApi.list).toHaveBeenCalledWith("company-1", {
+      expect(mockIssuesApi.listCompact).toHaveBeenCalledWith("company-1", {
         q: "pull/3303",
         limit: 10,
+        projection: "index",
         includeRoutineExecutions: true,
-      });
+      }, { signal: expect.any(AbortSignal) });
     });
 
     act(() => {
@@ -406,6 +410,7 @@ describe("CommandPalette", () => {
     expect(container.textContent).not.toContain("Billing Service");
 
     // The promoted project renders above the fold — before the Tasks group.
+    await new Promise((resolve) => setTimeout(resolve, 300));
     await waitForAssertion(() => {
       const text = container.textContent ?? "";
       expect(text).toContain("Fix login");
@@ -510,12 +515,14 @@ describe("CommandPalette", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
+    await new Promise((resolve) => setTimeout(resolve, 300));
     await waitForAssertion(() => {
-      expect(mockIssuesApi.list).toHaveBeenCalledWith("company-1", {
+      expect(mockIssuesApi.listCompact).toHaveBeenCalledWith("company-1", {
         q: "auth",
         limit: 10,
+        projection: "index",
         includeRoutineExecutions: true,
-      });
+      }, { signal: expect.any(AbortSignal) });
     });
 
     act(() => {

@@ -2551,7 +2551,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         it.each([
           // Measured on this fixture, from the request to the commit of the verdict's transaction.
           // The preflight runs unlocked twice on the status PATCH and once on the approval comment.
-          ["status PATCH", "approve", 216, 2, 4],
+          ["status PATCH", "approve", 224, 2, 4],
           ["approval comment", "approveByComment", 146, 1, 3],
         ] as const)("%s: reads its delivery evidence a fixed number of times, with or without unrelated rows", async (_label, door, measuredTotal, preflightReads, decisionReads) => {
           const measured: Door = { door, measuredTotal, preflightReads, decisionReads };

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDb, executionWorkspaces, issueWorkProducts, issues, projects } from "@paperclipai/db";
+import { createDb, executionWorkspaces, heartbeatRuns, issueComments, issueWorkProducts, issues, projects } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import {
   CAPABILITY_HIGH_RISK_SEMANTIC_VECTORS,
@@ -80,6 +80,9 @@ describeEmbedded("Paperclip semantic mock/production conformance", () => {
     },
   };
 
+  const TIER_1_DECLARATION =
+    "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: semantic conformance fixture probe confirms the changed path is live.";
+
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-semantic-conformance-");
     const db = createDb(temporary.connectionString);
@@ -152,8 +155,6 @@ describeEmbedded("Paperclip semantic mock/production conformance", () => {
     // contract does not model. So the finish_task vectors run through BOTH adapters with a Tier-2
     // declaration appended to the summary — mock and production must still agree on every other
     // field — and one production-only check pins the divergence: an undeclared close is refused.
-    const TIER_1_DECLARATION =
-      "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: semantic conformance fixture probe confirms the changed path is live.";
     const upstreamVectors = CAPABILITY_HIGH_RISK_SEMANTIC_VECTORS.filter(
       (vector) => vector.operationId !== "finish_task",
     );
@@ -205,5 +206,172 @@ describeEmbedded("Paperclip semantic mock/production conformance", () => {
       .toMatchObject({ task: { status: "done" }, dependencies: [expect.any(String)] });
     expect(finishReport.rows.find((row) => row.vectorId === "terminal-finish-tier-declared")?.observation.state)
       .toMatchObject({ task: { status: "done" } });
+  }, 30_000);
+
+  it("matches structured finish_task output and schemaBlocks parity across mock and production adapters", async () => {
+    if (!temporary) throw new Error("semantic_conformance_fixture_not_started");
+    const db = createDb(temporary.connectionString);
+    const taskId = randomUUID();
+    const runId = randomUUID();
+    const [seededTask] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId })
+      .from(issues)
+      .where(eq(issues.id, ids.worlds.default.taskId));
+    await db.insert(issues).values({
+      id: taskId,
+      companyId: ids.companyId,
+      identifier: "SCF-200",
+      title: "Structured finish conformance",
+      status: "in_progress",
+      workMode: "standard",
+      priority: "medium",
+      assigneeAgentId: ids.actorId,
+      resultSchemaRef: "finding@1",
+      executionWorkspaceId: seededTask?.executionWorkspaceId ?? null,
+    });
+    await db.insert(issueWorkProducts).values({
+      companyId: ids.companyId, issueId: taskId, type: "pull_request", provider: "github",
+      externalId: "TEA-Core/paperclip#404", title: "PR #404 TEA-Core/paperclip",
+      url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
+      reviewState: "none", isPrimary: true, healthStatus: "unknown",
+      metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: ids.companyId,
+      agentId: ids.actorId,
+      status: "running",
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      contextSnapshot: { issueId: taskId, capabilities: [] },
+    });
+    await db.update(issues).set({
+      checkoutRunId: runId,
+      executionRunId: runId,
+    }).where(eq(issues.id, taskId));
+
+    const production = await PaperclipProductionSemanticConformanceAdapter.create(db, {
+      ...ids,
+      worlds: {
+        structured: { taskId, runId, capabilities: [] },
+      },
+    });
+    const mockAdapter = await CapabilityMockSemanticConformanceAdapter.create([
+      {
+        id: "structured",
+        seed: {
+          company: { id: ids.companyId, name: "Semantic Conformance", issuePrefix: "SCF" },
+          actors: [{
+            id: ids.actorId,
+            companyId: ids.companyId,
+            name: "Conformance Approver",
+            role: "approver",
+            status: "active",
+            budgetId: "budget-actor-1",
+            capabilityGrants: [],
+          }],
+          tasks: [{
+            id: taskId,
+            companyId: ids.companyId,
+            identifier: "SCF-200",
+            title: "Structured finish conformance",
+            description: null,
+            status: "todo",
+            priority: "medium",
+            workMode: "standard",
+            resultSchemaRef: "finding@1",
+            resultSchema: {
+              type: "object",
+              required: ["severity", "title"],
+              additionalProperties: false,
+              properties: {
+                severity: { enum: ["low", "medium", "high"] },
+                title: { type: "string", minLength: 1 },
+              },
+            },
+            parentId: null,
+            assigneeActorId: ids.actorId,
+            checkoutRunId: null,
+            executionRunId: null,
+            startedAt: null,
+            completedAt: null,
+          }],
+        },
+        run: {
+          identity: {
+            runId,
+            sessionId: "structured-session",
+            companyId: ids.companyId,
+            issueId: taskId,
+            agentId: ids.actorId,
+          },
+          backendKind: "mock",
+          sourceInstanceId: "mock-structured",
+          capabilities: [],
+        },
+      },
+    ]);
+
+    try {
+      const report = await runSemanticConformanceKit({
+        vectors: [
+          {
+            id: "structured-invalid-output",
+            worldId: "structured",
+            operationId: "finish_task",
+            input: {
+              idempotencyKey: "structured-invalid-1",
+              summary: "Bad schema output",
+              output: { severity: "critical", title: "" },
+            },
+          },
+          {
+            id: "structured-valid-output",
+            worldId: "structured",
+            operationId: "finish_task",
+            input: {
+              idempotencyKey: "structured-valid-1",
+              summary: `Verified structured conformance output\n\n${TIER_1_DECLARATION}`,
+              output: { severity: "high", title: "Parity finding" },
+              schemaBlocks: [
+                {
+                  schema: "test-report",
+                  version: 1,
+                  dataJson: JSON.stringify({ passed: true, total: 5, failed: 0 }),
+                },
+              ],
+            },
+          },
+        ],
+        adapters: [mockAdapter, production],
+      });
+
+      expect(report.rows).toHaveLength(2);
+      expect(report.rows[0]?.observation.authorization).toEqual({
+        outcome: "denied",
+        code: "semantic_rule_violation",
+      });
+      expect(report.rows[1]?.observation.authorization).toEqual({
+        outcome: "allowed",
+      });
+      expect(report.rows[1]?.observation.state).toMatchObject({
+        task: { status: "done" },
+      });
+
+      const [savedIssue] = await db.select().from(issues).where(eq(issues.id, taskId));
+      expect(savedIssue?.schemaBlocks).toEqual([
+        { schema: "test-report", version: 1, data: { passed: true, total: 5, failed: 0 } },
+        { schema: "finding", version: 1, data: { severity: "high", title: "Parity finding" } },
+      ]);
+      const savedComments = await db
+        .select()
+        .from(issueComments)
+        .where(eq(issueComments.issueId, taskId));
+      expect(savedComments.at(-1)?.schemaBlocks).toEqual([
+        { schema: "test-report", version: 1, data: { passed: true, total: 5, failed: 0 } },
+        { schema: "finding", version: 1, data: { severity: "high", title: "Parity finding" } },
+      ]);
+    } finally {
+      await mockAdapter.stop();
+    }
   }, 30_000);
 });

@@ -67,8 +67,13 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
       const contentLength = input.range
         ? input.range.end - input.range.start + 1
         : stat.size;
+      const stream = createReadStream(filePath, { ...streamOptions, signal: input.signal });
+      // An already-aborted signal can reject before the caller has attached its
+      // stream pipeline. Keep that handoff race from becoming an uncaught error;
+      // downstream consumers still receive the same error event.
+      stream.on("error", () => undefined);
       return {
-        stream: createReadStream(filePath, { ...streamOptions, signal: input.signal }),
+        stream,
         contentLength,
         lastModified: stat.mtime,
       };

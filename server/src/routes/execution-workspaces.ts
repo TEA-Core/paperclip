@@ -147,10 +147,29 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     return false;
   }
 
+  async function resolveExecutionWorkspaceReadCondition(req: Request, res: Response, companyId: string) {
+    const [decisionResult, readConditionResult] = await Promise.allSettled([
+      access.decide({
+        actor: req.actor,
+        action: "company_scope:read",
+        resource: { type: "company", companyId },
+      }),
+      executionWorkspaceReadSqlCondition(db, req.actor),
+    ]);
+    if (decisionResult.status === "rejected") throw decisionResult.reason;
+    if (!decisionResult.value.allowed) {
+      res.status(403).json({ error: "Execution workspaces are outside this actor's authorization boundary" });
+      return null;
+    }
+    if (readConditionResult.status === "rejected") throw readConditionResult.reason;
+    return readConditionResult.value;
+  }
+
   router.get("/companies/:companyId/execution-workspaces", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    if (!(await assertExecutionWorkspaceReadAllowed(req, res, companyId))) return;
+    const readCondition = await resolveExecutionWorkspaceReadCondition(req, res, companyId);
+    if (!readCondition) return;
     let ids: string[] | undefined;
     if (req.query.ids !== undefined) {
       const parsedIds = executionWorkspaceSummaryIdsQuerySchema.safeParse(req.query.ids);
@@ -162,7 +181,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     }
     const filters = {
       ids,
-      readCondition: await executionWorkspaceReadSqlCondition(db, req.actor),
+      readCondition,
       projectId: req.query.projectId as string | undefined,
       projectWorkspaceId: req.query.projectWorkspaceId as string | undefined,
       issueId: req.query.issueId as string | undefined,
@@ -188,7 +207,8 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
   router.get("/companies/:companyId/workspace-overview", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    if (!(await assertExecutionWorkspaceReadAllowed(req, res, companyId))) return;
+    const readCondition = await resolveExecutionWorkspaceReadCondition(req, res, companyId);
+    if (!readCondition) return;
 
     const parsed = workspaceOverviewQuerySchema.safeParse(req.query);
     if (!parsed.success) {
@@ -199,7 +219,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       return;
     }
 
-    const overview = await svc.listOverview(companyId, parsed.data, await executionWorkspaceReadSqlCondition(db, req.actor));
+    const overview = await svc.listOverview(companyId, parsed.data, readCondition);
     res.json(overview);
   });
 

@@ -185,7 +185,7 @@ export function createIssueQueuedCommentsHarness(prefix = "paperclip-queued-comm
       createdAt: new Date(`2026-08-22T15:0${index + 1}:00.000Z`),
       updatedAt: new Date(`2026-08-22T15:0${index + 1}:00.000Z`),
     })));
-    return { companyId, agentId, issueId, runId, wakeId, commentIds };
+    return { companyId, agentId, issueId, identifier: `${issuePrefix}-1`, runId, wakeId, commentIds };
   }
 
   async function commitNativeSuccess(f: Awaited<ReturnType<typeof seedQueue>>) {

@@ -160,6 +160,10 @@
       "always_agent_tool",
       "request_human_input"
     ],
+    "paperclipRequestDecisionView": [
+      "always_agent_tool",
+      "request_human_input"
+    ],
     "paperclipUpsertIssueDocument": [
       "always_agent_tool",
       "write_document"

@@ -994,7 +994,7 @@ describe("IssuesList", () => {
       workspaces: [{ id: "project-workspace-1", name: "Primary workspace" }],
       primaryWorkspace: { id: "project-workspace-1" },
       executionWorkspacePolicy: { defaultProjectWorkspaceId: "project-workspace-1" },
-    } as Project;
+    } as unknown as Project;
 
     const { root } = renderWithQueryClient(
       <IssuesList

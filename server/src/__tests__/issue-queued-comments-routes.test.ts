@@ -6,6 +6,8 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { seedReachableUser } from "./helpers/reachable-user.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentRuntimeState,
@@ -38,7 +40,7 @@ import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
-import { queuedCommentQueueRevision } from "../services/issue-queued-comment-queue.js";
+import { queuedCommentQueueRevision, readQueuedCommentsIssueContext } from "../services/issue-queued-comment-queue.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { initializeRunIdentity, reconcileSteeredIdentity } from "../services/run-identity.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
@@ -2751,4 +2753,68 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(successor.status).toBe("queued");
     expect(successor.contextSnapshot?.wakeCommentIds).toEqual(seeded.commentIds);
   });
+  it("preserves creator and conversation identity for queue authorization and held-message reads", async () => {
+    const f = await seedQueue();
+    await db.update(issues).set({
+      createdByAgentId: f.agentId,
+      conversationAgentId: f.agentId,
+      conversationUserId: "queue-owner",
+      conversationState: "active",
+    }).where(eq(issues.id, f.issueId));
+
+    expect(await readQueuedCommentsIssueContext(db, f.issueId)).toMatchObject({
+      createdByAgentId: f.agentId,
+      conversationAgentId: f.agentId,
+    });
+  });
+
+  it("serves empty queued-comments for UUID and identifier without full issue, labels, active-run, or redaction queries, and keeps auth/redaction/held parity", async () => {
+    const f = await seedQueue();
+    await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const client = app(f.companyId, "queue-owner", undefined, planDb);
+      const issueQueryCounts: number[] = [];
+      for (const ref of [f.issueId, f.identifier]) {
+        const captured = await captureClientQueries(planDb, () =>
+          request(client).get(`/api/issues/${ref}/queued-comments`).expect(200),
+        );
+        expect(captured.result.body).toMatchObject({ issueId: f.issueId, queueId: null, state: null, entries: [] });
+        const sqlText = captured.queries.map((q) => q.query).join("\n");
+        expect(sqlText).not.toContain('"issue_labels"');
+        expect(sqlText).not.toContain('"description"');
+        expect(sqlText).not.toContain('"heartbeat_runs"');
+        expect(captured.queries.filter((q) => q.query.includes('"execution_run_id"'))).toHaveLength(1);
+        issueQueryCounts.push(captured.queries.filter((q) => q.query.includes('from "issues"')).length);
+      }
+      expect(issueQueryCounts[1]).toBe(issueQueryCounts[0]);
+      // Fail-closed 404 on unknown ref and wrong company
+      await request(client).get(`/api/issues/${randomUUID()}/queued-comments`).expect(404);
+      await request(app(randomUUID(), "queue-owner", undefined, planDb))
+        .get(`/api/issues/${f.identifier}/queued-comments`).expect(404);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+
+    // Held conversation comments + secret redaction parity
+    const secretValue = "sk-live-queued-secret-987654";
+    await createRunSecretRedactionRegistry(db).register(f.companyId, f.runId, secretValue);
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxDailyRuns: 1 } } }).where(eq(agents.id, f.agentId));
+    await db.update(issues).set({
+      conversationAgentId: f.agentId,
+      conversationUserId: "queue-owner",
+      conversationState: "active",
+      originKind: "agent_conversation",
+      originId: `agent:${f.agentId}:user:queue-owner`,
+    }).where(eq(issues.id, f.issueId));
+    await db.update(issueComments).set({ body: `Hold secret ${secretValue}`, clientRequestId: randomUUID() }).where(eq(issueComments.id, f.commentIds[0]));
+    await db.update(heartbeatRuns).set({ createdAt: new Date(), startedAt: new Date(), status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
+
+    const heldRes = await request(app(f.companyId)).get(`/api/issues/${f.identifier}/queued-comments`).expect(200);
+    expect(heldRes.body.state).toBe("deferred");
+    expect(heldRes.body.executionWait?.reason).toBe("heartbeat.daily_run_limit");
+    expect(heldRes.body.entries.length).toBeGreaterThan(0);
+    expect(JSON.stringify(heldRes.body)).not.toContain(secretValue);
+  });
+
 });

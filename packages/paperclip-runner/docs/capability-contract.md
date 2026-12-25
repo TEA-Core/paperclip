@@ -11,7 +11,7 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 - Skill/reference headings: 162
 - Eval cases: 103 across 16 groups
 - Total normative rows: 265
-- Legacy MCP aliases folded into normative rows: 46
+- Legacy MCP aliases folded into normative rows: 47
 
 | Eval group | Cases |
 | --- | ---: |
@@ -47,38 +47,38 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/SKILL.md:conversation-tasks:32 | optional_agent_tool | skills/paperclip/SKILL.md:32 |
 | skill:skills/paperclip/SKILL.md:server-verified-external-chat-turns:54 | control_plane_owned | skills/paperclip/SKILL.md:54 |
 | skill:skills/paperclip/SKILL.md:the-heartbeat-procedure:94 | optional_agent_tool | skills/paperclip/SKILL.md:94 |
-| skill:skills/paperclip/SKILL.md:generated-artifacts-and-work-products:208 | always_agent_tool | skills/paperclip/SKILL.md:208 |
-| skill:skills/paperclip/SKILL.md:offer-a-routine-after-recurring-work:254 | optional_agent_tool | skills/paperclip/SKILL.md:254 |
-| skill:skills/paperclip/SKILL.md:areas-and-responsibilities:277 | optional_agent_tool | skills/paperclip/SKILL.md:277 |
-| skill:skills/paperclip/SKILL.md:propose-a-bar-in-a-bar-conversation:296 | optional_agent_tool | skills/paperclip/SKILL.md:296 |
-| skill:skills/paperclip/SKILL.md:propose-an-automation-in-an-automation-conversation:300 | optional_agent_tool | skills/paperclip/SKILL.md:300 |
-| skill:skills/paperclip/SKILL.md:write-a-responsibility-s-status:304 | optional_agent_tool | skills/paperclip/SKILL.md:304 |
-| skill:skills/paperclip/SKILL.md:status-quick-guide:310 | control_plane_owned | skills/paperclip/SKILL.md:310 |
-| skill:skills/paperclip/SKILL.md:monitors-and-watchers-say-only-what-you-actually-scheduled:320 | optional_agent_tool | skills/paperclip/SKILL.md:320 |
-| skill:skills/paperclip/SKILL.md:delegating-review-tasks:341 | always_agent_tool | skills/paperclip/SKILL.md:341 |
-| skill:skills/paperclip/SKILL.md:managing-a-user-s-inbox:352 | control_plane_owned | skills/paperclip/SKILL.md:352 |
-| skill:skills/paperclip/SKILL.md:issue-dependencies-blockers:360 | control_plane_owned | skills/paperclip/SKILL.md:360 |
-| skill:skills/paperclip/SKILL.md:requesting-approval:385 | optional_agent_tool | skills/paperclip/SKILL.md:385 |
-| skill:skills/paperclip/SKILL.md:issue-thread-interactions:406 | optional_agent_tool | skills/paperclip/SKILL.md:406 |
-| skill:skills/paperclip/SKILL.md:standalone-decisions:436 | optional_agent_tool | skills/paperclip/SKILL.md:436 |
-| skill:skills/paperclip/SKILL.md:mcp-tool-approval-gates:540 | optional_agent_tool | skills/paperclip/SKILL.md:540 |
-| skill:skills/paperclip/SKILL.md:niche-workflow-pointers:582 | optional_agent_tool | skills/paperclip/SKILL.md:582 |
-| skill:skills/paperclip/SKILL.md:company-skills-workflow:592 | optional_agent_tool | skills/paperclip/SKILL.md:592 |
-| skill:skills/paperclip/SKILL.md:routines:603 | optional_agent_tool | skills/paperclip/SKILL.md:603 |
-| skill:skills/paperclip/SKILL.md:task-files-and-workspace-choices:615 | optional_agent_tool | skills/paperclip/SKILL.md:615 |
-| skill:skills/paperclip/SKILL.md:issue-workspace-runtime-controls:623 | optional_agent_tool | skills/paperclip/SKILL.md:623 |
-| skill:skills/paperclip/SKILL.md:proposing-credentials-safely:630 | optional_agent_tool | skills/paperclip/SKILL.md:630 |
-| skill:skills/paperclip/SKILL.md:reading-granted-secrets:637 | optional_agent_tool | skills/paperclip/SKILL.md:637 |
-| skill:skills/paperclip/SKILL.md:critical-rules:663 | optional_agent_tool | skills/paperclip/SKILL.md:663 |
-| skill:skills/paperclip/SKILL.md:comment-style-required:684 | always_agent_tool | skills/paperclip/SKILL.md:684 |
-| skill:skills/paperclip/SKILL.md:update:720 | optional_agent_tool | skills/paperclip/SKILL.md:720 |
-| skill:skills/paperclip/SKILL.md:task-documents-and-deliverables:730 | always_agent_tool | skills/paperclip/SKILL.md:730 |
-| skill:skills/paperclip/SKILL.md:planning-required-when-planning-requested:744 | optional_agent_tool | skills/paperclip/SKILL.md:744 |
-| skill:skills/paperclip/SKILL.md:key-endpoints-hot-routes:775 | optional_agent_tool | skills/paperclip/SKILL.md:775 |
-| skill:skills/paperclip/SKILL.md:searching-issues:805 | optional_agent_tool | skills/paperclip/SKILL.md:805 |
-| skill:skills/paperclip/SKILL.md:full-reference:815 | optional_agent_tool | skills/paperclip/SKILL.md:815 |
-| skill:skills/paperclip/SKILL.md:conversational-confirmation-answers:819 | always_agent_tool | skills/paperclip/SKILL.md:819 |
-| skill:skills/paperclip/SKILL.md:incidental-feedback:836 | optional_agent_tool | skills/paperclip/SKILL.md:836 |
+| skill:skills/paperclip/SKILL.md:generated-artifacts-and-work-products:207 | always_agent_tool | skills/paperclip/SKILL.md:207 |
+| skill:skills/paperclip/SKILL.md:offer-a-routine-after-recurring-work:253 | optional_agent_tool | skills/paperclip/SKILL.md:253 |
+| skill:skills/paperclip/SKILL.md:areas-and-responsibilities:276 | optional_agent_tool | skills/paperclip/SKILL.md:276 |
+| skill:skills/paperclip/SKILL.md:propose-a-bar-in-a-bar-conversation:295 | optional_agent_tool | skills/paperclip/SKILL.md:295 |
+| skill:skills/paperclip/SKILL.md:propose-an-automation-in-an-automation-conversation:299 | optional_agent_tool | skills/paperclip/SKILL.md:299 |
+| skill:skills/paperclip/SKILL.md:write-a-responsibility-s-status:303 | optional_agent_tool | skills/paperclip/SKILL.md:303 |
+| skill:skills/paperclip/SKILL.md:status-quick-guide:309 | control_plane_owned | skills/paperclip/SKILL.md:309 |
+| skill:skills/paperclip/SKILL.md:monitors-and-watchers-say-only-what-you-actually-scheduled:319 | optional_agent_tool | skills/paperclip/SKILL.md:319 |
+| skill:skills/paperclip/SKILL.md:delegating-review-tasks:340 | always_agent_tool | skills/paperclip/SKILL.md:340 |
+| skill:skills/paperclip/SKILL.md:managing-a-user-s-inbox:351 | control_plane_owned | skills/paperclip/SKILL.md:351 |
+| skill:skills/paperclip/SKILL.md:issue-dependencies-blockers:359 | control_plane_owned | skills/paperclip/SKILL.md:359 |
+| skill:skills/paperclip/SKILL.md:requesting-approval:384 | optional_agent_tool | skills/paperclip/SKILL.md:384 |
+| skill:skills/paperclip/SKILL.md:issue-thread-interactions:405 | optional_agent_tool | skills/paperclip/SKILL.md:405 |
+| skill:skills/paperclip/SKILL.md:standalone-decisions:437 | optional_agent_tool | skills/paperclip/SKILL.md:437 |
+| skill:skills/paperclip/SKILL.md:mcp-tool-approval-gates:541 | optional_agent_tool | skills/paperclip/SKILL.md:541 |
+| skill:skills/paperclip/SKILL.md:niche-workflow-pointers:583 | optional_agent_tool | skills/paperclip/SKILL.md:583 |
+| skill:skills/paperclip/SKILL.md:company-skills-workflow:593 | optional_agent_tool | skills/paperclip/SKILL.md:593 |
+| skill:skills/paperclip/SKILL.md:routines:604 | optional_agent_tool | skills/paperclip/SKILL.md:604 |
+| skill:skills/paperclip/SKILL.md:task-files-and-workspace-choices:616 | optional_agent_tool | skills/paperclip/SKILL.md:616 |
+| skill:skills/paperclip/SKILL.md:issue-workspace-runtime-controls:624 | optional_agent_tool | skills/paperclip/SKILL.md:624 |
+| skill:skills/paperclip/SKILL.md:proposing-credentials-safely:631 | optional_agent_tool | skills/paperclip/SKILL.md:631 |
+| skill:skills/paperclip/SKILL.md:reading-granted-secrets:638 | optional_agent_tool | skills/paperclip/SKILL.md:638 |
+| skill:skills/paperclip/SKILL.md:critical-rules:664 | optional_agent_tool | skills/paperclip/SKILL.md:664 |
+| skill:skills/paperclip/SKILL.md:comment-style-required:685 | always_agent_tool | skills/paperclip/SKILL.md:685 |
+| skill:skills/paperclip/SKILL.md:update:721 | optional_agent_tool | skills/paperclip/SKILL.md:721 |
+| skill:skills/paperclip/SKILL.md:task-documents-and-deliverables:731 | always_agent_tool | skills/paperclip/SKILL.md:731 |
+| skill:skills/paperclip/SKILL.md:planning-required-when-planning-requested:745 | optional_agent_tool | skills/paperclip/SKILL.md:745 |
+| skill:skills/paperclip/SKILL.md:key-endpoints-hot-routes:776 | optional_agent_tool | skills/paperclip/SKILL.md:776 |
+| skill:skills/paperclip/SKILL.md:searching-issues:806 | optional_agent_tool | skills/paperclip/SKILL.md:806 |
+| skill:skills/paperclip/SKILL.md:full-reference:816 | optional_agent_tool | skills/paperclip/SKILL.md:816 |
+| skill:skills/paperclip/SKILL.md:conversational-confirmation-answers:820 | always_agent_tool | skills/paperclip/SKILL.md:820 |
+| skill:skills/paperclip/SKILL.md:incidental-feedback:837 | optional_agent_tool | skills/paperclip/SKILL.md:837 |
 | skill:skills/paperclip/references/api-reference.md:paperclip-api-reference:1 | optional_agent_tool | skills/paperclip/references/api-reference.md:1 |
 | skill:skills/paperclip/references/api-reference.md:response-schemas:9 | optional_agent_tool | skills/paperclip/references/api-reference.md:9 |
 | skill:skills/paperclip/references/api-reference.md:agent-record-get-api-agents-me-or-get-api-agents-agentid:11 | optional_agent_tool | skills/paperclip/references/api-reference.md:11 |
@@ -132,28 +132,28 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/references/api-reference.md:ceo-strategy-approval:931 | optional_agent_tool | skills/paperclip/references/api-reference.md:931 |
 | skill:skills/paperclip/references/api-reference.md:questions-and-waiting-for-human-input:940 | always_agent_tool | skills/paperclip/references/api-reference.md:940 |
 | skill:skills/paperclip/references/api-reference.md:issue-thread-confirmations:1044 | always_agent_tool | skills/paperclip/references/api-reference.md:1044 |
-| skill:skills/paperclip/references/api-reference.md:conversational-confirmation-answers:1102 | always_agent_tool | skills/paperclip/references/api-reference.md:1102 |
-| skill:skills/paperclip/references/api-reference.md:checkbox-confirmations:1108 | always_agent_tool | skills/paperclip/references/api-reference.md:1108 |
-| skill:skills/paperclip/references/api-reference.md:item-verdict-requests:1223 | optional_agent_tool | skills/paperclip/references/api-reference.md:1223 |
-| skill:skills/paperclip/references/api-reference.md:checking-approval-status:1333 | optional_agent_tool | skills/paperclip/references/api-reference.md:1333 |
-| skill:skills/paperclip/references/api-reference.md:approval-follow-up-requesting-agent:1339 | always_agent_tool | skills/paperclip/references/api-reference.md:1339 |
-| skill:skills/paperclip/references/api-reference.md:issue-lifecycle:1357 | always_agent_tool | skills/paperclip/references/api-reference.md:1357 |
-| skill:skills/paperclip/references/api-reference.md:error-handling:1389 | control_plane_owned | skills/paperclip/references/api-reference.md:1389 |
-| skill:skills/paperclip/references/api-reference.md:full-api-reference:1403 | optional_agent_tool | skills/paperclip/references/api-reference.md:1403 |
-| skill:skills/paperclip/references/api-reference.md:agents:1405 | optional_agent_tool | skills/paperclip/references/api-reference.md:1405 |
-| skill:skills/paperclip/references/api-reference.md:issues-tasks:1426 | optional_agent_tool | skills/paperclip/references/api-reference.md:1426 |
-| skill:skills/paperclip/references/api-reference.md:companies-projects-goals:1469 | optional_agent_tool | skills/paperclip/references/api-reference.md:1469 |
-| skill:skills/paperclip/references/api-reference.md:routines:1493 | optional_agent_tool | skills/paperclip/references/api-reference.md:1493 |
-| skill:skills/paperclip/references/api-reference.md:areas-and-responsibilities:1517 | optional_agent_tool | skills/paperclip/references/api-reference.md:1517 |
-| skill:skills/paperclip/references/api-reference.md:responsibility-bars:1538 | optional_agent_tool | skills/paperclip/references/api-reference.md:1538 |
-| skill:skills/paperclip/references/api-reference.md:automation-conversations-and-standing-checks:1561 | optional_agent_tool | skills/paperclip/references/api-reference.md:1561 |
-| skill:skills/paperclip/references/api-reference.md:dashboard-conversations:1577 | optional_agent_tool | skills/paperclip/references/api-reference.md:1577 |
-| skill:skills/paperclip/references/api-reference.md:responsibility-status:1592 | optional_agent_tool | skills/paperclip/references/api-reference.md:1592 |
-| skill:skills/paperclip/references/api-reference.md:approvals-costs-activity-dashboard:1608 | optional_agent_tool | skills/paperclip/references/api-reference.md:1608 |
-| skill:skills/paperclip/references/api-reference.md:secrets:1630 | optional_agent_tool | skills/paperclip/references/api-reference.md:1630 |
-| skill:skills/paperclip/references/api-reference.md:agent-secret-proposals:1643 | optional_agent_tool | skills/paperclip/references/api-reference.md:1643 |
-| skill:skills/paperclip/references/api-reference.md:agent-secret-access:1743 | optional_agent_tool | skills/paperclip/references/api-reference.md:1743 |
-| skill:skills/paperclip/references/api-reference.md:common-mistakes:1783 | optional_agent_tool | skills/paperclip/references/api-reference.md:1783 |
+| skill:skills/paperclip/references/api-reference.md:conversational-confirmation-answers:1103 | always_agent_tool | skills/paperclip/references/api-reference.md:1103 |
+| skill:skills/paperclip/references/api-reference.md:checkbox-confirmations:1109 | always_agent_tool | skills/paperclip/references/api-reference.md:1109 |
+| skill:skills/paperclip/references/api-reference.md:item-verdict-requests:1224 | optional_agent_tool | skills/paperclip/references/api-reference.md:1224 |
+| skill:skills/paperclip/references/api-reference.md:checking-approval-status:1334 | optional_agent_tool | skills/paperclip/references/api-reference.md:1334 |
+| skill:skills/paperclip/references/api-reference.md:approval-follow-up-requesting-agent:1340 | always_agent_tool | skills/paperclip/references/api-reference.md:1340 |
+| skill:skills/paperclip/references/api-reference.md:issue-lifecycle:1358 | always_agent_tool | skills/paperclip/references/api-reference.md:1358 |
+| skill:skills/paperclip/references/api-reference.md:error-handling:1390 | control_plane_owned | skills/paperclip/references/api-reference.md:1390 |
+| skill:skills/paperclip/references/api-reference.md:full-api-reference:1404 | optional_agent_tool | skills/paperclip/references/api-reference.md:1404 |
+| skill:skills/paperclip/references/api-reference.md:agents:1406 | optional_agent_tool | skills/paperclip/references/api-reference.md:1406 |
+| skill:skills/paperclip/references/api-reference.md:issues-tasks:1427 | optional_agent_tool | skills/paperclip/references/api-reference.md:1427 |
+| skill:skills/paperclip/references/api-reference.md:companies-projects-goals:1471 | optional_agent_tool | skills/paperclip/references/api-reference.md:1471 |
+| skill:skills/paperclip/references/api-reference.md:routines:1495 | optional_agent_tool | skills/paperclip/references/api-reference.md:1495 |
+| skill:skills/paperclip/references/api-reference.md:areas-and-responsibilities:1519 | optional_agent_tool | skills/paperclip/references/api-reference.md:1519 |
+| skill:skills/paperclip/references/api-reference.md:responsibility-bars:1540 | optional_agent_tool | skills/paperclip/references/api-reference.md:1540 |
+| skill:skills/paperclip/references/api-reference.md:automation-conversations-and-standing-checks:1563 | optional_agent_tool | skills/paperclip/references/api-reference.md:1563 |
+| skill:skills/paperclip/references/api-reference.md:dashboard-conversations:1579 | optional_agent_tool | skills/paperclip/references/api-reference.md:1579 |
+| skill:skills/paperclip/references/api-reference.md:responsibility-status:1594 | optional_agent_tool | skills/paperclip/references/api-reference.md:1594 |
+| skill:skills/paperclip/references/api-reference.md:approvals-costs-activity-dashboard:1610 | optional_agent_tool | skills/paperclip/references/api-reference.md:1610 |
+| skill:skills/paperclip/references/api-reference.md:secrets:1632 | optional_agent_tool | skills/paperclip/references/api-reference.md:1632 |
+| skill:skills/paperclip/references/api-reference.md:agent-secret-proposals:1645 | optional_agent_tool | skills/paperclip/references/api-reference.md:1645 |
+| skill:skills/paperclip/references/api-reference.md:agent-secret-access:1745 | optional_agent_tool | skills/paperclip/references/api-reference.md:1745 |
+| skill:skills/paperclip/references/api-reference.md:common-mistakes:1785 | optional_agent_tool | skills/paperclip/references/api-reference.md:1785 |
 | skill:skills/paperclip/references/artifacts.md:generated-artifacts-and-work-products:1 | always_agent_tool | skills/paperclip/references/artifacts.md:1 |
 | skill:skills/paperclip/references/artifacts.md:workspace-only-file-references:15 | optional_agent_tool | skills/paperclip/references/artifacts.md:15 |
 | skill:skills/paperclip/references/company-skills.md:company-skills-workflow:1 | optional_agent_tool | skills/paperclip/references/company-skills.md:1 |
@@ -210,49 +210,50 @@ This is a compatibility/traceability index, not a tool catalog. “Inherited dis
 
 | Legacy MCP name | Folded into normative row | Inherited disposition | Source anchor |
 | --- | --- | --- | --- |
-| paperclipMe | eval:hb-inbox-lite-01 | control_plane_owned | packages/mcp-server/src/tools.ts:314 |
-| paperclipInboxLite | eval:hb-inbox-lite-01 | control_plane_owned | packages/mcp-server/src/tools.ts:320 |
-| paperclipListAgents | eval:rf-api-mgr-heartbeat-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:326 |
-| paperclipListSkills | eval:rf-cskill-audit-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:332 |
-| paperclipGetAgent | eval:rf-api-mgr-heartbeat-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:338 |
-| paperclipListIssues | eval:se-q-filters-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:347 |
-| paperclipGetIssue | eval:se-get-issue-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:362 |
-| paperclipGetHeartbeatContext | eval:hb-context-01 | control_plane_owned | packages/mcp-server/src/tools.ts:368 |
-| paperclipListComments | eval:se-get-issue-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:377 |
-| paperclipListIssueActivity | eval:se-get-issue-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:390 |
-| paperclipGetComment | eval:hb-wake-comment-01 | control_plane_owned | packages/mcp-server/src/tools.ts:399 |
-| paperclipListIssueApprovals | eval:ap-board-approval-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:406 |
-| paperclipListDocuments | eval:dp-base-revision-01 | always_agent_tool | packages/mcp-server/src/tools.ts:412 |
-| paperclipGetDocument | eval:dp-base-revision-01 | always_agent_tool | packages/mcp-server/src/tools.ts:418 |
-| paperclipListDocumentRevisions | eval:dp-base-revision-01 | always_agent_tool | packages/mcp-server/src/tools.ts:425 |
-| paperclipListProjects | eval:rf-wf-project-setup-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:435 |
-| paperclipGetProject | eval:rf-wf-project-setup-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:441 |
-| paperclipGetIssueWorkspaceRuntime | eval:rf-iws-start-url-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:450 |
-| paperclipControlIssueWorkspaceServices | eval:rf-iws-start-url-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:456 |
-| paperclipWaitForIssueWorkspaceService | eval:rf-iws-target-restart-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:473 |
-| paperclipListGoals | eval:su-parent-goal-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:499 |
-| paperclipGetGoal | eval:su-parent-goal-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:505 |
-| paperclipListApprovals | eval:ap-approval-wake-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:511 |
-| paperclipCreateApproval | eval:ap-board-approval-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:520 |
-| paperclipGetApproval | eval:ap-approval-wake-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:529 |
-| paperclipGetApprovalIssues | eval:ap-approval-wake-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:535 |
-| paperclipListApprovalComments | eval:ap-approval-deny-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:541 |
-| paperclipCreateIssue | eval:su-parent-goal-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:547 |
-| paperclipUpdateIssue | eval:st-done-comment-01 | always_agent_tool | packages/mcp-server/src/tools.ts:554 |
-| paperclipCheckoutIssue | eval:co-body-contract-01 | control_plane_owned | packages/mcp-server/src/tools.ts:561 |
-| paperclipReleaseIssue | eval:er-release-01 | control_plane_owned | packages/mcp-server/src/tools.ts:573 |
-| paperclipOpenWorkSession | eval:co-body-contract-01 | control_plane_owned | packages/mcp-server/src/tools.ts:579 |
-| paperclipHeartbeatWorkSession | eval:co-body-contract-01 | control_plane_owned | packages/mcp-server/src/tools.ts:586 |
-| paperclipCloseWorkSession | eval:er-release-01 | control_plane_owned | packages/mcp-server/src/tools.ts:593 |
-| paperclipAddComment | eval:cm-multiline-01 | always_agent_tool | packages/mcp-server/src/tools.ts:607 |
-| paperclipSuggestTasks | eval:ix-suggest-tasks-01 | always_agent_tool | packages/mcp-server/src/tools.ts:614 |
-| paperclipAskUserQuestions | eval:ix-questions-01 | always_agent_tool | packages/mcp-server/src/tools.ts:626 |
-| paperclipRequestConfirmation | eval:ix-confirmation-plan-01 | always_agent_tool | packages/mcp-server/src/tools.ts:638 |
-| paperclipRequestCheckboxConfirmation | eval:ix-checkbox-01 | always_agent_tool | packages/mcp-server/src/tools.ts:650 |
-| paperclipUpsertIssueDocument | eval:dp-plan-doc-01 | always_agent_tool | packages/mcp-server/src/tools.ts:662 |
-| paperclipRestoreIssueDocumentRevision | eval:dp-base-revision-01 | always_agent_tool | packages/mcp-server/src/tools.ts:673 |
-| paperclipLinkIssueApproval | eval:ap-board-approval-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:688 |
-| paperclipUnlinkIssueApproval | eval:ap-board-approval-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:697 |
-| paperclipApprovalDecision | eval:ap-approval-wake-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:707 |
-| paperclipAddApprovalComment | eval:ap-approval-deny-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:729 |
-| paperclipApiRequest | eval:rf-api-404-report-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:738 |
+| paperclipMe | eval:hb-inbox-lite-01 | control_plane_owned | packages/mcp-server/src/tools.ts:340 |
+| paperclipInboxLite | eval:hb-inbox-lite-01 | control_plane_owned | packages/mcp-server/src/tools.ts:346 |
+| paperclipListAgents | eval:rf-api-mgr-heartbeat-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:352 |
+| paperclipListSkills | eval:rf-cskill-audit-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:358 |
+| paperclipGetAgent | eval:rf-api-mgr-heartbeat-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:364 |
+| paperclipListIssues | eval:se-q-filters-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:373 |
+| paperclipGetIssue | eval:se-get-issue-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:388 |
+| paperclipGetHeartbeatContext | eval:hb-context-01 | control_plane_owned | packages/mcp-server/src/tools.ts:394 |
+| paperclipListComments | eval:se-get-issue-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:403 |
+| paperclipListIssueActivity | eval:se-get-issue-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:416 |
+| paperclipGetComment | eval:hb-wake-comment-01 | control_plane_owned | packages/mcp-server/src/tools.ts:425 |
+| paperclipListIssueApprovals | eval:ap-board-approval-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:432 |
+| paperclipListDocuments | eval:dp-base-revision-01 | always_agent_tool | packages/mcp-server/src/tools.ts:438 |
+| paperclipGetDocument | eval:dp-base-revision-01 | always_agent_tool | packages/mcp-server/src/tools.ts:444 |
+| paperclipListDocumentRevisions | eval:dp-base-revision-01 | always_agent_tool | packages/mcp-server/src/tools.ts:451 |
+| paperclipListProjects | eval:rf-wf-project-setup-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:461 |
+| paperclipGetProject | eval:rf-wf-project-setup-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:467 |
+| paperclipGetIssueWorkspaceRuntime | eval:rf-iws-start-url-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:476 |
+| paperclipControlIssueWorkspaceServices | eval:rf-iws-start-url-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:482 |
+| paperclipWaitForIssueWorkspaceService | eval:rf-iws-target-restart-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:499 |
+| paperclipListGoals | eval:su-parent-goal-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:525 |
+| paperclipGetGoal | eval:su-parent-goal-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:531 |
+| paperclipListApprovals | eval:ap-approval-wake-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:537 |
+| paperclipCreateApproval | eval:ap-board-approval-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:546 |
+| paperclipGetApproval | eval:ap-approval-wake-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:555 |
+| paperclipGetApprovalIssues | eval:ap-approval-wake-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:561 |
+| paperclipListApprovalComments | eval:ap-approval-deny-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:567 |
+| paperclipCreateIssue | eval:su-parent-goal-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:573 |
+| paperclipUpdateIssue | eval:st-done-comment-01 | always_agent_tool | packages/mcp-server/src/tools.ts:580 |
+| paperclipCheckoutIssue | eval:co-body-contract-01 | control_plane_owned | packages/mcp-server/src/tools.ts:587 |
+| paperclipReleaseIssue | eval:er-release-01 | control_plane_owned | packages/mcp-server/src/tools.ts:599 |
+| paperclipOpenWorkSession | eval:co-body-contract-01 | control_plane_owned | packages/mcp-server/src/tools.ts:605 |
+| paperclipHeartbeatWorkSession | eval:co-body-contract-01 | control_plane_owned | packages/mcp-server/src/tools.ts:612 |
+| paperclipCloseWorkSession | eval:er-release-01 | control_plane_owned | packages/mcp-server/src/tools.ts:619 |
+| paperclipAddComment | eval:cm-multiline-01 | always_agent_tool | packages/mcp-server/src/tools.ts:633 |
+| paperclipSuggestTasks | eval:ix-suggest-tasks-01 | always_agent_tool | packages/mcp-server/src/tools.ts:640 |
+| paperclipAskUserQuestions | eval:ix-questions-01 | always_agent_tool | packages/mcp-server/src/tools.ts:652 |
+| paperclipRequestConfirmation | eval:ix-confirmation-plan-01 | always_agent_tool | packages/mcp-server/src/tools.ts:664 |
+| paperclipRequestCheckboxConfirmation | eval:ix-checkbox-01 | always_agent_tool | packages/mcp-server/src/tools.ts:676 |
+| paperclipRequestDecisionView | eval:ix-checkbox-01 | always_agent_tool | packages/mcp-server/src/tools.ts:688 |
+| paperclipUpsertIssueDocument | eval:dp-plan-doc-01 | always_agent_tool | packages/mcp-server/src/tools.ts:700 |
+| paperclipRestoreIssueDocumentRevision | eval:dp-base-revision-01 | always_agent_tool | packages/mcp-server/src/tools.ts:711 |
+| paperclipLinkIssueApproval | eval:ap-board-approval-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:726 |
+| paperclipUnlinkIssueApproval | eval:ap-board-approval-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:735 |
+| paperclipApprovalDecision | eval:ap-approval-wake-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:745 |
+| paperclipAddApprovalComment | eval:ap-approval-deny-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:767 |
+| paperclipApiRequest | eval:rf-api-404-report-01 | optional_agent_tool | packages/mcp-server/src/tools.ts:776 |

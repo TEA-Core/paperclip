@@ -12,6 +12,7 @@ import type {
   WorkspaceRuntimeService,
 } from "@paperclipai/shared";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { PanelProvider } from "../context/PanelContext";
 import type { Issue, IssueDocument } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getLastProjectId } from "../lib/recent-projects";
@@ -478,9 +479,11 @@ function renderPropertiesWithQueryClient(container: HTMLDivElement, props: Compo
   const root = createRoot(container);
   act(() => {
     root.render(
-      <QueryClientProvider client={queryClient}>
-        <IssueProperties {...props} />
-      </QueryClientProvider>,
+      <PanelProvider>
+        <QueryClientProvider client={queryClient}>
+          <IssueProperties {...props} />
+        </QueryClientProvider>
+      </PanelProvider>,
     );
   });
   return { root, queryClient };
@@ -537,7 +540,7 @@ describe("IssueProperties", () => {
     act(() => root.unmount());
   });
 
-  it("refreshes PR state when opening Properties over an already loaded task", async () => {
+  it("keeps stored PR state when opening Properties without an eager provider refresh", async () => {
     const saved = {
       id: "pr-1", type: "pull_request", provider: "github", title: "Update runtime probe",
       url: "https://github.com/example/private-repo/pull/42", metadata: {},
@@ -549,32 +552,30 @@ describe("IssueProperties", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     queryClient.setQueryData(queryKeys.issues.workProducts("issue-1"), [{ ...saved, metadata: { state: "merged" } }]);
     const root = createRoot(container);
-    act(() => root.render(<QueryClientProvider client={queryClient}>
+    act(() => root.render(<PanelProvider><QueryClientProvider client={queryClient}>
       <IssueProperties issue={createIssue()} childIssues={[]} onUpdate={vi.fn()} inline />
-    </QueryClientProvider>));
+    </QueryClientProvider></PanelProvider>));
     await waitForAssertion(() => {
-      expect(mockIssuesApi.listWorkProducts).toHaveBeenCalledWith("issue-1", expect.objectContaining({ refreshPullRequests: true }));
+      expect(mockIssuesApi.listWorkProducts).not.toHaveBeenCalledWith("issue-1", expect.objectContaining({ refreshPullRequests: true }));
       expect(container.textContent).toContain("merged");
       expect(container.textContent).not.toContain("Review requested");
     });
     act(() => root.unmount());
   });
 
-  it("refreshes PRs on first panel open when the thread uses an identifier cache key", async () => {
+  it("keeps stored PR metadata on first panel open without an eager provider refresh", async () => {
     const saved = {
       id: "pr-1", type: "pull_request", title: "Update runtime probe",
       url: "https://github.com/example/private-repo/pull/42", metadata: {},
       status: "ready_for_review", reviewState: "needs_board_review", updatedAt: new Date(),
     };
-    mockIssuesApi.listWorkProducts.mockImplementation(async (_id, options) => [
-      options?.refreshPullRequests ? { ...saved, metadata: { state: "merged" } } : saved,
-    ]);
+    mockIssuesApi.listWorkProducts.mockResolvedValue([{ ...saved, metadata: { state: "merged" } }]);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     queryClient.setQueryData(queryKeys.issues.workProducts("PAP-1"), [{ ...saved, metadata: { state: "merged" } }]);
     const root = createRoot(container);
-    act(() => root.render(<QueryClientProvider client={queryClient}>
+    act(() => root.render(<PanelProvider><QueryClientProvider client={queryClient}>
       <IssueProperties issue={createIssue()} childIssues={[]} onUpdate={vi.fn()} inline />
-    </QueryClientProvider>));
+    </QueryClientProvider></PanelProvider>));
     await waitForAssertion(() => {
       expect(container.textContent).toContain("merged");
       expect(container.textContent).not.toContain("Review requested");
@@ -582,25 +583,18 @@ describe("IssueProperties", () => {
     act(() => root.unmount());
   });
 
-  it("shows saved PRs while the first provider refresh is stalled", async () => {
+  it("shows saved PRs without waiting for a provider refresh", async () => {
     const saved = {
       id: "pr-1", type: "pull_request", title: "Update runtime probe",
       url: "https://github.com/example/private-repo/pull/42", metadata: {},
       status: "ready_for_review", reviewState: "needs_board_review", updatedAt: new Date(),
     };
-    let finishRefresh!: (products: unknown[]) => void;
-    const refresh = new Promise<unknown[]>((resolve) => { finishRefresh = resolve; });
-    mockIssuesApi.listWorkProducts.mockImplementation(async (_id, options) => options?.refreshPullRequests ? refresh : [saved]);
+    mockIssuesApi.listWorkProducts.mockResolvedValue([saved]);
     const root = renderProperties(container, { issue: createIssue(), childIssues: [], onUpdate: vi.fn(), inline: true });
     await waitForAssertion(() => {
-      expect(mockIssuesApi.listWorkProducts).toHaveBeenCalledWith("issue-1", expect.objectContaining({ refreshPullRequests: true }));
+      expect(mockIssuesApi.listWorkProducts).not.toHaveBeenCalledWith("issue-1", expect.objectContaining({ refreshPullRequests: true }));
       expect(container.querySelector(`a[href="${saved.url}"]`)).not.toBeNull();
       expect(container.textContent).toContain("Review requested");
-    });
-    finishRefresh([{ ...saved, metadata: { state: "merged" } }]);
-    await waitForAssertion(() => {
-      expect(container.textContent).toContain("merged");
-      expect(container.textContent).not.toContain("Review requested");
     });
     act(() => root.unmount());
   });
@@ -1078,12 +1072,14 @@ describe("IssueProperties", () => {
 
     await act(async () => {
       root.render(
-        <QueryClientProvider client={queryClient}>
-          <IssueProperties
-            {...props}
-            documentDeepLink={{ tab: "artifacts", documentKey: "qa-evidence", requestId: 1 }}
-          />
-        </QueryClientProvider>,
+        <PanelProvider>
+          <QueryClientProvider client={queryClient}>
+            <IssueProperties
+              {...props}
+              documentDeepLink={{ tab: "artifacts", documentKey: "qa-evidence", requestId: 1 }}
+            />
+          </QueryClientProvider>
+        </PanelProvider>,
       );
     });
 
@@ -1550,9 +1546,11 @@ describe("IssueProperties", () => {
     await flush();
     // A parent page can provide a fresh task object after a query refresh.
     await act(async () => root.render(
-      <QueryClientProvider client={queryClient}>
-        <IssueProperties {...props} issue={{ ...issue, blockedBy: [...issue.blockedBy!] }} />
-      </QueryClientProvider>,
+      <PanelProvider>
+        <QueryClientProvider client={queryClient}>
+          <IssueProperties {...props} issue={{ ...issue, blockedBy: [...issue.blockedBy!] }} />
+        </QueryClientProvider>
+      </PanelProvider>,
     ));
     expect(container.querySelector('a[href="/issues/PAP-2"]')).toBe(link);
     expect(container.querySelector('[aria-label="Remove PAP-2 as blocker"]')).toBe(remove);
@@ -1684,7 +1682,7 @@ describe("IssueProperties", () => {
     });
 
     await waitForAssertion(() => {
-      expect(mockIssuesApi.list).toHaveBeenCalledWith("company-1", { q: "remote", limit: 50 });
+      expect(mockIssuesApi.list).toHaveBeenCalledWith("company-1", { q: "remote", limit: 50 }, { signal: expect.any(AbortSignal) });
       expect(container.textContent).toContain("PAP-99 Remote blocker");
       expect(container.textContent).not.toContain("PAP-3 Loaded issue");
     });
@@ -1956,14 +1954,16 @@ describe("IssueProperties", () => {
 
     act(() => {
       root.render(
-        <QueryClientProvider client={queryClient}>
-          <IssueProperties
-            issue={createIssue({ id: "issue-a", blockedBy })}
-            childIssues={[]}
-            onUpdate={vi.fn()}
-            inline
-          />
-        </QueryClientProvider>,
+        <PanelProvider>
+          <QueryClientProvider client={queryClient}>
+            <IssueProperties
+              issue={createIssue({ id: "issue-a", blockedBy })}
+              childIssues={[]}
+              onUpdate={vi.fn()}
+              inline
+            />
+          </QueryClientProvider>
+        </PanelProvider>,
       );
     });
     await flush();
@@ -1983,14 +1983,16 @@ describe("IssueProperties", () => {
 
     act(() => {
       root.render(
-        <QueryClientProvider client={queryClient}>
-          <IssueProperties
-            issue={createIssue({ id: "issue-b", blockedBy: nextBlockedBy })}
-            childIssues={[]}
-            onUpdate={vi.fn()}
-            inline
-          />
-        </QueryClientProvider>,
+        <PanelProvider>
+          <QueryClientProvider client={queryClient}>
+            <IssueProperties
+              issue={createIssue({ id: "issue-b", blockedBy: nextBlockedBy })}
+              childIssues={[]}
+              onUpdate={vi.fn()}
+              inline
+            />
+          </QueryClientProvider>
+        </PanelProvider>,
       );
     });
     await flush();
@@ -2826,7 +2828,7 @@ describe("IssueProperties", () => {
 
     // The typed text re-queries the server with `q`, and the low-priority match now appears.
     await waitForAssertion(() => {
-      expect(mockIssuesApi.list).toHaveBeenCalledWith("company-1", { q: "needle", limit: 50 });
+      expect(mockIssuesApi.list).toHaveBeenCalledWith("company-1", { q: "needle", limit: 50 }, { signal: expect.any(AbortSignal) });
       expect(container.textContent).toContain("PAP-900 Low priority needle");
       expect(container.textContent).not.toContain("PAP-2 High priority candidate");
     });
@@ -3127,9 +3129,11 @@ describe("IssueProperties", () => {
     const renderMonitor = (issue: Issue) => {
       act(() => {
         root.render(
-          <QueryClientProvider client={queryClient}>
-            <IssueProperties issue={issue} childIssues={[]} onUpdate={vi.fn()} inline />
-          </QueryClientProvider>,
+          <PanelProvider>
+            <QueryClientProvider client={queryClient}>
+              <IssueProperties issue={issue} childIssues={[]} onUpdate={vi.fn()} inline />
+            </QueryClientProvider>
+          </PanelProvider>,
         );
       });
     };

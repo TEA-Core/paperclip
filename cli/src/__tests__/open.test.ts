@@ -116,7 +116,7 @@ describe("paperclipai open", () => {
 
   it("loads the selected instance's .env, not another instance's, before choosing the mode", async () => {
     const { resolveLocalBoardConfigPath } = await import("../commands/open.js");
-    writeInstanceConfig("default", "local_trusted");
+    const defaultConfig = writeInstanceConfig("default", "local_trusted");
     writeFileSync(path.join(home, "instances", "default", ".env"), "PAPERCLIP_DEPLOYMENT_MODE=authenticated\n");
     const fooConfig = writeInstanceConfig("foo", "local_trusted");
     expect(resolveLocalBoardConfigPath({ instance: "foo" })).toBe(fooConfig);

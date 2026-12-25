@@ -67,6 +67,13 @@ vi.mock("../lib/issue-detail-performance", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/issue-detail-performance")>(),
   useIssueDetailContentPaintedAt: () => Number.MAX_SAFE_INTEGER,
 }));
+vi.mock("../hooks/useIssueDetailReadiness", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../hooks/useIssueDetailReadiness")>(),
+  useIssueDetailNavigationPaint: () => ({
+    contentPaintedAt: Number.MAX_SAFE_INTEGER,
+    navigationGeneration: 1,
+  }),
+}));
 vi.mock("../hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => coordinatorPreference,
 }));
@@ -2799,7 +2806,7 @@ describe("IssueDetail", () => {
 
     // The task response may need slow workspace/recovery enrichment. The
     // thread requests must already be in flight while its skeleton is showing.
-    expect(mockActivityApi.forIssue).toHaveBeenCalledWith("PAP-1");
+    expect(mockActivityApi.forIssue).toHaveBeenCalledWith("PAP-1", { signal: expect.any(AbortSignal) });
     expect(mockActivityApi.runsForIssue).toHaveBeenCalledWith("PAP-1");
 
     issueRequest.resolve(createIssue());
@@ -4040,7 +4047,7 @@ describe("IssueDetail", () => {
     const fail = outcome === "failure";
     const actionId = "recovery-action-inline";
     const snapshot: DispositionRecoverySnapshot = { kind: "disposition_repair_escalated", actionId, attemptCount: 2, maxAttempts: 2, reason: "unchanged_source_state_exhausted", assigneeAgentId: "agent-1" };
-    const issue = createIssue({ status: "blocked", assigneeAgentId: "agent-1", activeRecoveryAction: {
+    const issue = createIssue({ status: "blocked", assigneeAgentId: "agent-1", documentSummaries: outcome.endsWith("plan") ? undefined : [], activeRecoveryAction: {
       id: actionId, status: "active", kind: "deliberate_wait_without_target", ownerType: "board", returnOwnerAgentId: "agent-1", wakePolicy: { type: "board_escalation" },
       companyId: "company-1", sourceIssueId: "issue-1", recoveryIssueId: null, ownerAgentId: null, ownerUserId: null,
       previousOwnerAgentId: "agent-1", cause: "deliberate_wait_without_target", fingerprint: "fixture", evidence: {}, nextAction: "Retry", monitorPolicy: null,
@@ -5996,6 +6003,7 @@ describe("IssueDetail", () => {
       createIssue({
         originKind: "manual",
         workMode: "planning",
+        documentSummaries: undefined,
       }),
     );
     mockIssuesApi.getDocument.mockResolvedValue({ id: "doc-1", key: "plan" });
@@ -6064,7 +6072,7 @@ describe("IssueDetail", () => {
       enableExternalObjects: false,
     });
     mockIssuesApi.get.mockResolvedValue(
-      createIssue({ originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND }),
+      createIssue({ originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, documentSummaries: undefined }),
     );
     mockIssuesApi.getDocument.mockResolvedValue({ id: "doc-1", key: "plan" });
 

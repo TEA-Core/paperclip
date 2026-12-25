@@ -214,7 +214,7 @@ export function useSummaryDraftStream(
   // run's persisted-log poller alive indefinitely.
   const activeRunQuery = useQuery({
     queryKey: queryKeys.issues.activeRun(issueId ?? "__none__"),
-    queryFn: () => heartbeatsApi.activeRunForIssue(issueId!),
+    queryFn: ({ signal }) => heartbeatsApi.activeRunForIssue(issueId!, { signal }),
     enabled: visible && Boolean(companyId) && Boolean(issueId),
     retry: retryTransientOnly(0),
     refetchInterval: 4000,

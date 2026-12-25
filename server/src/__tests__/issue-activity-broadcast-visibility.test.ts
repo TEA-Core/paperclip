@@ -217,7 +217,9 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
   /** Connects with an agent key, or with the stubbed board session when `token` is null. */
   async function connect(port: number, companyId: string, token: string | null) {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/api/companies/${companyId}/events/ws`, {
-      headers: token ? { authorization: `Bearer ${token}` } : {},
+      headers: token
+        ? { authorization: `Bearer ${token}` }
+        : { origin: `http://127.0.0.1:${port}` },
     });
     sockets.push(socket);
     const received: LiveEvent[] = [];
@@ -227,7 +229,11 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     await new Promise<void>((resolve, reject) => {
       socket.once("open", () => resolve());
       socket.once("error", reject);
-      socket.once("unexpected-response", (_req, res) => reject(new Error(`upgrade rejected: ${res.statusCode}`)));
+      socket.once("unexpected-response", (_req, res) => {
+        let body = "";
+        res.on("data", (chunk) => { body += String(chunk); });
+        res.on("end", () => reject(new Error(`upgrade rejected: ${res.statusCode} ${body}`)));
+      });
     });
     return received;
   }
@@ -596,11 +602,11 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     expect(events.some(isActivityFor(secondIssue.id))).toBe(false);
   });
 
-  it("sends a key without a responsible user only activity identifiers and drops events about a missing issue", async () => {
+  it("rejects a key without a responsible user and keeps the reader feed identifier-only", async () => {
     const { company, userId } = await seedCompany(db);
     const issue = await seedIssue(db, company.id, { title: RESTRICTED_TITLE, description: RESTRICTED_DESCRIPTION });
     const agent = await seedAgent(db, company.id);
-    // The HTTP API refuses every request from a key that names no responsible user.
+    // HTTP and WebSocket requests refuse a key that names no responsible user.
     const orphanToken = `pcp_test_${randomUUID()}`;
     await db.insert(agentApiKeys).values({
       agentId: agent.id,
@@ -617,7 +623,7 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     });
 
     const port = await startLiveEventsServer();
-    const orphanEvents = await connect(port, company.id, orphanToken);
+    await expect(connect(port, company.id, orphanToken)).rejects.toThrow("upgrade rejected: 403");
     const readerEvents = await connect(port, company.id, readerToken);
 
     const missingIssueId = randomUUID();
@@ -642,12 +648,8 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     });
 
     const isAgentActivity = (event: LiveEvent) => event.payload.entityType === "agent";
-    await waitFor(() => orphanEvents.some(isAgentActivity));
     await waitFor(() => readerEvents.some(isAgentActivity));
 
-    expect(orphanEvents.find(isActivityFor(issue.id))?.payload).toEqual(identifiersOnly("issue.created", "issue", issue.id));
-    expect(JSON.stringify(orphanEvents)).not.toContain(RESTRICTED_TITLE);
-    expect(orphanEvents.some(isActivityFor(missingIssueId))).toBe(false);
     expect(readerEvents.some(isActivityFor(missingIssueId))).toBe(false);
     expect(readerEvents.find(isActivityFor(issue.id))?.payload).toEqual(identifiersOnly("issue.created", "issue", issue.id));
   });

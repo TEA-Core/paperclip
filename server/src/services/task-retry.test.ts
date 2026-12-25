@@ -1330,7 +1330,8 @@ describe("durable task Retry admission", () => {
       await tx.select().from(issues).where(eq(issues.id, issue.id)).for("update");
       ready(); await unlock;
       await tx.insert(heartbeatRuns).values({ id: newerRunId, companyId: input.companyId, issueId: issue.id,
-        agentId: issue.assigneeAgentId!, status: "succeeded", finishedAt: new Date(), createdAt: new Date(Date.now() + 1_000) });
+        agentId: issue.assigneeAgentId!, status: "succeeded", finishedAt: new Date(), createdAt: new Date(Date.now() + 1_000),
+        contextSnapshot: { previousRunId: input.observedRunId, taskRetryRequestId: randomUUID() } });
       await tx.update(issues).set({ status: "in_progress", executionRunId: newerRunId }).where(eq(issues.id, issue.id));
     });
     let dispatch: Promise<unknown> | undefined;

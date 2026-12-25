@@ -2558,8 +2558,8 @@ describe("IssueChatThread", () => {
       });
     });
 
-    const optionButton = Array.from(container.querySelectorAll("button")).find(
-      (button) => button.textContent?.includes("Phase 1"),
+    const optionButton = Array.from(container.querySelectorAll('[role="radio"]')).find(
+      (option) => option.textContent?.includes("Phase 1"),
     );
     const submitButton = Array.from(container.querySelectorAll("button")).find(
       (button) => button.textContent?.includes("Submit answers"),
@@ -2599,8 +2599,8 @@ describe("IssueChatThread", () => {
       });
     });
 
-    const otherButton = Array.from(container.querySelectorAll("button")).find(
-      (button) => button.textContent?.includes("Other"),
+    const otherButton = Array.from(container.querySelectorAll('[role="radio"]')).find(
+      (option) => option.textContent?.includes("Other"),
     );
     expect(otherButton).toBeTruthy();
 

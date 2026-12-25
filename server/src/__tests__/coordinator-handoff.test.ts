@@ -294,7 +294,10 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
 
     // Same options the native question bridge passes for provider requests.
     const chatInterview = await f.service.create(f.scope, { kind: "ask_user_questions", resolverPolicy: "human_only",
-      continuationPolicy: "none", payload }, { agentId: f.agentId }, { supersedePendingSiblingInteractions: false });
+      continuationPolicy: "none", payload }, { agentId: f.agentId }, {
+        supersedePendingSiblingInteractions: false,
+        allowAgentHumanOnlyQuestion: true,
+      });
 
     const statusById = new Map((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, onboarding.id)))
       .map(row => [row.id, row.status]));

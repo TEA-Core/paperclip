@@ -326,6 +326,43 @@ describeEmbeddedPostgres("issue routes board API key attribution", () => {
     expect(row!.boardApiKeyId).toBe(keyA);
   });
 
+  it("stores the board key id on a board-key decision submission (decision lane)", async () => {
+    const issueId = await seedIssue();
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId,
+      issueId,
+      kind: "request_decision_view",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      requestedResolverPolicy: "anyone",
+      effectiveResolverPolicy: "anyone",
+      resolverPolicyProvenance: "explicit",
+      effectiveResolverPolicySource: "requested",
+      createdByAgentId: agentId,
+      payload: { version: 1, prompt: "Choose deliverables", html: "<div>Decision view</div>" },
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/interactions/${interactionId}/decision`)
+      .set("Authorization", "Bearer board-key-a-token")
+      .send({ value: { approved: ["blog"] }, summary: "Approve blog" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+    const [row] = await db
+      .select()
+      .from(activityLog)
+      .where(eq(activityLog.action, "issue.thread_interaction_decision_submitted"))
+      .then((rows) => rows.filter((r) => r.entityId === issueId));
+    expect(row).toBeTruthy();
+    expect(row!.actorType).toBe("user");
+    expect(row!.actorId).toBe(userId);
+    expect(row!.boardApiKeyId).toBe(keyA);
+  });
+
   it("stores the board key id on a board-key agent wakeup (wakeup lane)", async () => {
     // The audit row on this lane is written only when `heartbeat.wakeup` mints a
     // real run; a suppressed run engine returns a skipped receipt instead. Lift
