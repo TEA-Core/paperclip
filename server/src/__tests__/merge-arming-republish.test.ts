@@ -4292,8 +4292,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     // Sessions this request opened (they carry a name of their own) that are still alive.
     const requestBackends = async () => {
       const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity
-        where datname = current_database()
-          and application_name like 'paperclip-request-%' and application_name <> 'paperclip-request-cancel'`);
+        where application_name like 'paperclip-request-%' and application_name <> 'paperclip-request-cancel'`);
       return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
     };
     const eventually = async (check: () => Promise<boolean>, ms = 3000) => {
@@ -4519,7 +4518,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     };
     const waitingOnLocks = async () => {
       const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity
-        where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()`);
+        where wait_event_type = 'Lock' and pid <> pg_backend_pid()`);
       return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
     };
 
@@ -4885,8 +4884,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
               }
             }
           }
-          const advisory = Number(((await db.execute(sql`select count(*)::int as n from pg_locks
-            where locktype = 'advisory' and database = (select oid from pg_database where datname = current_database())`)) as unknown as Array<{ n: number }>)[0]?.n);
+          const advisory = Number(((await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory'`)) as unknown as Array<{ n: number }>)[0]?.n);
           expect(cells).toBe(336);
           expect(mismatches).toEqual([]);
           expect(advisory).toBe(0);
