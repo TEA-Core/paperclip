@@ -1407,7 +1407,7 @@ export function isArmRecordRefusal(message: string): boolean {
 }
 
 export type ArmRecordOpening =
-  | { ok: true; forget: () => Promise<void>; settleEnable: (result: { success: boolean; error: string | null; status: number; mayHaveApplied: boolean }) => Promise<void> }
+  | { ok: true; since: string; forget: () => Promise<void>; settleEnable: (result: { success: boolean; error: string | null; status: number; mayHaveApplied: boolean }) => Promise<void> }
   | { ok: false; kind: "failed" | "skipped"; message: string };
 
 /**
@@ -1494,6 +1494,7 @@ export async function openArmRecord(
   }
   return {
     ok: true,
+    since,
     forget: settle,
     settleEnable: async (result) => {
       if (result.success) return;
@@ -1517,20 +1518,14 @@ export async function keepAutoMergeDisarmPending(
   pr: { owner: string; repo: string; number: number },
   nodeId: string,
   headSha: string | null,
+  expectedSince: string,
   reason: string,
   error: string | null,
   dequeueRequired = false,
 ): Promise<string> {
-  const [currentRow] = await db
-    .select({ executionState: issues.executionState })
-    .from(issues)
-    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
-    .limit(1);
-  const currentRecord = ((currentRow?.executionState as Record<string, unknown> | null)?.approvalStatus as Record<string, unknown> | undefined)?.autoMergeDisarm as PendingAutoMergeDisarm | undefined;
-  const expectedSince = typeof currentRecord?.since === "string" ? currentRecord.since : null;
   const record: PendingAutoMergeDisarm = {
     owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha, reason,
-    since: expectedSince ?? new Date().toISOString(), attempts: 1, lastError: error, lastAttemptAt: new Date().toISOString(), state: "pending",
+    since: expectedSince, attempts: 1, lastError: error, lastAttemptAt: new Date().toISOString(), state: "pending",
     dequeueRequired,
   };
   try {
@@ -8207,7 +8202,7 @@ export async function armMergeOnApproval(
         const takenBack = disabled.success && dequeued.success;
         if (takenBack) await forget();
         const takeBackError = disabled.success ? dequeued.error : disabled.error;
-        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, changedDuringArm, takeBackError, Boolean(gateChangedDuringArm));
+        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, armRecord.since, changedDuringArm, takeBackError, Boolean(gateChangedDuringArm));
         return {
           kind: "failed",
           message: `failed:authority-revoked: ${pr.displayName} — ${changedDuringArm} while auto-merge was being enabled; ` +

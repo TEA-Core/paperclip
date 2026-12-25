@@ -561,7 +561,7 @@ beforeEach(() => {
   mockDisableAutoMerge.mockReset();
   mockForgetArm.mockReset().mockResolvedValue(undefined);
   mockSettleEnable.mockReset().mockResolvedValue(undefined);
-  mockOpenArmRecord.mockReset().mockResolvedValue({ ok: true, forget: mockForgetArm, settleEnable: mockSettleEnable });
+  mockOpenArmRecord.mockReset().mockResolvedValue({ ok: true, since: "2026-12-25T00:00:00.000Z", forget: mockForgetArm, settleEnable: mockSettleEnable });
   mockFetchGitHubNodeId.mockReset();
   mockFetchHeadViaTokenCandidates.mockReset();
   mockFetchHeadApprovedStatusViaTokenCandidates.mockReset();
@@ -2086,7 +2086,7 @@ describe("createDoneCloseLandingBackstopService", () => {
 
       it("opens the take-back record before the enable call and forgets it once the arm stands", async () => {
         const order: string[] = [];
-        mockOpenArmRecord.mockImplementation(async () => { order.push("open"); return { ok: true, forget: async () => { order.push("forget"); }, settleEnable: async () => { order.push("settle"); } }; });
+        mockOpenArmRecord.mockImplementation(async () => { order.push("open"); return { ok: true, since: "2026-12-25T00:00:00.000Z", forget: async () => { order.push("forget"); }, settleEnable: async () => { order.push("settle"); } }; });
         const service = armingFixture();
         mockEnableAutoMerge.mockImplementation(async () => { order.push("enable"); return { success: true, alreadyQueued: false, error: null, status: 200 }; });
 

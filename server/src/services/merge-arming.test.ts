@@ -5620,12 +5620,36 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
 
     it("a kept take-back record keeps dequeueRequired for the retry", async () => {
       const issueId = await insertGateCard();
+      const since = new Date().toISOString();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "arm in flight", since, attempts: 0, lastError: null, state: "in_flight",
+      });
       await keepAutoMergeDisarmPending(db, companyId, issueId,
         { owner: OWNER, repo: REPO, number: 42 }, "PR_node_id_12345", GATE_HEAD,
-        "the merge gates changed while auto-merge was being enabled", "merge-queue removal failed (HTTP 502)", true);
+        since, "the merge gates changed while auto-merge was being enabled", "merge-queue removal failed (HTTP 502)", true);
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
       expect(approval?.autoMergeDisarm).toMatchObject({ dequeueRequired: true, state: "pending", nodeId: "PR_node_id_12345" });
+    });
+
+    it("a stale arm cannot adopt an operator undo generation", async () => {
+      const issueId = await insertGateCard();
+      const armSince = new Date(Date.now() - 1_000).toISOString();
+      const undoSince = new Date().toISOString();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "operator undo during an in-flight arm", since: undoSince,
+        attempts: 0, lastError: null, state: "in_flight", dequeueRequired: true,
+      });
+
+      await keepAutoMergeDisarmPending(db, companyId, issueId,
+        { owner: OWNER, repo: REPO, number: 42 }, "PR_node_id_12345", GATE_HEAD,
+        armSince, "authority changed", "HTTP 502", false);
+
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ since: undoSince, dequeueRequired: true, reason: "operator undo during an in-flight arm" });
     });
 
     it("a disarm tick sends no mutation while the node id cannot be resolved", async () => {
