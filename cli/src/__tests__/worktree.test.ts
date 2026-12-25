@@ -2581,6 +2581,29 @@ describe("worktree helpers", () => {
     }
   });
 
+  // Fewer than three directories below the filesystem root, the path is a proper suffix
+  // of the expected path, so only a comparison of the whole path refuses it.
+  it.each([["config.json"], [`uid-${RUNNING_UID}`, "config.json"]])("rejects a reseed target config directly below the filesystem root: %j %j", async (...parts) => {
+    const shallowPath = path.join(path.parse(process.cwd()).root, ...parts);
+    const regularFile = fs.lstatSync(fileURLToPath(import.meta.url));
+    vi.resetModules();
+    vi.doMock("node:fs", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:fs")>();
+      return {
+        ...actual,
+        realpathSync: Object.assign((target: string) => target === shallowPath ? target : actual.realpathSync(target), actual.realpathSync),
+        lstatSync: (target: string) => target === shallowPath ? regularFile : actual.lstatSync(target),
+      };
+    });
+    try {
+      const { resolveWorktreeReseedTargetConfig: resolveTarget } = await import("../commands/worktree.js");
+      expect(() => resolveTarget(shallowPath)).toThrow("must be the running user's own state directory");
+    } finally {
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
+  });
+
   it.each([
     { variant: "missing", message: /^Reseed target config not found at / },
     { variant: "directory", message: /^Reseed target config is not a regular file at / },
