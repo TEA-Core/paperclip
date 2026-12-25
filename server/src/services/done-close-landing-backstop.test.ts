@@ -57,6 +57,8 @@ vi.mock("./merge-arming.js", async (importOriginal) => {
   };
 });
 
+const mockGateComments = vi.hoisted(() => ({ value: [] as Array<Record<string, unknown>> }));
+const mockGhFetchCalls = vi.hoisted(() => [] as string[]);
 const mockCreateGitHubExternalObjectProvider = vi.hoisted(() => vi.fn());
 // The merge gate reads PR comments through the real transport in this suite;
 // a fake that does not model the RA marker read serves an empty comment list.
@@ -64,10 +66,12 @@ vi.mock("./github-fetch.js", async (importOriginal) => {
   const orig = await importOriginal<typeof import("./github-fetch.js")>();
   return {
     ...orig,
-    ghFetch: (url: string, init?: RequestInit) =>
-      /\/issues\/\d+\/comments/.test(url)
-        ? Promise.resolve({ ok: true, status: 200, json: async () => [], headers: new Headers() } as unknown as Response)
-        : orig.ghFetch(url, init),
+    ghFetch: (url: string, init?: RequestInit) => {
+      mockGhFetchCalls.push(`${url} ${typeof init?.body === "string" ? init.body : ""}`);
+      return /\/issues\/\d+\/comments/.test(url)
+        ? Promise.resolve({ ok: true, status: 200, json: async () => mockGateComments.value, headers: new Headers() } as unknown as Response)
+        : orig.ghFetch(url, init);
+    },
   };
 });
 
@@ -1956,6 +1960,49 @@ describe("createDoneCloseLandingBackstopService", () => {
 
         expect(mockDisableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123");
         expect(counts.reenqueued).toBe(0);
+      });
+
+      const holdMarker = (verdict: string, association: string) => [{
+        body: `<!-- ra-grade:${LIVE_SHA.slice(0, 8)} -->\n**Release assurance: ${verdict}**`,
+        author_association: association,
+        updated_at: "2026-10-01T00:00:00Z",
+      }];
+
+      it("takes the arm back with a dequeue when the authority and the gate both change while the mutation is in flight", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          revoke(); // the authority change lands first, the gate marker lands with it
+          mockGateComments.value = holdMarker("HOLD", "MEMBER");
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockDisableAutoMerge.mock.calls[0]?.[1]).toBe("PRNode_abc123");
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
+      });
+
+      it("takes the arm back with a dequeue when only the gate changes while the mutation is in flight", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          mockGateComments.value = holdMarker("NO-GO", "OWNER");
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockDisableAutoMerge.mock.calls[0]?.[1]).toBe("PRNode_abc123");
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
       });
 
       it("says the arm could NOT be taken back when the disable fails, instead of claiming it was", async () => {

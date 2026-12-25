@@ -5176,6 +5176,47 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(record?.mergeArmDisarmedAt).toBeTruthy();
     });
 
+    it("a successful undo converts a plain pending disarm record into a gate-closing one", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "take-back owed", since: new Date().toISOString(),
+        attempts: 1, lastError: "x", state: "pending",
+      });
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === GRAPHQL_URL) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.message).toContain("disarmed:");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect((approval?.autoMergeDisarm as Record<string, unknown>)?.gateClosing).toBe(true);
+    });
+
+    it("undo keeps the marker and a dequeue-owed record when the node id read fails", async () => {
+      const issueId = await insertIssue();
+      await db.update(issues).set({
+        executionState: {
+          lastDecisionId: "decision-1",
+          approvalStatus: {
+            finalDelivery: { owner: OWNER, repo: REPO, number: 42, headSha: GATE_HEAD, decisionId: "decision-1", displayName: `${OWNER}/${REPO}#42` },
+          },
+        },
+      }).where(eq(issues.id, issueId));
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) return { ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("failed");
+      expect(outcome.message).toContain("node_id_missing");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.mergeArmDisarmedAt).toBeTruthy();
+      expect((approval?.autoMergeDisarm as Record<string, unknown>)?.dequeueRequired).toBe(true);
+    });
+
     it("undo refuses when the card links multiple PRs", async () => {
       const issueId = await insertGateCard();
       await insertMention(issueId, { number: 43 });

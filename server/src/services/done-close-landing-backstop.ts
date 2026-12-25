@@ -1840,7 +1840,10 @@ export function createDoneCloseLandingBackstopService(
       // A recheck that cannot be completed is treated as a change: an arm that cannot be re-verified is taken back.
       const changed = await authorityChanged().catch((error) =>
         `the authority could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
-      const gateChanged = changed ? null : await evaluateMergeGate(gateContext).catch((error) =>
+      // Authority and gate are evaluated independently, like the approval
+      // arm: an undo changes the authority fingerprint, and that must not
+      // skip the gate evaluation that owes the dequeue.
+      const gateChanged = await evaluateMergeGate(gateContext).catch((error) =>
         `the merge gates could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
       const takeBackReason = changed ?? gateChanged;
       if (takeBackReason) {

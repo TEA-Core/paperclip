@@ -926,6 +926,36 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
       expect(postStatusCalls()[0]![0]).toBe(POST_STATUS_URL);
     });
 
+    it("does not re-arm when an operator undo is recorded on the card", async () => {
+      const issueId = await insertIssue({
+        executionState: approvedState({
+          lastDecisionId: "decision-42",
+          approvalStatus: {
+            approvedHeadSha: NEW_HEAD,
+            approvedAt: APPROVED_AT,
+            mergeArmDisarmedAt: "2026-12-24T00:00:00.000Z",
+            finalDelivery: {
+              owner: "TEA-Core", repo: "paperclip", number: 42, headSha: NEW_HEAD,
+              displayName: "TEA-Core/paperclip#42", decisionId: "decision-42",
+            },
+          },
+        }),
+      });
+      await insertDecision(issueId);
+      await insertMention(issueId);
+      await seedDeliveryIdentity(issueId, "some-branch-name", "https://github.com/TEA-Core/paperclip");
+      installRoutes([
+        { url: PR_URL, body: { ...OPEN_PR_BODY, head: { ref: "some-branch-name", sha: NEW_HEAD } } },
+        { url: COMBINED_STATUS_URL, body: { state: "pending", statuses: [] } },
+        { url: POST_STATUS_URL, body: { id: 12345 } },
+        { url: GRAPHQL_URL, body: GRAPHQL_ARM_OK_BODY },
+      ]);
+
+      const summary = await runApprovalStatusReconcilerTick(db);
+      expect(summary.rearmed).toBe(0);
+      expect(mockGhFetch.mock.calls.map((call) => String(call[0]))).not.toContain(GRAPHQL_URL);
+    });
+
     it.each([false, true])("accepts a same-PR new head only after Guard A (already stamped=%s)", async (alreadyStamped) => {
       const issueId = await insertIssue({
         executionState: approvedState({

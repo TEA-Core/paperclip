@@ -7659,15 +7659,29 @@ async function recordPendingOperatorUndo(
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
 }
 
-/** Clears the operator-undo marker when a fresh approval arm stands. */
-export async function clearMergeArmDisarmed(db: Db, companyId: string, issueId: string): Promise<void> {
+/**
+ * Clears the operator-undo marker when a fresh approval arm stands, but only
+ * when the marker still equals the baseline the arm started from: an undo
+ * recorded during the arm (a different, newer marker) is never erased here.
+ */
+export async function clearMergeArmDisarmed(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  baseline?: string | null,
+): Promise<void> {
+  const baselineValue = baseline ?? null;
   await db
     .update(issues)
     .set({
       executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
         coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) - 'mergeArmDisarmedAt')`,
     })
-    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    .where(and(
+      eq(issues.companyId, companyId),
+      eq(issues.id, issueId),
+      sql`coalesce(${issues.executionState} -> 'approvalStatus' ->> 'mergeArmDisarmedAt', '') = coalesce(${baselineValue}, '')`,
+    ));
 }
 
 /** Removes a PR from the merge queue. Distinct from disabling auto-merge: a queued PR stays queued until dequeued. */
@@ -7752,6 +7766,9 @@ export async function undoMergeArm(
   if (candidates.length === 0) {
     return { kind: "failed", message: `failed:auth_required: No GitHub token resolvable for ${pr.owner}/${pr.repo}` };
   }
+  // The durable undo is recorded BEFORE the node-id read: if that read
+  // fails, the card still carries the marker and a dequeue-owed record.
+  await recordMergeArmDisarmed(db, companyId, issueId);
   let nodeId = pr.nodeId;
   for (const candidate of candidates) {
     if (nodeId) break;
@@ -7761,6 +7778,12 @@ export async function undoMergeArm(
       break;
     }
     if ((nodeIdResult.status === 401 || nodeIdResult.status === 403) && candidate !== candidates[candidates.length - 1]) continue;
+    await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+      owner: pr.owner, repo: pr.repo, number: pr.number, nodeId: "",
+      headSha: null, reason: "operator undo of the merge arm: node id could not be resolved",
+      since: new Date().toISOString(), attempts: 0,
+      lastError: `node id read failed (HTTP ${nodeIdResult.status})`, dequeueRequired: true,
+    });
     return { kind: "failed", message: `failed:node_id_missing: Could not resolve GitHub node ID for linked PR (HTTP ${nodeIdResult.status})` };
   }
   if (!nodeId) {
@@ -7786,7 +7809,10 @@ export async function undoMergeArm(
     const disabled = await disableAutoMerge(candidate.token, nodeId);
     const dequeued = await dequeuePullRequest(candidate.token, nodeId);
     if (disabled.success && dequeued.success) {
-      if (pending?.gateClosing) await recordPendingAutoMergeDisarm(db, companyId, issueId, pending);
+      // Every record shape keeps a gate-closing record: the sweep still
+      // owes the closing write for the arm gate. Only a card with no
+      // record at all is cleared outright.
+      if (pending) await recordPendingAutoMergeDisarm(db, companyId, issueId, { ...pending, gateClosing: true });
       else await clearAutoMergeDisarmRecord(db, companyId, issueId);
       return { kind: "skipped", message: `disarmed: Auto-merge disabled and ${pr.displayName} removed from the merge queue` };
     }
@@ -8106,7 +8132,7 @@ export async function armMergeOnApproval(
         };
       }
       await forget();
-      await clearMergeArmDisarmed(db, companyId, ownerRow.id).catch(() => undefined);
+      await clearMergeArmDisarmed(db, companyId, ownerRow.id, guard.operatorDisarmAt ?? null).catch(() => undefined);
       if (result.alreadyQueued) {
         return {
           kind: "skipped",
