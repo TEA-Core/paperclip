@@ -4879,8 +4879,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
                   }
                 }
               } finally {
-                await parent.$client?.end?.({ timeout: 2 }).catch?.(() => undefined);
                 expect(await eventually(async () => (await requestBackends()) === 0)).toBe(true);
+                await parent.$client?.end?.({ timeout: 2 }).catch?.(() => undefined);
               }
             }
           }
