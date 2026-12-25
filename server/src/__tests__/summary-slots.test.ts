@@ -2553,6 +2553,9 @@ describeEmbeddedPostgres("summary slot service", () => {
         ["sibling namespace", { cwd: `${summaryNonGitRoot()}-old/${issueId}` }],
         ["parent escape", { cwd: `${summaryNonGitRoot()}/../${issueId}` }],
         ["elsewhere namespace", { cwd: `/srv/paperclip-summary-nongit/${issueId}` }],
+        ["namespace root", { cwd: summaryNonGitRoot() }],
+        ["root path elsewhere", { cwd: `/srv${summaryNonGitRoot()}/${issueId}` }],
+        ["marker value 1", { metadata: { createdByRuntime: true, [SUMMARY_NONGIT_METADATA_KEY]: 1 } }],
       ];
       for (const [label, patch] of wrongFieldCases) {
         await db.update(executionWorkspaces).set({
@@ -3089,6 +3092,54 @@ describeEmbeddedPostgres("summary slot service", () => {
       try {
         await provisionNonGitSummaryDirectory(companyId, randomUUID());
         expect((await stat(companyDir)).mode & 0o7777).toBe(0o2715);
+      } finally {
+        process.env.PATH = previousPath;
+        await rm(companyDir, { recursive: true, force: true });
+        await rm(binDir, { recursive: true, force: true });
+      }
+    });
+
+    it("repairs summary parents when the group lookup prints exactly 4,096 bytes", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const prefix = `agents:x:${gid}:`;
+      const line = prefix + "a".repeat(4095 - prefix.length);
+      const binDir = await mkdtemp(path.join(tmpdir(), "summary-getent-4096-"));
+      await writeFile(path.join(binDir, "getent"), `#!/bin/sh\necho "${line}"\n`, { mode: 0o755 });
+      const companyId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(summaryNonGitRoot(), 0o755);
+      await chmod(companyDir, 0o755);
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+      try {
+        await provisionNonGitSummaryDirectory(companyId, randomUUID());
+        expect((await stat(companyDir)).mode & 0o7777).toBe(0o2715);
+      } finally {
+        process.env.PATH = previousPath;
+        await rm(companyDir, { recursive: true, force: true });
+        await rm(binDir, { recursive: true, force: true });
+      }
+    });
+
+    it("leaves summary parents when the group lookup prints 4,097 bytes", async () => {
+      const gid = typeof process.getgid === "function" ? process.getgid() : null;
+      if (gid == null) return;
+      const prefix = `agents:x:${gid}:`;
+      const line = prefix + "a".repeat(4096 - prefix.length);
+      const binDir = await mkdtemp(path.join(tmpdir(), "summary-getent-4097-"));
+      await writeFile(path.join(binDir, "getent"), `#!/bin/sh\necho "${line}"\n`, { mode: 0o755 });
+      const companyId = randomUUID();
+      const companyDir = path.join(summaryNonGitRoot(), companyId);
+      await mkdir(companyDir, { recursive: true });
+      await chmod(summaryNonGitRoot(), 0o755);
+      await chmod(companyDir, 0o755);
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+      try {
+        await provisionNonGitSummaryDirectory(companyId, randomUUID());
+        expect((await stat(companyDir)).mode & 0o7777).toBe(0o755);
       } finally {
         process.env.PATH = previousPath;
         await rm(companyDir, { recursive: true, force: true });
