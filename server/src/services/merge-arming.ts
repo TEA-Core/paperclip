@@ -1382,11 +1382,11 @@ export async function recordPendingAutoMergeDisarmSince(
   db: Db,
   companyId: string,
   issueId: string,
-  expectedSince: string,
+  expectedSince: string | null,
   record: PendingAutoMergeDisarm,
-): Promise<void> {
+): Promise<boolean> {
   const patch = JSON.stringify({ autoMergeDisarm: record });
-  await db
+  const rows = await db
     .update(issues)
     .set({
       executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
@@ -1395,8 +1395,10 @@ export async function recordPendingAutoMergeDisarmSince(
     .where(and(
       eq(issues.companyId, companyId),
       eq(issues.id, issueId),
-      sql`${RECORD_PATH} ->> 'since' = ${expectedSince}`,
-    ));
+      expectedSince === null ? sql`${RECORD_PATH} is null` : sql`${RECORD_PATH} ->> 'since' = ${expectedSince}`,
+    ))
+    .returning({ id: issues.id });
+  return rows.length > 0;
 }
 
 /** True for the outcome of an arm that `openArmRecord` refused: nothing was sent to GitHub. */
@@ -1470,10 +1472,10 @@ export async function openArmRecord(
   const settle = async (): Promise<void> => {
     const closed = await writeArmGate(tokens, gateTarget, "closed").catch((error) => ({ written: false, error: String(error) }));
     if (closed.written) {
-      await clearAutoMergeDisarmRecord(db, companyId, issueId, token).catch(() => undefined);
+      await clearAutoMergeDisarmRecordSince(db, companyId, issueId, since).catch(() => undefined);
       return;
     }
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, since, {
       owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha: head, reason: "arm settled; the arm gate is still open",
       since, attempts: 1, lastError: closed.error, lastAttemptAt: new Date().toISOString(), state: "pending", token, gateClosing: true,
     }).catch(() => undefined);
@@ -1483,7 +1485,7 @@ export async function openArmRecord(
   const gate = await writeArmGate(tokens, gateTarget, "open").catch((error) => ({ written: false, error: String(error) }));
   if (!gate.written) {
     // The write may have landed without an answer: the record stays, marked so the sweep closes the gate.
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, since, {
       owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha: head, reason: "the arm gate could not be opened; nothing was armed",
       since, attempts: 1, lastError: gate.error, lastAttemptAt: new Date().toISOString(), state: "pending", token, gateClosing: true,
     }).catch(() => undefined);
@@ -1519,13 +1521,21 @@ export async function keepAutoMergeDisarmPending(
   error: string | null,
   dequeueRequired = false,
 ): Promise<string> {
+  const [currentRow] = await db
+    .select({ executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+    .limit(1);
+  const currentRecord = ((currentRow?.executionState as Record<string, unknown> | null)?.approvalStatus as Record<string, unknown> | undefined)?.autoMergeDisarm as PendingAutoMergeDisarm | undefined;
+  const expectedSince = typeof currentRecord?.since === "string" ? currentRecord.since : null;
   const record: PendingAutoMergeDisarm = {
     owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha, reason,
-    since: new Date().toISOString(), attempts: 1, lastError: error, lastAttemptAt: new Date().toISOString(), state: "pending",
+    since: expectedSince ?? new Date().toISOString(), attempts: 1, lastError: error, lastAttemptAt: new Date().toISOString(), state: "pending",
     dequeueRequired,
   };
   try {
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, record);
+    const recorded = await recordPendingAutoMergeDisarmSince(db, companyId, issueId, expectedSince, record);
+    if (!recorded) return "; a newer take-back is already recorded on the card and retains ownership of the retry";
   } catch (err) {
     // The in-flight record written before the arm is still on the card: the sweep takes the arm back from it.
     return `; the take-back record could not be updated (${err instanceof Error ? err.message : String(err)}); the record written before the arm stays on the card and the sweep takes the arm back from it`;
@@ -1536,7 +1546,7 @@ export async function keepAutoMergeDisarmPending(
   try {
     const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, pr.owner, pr.repo);
     const fenced = await fenceRevokedHead(candidates.map((candidate) => candidate.token), record);
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, fenced.fenced
+    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, record.since, fenced.fenced
       ? { ...record, fencedAt: new Date().toISOString(), fenceError: null }
       : { ...record, fenceError: fenced.error });
     fence = fenced.fenced
@@ -7834,8 +7844,10 @@ export async function undoMergeArm(
     dequeueRequired: true,
   };
   if (inFlightUnsettled && existingForPr) {
+    const parsedSince = Date.parse(existingForPr.since);
     pendingOperatorUndo = {
       ...existingForPr,
+      since: new Date(Math.max(Date.now(), Number.isNaN(parsedSince) ? 0 : parsedSince + 1)).toISOString(),
       dequeueRequired: true,
       reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles",
     };
@@ -7853,13 +7865,13 @@ export async function undoMergeArm(
       break;
     }
     if ((nodeIdResult.status === 401 || nodeIdResult.status === 403) && candidate !== candidates[candidates.length - 1]) continue;
-    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, inFlightUnsettled && existingForPr
-      ? { ...existingForPr, dequeueRequired: true, lastError: `node id read failed (HTTP ${nodeIdResult.status})`, reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles" }
-      : {
-          ...pendingOperatorUndo,
-          reason: "operator undo of the merge arm: node id could not be resolved",
-          lastError: `node id read failed (HTTP ${nodeIdResult.status})`,
-        });
+    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, {
+      ...pendingOperatorUndo,
+      reason: inFlightUnsettled
+        ? "operator undo during an in-flight arm; the take-back stays owed until the enable settles"
+        : "operator undo of the merge arm: node id could not be resolved",
+      lastError: `node id read failed (HTTP ${nodeIdResult.status})`,
+    });
     return { kind: "failed", message: `failed:node_id_missing: Could not resolve GitHub node ID for linked PR (HTTP ${nodeIdResult.status})` };
   }
   if (!nodeId) {
@@ -7876,7 +7888,7 @@ export async function undoMergeArm(
     if (disabled.success && dequeued.success) {
       if (inFlightUnsettled && existingForPr) {
         await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, {
-          ...existingForPr,
+          ...pendingOperatorUndo,
           dequeueRequired: true,
           reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles",
         });
@@ -7900,13 +7912,13 @@ export async function undoMergeArm(
     break;
   }
   if (lastFailure) {
-    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, inFlightUnsettled && existingForPr
-      ? { ...existingForPr, dequeueRequired: true, lastError: lastFailure, reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles" }
-      : {
-          ...pendingOperatorUndo,
-          reason: `operator undo of the merge arm: ${lastFailure}`,
-          lastError: lastFailure,
-        });
+    await recordPendingAutoMergeDisarmSince(db, companyId, issueId, operatorUndoSince, {
+      ...pendingOperatorUndo,
+      reason: inFlightUnsettled
+        ? "operator undo during an in-flight arm; the take-back stays owed until the enable settles"
+        : `operator undo of the merge arm: ${lastFailure}`,
+      lastError: lastFailure,
+    });
     return { kind: "failed", message: `failed:disarm-incomplete: ${pr.displayName} — ${lastFailure}; the take-back is recorded and will be retried` };
   }
   return { kind: "failed", message: "failed:internal: exhausted GitHub token candidates" };

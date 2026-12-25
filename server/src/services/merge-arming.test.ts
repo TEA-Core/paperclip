@@ -84,6 +84,7 @@ import {
   keepAutoMergeDisarmPending,
   undoMergeArm,
   type NoPrBranchAnchor,
+  type PendingAutoMergeDisarm,
 } from "./merge-arming.js";
 // SUP-16140 (relocation of the SUP-16081 fix #2 route-level guard regression from
 // the now-deleted server/src/__tests__/merge-arming-guard-outcome.test.ts): the
@@ -5399,7 +5400,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(approval?.autoMergeDisarm).toMatchObject({ since: newerSince, reason: "newer operator undo", attempts: 0 });
     });
 
-    it("an undo that cannot read the node id leaves an in-flight record untouched", async () => {
+    it("an undo that cannot read the node id retains the in-flight fields under a fresh generation", async () => {
       const issueId = await insertIssue();
       await db.update(issues).set({
         executionState: {
@@ -5423,7 +5424,8 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.kind).toBe("failed");
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
-      expect(approval?.autoMergeDisarm).toMatchObject({ state: "in_flight", since });
+      expect(approval?.autoMergeDisarm).toMatchObject({ state: "in_flight", dequeueRequired: true });
+      expect((approval?.autoMergeDisarm as Record<string, unknown>).since).not.toBe(since);
     });
 
     it("an undo leaves a foreign pull request's in-flight record alone and closes its own gate", async () => {
@@ -5476,7 +5478,9 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       await expect(retryPendingAutoMergeDisarms(db)).resolves.toMatchObject({ checked: 0, disabled: 0 });
       const [mid] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
-      expect(((mid?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>)?.autoMergeDisarm).toMatchObject({ state: "in_flight", since });
+      const midRecord = ((mid?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>)?.autoMergeDisarm as Record<string, unknown>;
+      expect(midRecord).toMatchObject({ state: "in_flight", dequeueRequired: true });
+      expect(midRecord.since).not.toBe(since);
       releaseRead();
       await expect(undoing).resolves.toMatchObject({ kind: "skipped" });
     });
@@ -5497,7 +5501,8 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.kind).toBe("failed");
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
-      expect(approval?.autoMergeDisarm).toMatchObject({ state: "in_flight", since });
+      expect(approval?.autoMergeDisarm).toMatchObject({ state: "in_flight", dequeueRequired: true });
+      expect((approval?.autoMergeDisarm as Record<string, unknown>).since).not.toBe(since);
     });
 
     it("a merged pull request's tick clear keeps a newer record", async () => {
@@ -6468,6 +6473,26 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
           await opening.settleEnable({ success: false, error: "Resource not accessible", status: 403, mayHaveApplied: false });
 
           expect(await disarmRecord(issueId)).toBeUndefined();
+        });
+
+        it("does not let a settling arm overwrite a newer operator undo generation", async () => {
+          const { issueId } = await seedAuthorityCard();
+          const guard = await createAuthorityGuard(db, companyId, issueId, { requireApprovedLadder: true, headSha: AUTH_HEAD });
+          const opening = await openArmRecord(db, companyId, issueId, { owner: OWNER, repo: REPO, number: 125 }, "test", "PR_node_125", AUTH_HEAD, guard);
+          if (!opening.ok) throw new Error(opening.message);
+          const original = await disarmRecord(issueId);
+          const newerSince = new Date(Date.parse(String(original?.since)) + 1).toISOString();
+          await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+            ...(original as PendingAutoMergeDisarm),
+            since: newerSince,
+            reason: "operator undo during an in-flight arm",
+            dequeueRequired: true,
+          });
+          armGateFake.answer = () => ({ ok: false, status: 502, json: async () => ({}) }) as unknown as Response;
+
+          await opening.settleEnable({ success: false, error: "Resource not accessible", status: 403, mayHaveApplied: false });
+
+          expect(await disarmRecord(issueId)).toMatchObject({ since: newerSince, dequeueRequired: true, reason: "operator undo during an in-flight arm" });
         });
 
         it("refuses a second arm while the card holds a record", async () => {
