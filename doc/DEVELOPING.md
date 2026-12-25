@@ -2092,7 +2092,7 @@ Limits of this protection:
 - Dotenv's `PAPERCLIP_IN_WORKTREE=true#nospace` declaration remains accepted.
 
 
-When Paperclip closes a server-managed git worktree, it also reclaims the isolated instance referenced by that worktree's repo-local `.paperclip/.env`. New server-managed worktrees use a collision-resistant instance id derived from the resolved absolute worktree path, and Paperclip persists the resulting instance root as execution-workspace ownership metadata. Cleanup requires the env pointer to match that persisted root, stops a running embedded PostgreSQL process, and then removes the instance directory. The deletion guard only accepts canonical instance paths below `PAPERCLIP_WORKTREES_DIR/instances/`; legacy or mismatched ownership, pointers to the default/live Paperclip home, and all other locations are logged and left untouched.
+See [Worktree-local instances](worktrees.md) for managed-worktree instance cleanup and ownership guards.
 
 Print shell exports explicitly when needed:
 
