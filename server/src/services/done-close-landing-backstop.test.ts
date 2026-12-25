@@ -58,6 +58,8 @@ vi.mock("./merge-arming.js", async (importOriginal) => {
 });
 
 const mockGateComments = vi.hoisted(() => ({ value: [] as Array<Record<string, unknown>> }));
+const mockGateCommentFailure = vi.hoisted(() => ({ value: false }));
+const mockDequeueFails = vi.hoisted(() => ({ value: false }));
 const mockGhFetchCalls = vi.hoisted(() => [] as string[]);
 const mockCreateGitHubExternalObjectProvider = vi.hoisted(() => vi.fn());
 // The merge gate reads PR comments through the real transport in this suite;
@@ -68,9 +70,15 @@ vi.mock("./github-fetch.js", async (importOriginal) => {
     ...orig,
     ghFetch: (url: string, init?: RequestInit) => {
       mockGhFetchCalls.push(`${url} ${typeof init?.body === "string" ? init.body : ""}`);
-      return /\/issues\/\d+\/comments/.test(url)
-        ? Promise.resolve({ ok: true, status: 200, json: async () => mockGateComments.value, headers: new Headers() } as unknown as Response)
-        : orig.ghFetch(url, init);
+      if (/\/issues\/\d+\/comments/.test(url)) {
+        return mockGateCommentFailure.value
+          ? Promise.resolve({ ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response)
+          : Promise.resolve({ ok: true, status: 200, json: async () => mockGateComments.value, headers: new Headers() } as unknown as Response);
+      }
+      if (mockDequeueFails.value && /graphql/.test(url)) {
+        return Promise.resolve({ ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response);
+      }
+      return orig.ghFetch(url, init);
     },
   };
 });
@@ -2003,6 +2011,59 @@ describe("createDoneCloseLandingBackstopService", () => {
         expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
         expect(counts.reenqueued).toBe(0);
         mockGateComments.value = [];
+      });
+
+      it("does not dequeue when only the authority changes while the mutation is in flight", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          revoke();
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(false);
+        expect(counts.reenqueued).toBe(0);
+      });
+
+      it("takes the arm back when the gate recheck cannot read comments after the enable", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          mockGateCommentFailure.value = true;
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
+        expect(counts.reenqueued).toBe(0);
+        mockGateCommentFailure.value = false;
+      });
+
+      it("keeps the take-back record when the dequeue fails after a gate change", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockDequeueFails.value = true;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          mockGateComments.value = holdMarker("HOLD", "MEMBER");
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
+        expect(mockForgetArm).not.toHaveBeenCalled();
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
+        mockDequeueFails.value = false;
       });
 
       it("says the arm could NOT be taken back when the disable fails, instead of claiming it was", async () => {

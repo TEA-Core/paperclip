@@ -114,6 +114,33 @@ describeEmbeddedPostgres("merge-arming disarm route", () => {
     expect(mockUndoMergeArm).not.toHaveBeenCalled();
   });
 
+  it("rejects a suspended company owner", async () => {
+    const seeded = await seed(null);
+    await db.insert(companyMemberships).values({
+      companyId: seeded.companyId, principalType: "user", principalId: seeded.userId, status: "suspended", membershipRole: "owner",
+    });
+    currentActor = boardActor(seeded);
+    const res = await request(app()).post(`/api/issues/${seeded.issueId}/merge-arming/disarm`).send({});
+    expect(res.status).toBe(403);
+    expect(mockUndoMergeArm).not.toHaveBeenCalled();
+  });
+
+  it("rejects an owner of another company", async () => {
+    const seeded = await seed(null);
+    const otherCompanyId = randomUUID();
+    await db.insert(companies).values({
+      id: otherCompanyId, name: "Other Co", issuePrefix: `X${randomUUID().slice(0, 4).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(companyMemberships).values({
+      companyId: otherCompanyId, principalType: "user", principalId: seeded.userId, status: "active", membershipRole: "owner",
+    });
+    currentActor = boardActor(seeded);
+    const res = await request(app()).post(`/api/issues/${seeded.issueId}/merge-arming/disarm`).send({});
+    expect(res.status).toBe(403);
+    expect(mockUndoMergeArm).not.toHaveBeenCalled();
+  });
+
   it("returns 200 for a completed disarm and records a comment and activity", async () => {
     const seeded = await seed("owner");
     currentActor = boardActor(seeded);

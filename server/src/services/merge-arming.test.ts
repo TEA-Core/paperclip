@@ -80,6 +80,8 @@ import {
   mergeArmGateRefusal,
   fetchPullRequestComments,
   dequeuePullRequest,
+  clearMergeArmDisarmed,
+  keepAutoMergeDisarmPending,
   undoMergeArm,
   type NoPrBranchAnchor,
 } from "./merge-arming.js";
@@ -5102,6 +5104,14 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(graphqlCalls).toBe(0);
     });
 
+    it("does not count a GO marker from a CONTRIBUTOR association", async () => {
+      const issueId = await insertGateCard({ "grade-required": "true" });
+      gateRoutes([gradeComment("GO at head " + GATE_HEAD8, "CONTRIBUTOR")]);
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("ra-grade");
+    });
+
     it("arms after one immediate re-read when the first comment read fails", async () => {
       const issueId = await insertGateCard({ "grade-required": "true" });
       let commentReads = 0;
@@ -5263,6 +5273,240 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(mutations.some((query) => query.includes("PR_node_id_12345") && query.includes("dequeuePullRequest"))).toBe(true);
       const [settled] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       expect(settled?.executionState).not.toHaveProperty("approvalStatus.autoMergeDisarm");
+    });
+
+    it("clearing the undo marker only works against the arm's own baseline", async () => {
+      const issueId = await insertGateCard();
+      const marker = "2026-12-24T00:00:00.000Z";
+      await db.update(issues).set({
+        executionState: {
+          completedStageIds: ["stage-a"], lastDecisionOutcome: "approved",
+          approvalStatus: { publishedHeadSha: GATE_HEAD, mergeArmDisarmedAt: marker },
+        },
+      }).where(eq(issues.id, issueId));
+      await clearMergeArmDisarmed(db, companyId, issueId, "2026-12-25T00:00:00.000Z");
+      let [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect((row?.executionState as Record<string, unknown>)?.approvalStatus).toMatchObject({ mergeArmDisarmedAt: marker });
+      await clearMergeArmDisarmed(db, companyId, issueId, marker);
+      [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(((row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>)?.mergeArmDisarmedAt).toBeUndefined();
+    });
+
+    it("an undo during an in-flight arm keeps the take-back owed instead of closing the gate", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "arm in flight", since: new Date().toISOString(),
+        attempts: 0, lastError: null, state: "in_flight", token: "arm-token-1", dequeueRequired: true,
+      });
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === GRAPHQL_URL) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.message).toContain("disarmed:");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const record = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      const disarm = record?.autoMergeDisarm as Record<string, unknown>;
+      // The enable may still land: the gate must not close until it settles.
+      expect(disarm?.gateClosing).not.toBe(true);
+      expect(disarm?.state).toBe("in_flight");
+      expect(disarm?.dequeueRequired).toBe(true);
+    });
+
+    it("an undo closes the gate on the head stored in the record, not the certificate head", async () => {
+      const issueId = await insertIssue();
+      const movedHead = "b".repeat(40);
+      await db.update(issues).set({
+        executionState: {
+          lastDecisionId: "decision-1",
+          approvalStatus: {
+            finalDelivery: { owner: OWNER, repo: REPO, number: 42, headSha: GATE_HEAD, decisionId: "decision-1", displayName: `${OWNER}/${REPO}#42` },
+          },
+        },
+      }).where(eq(issues.id, issueId));
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: movedHead,
+        reason: "take-back owed", since: new Date().toISOString(),
+        attempts: 1, lastError: "x", state: "pending", dequeueRequired: true,
+      });
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === GRAPHQL_URL) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) return { ok: true, status: 200, json: async () => ({ node_id: "PR_node_id_12345" }), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.message).toContain("disarmed:");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ headSha: movedHead, gateClosing: true });
+    });
+
+    it("a disarm tick clears only the record it read, not a newer one", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "take-back owed", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: "x", state: "pending", dequeueRequired: true,
+      });
+      const newerSince = new Date().toISOString();
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === GRAPHQL_URL) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      armGateFake.answer = async () => {
+        // A newer undo lands while this tick is closing the gate.
+        await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+          owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+          reason: "operator undo of the merge arm", since: newerSince,
+          attempts: 0, lastError: null, state: "pending", dequeueRequired: true,
+        });
+        return armGateFake.created();
+      };
+      await retryPendingAutoMergeDisarms(db);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ since: newerSince });
+    });
+
+    it("an undo that cannot read the node id leaves an in-flight record untouched", async () => {
+      const issueId = await insertIssue();
+      await db.update(issues).set({
+        executionState: {
+          lastDecisionId: "decision-1",
+          approvalStatus: {
+            finalDelivery: { owner: OWNER, repo: REPO, number: 42, headSha: GATE_HEAD, decisionId: "decision-1", displayName: `${OWNER}/${REPO}#42` },
+          },
+        },
+      }).where(eq(issues.id, issueId));
+      const since = new Date().toISOString();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "arm in flight", since,
+        attempts: 0, lastError: null, state: "in_flight", token: "arm-token-1", dequeueRequired: true,
+      });
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) return { ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("failed");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ state: "in_flight", since });
+    });
+
+    it("a gate-closing tick clear keeps a newer record", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "operator undo succeeded; the arm gate is still open", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: null, state: "pending", gateClosing: true, dequeueRequired: true,
+      });
+      const newerSince = new Date().toISOString();
+      armGateFake.answer = async () => {
+        await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+          owner: OWNER, repo: REPO, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+          reason: "operator undo of the merge arm", since: newerSince,
+          attempts: 0, lastError: null, state: "pending", dequeueRequired: true,
+        });
+        return armGateFake.created();
+      };
+      await retryPendingAutoMergeDisarms(db);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ since: newerSince });
+    });
+
+    it("undo rotates token candidates when the first cannot read the node id", async () => {
+      const issueId = await insertIssue();
+      await db.update(issues).set({
+        executionState: {
+          lastDecisionId: "decision-1",
+          approvalStatus: {
+            finalDelivery: { owner: OWNER, repo: REPO, number: 42, headSha: GATE_HEAD, decisionId: "decision-1", displayName: `${OWNER}/${REPO}#42` },
+          },
+        },
+      }).where(eq(issues.id, issueId));
+      mockGetByName.mockImplementation(async (_companyId: string, name: string) => {
+        if (name === GITHUB_APP_PRIVATE_KEY_SECRET_NAME) return null;
+        if (name === "GITHUB_TOKEN") return { id: "secret-first", name };
+        if (name === "GH_TOKEN") return { id: "secret-second", name };
+        return null;
+      });
+      mockResolveSecretValue.mockImplementation(async (_companyId: string, secretId: string) =>
+        secretId === "secret-first" ? "token-first" : "token-second");
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        const token = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "");
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) {
+          if (token === "Bearer token-first") return { ok: false, status: 403, json: async () => ({}), headers: new Headers() } as unknown as Response;
+          return { ok: true, status: 200, json: async () => ({ node_id: "PR_node_id_12345" }), headers: new Headers() } as unknown as Response;
+        }
+        if (url === GRAPHQL_URL) return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response;
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.message).toContain("disarmed:");
+    });
+
+    it("a disarm tick rotates token candidates when the first cannot read the node id", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "", headSha: GATE_HEAD,
+        reason: "operator undo of the merge arm: node id could not be resolved", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: "node id read failed (HTTP 502)", state: "pending", dequeueRequired: true,
+      });
+      mockGetByName.mockImplementation(async (_companyId: string, name: string) => {
+        if (name === GITHUB_APP_PRIVATE_KEY_SECRET_NAME) return null;
+        if (name === "GITHUB_TOKEN") return { id: "secret-first", name };
+        if (name === "GH_TOKEN") return { id: "secret-second", name };
+        return null;
+      });
+      mockResolveSecretValue.mockImplementation(async (_companyId: string, secretId: string) =>
+        secretId === "secret-first" ? "token-first" : "token-second");
+      const mutations: string[] = [];
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        const token = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "");
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) {
+          if (token === "Bearer token-first") return { ok: false, status: 403, json: async () => ({}), headers: new Headers() } as unknown as Response;
+          return { ok: true, status: 200, json: async () => ({ node_id: "PR_node_id_12345", head: { sha: GATE_HEAD } }), headers: new Headers() } as unknown as Response;
+        }
+        if (url === GRAPHQL_URL) { mutations.push(String(init?.body ?? "")); return { ok: true, status: 200, json: async () => ({ data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } }), headers: new Headers() } as unknown as Response; }
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      await expect(retryPendingAutoMergeDisarms(db)).resolves.toMatchObject({ checked: 1, disabled: 1, stillArmed: 0 });
+      expect(mutations.some((body) => body.includes("PR_node_id_12345"))).toBe(true);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(row?.executionState).not.toHaveProperty("approvalStatus.autoMergeDisarm");
+    });
+
+    it("a kept take-back record keeps dequeueRequired for the retry", async () => {
+      const issueId = await insertGateCard();
+      await keepAutoMergeDisarmPending(db, companyId, issueId,
+        { owner: OWNER, repo: REPO, number: 42 }, "PR_node_id_12345", GATE_HEAD,
+        "the merge gates changed while auto-merge was being enabled", "merge-queue removal failed (HTTP 502)", true);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ dequeueRequired: true, state: "pending", nodeId: "PR_node_id_12345" });
+    });
+
+    it("a disarm tick sends no mutation while the node id cannot be resolved", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: REPO, number: 42, nodeId: "", headSha: GATE_HEAD,
+        reason: "operator undo of the merge arm: node id could not be resolved", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: "node id read failed (HTTP 502)", state: "pending", dequeueRequired: true,
+      });
+      let graphqlCalls = 0;
+      mockGhFetch.mockImplementation(async (url: string) => {
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/pulls/42`) return { ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response;
+        if (url === GRAPHQL_URL) { graphqlCalls += 1; return { ok: true, status: 200, json: async () => ({ data: {} }), headers: new Headers() } as unknown as Response; }
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+      await expect(retryPendingAutoMergeDisarms(db)).resolves.toMatchObject({ checked: 1, disabled: 0, stillArmed: 1 });
+      expect(graphqlCalls).toBe(0);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      expect(row?.executionState).toHaveProperty("approvalStatus.autoMergeDisarm");
     });
 
     it("undo refuses when the card links multiple PRs", async () => {
