@@ -2,7 +2,7 @@
 
 import type { KeyboardEventHandler, ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "./CommandPalette";
@@ -538,4 +538,65 @@ describe("CommandPalette", () => {
     });
   });
 
+});
+
+describe("CommandPalette stable modal height", () => {
+  let client: QueryClient;
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    client.clear();
+  });
+
+  it("keeps a fixed list height so the modal does not shrink or jump when search results are empty", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+    });
+
+    const list = document.body.querySelector('[data-slot="command-list"]');
+    expect(list).not.toBeNull();
+    expect(list?.classList.contains("h-(--sz-300px)")).toBe(true);
+    expect(list?.classList.contains("max-h-(--sz-60vh)")).toBe(true);
+    expect(document.body.querySelector('[data-testid="command-search-all"]')).toBeNull();
+
+    const input = document.body.querySelector<HTMLInputElement>('[data-slot="command-input"]');
+    expect(input).not.toBeNull();
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, "zzzznonexistentquery");
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    expect(input?.value).toBe("zzzznonexistentquery");
+    const searchAll = document.body.querySelector('[data-testid="command-search-all"]');
+    expect(searchAll).not.toBeNull();
+    expect(searchAll?.textContent).toContain("zzzznonexistentquery");
+    const visibleItems = document.body.querySelectorAll('[data-slot="command-item"]');
+    expect(visibleItems).toHaveLength(1);
+    expect(visibleItems[0]).toBe(searchAll);
+
+    const listAfterSearch = document.body.querySelector('[data-slot="command-list"]');
+    expect(listAfterSearch).not.toBeNull();
+    expect(listAfterSearch?.classList.contains("h-(--sz-300px)")).toBe(true);
+    expect(listAfterSearch?.classList.contains("max-h-(--sz-60vh)")).toBe(true);
+  });
 });

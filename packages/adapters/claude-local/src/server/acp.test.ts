@@ -27,6 +27,7 @@ vi.mock("./cli-capabilities.js", async (importActual) => {
 import { readBundledClaudeCodeVersion } from "./cli-capabilities.js";
 import {
   buildClaudeAcpConfig,
+  createClaudeAcpCompactionLoopGuard,
   createClaudeAcpExecutor,
   createLocalClaudeAcpVersionCheck,
   isAcpAgentUidSplitArmed,
@@ -2643,6 +2644,17 @@ describe("resolveClaudeAcpBillingIdentity", () => {
       ).toEqual({ provider: "openrouter", biller: "openrouter", billingType: "metered_api", preferRequestedModel: true });
     });
 
+    it("bills a Boundless connection to Boundless rather than OpenAI", () => {
+      expect(
+        resolveClaudeAcpBillingIdentity({
+          config: {
+            managedAiConnection: attribution({ provider: "openai", method: "api_key" }),
+            managedAiRouting: { kind: "boundless", protocol: "chat", auth: "bearer", region: "us" },
+          },
+        }),
+      ).toEqual({ provider: "boundless", biller: "boundless", billingType: "metered_api", preferRequestedModel: true });
+    });
+
     it("bills a local-routing connection to its provider", () => {
       expect(
         resolveClaudeAcpBillingIdentity({
@@ -2863,5 +2875,17 @@ describe("prepareClaudeLocalManagedHome", () => {
         ],
       ]),
     );
+describe("createClaudeAcpCompactionLoopGuard", () => {
+  it("trips on consecutive unproductive compactions and resets on progress or transient provider failures", () => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "\n\nCompacting failed: API Error: 529 Overloaded", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "\n\nCompacting completed.", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toMatchObject({
+      code: "context_window_exhausted",
+    });
+    expect(guard.isExhaustedFailureMessage?.("Prompt is too long")).toBe(true);
+    expect(guard.isExhaustedFailureMessage?.("Rate limit exceeded")).toBe(false);
   });
 });

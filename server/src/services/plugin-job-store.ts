@@ -33,7 +33,7 @@ import { writePluginJobChange, type PluginJobDatabase } from "./plugin-job-work-
  * @see PLUGIN_SPEC.md §21.3 — `plugin_jobs` / `plugin_job_runs` tables
  */
 
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
 import type {
@@ -67,6 +67,8 @@ export interface CreateJobRunInput {
   companyId?: string | null;
   /** What triggered this run. */
   trigger: PluginJobRunTrigger;
+  /** Optional initial log lines (e.g., owning controller boot tag). */
+  logs?: string[];
 }
 
 /**
@@ -217,6 +219,7 @@ export function pluginJobStore(db: PluginJobDatabase) {
             }
           }
         }
+        const sortedAllKeys = [...new Set([...declaredByKey.keys(), ...existingByKey.keys()])].sort();
 
         // Pause rows that no longer correspond to a declared job in an enabled
         // company. Covers three cases at once: the job was dropped from the
@@ -228,9 +231,30 @@ export function pluginJobStore(db: PluginJobDatabase) {
 
           if (!stillDeclared && existing.status !== "paused") {
             await db
-              .update(pluginJobs)
-              .set({ status: "paused", updatedAt: new Date() })
-              .where(eq(pluginJobs.id, existing.id));
+              .insert(pluginJobs)
+              .values({
+                pluginId,
+                jobKey,
+                schedule,
+                status: "active",
+              })
+              .onConflictDoUpdate({
+                target: [pluginJobs.pluginId, pluginJobs.jobKey],
+                set: {
+                  schedule,
+                  nextRunAt: sql`case when ${pluginJobs.schedule} = ${schedule} then ${pluginJobs.nextRunAt} else null end`,
+                  status: sql`case when ${pluginJobs.status} = 'paused' then 'active' else ${pluginJobs.status} end`,
+                  updatedAt: new Date(),
+                },
+              });
+          } else {
+            const existing = existingByKey.get(jobKey);
+            if (existing && existing.status !== "paused") {
+              await db
+                .update(pluginJobs)
+                .set({ status: "paused", updatedAt: new Date() })
+                .where(eq(pluginJobs.id, existing.id));
+            }
           }
         }
       });
@@ -405,6 +429,7 @@ export function pluginJobStore(db: PluginJobDatabase) {
             companyId: input.companyId ?? null,
             trigger: input.trigger,
             status: "queued",
+            ...(input.logs && input.logs.length > 0 ? { logs: input.logs } : {}),
           })
           .returning();
 

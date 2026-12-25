@@ -7,6 +7,7 @@ import { onboardingModels } from "../services/onboarding-models.js";
 import type { Db } from "@paperclipai/db";
 import { and, count, desc, eq, gt, gte, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, instanceUserRoles, invites, secretsDirectoryObservations } from "@paperclipai/db";
+import { preparedStatement } from "../services/prepared-statements.js";
 import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
 import {
   readPersistedDevServerStatus,
@@ -50,6 +51,31 @@ import {
   removeHotRestartIntent,
   writeHotRestartIntent,
 } from "../services/hot-restart.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
+import {
+  resolvePaperclipProcessRole,
+  type PaperclipProcessRole,
+} from "../services/plugin-worker-topology.js";
+
+function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const activeHeartbeatRunCountStatement = preparedStatement((db: Db) =>
+  db
+    .select({ count: count() })
+    .from(heartbeatRuns)
+    .where(sql`${heartbeatRuns.status} in ('queued', 'running')`)
+    .prepare("health_active_heartbeat_run_count"),
+);
+
+function resolveHealthProcessRole(env: CloudInstanceEnv): PaperclipProcessRole {
+  try {
+    return resolvePaperclipProcessRole(env);
+  } catch {
+    return "all";
+  }
+}
 
 function shouldExposeFullHealthDetails(
   actorType: "none" | "board" | "agent" | null | undefined,
@@ -183,7 +209,7 @@ export function healthRoutes(
     const preflightActiveRunIds = await db
       .select({ id: heartbeatRuns.id })
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.status, "running"))
+      .where(sql`${heartbeatRuns.status} = 'running'`)
       .then((rows) => rows.map((row) => row.id));
     let intent: Awaited<ReturnType<typeof writeHotRestartIntent>> | null = null;
     try {
@@ -296,6 +322,12 @@ export function healthRoutes(
     // keep their existing response shape byte-identical.
     const sweepLivenessDetails = isSweepLivenessArmed()
       ? { sweepLiveness: sweepLivenessTracker.snapshot() }
+    const processIdentity = exposeFullDetails
+      ? {
+          processRole: resolveHealthProcessRole(runtimeEnv),
+          bootId: currentControllerBootId(),
+          pid: process.pid,
+        }
       : {};
 
     if (!db) {
@@ -311,6 +343,7 @@ export function healthRoutes(
               ...(Object.keys(preferredOnboardingModels).length ? { onboardingModels: preferredOnboardingModels } : {}),
               ...(cloud ? { cloud } : {}),
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
+              ...processIdentity,
               ...operatorSignIn,
             }
           : {
@@ -390,10 +423,12 @@ export function healthRoutes(
             const instanceSettings = instanceSettingsService(db);
             const [settledExperimental, settledActiveRuns] = await Promise.allSettled([
               measureCloudBootstrapPhase("health.details", () => instanceSettings.getExperimental()),
-              db
-                .select({ count: count() })
-                .from(heartbeatRuns)
-                .where(inArray(heartbeatRuns.status, ["queued", "running"]))
+              (supportsPreparedStatements(db)
+                ? activeHeartbeatRunCountStatement(db).execute()
+                : db
+                    .select({ count: count() })
+                    .from(heartbeatRuns)
+                    .where(sql`${heartbeatRuns.status} in ('queued', 'running')`))
                 .then((rows) => Number(rows[0]?.count ?? 0)),
             ]);
             if (settledExperimental.status === "rejected") throw settledExperimental.reason;
@@ -480,6 +515,7 @@ export function healthRoutes(
         ...(exposeFullDetails ? { serverInfo, ...sweepLivenessDetails } : {}),
         ...(workspace ? { workspace } : {}),
         ...(cloud ? { cloud } : {}),
+        ...processIdentity,
       });
       return;
     }
@@ -561,6 +597,7 @@ export function healthRoutes(
       ...(secretsDirectory ? { secretsDirectory } : {}),
       ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
+      ...processIdentity,
       ...operatorSignIn,
     });
   }));

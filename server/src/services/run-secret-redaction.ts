@@ -380,28 +380,33 @@ export function createRunSecretRedactionRegistry(db: Db) {
     const requestedSet = new Set(uniqueIds);
     const rows = await db
       .select({
-        contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
-        paperclipIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id'`,
-        contextSnapshot: registrySnapshot,
+        contextIssueId: sql<string | null>`matched.context_issue_id`,
+        paperclipIssueId: sql<string | null>`matched.paperclip_issue_id`,
+        contextSnapshot: sql<unknown>`matched.context_snapshot`,
       })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          hasRegisteredSecretRedactions,
-          sql`${heartbeatRuns.id} in (
-            select hr_ctx.id
-            from ${heartbeatRuns} hr_ctx
-            where hr_ctx.company_id = ${companyId}::uuid
-              and (hr_ctx.context_snapshot ->> 'issueId') = any(${sql.param(uniqueIds)}::text[])
-            union
-            select hr_legacy.id
-            from ${heartbeatRuns} hr_legacy
-            where hr_legacy.company_id = ${companyId}::uuid
-              and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = any(${sql.param(uniqueIds)}::text[])
-          )`,
-        ),
-      );
+      .from(
+        sql`(
+          select
+            hr_ctx.context_snapshot ->> 'issueId' as context_issue_id,
+            hr_ctx.context_snapshot -> 'paperclipIssue' ->> 'id' as paperclip_issue_id,
+            jsonb_build_object('paperclipSecretRedactions', hr_ctx.context_snapshot -> 'paperclipSecretRedactions') as context_snapshot
+          from ${heartbeatRuns} hr_ctx
+          where hr_ctx.company_id = ${companyId}::uuid
+            and (hr_ctx.context_snapshot ->> 'issueId') = any(${sql.param(uniqueIds)}::text[])
+            and ${hasRegisteredSecretRedactionsFor("hr_ctx")}
+          union all
+          select
+            hr_legacy.context_snapshot ->> 'issueId' as context_issue_id,
+            hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id' as paperclip_issue_id,
+            jsonb_build_object('paperclipSecretRedactions', hr_legacy.context_snapshot -> 'paperclipSecretRedactions') as context_snapshot
+          from ${heartbeatRuns} hr_legacy
+          where hr_legacy.company_id = ${companyId}::uuid
+            and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = any(${sql.param(uniqueIds)}::text[])
+            and (hr_legacy.context_snapshot ->> 'issueId') is distinct from (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id')
+            and ${hasRegisteredSecretRedactionsFor("hr_legacy")}
+        ) as matched`,
+      )
+      .where(sql`true`);
     const entriesByIssue = new Map<string, Map<string, RegistryEntry>>();
     const addEntries = (issueId: string | null | undefined, entries: RegistryEntry[]) => {
       if (!issueId || !requestedSet.has(issueId) || entries.length === 0) return;

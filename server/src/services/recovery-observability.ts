@@ -264,39 +264,75 @@ export function recoveryObservabilityService(db: Db) {
     const thresholdPercent = opts?.thresholdPercent ?? DEFAULT_RECOVERY_RATE_THRESHOLD_PERCENT;
     const since = utcWeekStart(now, weeks - 1);
     const sinceIso = since.toISOString();
-    const weekly = await loadWeeklyRecoveryRates(db, companyId, { now, weeks });
 
-    const alert = evaluateRecoveryRateAlert(weekly, thresholdPercent);
-    // SUP-21344: the artifact key must name the same complete-week window the
-    // attention service materialises; a breach limited to the current partial
-    // week has no attention item, so it must not expose a dangling key.
-    const completeWeekAlert = evaluateRecoveryRateAlert(
-      weekly.filter((w) => isCompleteRecoveryWeek(w.weekStart, now)),
-      thresholdPercent,
-    );
+    const [runRows, weeklyActionRows, causeRows, facts, historicalRecovery] = await Promise.all([
+      db.execute(sql`
+        SELECT
+          to_char(date_trunc('week', ${heartbeatRuns.createdAt} AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS week_start,
+          count(*)::int AS runs
+        FROM ${heartbeatRuns}
+        WHERE ${heartbeatRuns.companyId} = ${companyId}
+          AND ${heartbeatRuns.createdAt} >= ${sinceIso}::timestamptz
+        GROUP BY week_start
+      `) as unknown as Promise<Iterable<{ week_start: string; runs: number | string }>>,
+      db.execute(sql`
+        SELECT
+          to_char(date_trunc('week', ${issueRecoveryActions.createdAt} AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS week_start,
+          count(*)::int AS actions
+        FROM ${issueRecoveryActions}
+        WHERE ${issueRecoveryActions.companyId} = ${companyId}
+          AND ${issueRecoveryActions.createdAt} >= ${sinceIso}::timestamptz
+        GROUP BY week_start
+      `) as unknown as Promise<Iterable<{ week_start: string; actions: number | string }>>,
+      db.execute(sql`
+        SELECT
+          ${issueRecoveryActions.cause} AS cause,
+          coalesce(${issueRecoveryActions.evidence} ->> 'latestRunErrorCode', '(none)') AS error_code,
+          count(*)::int AS count,
+          count(*) FILTER (WHERE ${issueRecoveryActions.status} IN ('active', 'escalated'))::int AS active_count,
+          count(*) FILTER (WHERE ${issueRecoveryActions.status} = 'resolved')::int AS resolved_count,
+          count(*) FILTER (WHERE ${issueRecoveryActions.status} = 'cancelled')::int AS cancelled_count
+        FROM ${issueRecoveryActions}
+        WHERE ${issueRecoveryActions.companyId} = ${companyId}
+          AND ${issueRecoveryActions.createdAt} >= ${sinceIso}::timestamptz
+        GROUP BY cause, error_code
+        ORDER BY count DESC
+      `) as unknown as Promise<
+        Iterable<{
+          cause: string;
+          error_code: string;
+          count: number | string;
+          active_count: number | string;
+          resolved_count: number | string;
+          cancelled_count: number | string;
+        }>
+      >,
+      db
+        .select({
+          cause: issueRecoveryActions.cause,
+          status: issueRecoveryActions.status,
+          outcome: issueRecoveryActions.outcome,
+          ownerAgentId: issueRecoveryActions.ownerAgentId,
+          ownerType: issueRecoveryActions.ownerType,
+          returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
+          finalAssigneeAgentId: issues.assigneeAgentId,
+          finalIssueStatus: issues.status,
+        })
+        .from(issueRecoveryActions)
+        .innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
+        .where(
+          and(
+            eq(issueRecoveryActions.companyId, companyId),
+            gte(issueRecoveryActions.createdAt, since),
+          ),
+        ),
+      historicalRecoveryCounts(db, companyId),
+    ]);
 
-    // Cause + latestRunErrorCode taxonomy (from the action's evidence snapshot).
-    const causeRows = (await db.execute(sql`
-      SELECT
-        ${issueRecoveryActions.cause} AS cause,
-        coalesce(${issueRecoveryActions.evidence} ->> 'latestRunErrorCode', '(none)') AS error_code,
-        count(*)::int AS count,
-        count(*) FILTER (WHERE ${issueRecoveryActions.status} IN ('active', 'escalated'))::int AS active_count,
-        count(*) FILTER (WHERE ${issueRecoveryActions.status} = 'resolved')::int AS resolved_count,
-        count(*) FILTER (WHERE ${issueRecoveryActions.status} = 'cancelled')::int AS cancelled_count
-      FROM ${issueRecoveryActions}
-      WHERE ${issueRecoveryActions.companyId} = ${companyId}
-        AND ${issueRecoveryActions.createdAt} >= ${sinceIso}::timestamptz
-      GROUP BY cause, error_code
-      ORDER BY count DESC
-    `)) as unknown as Iterable<{
-      cause: string;
-      error_code: string;
-      count: number | string;
-      active_count: number | string;
-      resolved_count: number | string;
-      cancelled_count: number | string;
-    }>;
+    const runsByWeek = new Map<string, number>();
+    for (const row of runRows) runsByWeek.set(String(row.week_start), Number(row.runs));
+    const actionsByWeek = new Map<string, number>();
+    for (const row of weeklyActionRows) actionsByWeek.set(String(row.week_start), Number(row.actions));
 
     const byCause: RecoveryCauseGroup[] = Array.from(causeRows).map((row) => ({
       cause: String(row.cause),
@@ -307,28 +343,26 @@ export function recoveryObservabilityService(db: Db) {
       cancelledCount: Number(row.cancelled_count),
     }));
 
-    // Hand-back accounting + per-cause routing. Recovery actions are inherently
-    // low-volume (they are the exception path), so we join to the source issue
-    // and classify each action in TS rather than encoding the derivation in SQL.
-    const facts = await db
-      .select({
-        cause: issueRecoveryActions.cause,
-        status: issueRecoveryActions.status,
-        outcome: issueRecoveryActions.outcome,
-        ownerAgentId: issueRecoveryActions.ownerAgentId,
-        ownerType: issueRecoveryActions.ownerType,
-        returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
-        finalAssigneeAgentId: issues.assigneeAgentId,
-        finalIssueStatus: issues.status,
-      })
-      .from(issueRecoveryActions)
-      .innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
-      .where(
-        and(
-          eq(issueRecoveryActions.companyId, companyId),
-          gte(issueRecoveryActions.createdAt, since),
-        ),
-      );
+    const weekly: WeeklyRecoveryRate[] = Array.from({ length: weeks }, (_, index) => {
+      const weekStart = utcWeekStart(now, weeks - 1 - index).toISOString().slice(0, 10);
+      const runs = runsByWeek.get(weekStart) ?? 0;
+      const recoveryActions = actionsByWeek.get(weekStart) ?? 0;
+      return {
+        weekStart,
+        runs,
+        recoveryActions,
+        ratePercent: runs > 0 ? round2((recoveryActions / runs) * 100) : 0,
+      };
+    });
+
+    const alert = evaluateRecoveryRateAlert(weekly, thresholdPercent);
+    // SUP-21344: the artifact key must name the same complete-week window the
+    // attention service materialises; a breach limited to the current partial
+    // week has no attention item, so it must not expose a dangling key.
+    const completeWeekAlert = evaluateRecoveryRateAlert(
+      weekly.filter((w) => isCompleteRecoveryWeek(w.weekStart, now)),
+      thresholdPercent,
+    );
 
     const handoff: RecoveryHandoffSummary = {
       resolvedTakeovers: 0,
@@ -433,7 +467,7 @@ export function recoveryObservabilityService(db: Db) {
       byCause,
       handoff,
       perCauseRouting,
-      historicalRecovery: await historicalRecoveryCounts(db, companyId),
+      historicalRecovery,
     };
   }
 

@@ -1224,6 +1224,16 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0590_conscious_zaran.sql",
   "0591_jazzy_carnage.sql",
   "0593_tearful_star_brand.sql",
+  "0594_flat_night_thrasher.sql",
+  "0595_panoramic_gambit.sql",
+  "0596_wild_whistler.sql",
+  "0597_funny_guardsmen.sql",
+  "0599_happy_wolfsbane.sql",
+  "0600_jazzy_spacker_dave.sql",
+  "0602_low_mentallo.sql",
+  "0603_minor_nebula.sql",
+  "0604_heavy_morlun.sql",
+  "0605_thankful_roxanne_simpson.sql",
 ]);
 
 async function applyPendingMigrationsManually(

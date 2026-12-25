@@ -202,11 +202,14 @@ test("publishing uses the app token and no persisted checkout credentials", () =
   assert.match(workflow, /^      contents: read$/m);
   const publish = step("Create or update pull request");
   assert.match(publish, /GH_TOKEN: \$\{\{ steps\.bot-token\.outputs\.token \}\}/);
+  assert.match(publish, /ACTIONS_GH_TOKEN: \$\{\{ github\.token \}\}/);
   assert.match(publish, /PREPARED_HEAD_SHA: \$\{\{ steps\.prepare\.outputs\.head_sha \}\}/);
   assert.match(publish, /run: node \.github\/scripts\/lockfile-refresh-pr\.mjs/);
   const script = readFileSync(new URL("../lockfile-refresh-pr.mjs", import.meta.url), "utf8");
   assert.match(script, /'credential.helper=', '-c', 'credential.helper=!gh auth git-credential'/);
   assert.match(step("Generate commitperclip token"), /node \.github\/scripts\/get-bot-token\.mjs/);
+  assert.match(script, /ACTIONS_GH_TOKEN/);
+  assert.match(step("Create lockfile bot token"), /repositories: \$\{\{ github\.event\.repository\.name \}\}/);
 });
 
 test("the merge step sends normal auto-merge and exact-head arguments to gh", () => {
