@@ -259,14 +259,14 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded",
       contextSnapshot: { issueId } });
 
-    await logActivity(db, activityInput({
+    await logActivitiesBatch(db, [activityInput({
       companyId,
       actorType: "user",
       actorId: "board-user",
       entityId: issueId,
       agentId,
       runId,
-    }));
+    })], []);
 
     const [stored] = await db.select({ runId: activityLog.runId }).from(activityLog)
       .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId)));
