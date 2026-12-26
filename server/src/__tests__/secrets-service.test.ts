@@ -1399,6 +1399,41 @@ describeEmbeddedPostgres("secretService", () => {
     expect(JSON.stringify([...events, ...activities])).not.toContain("runtime-secret");
   });
 
+  it("rolls back a caller transaction when the secret-read audit cannot commit", async () => {
+    const companyId = await seedCompany();
+    const { agentId, heartbeatRunId } = await seedAgentRun(companyId);
+    const secret = await secretService(db).create(companyId, {
+      name: `transaction-audit-${randomUUID()}`,
+      provider: "local_encrypted",
+      value: "runtime-secret",
+    });
+    await secretService(db).createBinding({
+      companyId,
+      secretId: secret.id,
+      targetType: "agent",
+      targetId: agentId,
+      configPath: "access.API_KEY",
+    });
+    const [before] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
+    await db.execute(sql`alter table activity_log add constraint secret_read_audit_force_failure check (false) not valid`);
+    try {
+      await expect(db.transaction(async tx => {
+        await tx.update(agents).set({ name: "Rolled back secret read" }).where(eq(agents.id, agentId));
+        await secretService(tx).resolveSecretValueForAgentAccess(companyId, secret.id, "latest", {
+          agentId,
+          configPath: "access.API_KEY",
+          actorSource: "agent_jwt",
+          heartbeatRunId,
+          registerForRedaction: () => {},
+        });
+      })).rejects.toThrow();
+    } finally {
+      await db.execute(sql`alter table activity_log drop constraint if exists secret_read_audit_force_failure`);
+    }
+    const [after] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
+    expect(after).toEqual(before);
+  });
+
   it("rejects long-lived, mismatched-run, and unbound agent secret reads", async () => {
     const companyId = await seedCompany();
     const svc = secretService(db);

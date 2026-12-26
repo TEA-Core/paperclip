@@ -433,8 +433,8 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     const list = await metered(() => attentionService(db).list(company.companyId, options));
     const summary = await metered(() => attentionService(db).summary(company.companyId, options));
     // The merged set-based queue/enrichment plan uses 47 list and 32 summary
-    // statements; materialized blocker CTEs remove repeated recursive steps.
-    // The 1/10/100-card cold-feed bound below rejects N+1 growth.
+    // statements. The large-history buffer test pins work performed, not just
+    // statement count, after restoring reached-only blocker evaluation.
     expect(list.statements).toBe(47);
     expect(summary.statements).toBe(32);
 

@@ -1301,6 +1301,17 @@ describeEmbeddedPostgres("SUP-20121 a self-assigning live run keeps its card", (
     expect(wakes.map((wake) => wake.status)).toContain("deferred_issue_execution");
   });
 
+  it("promotes an unlocked authored card's held wake when its issue-less author finishes", async () => {
+    const { writerAgentId, writerRunId, issueId, wakeId } = await seedHeldCard({ authorStatus: "running", stampLock: false });
+    runningProcesses.delete(writerRunId);
+    const [finished] = await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, writerRunId)).returning();
+
+    await heartbeat.releaseIssueExecutionAndPromote(finished!, { suppressImmediateRecovery: true });
+
+    await expectWakePromoted(issueId, writerAgentId, writerRunId, wakeId);
+  });
+
   it("the stale-lock sweep promotes wakes on unlocked authored cards when it terminalizes a dead author", async () => {
     const { companyId, issuePrefix, writerAgentId, writerRunId, issueId, wakeId } = await seedHeldCard({ authorStatus: "running", stampLock: false });
     // A second card still stamps the dead author, so the sweep pre-pass sees it.

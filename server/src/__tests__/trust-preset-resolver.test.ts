@@ -8,6 +8,10 @@ import {
 import { HttpError } from "../errors.js";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../services/heartbeat/run-lifecycle.js";
+import {
+  NON_RETRYABLE_PREFLIGHT_FAILURE_CODES as CANONICAL_NON_RETRYABLE_PREFLIGHT_FAILURE_CODES,
+  SPAWN_ENVELOPE_TOO_LARGE_FAILURE_CODE,
+} from "../services/non-retryable-preflight-failure-codes.js";
 import { PERMANENT_FAILURE_CODES } from "../services/continuation-cause.js";
 import {
   assertIssueExecutionPolicySatisfiable,
@@ -240,6 +244,11 @@ describe("resolveCoreTrustPreset", () => {
   it("classifies missing_low_trust_boundary_scope as a non-retryable preflight and permanent failure", () => {
     expect(NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has("missing_low_trust_boundary_scope")).toBe(true);
     expect((PERMANENT_FAILURE_CODES as readonly string[]).includes("missing_low_trust_boundary_scope")).toBe(true);
+  });
+
+  it("uses one canonical non-retryable list, including launch-refusal codes", () => {
+    expect(NON_RETRYABLE_PREFLIGHT_FAILURE_CODES).toBe(CANONICAL_NON_RETRYABLE_PREFLIGHT_FAILURE_CODES);
+    expect(NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(SPAWN_ENVELOPE_TOO_LARGE_FAILURE_CODE)).toBe(true);
   });
 });
 

@@ -34,6 +34,7 @@ const mdxEditorMockState = vi.hoisted(() => ({
   pluginDefinitions: [] as unknown[],
   emitMountEmptyReset: false,
   editableOnMount: true,
+  emitMountEmptyInputReset: false,
   emitMountParseError: false,
   emitMountSilentEmptyState: false,
   throwOnRender: false,
@@ -154,6 +155,15 @@ vi.mock("@mdxeditor/editor", async () => {
         if (mdxEditorMockState.emitMountEmptyReset) {
           setContent("");
           onChange?.("");
+        }
+        if (mdxEditorMockState.emitMountEmptyInputReset) {
+          // Some MDXEditor resets bubble an untyped input before onChange.
+          // That programmatic event must not disarm the empty-mount guard.
+          const editable = editableRef.current;
+          if (editable) {
+            editable.textContent = "";
+            editable.dispatchEvent(new Event("input", { bubbles: true }));
+          }
         }
         if (mdxEditorMockState.emitMountSilentEmptyState) {
           setContent("");
@@ -361,6 +371,7 @@ describe("MarkdownEditor", () => {
     mdxEditorMockState.pluginDefinitions = [];
     mdxEditorMockState.emitMountEmptyReset = false;
     mdxEditorMockState.editableOnMount = true;
+    mdxEditorMockState.emitMountEmptyInputReset = false;
     mdxEditorMockState.emitMountParseError = false;
     mdxEditorMockState.emitMountSilentEmptyState = false;
     mdxEditorMockState.throwOnRender = false;
@@ -510,6 +521,21 @@ describe("MarkdownEditor", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("keeps the external value when an empty mount reset bubbles input first", async () => {
+    mdxEditorMockState.emitMountEmptyInputReset = true;
+    const handleChange = vi.fn();
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MarkdownEditor value="Loaded plan body" onChange={handleChange} />);
+    });
+    await flush();
+
+    expect(handleChange).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(container.textContent).toContain("Loaded plan body"));
+    await act(async () => root.unmount());
   });
 
   it("keeps the external value when the unfocused editor emits an empty mount reset", async () => {

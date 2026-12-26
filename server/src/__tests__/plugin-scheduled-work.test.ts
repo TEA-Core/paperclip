@@ -513,6 +513,23 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(updated?.nextRunAt).toBeNull();
   });
 
+  it("sorts mixed update and pause writes across overlapping company syncs", async () => {
+    const otherCompanyId = randomUUID();
+    await db.insert(companies).values({ id: otherCompanyId, name: "Other sync company", issuePrefix: `O${otherCompanyId.slice(0, 6)}` });
+    const store = pluginJobStore(db);
+    const declaration = (jobKey: string, round: number) => ({ jobKey, displayName: jobKey, schedule: `${round % 60} * * * *` });
+    const allKeys = ["alpha", "beta", "gamma"];
+    for (let round = 0; round < 25; round += 1) {
+      await store.syncJobDeclarations(pluginId, allKeys.map(key => declaration(key, round)), [companyId, otherCompanyId]);
+      await Promise.all([
+        store.syncJobDeclarations(pluginId, [declaration("beta", round + 1), declaration("alpha", round + 1)], [otherCompanyId, companyId]),
+        store.syncJobDeclarations(pluginId, [declaration("gamma", round + 1), declaration("alpha", round + 1)], [companyId, otherCompanyId]),
+      ]);
+    }
+    const rows = await store.listJobs(pluginId);
+    expect(rows.filter(row => row.companyId === companyId || row.companyId === otherCompanyId)).toHaveLength(6);
+  }, 60_000);
+
   it("handles concurrent pluginRegistryService.upsertJob for the same job key without unique violations", async () => {
     const registry = pluginRegistryService(db);
     const results = await Promise.all([
