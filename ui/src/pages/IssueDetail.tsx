@@ -5392,6 +5392,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       };
     },
     onSuccess: (result) => {
+      if (result.kind === "release") {
+        queryClient.setQueryData(
+          ["issues", "tree-control-state", issueId ?? "pending"],
+          (current: { activePauseHold?: unknown } | null | undefined) =>
+            current ? { ...current, activePauseHold: null } : current,
+        );
+      }
       if (result.kind === "release" && result.hold.wakeFailures?.length) {
         setTreeControlWakeWarning(
           `Pause released, but ${result.hold.wakeFailures.length} ${result.hold.wakeFailures.length === 1 ? "task" : "tasks"} could not start. ${result.hold.wakeFailures[0].message} Check the affected agents and try starting them again.`,

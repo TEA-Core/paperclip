@@ -6211,6 +6211,7 @@ describe("IssueDetail", () => {
       });
       expect(mockIssuesApi.releaseRecoveryCarrierPark).not.toHaveBeenCalled();
     } else {
+      await flushReact();
       const release = Array.from(container.querySelectorAll("button")).find(button => button.textContent?.trim() === "Release board park");
       expect(release).toBeTruthy();
       await act(async () => { release!.click(); });

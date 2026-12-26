@@ -4364,10 +4364,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       ? atomicClaim.run
       : queuedCommentClaim
         ? queuedCommentClaim.run
-        : await withChatControlRecoveryGate(run, "claim", async (tx) => {
+        : await withChatControlRecoveryGate(run, "claim", async (tx, gateContext) => {
           const claimValues = {
             status: "running",
-            runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${JSON.stringify({ adapterDispatch: { adapterType: agent.adapterType } })}::jsonb`,
+            runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${JSON.stringify({ adapterDispatch: { adapterType: agent.adapterType }, ...gateContext?.chatControlProfilePatch })}::jsonb`,
             ...legacyControllerClaim(run.runtimeMode),
             responsibleUserId,
             startedAt: run.startedAt ?? claimedAt,
@@ -4451,7 +4451,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             throw error;
           });
-        }).catch((error: unknown) => {
+        }, false, { deferClaimProfilePatch: true }).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull) {
             if (slots) slots.full = true;

@@ -4968,7 +4968,7 @@ export class PaperclipRunnerToolAuthority {
           kind,
           idempotencyKey,
           sourceRunId: this.binding.runId,
-          addresseeUserId: kind === "request_confirmation" || kind === "request_checkbox_confirmation" || kind === "request_item_verdicts"
+          addresseeUserId: kind === "request_confirmation" || kind === "request_checkbox_confirmation" || kind === "request_item_verdicts" || kind === "request_decision_view"
             ? context.run.responsibleUserId : null,
           title: requiredString(input.title),
           summary: prompt,

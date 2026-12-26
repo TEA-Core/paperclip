@@ -3625,6 +3625,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       if (!address || typeof address === "string") throw new Error("Expected TCP address");
       vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "script-authority-secret");
       vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", `/tmp/paperclip-runner-script-secrets-${scriptRunId}/master.key`);
       vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "true");
 
       const assignedMcpTools = await createAssignedMcpTools({

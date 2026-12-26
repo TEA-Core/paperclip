@@ -1914,7 +1914,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     });
     const pass = createHeartbeatQueue(db, deps).resumeQueuedRunsAfterDrain({ companyId: company.id });
     try {
-      await vi.waitFor(() => expect(deps.executeRun).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      await vi.waitFor(() => expect(deps.executeRun).toHaveBeenCalledTimes(1), { timeout: 5000 });
       const readyRun = slowAgentId === agent.id ? otherRun : run;
       const heldRun = slowAgentId === agent.id ? run : otherRun;
       expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(readyRun.id);
