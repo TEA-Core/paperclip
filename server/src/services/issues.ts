@@ -3388,39 +3388,6 @@ function pendingFinalizeBlockerCondition(companyId: string, issueId: SQL, worksp
   )`;
 }
 
-function isDoneBlockerPendingFinalizeSql(companyId: string, issueId: SQL, workspaceId: SQL) {
-  return sql`${workspaceId} is not null and exists (
-    select 1
-    from (values (${workspaceId})) candidate(workspace_id)
-    left join lateral (
-      select started_at, created_at from (
-        select id, phase, status, started_at, created_at from workspace_operations
-        where company_id = ${companyId}::uuid
-          and execution_workspace_id = candidate.workspace_id
-        order by started_at desc offset 0
-      ) workspace_history
-      where phase = 'workspace_finalize' and status = 'succeeded'
-      order by started_at desc, created_at desc, id desc limit 1
-    ) finalized on true
-    left join lateral (
-      select phase, status, started_at, created_at from workspace_operations
-      where company_id = ${companyId}::uuid
-        and execution_workspace_id = candidate.workspace_id and issue_id is null
-      order by started_at desc, created_at desc, id desc limit 1
-    ) legacy on true
-    cross join lateral (
-      select
-        finalized.started_at as finalized_at,
-        finalized.created_at as finalized_created_at,
-        legacy.phase,
-        legacy.status,
-        legacy.started_at,
-        legacy.created_at
-    ) blocker_workspace_facts
-    where ${pendingFinalizeBlockerCondition(companyId, issueId, workspaceId)}
-  )`;
-}
-
 async function listPendingFinalizeBlockerIssueIds(
   dbOrTx: Pick<Db, "select">,
   companyId: string,
@@ -5769,15 +5736,21 @@ async function readBlockerGraphSingleQuery(
     candidate_status as materialized (
       select (count(*) >= ${sql.raw(String(walkRowCap))}) as capped from bounded_candidate_walk
     ),
-    candidate_nodes as materialized (
-      select distinct node_id from bounded_candidate_walk
+    candidate_blocker_nodes as materialized (
+      select distinct node_id from bounded_candidate_walk where depth > 0
+    ),
+    candidate_done_blockers as materialized (
+      select bi.id, bi.execution_workspace_id
+      from candidate_blocker_nodes candidate
+      inner join ${issues} bi on bi.id = candidate.node_id and bi.company_id = ${companyId}::uuid
+      where bi.status = 'done' and bi.execution_workspace_id is not null
     ),
     pending_done_nodes as materialized (
-      select bi.id
-      from candidate_nodes candidate
-      inner join ${issues} bi on bi.id = candidate.node_id and bi.company_id = ${companyId}::uuid
-      where bi.status = 'done'
-        and ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
+      select blocker_source.id
+      from candidate_done_blockers blocker_source
+      left join ${blockerWorkspaceFacts(companyId, sql`select execution_workspace_id as workspace_id from candidate_done_blockers`)}
+        on blocker_workspace_facts.workspace_id = blocker_source.execution_workspace_id
+      where ${pendingFinalizeBlockerCondition(companyId, sql`blocker_source.id`, sql`blocker_source.execution_workspace_id`)}
     ),
     ${graphWalk("walk", sql`exists (select 1 from pending_done_nodes pending where pending.id = bi.id)`)},
     bounded_walk as materialized (
