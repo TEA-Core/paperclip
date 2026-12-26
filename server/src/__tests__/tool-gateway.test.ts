@@ -5185,6 +5185,12 @@ rl.on("line", (line) => {
         toolName: tool.catalogEntry.toolName,
       });
       await allowToolsForAgent(db, company.id, agent.id, [toolName]);
+      await db.insert(toolConnectionInstalls).values({
+        companyId: company.id,
+        connectionId: tool.connection.id,
+        targetType: "agent",
+        targetId: agent.id,
+      });
       await db.insert(toolPolicies).values({
         companyId: company.id,
         name: "One read per window",
@@ -5193,10 +5199,16 @@ rl.on("line", (line) => {
         config: { limit: 1, windowSeconds: 60 },
       });
       const gateway = createTestToolGatewayService(db);
-      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+      const binding = { companyId: company.id, agentId: agent.id, runId: run.id, issueId: run.issueId };
+      const session = await gateway.createSession(binding);
+      const [resolvedTool] = await gateway.resolveRunTools({
+        ...binding,
+        sessionToken: session.token,
+        catalogEntryIds: [tool.catalogEntry.id],
+      });
       const call = () => gateway.executeTool({
         sessionToken: session.token,
-        tool: toolName,
+        runTarget: { ...binding, ref: resolvedTool!.ref },
         parameters: { key: "same-read" },
         idempotencyKey: "same-read-replay",
       });
