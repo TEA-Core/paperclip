@@ -1,6 +1,6 @@
 # Fold slice 6e deviations
 
-Pinned through repair commit `79582c14007dbf8dd680f6c3c1bf99b323a866a9`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
+Pinned through repair commit `40bbd056c967e121a12264d634879b845745b0fe`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
 
 ## Forward commits
 
@@ -33,6 +33,7 @@ Pinned through repair commit `79582c14007dbf8dd680f6c3c1bf99b323a866a9`. The ori
 | `dcf0d3ea51dfc50e12e6a534f5c24581eb2f67b1` | Repair deleted-agent badges, canonical failure codes, retry locks, explicit-null identities, snapshot lineage, deterministic plugin sync, reached-only blocker work, and missing fix-check/browser assertions. |
 | `023f97abc8cd1b6cdb87cfe75f4b4a6f5bba8c8c` | Repair the exact-head runner task-creation failure: an untyped programmatic input no longer disarms the rich editor's initial empty-reset guard. The new ordering test failed before the production edit; all 107 editor tests pass after it. |
 | `79582c14007dbf8dd680f6c3c1bf99b323a866a9` | Repair the replacement CI blocker plan and setup timeout: exclude roots from pending-done candidates and share workspace facts across reached blockers. All 54 graph tests, both failing retention cases, and exact 47/32 counts pass locally. The same run's Canary failure was external GitHub HTTP 503 during catalog fetches, with no source edit. |
+| `40bbd056c967e121a12264d634879b845745b0fe` | Keep the retention setup at 30 seconds by starting quiet before introducing the blocked roots and 2,100-row history. Finalization still drives every graph read and assertion; setup completes in about 0.48 seconds locally. The prior diagnostic timeout/tracing edits were removed. |
 
 ## Previously undeclared production changes
 
