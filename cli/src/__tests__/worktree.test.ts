@@ -2481,6 +2481,7 @@ describe("worktree helpers", () => {
       fs.symlinkSync(path.join(otherStateDir, "config.json"), configPath);
 
       expect(resolveWorktreeReseedTargetPaths({ configPath, rootPath: path.dirname(stateDir) })).toMatchObject({
+        cwd: path.dirname(stateDir),
         instanceId: "own",
         repoConfigDir: stateDir,
         configPath,

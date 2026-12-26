@@ -494,7 +494,7 @@ describe("readWorktreeInstanceId", () => {
     // The default managed location: `.paperclip` is in the path twice.
     const workspacePath = path.join(root, "repo", ".paperclip", "worktrees", "branch");
     const canonicalDir = path.join(workspacePath, ".paperclip");
-    const scopedDir = path.join(canonicalDir, "uid-1001");
+    const scopedDir = path.join(canonicalDir, `uid-${process.getuid?.() ?? -1}`);
     await fs.mkdir(scopedDir, { recursive: true });
     await fs.writeFile(path.join(canonicalDir, ".env"), "PAPERCLIP_INSTANCE_ID=canonical-instance\n", "utf8");
     await fs.writeFile(path.join(scopedDir, ".env"), "PAPERCLIP_INSTANCE_ID=scoped-instance\n", "utf8");

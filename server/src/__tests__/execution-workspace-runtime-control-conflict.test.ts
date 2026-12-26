@@ -753,6 +753,8 @@ describe("execution workspace runtime control conflict and failure reconciliatio
 
   it.each([false, true])("repairs the uid-scoped state directory the running uid resolves instead of the canonical .paperclip (default worktree location: %s)", async (managedLocation) => {
     const scopedInstanceId = "repair-target-uid-scoped";
+    // The running uid is not the owner of the workspace directory: only the running uid selects the state.
+    const getuid = vi.spyOn(process, "getuid").mockReturnValue(4242);
     const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-scoped-", {
       managedLocation,
       scoped: true,
@@ -797,11 +799,12 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         expect.objectContaining({ action: "execution_workspace.runtime_repair" }),
       );
     } finally {
+      getuid.mockRestore();
       removeRegisteredRepairFixture(fixture);
     }
   });
 
-  it.each([[[]], [["config.json"]]])("repairs the canonical state when the running uid's own state directory holds no .env, only %j", async (files) => {
+  it.each([[[]], [["config.json"]], [["config.json", "seed-manifest.json"]]])("repairs the canonical state when the running uid's own state directory holds no .env, only %j", async (files) => {
     const fixture = createRegisteredRepairFixture("paperclip-route-repair-empty-uid-dir-");
     try {
       const { resolveManagedWorkspaceIdentity } = await import("../services/managed-workspace-identity.js");
@@ -835,13 +838,14 @@ describe("execution workspace runtime control conflict and failure reconciliatio
     }
   });
 
-  it("returns 422 when the uid-scoped state has no seed manifest, also when the canonical state has one", async () => {
+  it.each([true, false])("returns 422 when the uid-scoped state has no seed manifest, also when the canonical state has one (own config.json: %s)", async (hasConfig) => {
     const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-scoped-no-manifest-", { scoped: true });
     try {
       // The provisioner leaves this layout: a fresh uid-scoped state beside a seeded canonical one.
       const manifestPath = path.join(fixture.configDir, "seed-manifest.json");
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       fs.rmSync(manifestPath);
+      if (!hasConfig) fs.rmSync(path.join(fixture.configDir, "config.json"));
       fs.writeFileSync(path.join(fixture.canonicalConfigDir, "seed-manifest.json"), JSON.stringify({ ...manifest, targetInstanceId: "canonical-target" }));
 
       const res = await request(await createApp())
