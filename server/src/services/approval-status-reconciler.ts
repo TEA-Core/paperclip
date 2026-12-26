@@ -2844,6 +2844,12 @@ async function attemptRearmOnHealedStamp(
   if (!certifiedPr) {
     return undefined;
   }
+  // A recorded operator undo refuses the reconciler: only a new human
+  // approval (the decision route) may clear the marker and re-arm.
+  if (typeof liveApprovalStatus?.mergeArmDisarmedAt === "string" && liveApprovalStatus.mergeArmDisarmedAt) {
+    return undefined;
+  }
+
   // The card's authority, captured before the arm boundary's own reads: a decision reversed, a certificate
   // removed or a reviewer terminated after this point stops the arm, on every attempt.
   const authorityGuard = await createAuthorityGuard(db, row.companyId, row.id, { requireApprovedLadder: true, headSha });

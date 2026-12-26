@@ -19,6 +19,7 @@ import {
   projectWorkspaces,
 } from "@paperclipai/db";
 import { ghFetch, gitHubApiBase } from "./github-fetch.js";
+import { readMergeGateLabels } from "./merge-gate-labels.js";
 import { logger } from "../middleware/logger.js";
 import {
   isGitHubTokenResolution,
@@ -102,7 +103,7 @@ export function ladderIncompleteStageIds(
 }
 
 export interface ArmingOutcome {
-  kind: "armed" | "skipped" | "failed";
+  kind: "armed" | "disarmed" | "skipped" | "failed";
   message: string;
   /**
    * The PR head SHA the paperclip/approved status was written to, when known
@@ -1112,6 +1113,14 @@ export interface EnableAutoMergeOptions {
    * approval that was revoked in between gets armed.
    */
   beforeAttempt?: () => Promise<string | null>;
+  /**
+   * The merge gate for this arm. When set, `enableAutoMerge` itself evaluates
+   * the gate before every attempt (after `beforeAttempt`), so no production
+   * caller can arm a held, ungraded, or operator-undone PR by skipping the
+   * check. Transport-level unit tests omit it; both production arm paths
+   * (the approval arm and the done-close landing sweep) always pass it.
+   */
+  gate?: MergeGateContext;
 }
 
 /**
@@ -1143,6 +1152,7 @@ function isTransientArmingStatus(status: number): boolean {
  * left silently in force.
  */
 export interface PendingAutoMergeDisarm {
+  generation?: string;
   owner: string;
   repo: string;
   number: number;
@@ -1175,6 +1185,7 @@ export interface PendingAutoMergeDisarm {
    * still open: the sweep writes the closing success until GitHub accepts it, and the record goes with it.
    */
   gateClosing?: boolean;
+  dequeueRequired?: boolean;
 }
 
 /** The reason a swept in-flight record is rewritten with: nothing says the authority changed, only that the arm was never settled. */
@@ -1297,6 +1308,7 @@ const RECORD_PATH = sql`(${issues.executionState} -> 'approvalStatus' -> 'autoMe
  * backlog is at its cap. In every case nothing may be armed.
  */
 export async function openArmInFlight(db: Db, companyId: string, issueId: string, record: PendingAutoMergeDisarm): Promise<"recorded" | "exists" | "escalated" | "full"> {
+  record.generation = randomUUID();
   const patch = JSON.stringify({ autoMergeDisarm: record });
   const rows = await db.transaction(async (tx) => {
     // One admission at a time, so the count below cannot be raced past the cap.
@@ -1322,31 +1334,51 @@ export async function openArmInFlight(db: Db, companyId: string, issueId: string
   return disarmRecordEscalated(existing as { since?: string; escalatedAt?: string }) ? "escalated" : "exists";
 }
 
-/** Removes the card's record; with a token, only when it is the record of that arm attempt. */
-export async function clearAutoMergeDisarmRecord(db: Db, companyId: string, issueId: string, token?: string): Promise<void> {
-  await db
+/** Writes the record into the card's approvalStatus subtree atomically (other keys are preserved). */
+export async function recordPendingAutoMergeDisarm(db: Db, companyId: string, issueId: string, record: PendingAutoMergeDisarm): Promise<void> {
+  await compareAndWriteAutoMergeDisarm(db, companyId, issueId, undefined, record);
+}
+
+export async function compareAndWriteAutoMergeDisarm(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  expectedGeneration: string | null | undefined,
+  record: PendingAutoMergeDisarm | null,
+  approvalPatch: Record<string, unknown> = {},
+): Promise<{ written: boolean; generation: string | null }> {
+  const generation = record ? randomUUID() : null;
+  const nextRecord = record ? { ...record, generation } : null;
+  const patch = JSON.stringify(nextRecord ? { ...approvalPatch, autoMergeDisarm: nextRecord } : approvalPatch);
+  const rows = await db
     .update(issues)
     .set({
       executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
-        coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) - 'autoMergeDisarm')`,
+        ${nextRecord
+          ? sql`coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) || ${patch}::jsonb`
+          : sql`(coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) - 'autoMergeDisarm') || ${patch}::jsonb`})`,
     })
     .where(and(
       eq(issues.companyId, companyId),
       eq(issues.id, issueId),
-      ...(token ? [sql`${RECORD_PATH} ->> 'token' = ${token}`] : []),
-    ));
+      ...(expectedGeneration === undefined
+        ? []
+        : expectedGeneration === null
+          ? [sql`${RECORD_PATH} ->> 'generation' is null`]
+          : [sql`${RECORD_PATH} ->> 'generation' = ${expectedGeneration}`]),
+    ))
+    .returning({ id: issues.id });
+  return { written: rows.length > 0, generation: rows.length > 0 ? generation : null };
 }
 
-/** Writes the record into the card's approvalStatus subtree atomically (other keys are preserved). */
-export async function recordPendingAutoMergeDisarm(db: Db, companyId: string, issueId: string, record: PendingAutoMergeDisarm): Promise<void> {
-  const patch = JSON.stringify({ autoMergeDisarm: record });
-  await db
-    .update(issues)
-    .set({
-      executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
-        coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) || ${patch}::jsonb)`,
-    })
-    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+export async function clearAutoMergeDisarmRecord(db: Db, companyId: string, issueId: string): Promise<void> {
+  const [row] = await db
+    .select({ executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+    .limit(1);
+  const record = (((row?.executionState as Record<string, unknown> | null)?.approvalStatus as Record<string, unknown> | undefined)?.autoMergeDisarm as PendingAutoMergeDisarm | undefined);
+  if (record) await compareAndWriteAutoMergeDisarm(db, companyId, issueId, record.generation ?? null, null);
 }
 
 /** True for the outcome of an arm that `openArmRecord` refused: nothing was sent to GitHub. */
@@ -1355,7 +1387,7 @@ export function isArmRecordRefusal(message: string): boolean {
 }
 
 export type ArmRecordOpening =
-  | { ok: true; forget: () => Promise<void>; settleEnable: (result: { success: boolean; error: string | null; status: number; mayHaveApplied: boolean }) => Promise<void> }
+  | { ok: true; generation: string; forget: () => Promise<void>; settleEnable: (result: { success: boolean; error: string | null; status: number; mayHaveApplied: boolean }) => Promise<void> }
   | { ok: false; kind: "failed" | "skipped"; message: string };
 
 /**
@@ -1394,13 +1426,14 @@ export async function openArmRecord(
     return { ok: false, kind: "failed", message: `failed:arm-gate-unavailable: ${label} — the head the arm gate names could not be read; nothing was armed` };
   }
   const since = new Date().toISOString();
+  const inFlightRecord: PendingAutoMergeDisarm = {
+    owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha: head,
+    reason: "arm in flight", since, attempts: 0, lastError: null,
+    state: "in_flight", token, baseline: guard.baseline, requireApprovedLadder: guard.requireApprovedLadder,
+  };
   let opened: "recorded" | "exists" | "escalated" | "full";
   try {
-    opened = await openArmInFlight(db, companyId, issueId, {
-      owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha: head,
-      reason: "arm in flight", since, attempts: 0, lastError: null,
-      state: "in_flight", token, baseline: guard.baseline, requireApprovedLadder: guard.requireApprovedLadder,
-    });
+    opened = await openArmInFlight(db, companyId, issueId, inFlightRecord);
   } catch (error) {
     return { ok: false, kind: "failed", message: `failed:disarm-record-unavailable: ${label} — the take-back record could not be written (${error instanceof Error ? error.message : String(error)}); nothing was armed` };
   }
@@ -1413,6 +1446,7 @@ export async function openArmRecord(
   if (opened === "full") {
     return { ok: false, kind: "failed", message: `failed:disarm-backlog-full: ${label} — ${disarmBacklog.cap} auto-merge take-backs are already waiting to be confirmed; nothing was armed` };
   }
+  const generation = inFlightRecord.generation!;
   const gateTarget = { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: head };
   const startRetries = async () => { try { (await import("./auto-merge-disarm.js")).startPromptDisarmRetries(db, companyId, issueId); } catch { /* the tick still settles it */ } };
   // Closes the gate, then drops the record. If GitHub will not take the closing write the record stays, marked
@@ -1420,10 +1454,10 @@ export async function openArmRecord(
   const settle = async (): Promise<void> => {
     const closed = await writeArmGate(tokens, gateTarget, "closed").catch((error) => ({ written: false, error: String(error) }));
     if (closed.written) {
-      await clearAutoMergeDisarmRecord(db, companyId, issueId, token).catch(() => undefined);
+      await compareAndWriteAutoMergeDisarm(db, companyId, issueId, generation, null).catch(() => undefined);
       return;
     }
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+    await compareAndWriteAutoMergeDisarm(db, companyId, issueId, generation, {
       owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha: head, reason: "arm settled; the arm gate is still open",
       since, attempts: 1, lastError: closed.error, lastAttemptAt: new Date().toISOString(), state: "pending", token, gateClosing: true,
     }).catch(() => undefined);
@@ -1433,7 +1467,7 @@ export async function openArmRecord(
   const gate = await writeArmGate(tokens, gateTarget, "open").catch((error) => ({ written: false, error: String(error) }));
   if (!gate.written) {
     // The write may have landed without an answer: the record stays, marked so the sweep closes the gate.
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+    await compareAndWriteAutoMergeDisarm(db, companyId, issueId, generation, {
       owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha: head, reason: "the arm gate could not be opened; nothing was armed",
       since, attempts: 1, lastError: gate.error, lastAttemptAt: new Date().toISOString(), state: "pending", token, gateClosing: true,
     }).catch(() => undefined);
@@ -1442,6 +1476,7 @@ export async function openArmRecord(
   }
   return {
     ok: true,
+    generation,
     forget: settle,
     settleEnable: async (result) => {
       if (result.success) return;
@@ -1465,15 +1500,20 @@ export async function keepAutoMergeDisarmPending(
   pr: { owner: string; repo: string; number: number },
   nodeId: string,
   headSha: string | null,
+  expectedGeneration: string,
   reason: string,
   error: string | null,
+  dequeueRequired = false,
 ): Promise<string> {
   const record: PendingAutoMergeDisarm = {
     owner: pr.owner, repo: pr.repo, number: pr.number, nodeId, headSha, reason,
     since: new Date().toISOString(), attempts: 1, lastError: error, lastAttemptAt: new Date().toISOString(), state: "pending",
+    dequeueRequired,
   };
   try {
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, record);
+    const recorded = await compareAndWriteAutoMergeDisarm(db, companyId, issueId, expectedGeneration, record);
+    if (!recorded.written || !recorded.generation) return "; a newer take-back is already recorded on the card and retains ownership of the retry";
+    record.generation = recorded.generation;
   } catch (err) {
     // The in-flight record written before the arm is still on the card: the sweep takes the arm back from it.
     return `; the take-back record could not be updated (${err instanceof Error ? err.message : String(err)}); the record written before the arm stays on the card and the sweep takes the arm back from it`;
@@ -1484,7 +1524,7 @@ export async function keepAutoMergeDisarmPending(
   try {
     const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, pr.owner, pr.repo);
     const fenced = await fenceRevokedHead(candidates.map((candidate) => candidate.token), record);
-    await recordPendingAutoMergeDisarm(db, companyId, issueId, fenced.fenced
+    await compareAndWriteAutoMergeDisarm(db, companyId, issueId, record.generation ?? null, fenced.fenced
       ? { ...record, fencedAt: new Date().toISOString(), fenceError: null }
       : { ...record, fenceError: fenced.error });
     fence = fenced.fenced
@@ -1510,12 +1550,12 @@ export async function disableAutoMerge(
   token: string,
   nodeId: string,
   options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number } = {},
-): Promise<{ success: boolean; error: string | null }> {
+): Promise<{ success: boolean; error: string | null; status: number }> {
   const timeoutMs = options.timeoutMs ?? 10_000;
   const attempts = options.attempts ?? 3;
   const retryDelayMs = options.retryDelayMs ?? 250;
   const query = `mutation { disablePullRequestAutoMerge(input: { pullRequestId: "${nodeId}" }) { clientMutationId } }`;
-  const once = async (): Promise<{ success: boolean; error: string | null; transient: boolean }> => {
+  const once = async (): Promise<{ success: boolean; error: string | null; status: number; transient: boolean }> => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<"timeout">((resolve) => {
@@ -1531,21 +1571,25 @@ export async function disableAutoMerge(
         });
         const body = await response.json().catch(() => null) as Record<string, unknown> | null;
         const errors = body?.errors as Array<{ message?: string }> | undefined;
-        if (!response.ok) return { success: false, error: errors?.[0]?.message ?? `HTTP ${response.status}`, transient: isTransientArmingStatus(response.status) };
+        if (!response.ok) return { success: false, error: errors?.[0]?.message ?? `HTTP ${response.status}`, status: response.status, transient: isTransientArmingStatus(response.status) };
         if (errors && errors.length > 0) {
           const message = errors[0]?.message ?? "";
           // Nothing to take back: GitHub says auto-merge is not enabled. ("already merged" is NOT this: the
           // merge happened, and the answer must say auto-merge was not turned off.)
-          if (/auto[- ]?merge (?:is )?not (?:currently )?enabled|is not enabled/i.test(message)) return { success: true, error: null, transient: false };
-          return { success: false, error: message, transient: false };
+          if (/auto[- ]?merge (?:is )?not (?:currently )?enabled|is not enabled/i.test(message)) return { success: true, error: null, status: response.status, transient: false };
+          return { success: false, error: message, status: response.status, transient: false };
         }
-        return { success: true, error: null, transient: false };
+        const data = body?.data as Record<string, unknown> | undefined;
+        if (!data || typeof data.disablePullRequestAutoMerge !== "object" || data.disablePullRequestAutoMerge === null) {
+          return { success: false, error: "unexpected GraphQL response", status: response.status, transient: false };
+        }
+        return { success: true, error: null, status: response.status, transient: false };
       })();
       work.catch(() => undefined);
       const result = await Promise.race([work, timedOut]);
-      return result === "timeout" ? { success: false, error: `timeout after ${timeoutMs}ms`, transient: true } : result;
+      return result === "timeout" ? { success: false, error: `timeout after ${timeoutMs}ms`, status: 0, transient: true } : result;
     } catch {
-      return { success: false, error: "network_error", transient: true };
+      return { success: false, error: "network_error", status: 0, transient: true };
     } finally {
       clearTimeout(timer);
     }
@@ -1555,7 +1599,7 @@ export async function disableAutoMerge(
     await new Promise((resolve) => setTimeout(resolve, retryDelayMs * 2 ** (attempt - 1)));
     result = await once();
   }
-  return { success: result.success, error: result.error };
+  return { success: result.success, error: result.error, status: result.status };
 }
 
 function mutationMayHaveApplied(result: { success: boolean; error: string | null; status: number }): boolean {
@@ -1589,6 +1633,11 @@ export async function enableAutoMerge(
         const refusal = await options.beforeAttempt?.();
         if (controller.signal.aborted) return { success: false, alreadyQueued: false, error: `timeout after ${attemptTimeoutMs}ms`, status: 0 };
         if (refusal) return { success: false, alreadyQueued: false, error: `authority_changed: ${refusal}`, status: 0 };
+        if (options.gate) {
+          const gateRefusal = await evaluateMergeGate(options.gate);
+          if (controller.signal.aborted) return { success: false, alreadyQueued: false, error: `timeout after ${attemptTimeoutMs}ms`, status: 0 };
+          if (gateRefusal) return { success: false, alreadyQueued: false, error: `authority_changed: ${gateRefusal}`, status: 0 };
+        }
         const headBinding = options.expectedHeadOid ? `, expectedHeadOid: "${options.expectedHeadOid}"` : "";
         const query = `mutation { enablePullRequestAutoMerge(input: { pullRequestId: "${nodeId}"${headBinding} }) { clientMutationId } }`;
 
@@ -7220,6 +7269,7 @@ export async function computeAuthorityFingerprint(db: Db, companyId: string, iss
     approval.approvedHeadSha ?? null,
     certificate,
     (approval.releaseConfirmation as { statusId?: unknown } | undefined)?.statusId ?? null,
+    approval.mergeArmDisarmedAt ?? null,
     decisions,
     agentStanding,
     memberRows,
@@ -7284,6 +7334,7 @@ export interface AuthorityGuard {
   readonly baseline: string;
   readonly requireApprovedLadder: boolean;
   readonly headSha: string | null;
+  readonly operatorDisarmAt?: string | null;
 }
 export async function createAuthorityGuard(
   db: Db,
@@ -7292,10 +7343,21 @@ export async function createAuthorityGuard(
   options: { requireApprovedLadder?: boolean; headSha?: string | null; baseline?: string } = {},
 ): Promise<AuthorityGuard> {
   const baseline = options.baseline ?? await computeAuthorityFingerprint(db, companyId, issueId, options.headSha);
+  const [baselineRow] = await db
+    .select({ executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+    .limit(1);
+  const baselineState = baselineRow?.executionState as Record<string, unknown> | null;
+  const baselineApproval = baselineState?.approvalStatus as Record<string, unknown> | null;
+  const operatorDisarmAt = typeof baselineApproval?.mergeArmDisarmedAt === "string"
+    ? baselineApproval.mergeArmDisarmedAt
+    : null;
   return {
     baseline,
     requireApprovedLadder: options.requireApprovedLadder === true,
     headSha: options.headSha ?? null,
+    operatorDisarmAt,
     async stillHolds() {
       const [fresh] = await db
         .select({ status: issues.status, executionPolicy: issues.executionPolicy, executionState: issues.executionState })
@@ -7320,6 +7382,531 @@ export async function createAuthorityGuard(
         : "the card's approval record, its decisions or a decider's standing changed";
     },
   };
+}
+
+/**
+ * Explicit per-card merge gate (kvLabels, set through the issue PATCH surface).
+ * `merge-hold` says the card must not be merged or is parked on a declared wait
+ * for an external gate; `grade-required` says the approved head needs a
+ * release-assurance GO before it may be armed. The `paperclip.` prefix is
+ * reserved and cannot be written through the label API, so these keys are
+ * plain writable labels. Residual: anyone who can PATCH the card can remove
+ * a label, so the labels are an operator signal, not an authorization boundary.
+ */
+export { MERGE_HOLD_LABEL, GRADE_REQUIRED_LABEL, readMergeGateLabels, isGateWaitingCard } from "./merge-gate-labels.js";
+
+/** A PR comment as the RA-grade read consumes it. */
+export interface RaGradeComment {
+  body: string;
+  authorAssociation: string | null;
+  updatedAt: string | null;
+}
+
+/**
+ * Associations whose `ra-grade:` markers are trusted. These roles already
+ * carry repository merge authority; accepting public-repository contributors
+ * would let outsiders forge a GO or block a merge. The fleet grader is a
+ * MEMBER. If the server token cannot see that membership, GitHub reports a
+ * lower association and the marker is intentionally ignored.
+ */
+export const RA_GRADE_TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+const RA_GRADE_MARKER = /<!--\s*ra-grade:([0-9a-f]{8})\s*-->/i;
+
+/**
+ * True when the comment carries the RA marker for this head (first 8 chars of
+ * the head SHA, lowercase). Markers for other heads are not this head's grade.
+ */
+export function raGradeMarkerMatchesHead(body: string, headSha: string): boolean {
+  const match = RA_GRADE_MARKER.exec(body);
+  return match !== null && match[1]!.toLowerCase() === headSha.slice(0, 8).toLowerCase();
+}
+
+/**
+ * True only when the marker comment's bold Release-assurance header grades the
+ * head GO (including GO WITH STATED RESIDUALS). Any other header — NO-GO,
+ * HOLD, ESCALATE, or a header shape this cannot read — is not a GO.
+ */
+export function isRaGradeGo(body: string): boolean {
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("**Release assurance")) continue;
+    const header = /^\*\*Release assurance(?: grade)?:\s*([^*]+?)\*\*/.exec(trimmed);
+    if (!header) return false;
+    const verdict = header[1]!.trim().toUpperCase();
+    // Only the complete verdict forms count: GO, GO WITH STATED RESIDUALS,
+    // either optionally pinned to a head. A verdict that continues past
+    // those forms (a comma, a later HOLD) is not a GO.
+    return /^GO(?:\s+WITH STATED RESIDUALS)?(?:\s+AT HEAD\s+`?[0-9A-F]{7,40}`?)?$/.test(verdict);
+  }
+  return false;
+}
+
+export type RaGradeSignal = "go" | "not-go" | "none";
+
+/**
+ * The grade signal for one head from its PR comments: the most recently
+ * updated trusted marker for the head decides. No trusted marker is "none".
+ */
+export function evaluateRaGradeSignal(comments: RaGradeComment[], headSha: string): RaGradeSignal {
+  let newest: RaGradeComment | null = null;
+  for (const comment of comments) {
+    if (!comment.authorAssociation || !RA_GRADE_TRUSTED_ASSOCIATIONS.has(comment.authorAssociation)) continue;
+    if (!raGradeMarkerMatchesHead(comment.body, headSha)) continue;
+    if (!newest || (comment.updatedAt ?? "") >= (newest.updatedAt ?? "")) newest = comment;
+  }
+  if (!newest) return "none";
+  return isRaGradeGo(newest.body) ? "go" : "not-go";
+}
+
+export interface RaGradeCommentsResult {
+  ok: boolean;
+  comments: RaGradeComment[];
+  status: number;
+  error: string | null;
+}
+
+const RA_GRADE_MAX_PAGES = 10;
+const GITHUB_GATE_OPERATION_TIMEOUT_MS = 10_000;
+
+async function boundedGateJson(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<{ response: Pick<Response, "ok" | "status"> | null; body: unknown; error: string | null }> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve("timeout");
+    }, timeoutMs);
+  });
+  try {
+    const requestAndBody = (async () => {
+      const response = await ghFetch(url, { ...init, signal: controller.signal });
+      const body = await response.json().catch(() => null);
+      return { response: { ok: response.ok, status: response.status }, body };
+    })();
+    requestAndBody.catch(() => undefined);
+    const result = await Promise.race([requestAndBody, timedOut]);
+    return result === "timeout"
+      ? { response: null, body: null, error: `timeout after ${timeoutMs}ms` }
+      : { ...result, error: null };
+  } catch {
+    return { response: null, body: null, error: "network_error" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Reads every issue comment on the PR (the comments endpoint covers PRs).
+ * Fails closed: a non-2xx page, a non-array body, or more pages than the cap
+ * is a failed read, never a partial pass.
+ */
+export async function fetchPullRequestComments(
+  token: string,
+  owner: string,
+  repo: string,
+  number: number,
+  options: { timeoutMs?: number } = {},
+): Promise<RaGradeCommentsResult> {
+  const comments: RaGradeComment[] = [];
+  const deadline = Date.now() + (options.timeoutMs ?? GITHUB_GATE_OPERATION_TIMEOUT_MS);
+  for (let page = 1; page <= RA_GRADE_MAX_PAGES; page++) {
+    const url = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments?per_page=100&page=${page}`;
+    const fetched = await boundedGateJson(url, {
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${token}`,
+        "user-agent": "paperclip-merge-arming",
+        "x-github-api-version": "2022-11-28",
+      },
+    }, Math.max(1, deadline - Date.now()));
+    if (!fetched.response) return { ok: false, comments: [], status: 0, error: fetched.error };
+    const response = fetched.response;
+    if (!response.ok) {
+      return { ok: false, comments: [], status: response.status, error: `HTTP ${response.status}` };
+    }
+    const body = fetched.body as Array<Record<string, unknown>> | null;
+    if (!Array.isArray(body)) {
+      return { ok: false, comments: [], status: response.status, error: "unexpected comment list body" };
+    }
+    for (const item of body) {
+      comments.push({
+        body: typeof item.body === "string" ? item.body : "",
+        authorAssociation: typeof item.author_association === "string" ? item.author_association : null,
+        updatedAt: typeof item.updated_at === "string" ? item.updated_at : null,
+      });
+    }
+    if (body.length < 100) return { ok: true, comments, status: response.status, error: null };
+  }
+  return { ok: false, comments: [], status: 0, error: "comment list exceeded the page cap" };
+}
+
+/**
+ * The arm-gate refusal for one approval, or null when the arm may proceed.
+ * A trusted non-GO marker refuses every card; a missing GO refuses a
+ * grade-required card; an unreadable marker set refuses every card,
+ * because a merge is irreversible and a failed read can hide a HOLD.
+ */
+export function mergeArmGateRefusal(input: {
+  mergeHold: boolean;
+  gradeRequired: boolean;
+  signal: RaGradeSignal | "read-failed";
+  displayName: string;
+}): { kind: "skipped" | "failed"; message: string } | null {
+  const { mergeHold, gradeRequired, signal, displayName } = input;
+  if (mergeHold) {
+    return {
+      kind: "skipped",
+      message: `skipped:merge-held: ${displayName} — the card is held from merging (merge-hold label); nothing was armed`,
+    };
+  }
+  if (signal === "not-go") {
+    return {
+      kind: "skipped",
+      message: `skipped:ra-grade-refused: ${displayName} — the newest trusted release-assurance marker for this head is not a GO; nothing was armed`,
+    };
+  }
+  if (gradeRequired && signal === "none") {
+    return {
+      kind: "skipped",
+      message: `skipped:ra-grade-missing: ${displayName} — the card requires a release-assurance grade (grade-required label) and no trusted GO marker covers this head; nothing was armed`,
+    };
+  }
+  if (signal === "read-failed") {
+    return {
+      kind: "skipped",
+      message: `skipped:ra-grade-unreadable: ${displayName} — the release-assurance marker read failed; nothing was armed. Re-approve the card to retry the read`,
+    };
+  }
+  return null;
+}
+
+/** Everything the merge gate needs to judge one arm of one PR. */
+export interface MergeGateContext {
+  db: Db;
+  companyId: string;
+  issueId: string;
+  pr: LinkedPullRequest;
+  candidates: Array<{ token: string }>;
+  expectedHeadOid?: string | null;
+  /** The landing sweep passes true: a recorded operator undo blocks re-arming. A fresh approval arm passes false and clears the marker when it arms. */
+  respectOperatorDisarm?: boolean;
+  operatorDisarmBaseline?: string | null;
+}
+
+/**
+ * The one merge-gate evaluation every arm passes: the card labels, the
+ * operator-undo marker (when respected), and the newest trusted RA marker
+ * for the approved head. Returns the refusal message, or null to proceed.
+ * `armMergeOnApproval` calls it before arming and `enableAutoMerge` calls
+ * it again before every enable attempt, so no caller can skip it.
+ */
+export async function evaluateMergeGate(ctx: MergeGateContext): Promise<string | null> {
+  const { db, companyId, issueId, pr, candidates } = ctx;
+  const [fresh] = await db
+    .select({ kvLabels: issues.kvLabels, executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+    .limit(1);
+  if (!fresh) return "the card no longer exists";
+  const freshLabels = readMergeGateLabels(fresh.kvLabels as Record<string, string> | null);
+  const gateState = fresh.executionState as Record<string, unknown> | null;
+  const gateApproval = gateState?.approvalStatus as Record<string, unknown> | null;
+  if (
+    ctx.respectOperatorDisarm
+    && typeof gateApproval?.mergeArmDisarmedAt === "string"
+    && gateApproval.mergeArmDisarmedAt
+    && gateApproval.mergeArmDisarmedAt !== ctx.operatorDisarmBaseline
+  ) {
+    return `skipped:operator-disarmed: ${pr.displayName} — an operator undid this arm; nothing was re-armed`;
+  }
+  let gateHead = ctx.expectedHeadOid ?? (typeof gateApproval?.publishedHeadSha === "string" ? gateApproval.publishedHeadSha : null);
+  // No recorded approved head: read markers for the PR's live head instead.
+  // A live head that cannot be read stays a failed read, never a pass.
+  if (!gateHead) {
+    for (const candidate of candidates) {
+      const live = await fetchPullRequestHeadSha(candidate.token, pr.owner, pr.repo, pr.number);
+      if (live.ok && live.headSha) { gateHead = live.headSha; break; }
+      if (live.status !== 401 && live.status !== 403) break;
+    }
+  }
+  let signal: RaGradeSignal | "read-failed" = "read-failed";
+  if (gateHead) {
+    let commentsResult: RaGradeCommentsResult | null = null;
+    for (const candidate of candidates) {
+      commentsResult = await fetchPullRequestComments(candidate.token, pr.owner, pr.repo, pr.number);
+      // One immediate re-read on a failed read; no retry subsystem.
+      if (!commentsResult.ok && commentsResult.status !== 401 && commentsResult.status !== 403) {
+        commentsResult = await fetchPullRequestComments(candidate.token, pr.owner, pr.repo, pr.number);
+      }
+      if (commentsResult.ok) break;
+      if (commentsResult.status !== 401 && commentsResult.status !== 403) break;
+    }
+    if (commentsResult?.ok) {
+      signal = evaluateRaGradeSignal(commentsResult.comments, gateHead);
+    }
+  }
+  const gateRefusal = mergeArmGateRefusal({
+    mergeHold: freshLabels.mergeHold,
+    gradeRequired: freshLabels.gradeRequired,
+    signal,
+    displayName: pr.displayName,
+  });
+  return gateRefusal?.message ?? null;
+}
+
+/** Records a durable operator undo on the card; the landing sweep respects it. */
+export async function recordMergeArmDisarmed(db: Db, companyId: string, issueId: string): Promise<void> {
+  const patch = JSON.stringify({ mergeArmDisarmedAt: new Date().toISOString() });
+  await db
+    .update(issues)
+    .set({
+      executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
+        coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) || ${patch}::jsonb)`,
+    })
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+}
+
+/**
+ * Clears the operator-undo marker when a fresh approval arm stands, but only
+ * when the marker still equals the baseline the arm started from: an undo
+ * recorded during the arm (a different, newer marker) is never erased here.
+ */
+export async function clearMergeArmDisarmed(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  baseline?: string | null,
+): Promise<void> {
+  const baselineValue = baseline ?? null;
+  await db
+    .update(issues)
+    .set({
+      executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb), '{approvalStatus}',
+        coalesce(${issues.executionState} -> 'approvalStatus', '{}'::jsonb) - 'mergeArmDisarmedAt')`,
+    })
+    .where(and(
+      eq(issues.companyId, companyId),
+      eq(issues.id, issueId),
+      sql`coalesce(${issues.executionState} -> 'approvalStatus' ->> 'mergeArmDisarmedAt', '') = coalesce(${baselineValue}, '')`,
+    ));
+}
+
+/** Removes a PR from the merge queue. Distinct from disabling auto-merge: a queued PR stays queued until dequeued. */
+export async function dequeuePullRequest(
+  token: string,
+  nodeId: string,
+  options: { timeoutMs?: number } = {},
+): Promise<{ success: boolean; error: string | null; status: number }> {
+  const query = `mutation { dequeuePullRequest(input: { id: "${nodeId}" }) { clientMutationId } }`;
+  const fetched = await boundedGateJson(GITHUB_GRAPHQL_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ query }),
+  }, options.timeoutMs ?? GITHUB_GATE_OPERATION_TIMEOUT_MS);
+  if (!fetched.response) return { success: false, error: fetched.error, status: 0 };
+  try {
+    const response = fetched.response;
+    const body = fetched.body as Record<string, unknown> | null;
+    const errors = body?.errors as Array<{ message?: string }> | undefined;
+    if (!response.ok) {
+      return { success: false, error: errors?.[0]?.message ?? `HTTP ${response.status}`, status: response.status };
+    }
+    if (errors && errors.length > 0) {
+      const message = errors[0]?.message ?? "";
+      if (/not (?:currently )?in (?:the )?merge queue|is not in the merge queue/i.test(message)) {
+        return { success: true, error: null, status: response.status };
+      }
+      return { success: false, error: message, status: response.status };
+    }
+    const data = body?.data as Record<string, unknown> | undefined;
+    if (!data || typeof data.dequeuePullRequest !== "object" || data.dequeuePullRequest === null) {
+      return { success: false, error: "unexpected GraphQL response", status: response.status };
+    }
+    return { success: true, error: null, status: response.status };
+  } catch {
+    return { success: false, error: "network_error", status: 0 };
+  }
+}
+
+/**
+ * The one supported undo of an arm: disable auto-merge AND remove the PR from
+ * the merge queue, in one call. A partial failure records a pending disarm so
+ * the existing sweep keeps retrying the take-back.
+ */
+export async function undoMergeArm(
+  db: Db,
+  companyId: string,
+  issueId: string,
+): Promise<ArmingOutcome> {
+  // The PR that was really armed comes first: the recorded final-delivery
+  // certificate names it, and cached mentions can disagree with it.
+  const [card] = await db
+    .select({ executionState: issues.executionState, kvLabels: issues.kvLabels })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+    .limit(1);
+  const executionState = card?.executionState as Record<string, unknown> | null;
+  const certified = readCertifiedFinalDelivery(executionState);
+  const approvalStatus = executionState?.approvalStatus as Record<string, unknown> | null | undefined;
+  const armedHeadSha = certified?.headSha
+    ?? (typeof approvalStatus?.publishedHeadSha === "string" ? approvalStatus.publishedHeadSha : null);
+  const linkedPRs = certified
+    ? [{
+        id: `${certified.owner}/${certified.repo}#${certified.number}`,
+        owner: certified.owner,
+        repo: certified.repo,
+        number: certified.number,
+        nodeId: null,
+        headRefName: null,
+        displayName: certified.displayName,
+        title: null,
+        cachedState: null,
+        lastErrorCode: null,
+        reviewDecision: null,
+      } satisfies LinkedPullRequest]
+    : await resolveLinkedPullRequests(db, companyId, issueId);
+  if (linkedPRs.length === 0) {
+    return { kind: "skipped", message: "skipped:no-pr: No linked pull request found; nothing to undo" };
+  }
+  if (linkedPRs.length > 1) {
+    const prList = linkedPRs.map((pr) => pr.displayName).join(", ");
+    return { kind: "skipped", message: `skipped:ambiguous: Multiple linked PRs (${linkedPRs.length}): ${prList}; refusing to guess which arm to undo` };
+  }
+  const pr = linkedPRs[0]!;
+  const existingRecord = approvalStatus?.autoMergeDisarm as PendingAutoMergeDisarm | undefined;
+  // Owner and repo compare without letter case, as the rest of this file
+  // does: the detector stores linked pull requests in lower case while the
+  // approval certificate keeps the project URL's spelling.
+  const existingForPr = existingRecord
+    && existingRecord.owner.toLowerCase() === pr.owner.toLowerCase()
+    && existingRecord.repo.toLowerCase() === pr.repo.toLowerCase()
+    && existingRecord.number === pr.number
+    ? existingRecord
+    : undefined;
+  if (existingRecord && !existingForPr) {
+    return {
+      kind: "skipped",
+      message: `skipped:disarm-pending: A take-back for ${existingRecord.owner}/${existingRecord.repo}#${existingRecord.number} already owns this card; refusing to replace it`,
+    };
+  }
+  // An undo during an in-flight arm must not close the gate: the enable can
+  // still land after the undo answers. While the arm may still be running
+  // (the same grace the disarm sweep waits out), the take-back stays owed
+  // on the in-flight record instead of becoming a gate-closing one.
+  const inFlightUnsettled = existingForPr?.state === "in_flight"
+    && Date.now() - Date.parse(existingForPr.since) < 120_000;
+  const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, pr.owner, pr.repo);
+  if (candidates.length === 0) {
+    return { kind: "failed", message: `failed:auth_required: No GitHub token resolvable for ${pr.owner}/${pr.repo}` };
+  }
+  const operatorUndoSince = new Date().toISOString();
+  let pendingOperatorUndo: PendingAutoMergeDisarm = {
+    owner: pr.owner,
+    repo: pr.repo,
+    number: pr.number,
+    nodeId: pr.nodeId ?? "",
+    headSha: existingForPr?.headSha ?? armedHeadSha,
+    reason: "operator undo of the merge arm",
+    since: operatorUndoSince,
+    attempts: 0,
+    lastError: null,
+    dequeueRequired: true,
+  };
+  if (inFlightUnsettled && existingForPr) {
+    pendingOperatorUndo = {
+      ...existingForPr,
+      since: operatorUndoSince,
+      dequeueRequired: true,
+      reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles",
+    };
+  }
+  const recordedUndo = await compareAndWriteAutoMergeDisarm(
+    db,
+    companyId,
+    issueId,
+    existingRecord?.generation ?? null,
+    pendingOperatorUndo,
+    { mergeArmDisarmedAt: new Date().toISOString() },
+  );
+  if (!recordedUndo.written || !recordedUndo.generation) {
+    return { kind: "skipped", message: "skipped:disarm-record-changed: A newer take-back already owns this card; retry the undo after it settles" };
+  }
+  let operatorUndoGeneration = recordedUndo.generation;
+  let nodeId = pr.nodeId;
+  for (const candidate of candidates) {
+    if (nodeId) break;
+    const nodeIdResult = await fetchGitHubNodeId(candidate.token, pr.owner, pr.repo, pr.number);
+    if (nodeIdResult.ok && nodeIdResult.nodeId) {
+      nodeId = nodeIdResult.nodeId;
+      break;
+    }
+    if ((nodeIdResult.status === 401 || nodeIdResult.status === 403) && candidate !== candidates[candidates.length - 1]) continue;
+    const updated = await compareAndWriteAutoMergeDisarm(db, companyId, issueId, operatorUndoGeneration, {
+      ...pendingOperatorUndo,
+      reason: inFlightUnsettled
+        ? "operator undo during an in-flight arm; the take-back stays owed until the enable settles"
+        : "operator undo of the merge arm: node id could not be resolved",
+      lastError: `node id read failed (HTTP ${nodeIdResult.status})`,
+    });
+    if (updated.generation) operatorUndoGeneration = updated.generation;
+    return { kind: "failed", message: `failed:node_id_missing: Could not resolve GitHub node ID for linked PR (HTTP ${nodeIdResult.status})` };
+  }
+  if (!nodeId) {
+    return { kind: "failed", message: "failed:node_id_missing: Could not resolve GitHub node ID for linked PR" };
+  }
+  if (nodeId !== pendingOperatorUndo.nodeId) {
+    pendingOperatorUndo = { ...pendingOperatorUndo, nodeId };
+    const updated = await compareAndWriteAutoMergeDisarm(db, companyId, issueId, operatorUndoGeneration, pendingOperatorUndo);
+    if (!updated.written || !updated.generation) return { kind: "skipped", message: "skipped:disarm-record-changed: A newer take-back owns this card" };
+    operatorUndoGeneration = updated.generation;
+  }
+  let lastFailure: string | null = null;
+  for (const candidate of candidates) {
+    const disabled = await disableAutoMerge(candidate.token, nodeId);
+    const dequeued = await dequeuePullRequest(candidate.token, nodeId);
+    if (disabled.success && dequeued.success) {
+      if (inFlightUnsettled && existingForPr) {
+        await compareAndWriteAutoMergeDisarm(db, companyId, issueId, operatorUndoGeneration, {
+          ...pendingOperatorUndo,
+          dequeueRequired: true,
+          reason: "operator undo during an in-flight arm; the take-back stays owed until the enable settles",
+        });
+      } else {
+        await compareAndWriteAutoMergeDisarm(db, companyId, issueId, operatorUndoGeneration, {
+          ...pendingOperatorUndo,
+          reason: "operator undo succeeded; the arm gate is still open",
+          gateClosing: true,
+        });
+      }
+      return { kind: "disarmed", message: `disarmed: Auto-merge disabled and ${pr.displayName} removed from the merge queue` };
+    }
+    const parts = [
+      disabled.success ? null : `auto-merge disable failed (${disabled.error ?? "unknown"})`,
+      dequeued.success ? null : `merge-queue removal failed (${dequeued.error ?? "unknown"})`,
+    ].filter(Boolean).join("; ");
+    lastFailure = parts;
+    const authorizationFailure = (!disabled.success && (disabled.status === 401 || disabled.status === 403))
+      || (!dequeued.success && (dequeued.status === 401 || dequeued.status === 403));
+    if (authorizationFailure && candidate !== candidates[candidates.length - 1]) continue;
+    break;
+  }
+  if (lastFailure) {
+    const updated = await compareAndWriteAutoMergeDisarm(db, companyId, issueId, operatorUndoGeneration, {
+      ...pendingOperatorUndo,
+      reason: inFlightUnsettled
+        ? "operator undo during an in-flight arm; the take-back stays owed until the enable settles"
+        : `operator undo of the merge arm: ${lastFailure}`,
+      lastError: lastFailure,
+    });
+    if (updated.generation) operatorUndoGeneration = updated.generation;
+    return { kind: "failed", message: `failed:disarm-incomplete: ${pr.displayName} — ${lastFailure}; the take-back is recorded and will be retried` };
+  }
+  return { kind: "failed", message: "failed:internal: exhausted GitHub token candidates" };
 }
 
 export async function armMergeOnApproval(
@@ -7447,7 +8034,7 @@ export async function armMergeOnApproval(
   }
 
   let ownerRow:
-    | { id: string; executionPolicy: unknown; executionState: unknown }
+    | { id: string; executionPolicy: unknown; executionState: unknown; kvLabels: unknown }
     | undefined;
   for (const candidateIdentifier of candidateIdentifiers) {
     const [candidateRow] = await db
@@ -7456,6 +8043,7 @@ export async function armMergeOnApproval(
         status: issues.status,
         executionPolicy: issues.executionPolicy,
         executionState: issues.executionState,
+        kvLabels: issues.kvLabels,
       })
       .from(issues)
       .where(
@@ -7491,6 +8079,26 @@ export async function armMergeOnApproval(
     };
   }
 
+  // A draft PR is never armed and never marked ready here: readiness is owned
+  // by the carrier-promotion path, not by an approval.
+  if (pr.draft === true) {
+    return {
+      kind: "skipped",
+      message: `skipped:draft: ${pr.displayName} is a draft pull request; nothing was armed`,
+    };
+  }
+
+  // The explicit per-card gate: a hold label refuses before any GitHub read.
+  const gateLabels = readMergeGateLabels(ownerRow.kvLabels as Record<string, string> | null);
+  if (gateLabels.mergeHold) {
+    return mergeArmGateRefusal({
+      mergeHold: true,
+      gradeRequired: gateLabels.gradeRequired,
+      signal: "none",
+      displayName: pr.displayName,
+    })!;
+  }
+
   // Right now, before anything is sent: a card whose authority already differs from what the caller checked.
   const changedAtStart = await authorityChanged();
   if (changedAtStart) {
@@ -7511,6 +8119,20 @@ export async function armMergeOnApproval(
       message: `failed:auth_required: No GitHub token resolvable for ${pr.owner}/${pr.repo} (scope=null, secretName=null)`,
     };
   }
+
+  const gateContext: MergeGateContext = {
+    db, companyId, issueId: ownerRow.id, pr, candidates,
+    expectedHeadOid: options.expectedHeadOid ?? null,
+    respectOperatorDisarm: true,
+    operatorDisarmBaseline: guard.operatorDisarmAt ?? null,
+  };
+  const checkMergeGates = async (): Promise<string | null> => evaluateMergeGate(gateContext);
+
+  const initialGateRefusal = await checkMergeGates();
+  if (initialGateRefusal) {
+    return { kind: initialGateRefusal.startsWith("failed:") ? "failed" : "skipped", message: initialGateRefusal };
+  }
+  const mergeAuthorityChanged = async () => (await authorityChanged()) ?? await checkMergeGates();
 
   for (const candidate of candidates) {
     const token = candidate.token;
@@ -7549,26 +8171,40 @@ export async function armMergeOnApproval(
     const result = await enableAutoMerge(token, nodeId, {
       ...(options.expectedHeadOid ? { expectedHeadOid: options.expectedHeadOid } : {}),
       // Before the first attempt and before every retry.
-      beforeAttempt: authorityChanged,
+      beforeAttempt: mergeAuthorityChanged,
+      gate: gateContext,
     });
     await armRecord.settleEnable(result);
     if (result.success) {
       // A revocation that committed while the call was in flight could not be seen before it: look again,
       // and take the arm back if the authority is no longer what was checked.
       // A recheck that cannot be completed is treated as a change: an arm that cannot be re-verified is taken back.
-      const changedDuringArm = await authorityChanged().catch((error) =>
+      const authorityRevokedDuringArm = await authorityChanged().catch((error) =>
         `the authority could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
+      const gateChangedDuringArm = await checkMergeGates().catch((error) =>
+        `the merge gates could not be re-verified (${error instanceof Error ? error.message : String(error)})`);
+      const changedDuringArm = [authorityRevokedDuringArm, gateChangedDuringArm].filter(Boolean).join("; ");
       if (changedDuringArm) {
         const disabled = await disableAutoMerge(token, nodeId);
-        if (disabled.success) await forget();
-        const kept = disabled.success ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, changedDuringArm, disabled.error);
+        const dequeued = !gateChangedDuringArm || !disabled.success
+          ? { success: disabled.success, error: disabled.error }
+          : await dequeuePullRequest(token, nodeId);
+        const takenBack = disabled.success && dequeued.success;
+        if (takenBack) await forget();
+        const takeBackError = disabled.success ? dequeued.error : disabled.error;
+        const kept = takenBack ? "" : await keepAutoMergeDisarmPending(db, companyId, ownerRow.id, pr, nodeId, options.expectedHeadOid ?? null, armRecord.generation, changedDuringArm, takeBackError, Boolean(gateChangedDuringArm));
         return {
           kind: "failed",
           message: `failed:authority-revoked: ${pr.displayName} — ${changedDuringArm} while auto-merge was being enabled; ` +
-            (disabled.success ? "auto-merge was disabled again" : `auto-merge could NOT be disabled (${disabled.error ?? "unknown"}) and is STILL ENABLED${kept}`),
+            (takenBack
+              ? gateChangedDuringArm ? "auto-merge was disabled again and the pull request was dequeued" : "auto-merge was disabled again"
+              : gateChangedDuringArm
+                ? `the merge arm could NOT be fully removed (${takeBackError ?? "unknown"})${kept}`
+                : `auto-merge could NOT be disabled (${takeBackError ?? "unknown"}) and is STILL ENABLED${kept}`),
         };
       }
       await forget();
+      await clearMergeArmDisarmed(db, companyId, ownerRow.id, guard.operatorDisarmAt ?? null).catch(() => undefined);
       if (result.alreadyQueued) {
         return {
           kind: "skipped",
@@ -7639,11 +8275,11 @@ export async function armMergeOnApproval(
       }
 
       const defaultMergeMethod = await fetchDefaultMergeMethod(token, pr.owner, pr.repo) ?? "MERGE";
-      const changedBeforeMerge = await authorityChanged();
+      const changedBeforeMerge = await mergeAuthorityChanged();
       if (changedBeforeMerge) {
         return { kind: "skipped", message: `skipped:authority-changed: ${pr.displayName} — ${changedBeforeMerge}; no direct merge` };
       }
-      const mergeResult = await mergePullRequest(token, nodeId, mergeHead, defaultMergeMethod, { beforeAttempt: authorityChanged });
+      const mergeResult = await mergePullRequest(token, nodeId, mergeHead, defaultMergeMethod, { beforeAttempt: mergeAuthorityChanged });
 
       if (mergeResult.success) {
         return {

@@ -391,6 +391,7 @@ import {
 } from "../services/child-carrier-attribution.js";
 import {
   armMergeOnApproval,
+  undoMergeArm,
   parseRepoUrl,
   publishApprovalStatus,
   recordApprovalAnchor,
@@ -16274,6 +16275,73 @@ export function issueRoutes(
       outcome: outcome.kind, headSha, message: outcome.message, auditRecorded,
     });
   }
+
+  router.post("/issues/:id/merge-arming/disarm", async (req, res) => {
+    // The one supported undo of a merge arm: board-only, company owner/admin,
+    // mirroring the republish route's gates. Disables auto-merge and removes
+    // the PR from the merge queue in one step.
+    assertBoard(req);
+
+    const id = req.params.id as string;
+    const issue = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
+    if (!issue) return;
+
+    if (req.actor.source !== "local_implicit") {
+      const userId = req.actor.userId?.trim();
+      const membership = userId
+        ? await db
+            .select({ membershipRole: companyMemberships.membershipRole })
+            .from(companyMemberships)
+            .where(and(
+              eq(companyMemberships.companyId, issue.companyId),
+              eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.principalId, userId),
+              eq(companyMemberships.status, "active"),
+            ))
+            .then((rows) => rows[0] ?? null)
+        : null;
+      const role = membership?.membershipRole;
+      if (!role || (role !== "owner" && role !== "admin")) {
+        throw forbidden("Company owner or admin required to undo a merge arm");
+      }
+    }
+
+    const actor = getActorInfo(req);
+    const outcome = await undoMergeArm(db, issue.companyId, issue.id);
+
+    try {
+      await svc.addComment(
+        issue.id,
+        `[Merge-arming] ${outcome.message}`,
+        {},
+        { authorType: "system" },
+      );
+    } catch (commentErr) {
+      logger.warn({ err: commentErr, issueId: issue.id }, "merge-arming disarm comment failed; outcome still recorded");
+    }
+
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: "agentApiKeyId" in actor ? actor.agentApiKeyId : null,
+      boardApiKeyId: "boardApiKeyId" in actor ? actor.boardApiKeyId : null,
+      action: "issue.merge_arming_disarmed",
+      entityType: "issue",
+      entityId: issue.id,
+      issueId: issue.id,
+      details: { outcome: outcome.kind, message: outcome.message },
+    });
+
+    // Only a completed disarm is a success. A skip undid nothing, so the
+    // operator must not read it as one: answer 409 for a skip.
+    res.status(outcome.kind === "failed" ? 502 : outcome.kind === "skipped" ? 409 : 200).json({
+      outcome: outcome.kind,
+      message: outcome.message,
+    });
+  });
 
   router.post("/issues/:id/merge-arming/release", (req, res) => releaseIssueHead(req, res, "standard"));
   router.post("/issues/:id/merge-arming/release-override", (req, res) => releaseIssueHead(req, res, "override"));

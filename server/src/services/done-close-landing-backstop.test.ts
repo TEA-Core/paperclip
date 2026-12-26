@@ -35,6 +35,7 @@ const mockFetchHeadApprovedStatusViaTokenCandidates = vi.hoisted(() => vi.fn());
 // ejection predicate. Default below is "no ejection" so pre-existing re-enqueue
 // tests keep their old behaviour.
 const mockFetchLastMergeQueueEjectionViaTokenCandidates = vi.hoisted(() => vi.fn());
+const mockKeepDisarmPending = vi.hoisted(() => vi.fn());
 const mockVerifyMergedPullRequestOnBaseBranch = vi.hoisted(() => vi.fn());
 const mockResolveCardDeliveryBaseRef = vi.hoisted(() => vi.fn());
 vi.mock("./merge-arming.js", async (importOriginal) => {
@@ -53,11 +54,40 @@ vi.mock("./merge-arming.js", async (importOriginal) => {
     fetchHeadApprovedStatusViaTokenCandidates: mockFetchHeadApprovedStatusViaTokenCandidates,
     fetchLastMergeQueueEjectionViaTokenCandidates: mockFetchLastMergeQueueEjectionViaTokenCandidates,
     verifyMergedPullRequestOnBaseBranch: mockVerifyMergedPullRequestOnBaseBranch,
+    keepAutoMergeDisarmPending: (...args: unknown[]) => {
+      mockKeepDisarmPending(...args);
+      return (orig.keepAutoMergeDisarmPending as (...a: unknown[]) => unknown)(...args);
+    },
     resolveCardDeliveryBaseRef: mockResolveCardDeliveryBaseRef,
   };
 });
 
+const mockGateComments = vi.hoisted(() => ({ value: [] as Array<Record<string, unknown>> }));
+const mockGateCommentFailure = vi.hoisted(() => ({ value: false }));
+const mockDequeueFails = vi.hoisted(() => ({ value: false }));
+const mockGhFetchCalls = vi.hoisted(() => [] as string[]);
 const mockCreateGitHubExternalObjectProvider = vi.hoisted(() => vi.fn());
+// The merge gate reads PR comments through the real transport in this suite;
+// a fake that does not model the RA marker read serves an empty comment list.
+vi.mock("./github-fetch.js", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("./github-fetch.js")>();
+  return {
+    ...orig,
+    ghFetch: (url: string, init?: RequestInit) => {
+      mockGhFetchCalls.push(`${url} ${typeof init?.body === "string" ? init.body : ""}`);
+      if (/\/issues\/\d+\/comments/.test(url)) {
+        return mockGateCommentFailure.value
+          ? Promise.resolve({ ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response)
+          : Promise.resolve({ ok: true, status: 200, json: async () => mockGateComments.value, headers: new Headers() } as unknown as Response);
+      }
+      if (mockDequeueFails.value && /graphql/.test(url)) {
+        return Promise.resolve({ ok: false, status: 502, json: async () => ({}), headers: new Headers() } as unknown as Response);
+      }
+      return orig.ghFetch(url, init);
+    },
+  };
+});
+
 vi.mock("./github-external-object-provider.js", () => ({
   createGitHubExternalObjectProvider: mockCreateGitHubExternalObjectProvider,
 }));
@@ -109,6 +139,8 @@ type DbState = {
   sweptIssueId?: string;
   /** SUP-15315: the card's executionState (drives the approval-stamp read). */
   issueExecutionState?: Record<string, unknown> | null;
+  /** The card's kvLabels (drives the merge-gate read). */
+  issueKvLabels?: Record<string, string> | null;
   /**
    * The card's control-plane delivery identity and execution workspace. Tests
    * without these rows cannot prove ownership of an open draft.
@@ -237,13 +269,23 @@ function makeDb(state: DbState) {
       if ("principalId" in cols) {
         return { from: () => ({ innerJoin: () => ({ where: () => Promise.resolve(state.memberRows ?? []) }) }) };
       }
+      if ("kvLabels" in cols) {
+        return {
+          from: () => ({
+            where: () => Object.assign(Promise.resolve([
+              { kvLabels: state.issueKvLabels ?? null, executionState: state.issueExecutionState ?? null },
+            ]), { limit: () => Promise.resolve([
+              { kvLabels: state.issueKvLabels ?? null, executionState: state.issueExecutionState ?? null },
+            ]) }),
+          }),
+        };
+      }
       if ("executionState" in cols) {
+        const rows = [{ executionState: state.issueExecutionState ?? null }];
         return {
           from: () => ({
             where: () =>
-              Promise.resolve([
-                { executionState: state.issueExecutionState ?? null },
-              ]),
+              Object.assign(Promise.resolve(rows), { limit: () => Promise.resolve(rows) }),
           }),
         };
       }
@@ -524,7 +566,8 @@ beforeEach(() => {
   mockDisableAutoMerge.mockReset();
   mockForgetArm.mockReset().mockResolvedValue(undefined);
   mockSettleEnable.mockReset().mockResolvedValue(undefined);
-  mockOpenArmRecord.mockReset().mockResolvedValue({ ok: true, forget: mockForgetArm, settleEnable: mockSettleEnable });
+  mockKeepDisarmPending.mockReset();
+  mockOpenArmRecord.mockReset().mockResolvedValue({ ok: true, since: "2026-12-25T00:00:00.000Z", generation: "arm-gen-1", forget: mockForgetArm, settleEnable: mockSettleEnable });
   mockFetchGitHubNodeId.mockReset();
   mockFetchHeadViaTokenCandidates.mockReset();
   mockFetchHeadApprovedStatusViaTokenCandidates.mockReset();
@@ -1659,7 +1702,7 @@ describe("createDoneCloseLandingBackstopService", () => {
       });
 
       expect(mockEnableAutoMerge).toHaveBeenCalledTimes(1);
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       expect(mockLogActivity).toHaveBeenCalledTimes(1);
       expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
         action: "issue.done_close_landing_reenqueued",
@@ -1670,6 +1713,61 @@ describe("createDoneCloseLandingBackstopService", () => {
       }));
       expect(mockUpdate).not.toHaveBeenCalled();
       expect(mockAddComment).not.toHaveBeenCalled();
+    });
+
+    it("does not re-enqueue a merge-held card (the merge gate judges the sweep)", async () => {
+      const { service } = makeService(
+        {
+          candidates: [candidateRow()],
+          existingLandingRows: [],
+          companyMergeArmingEnabled: true,
+          issueExecutionState: { approvalStatus: { approvedHeadSha: LIVE_SHA } },
+          issueKvLabels: { "merge-hold": "true" },
+        },
+      );
+      mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+        linkedPr({ number: 514, nodeId: "PRNode_abc123", displayName: "paperclipai/paperclip#514" }),
+      ]);
+      mockResolver(async () => openSnapshot);
+      mockFetchHeadViaTokenCandidates.mockResolvedValue({ ok: true, headSha: LIVE_SHA });
+      mockFetchHeadApprovedStatusViaTokenCandidates.mockResolvedValue({ ok: true, approved: true });
+      mockResolveGitHubTokenForRepo.mockResolvedValue({
+        token: "[REDACTED]",
+        scope: "company",
+        secretName: "github-token",
+      });
+      mockEnableAutoMerge.mockResolvedValue({ success: true, alreadyQueued: false, error: null, status: 200 });
+
+      const result = await service.sweep();
+      expect(result.reenqueued).toBe(0);
+      expect(mockEnableAutoMerge).not.toHaveBeenCalled();
+    });
+
+    it("does not re-enqueue after an operator undo (the durable disarm marker is respected)", async () => {
+      const { service } = makeService(
+        {
+          candidates: [candidateRow()],
+          existingLandingRows: [],
+          companyMergeArmingEnabled: true,
+          issueExecutionState: { approvalStatus: { approvedHeadSha: LIVE_SHA, mergeArmDisarmedAt: "2026-12-24T00:00:00.000Z" } },
+        },
+      );
+      mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+        linkedPr({ number: 514, nodeId: "PRNode_abc123", displayName: "paperclipai/paperclip#514" }),
+      ]);
+      mockResolver(async () => openSnapshot);
+      mockFetchHeadViaTokenCandidates.mockResolvedValue({ ok: true, headSha: LIVE_SHA });
+      mockFetchHeadApprovedStatusViaTokenCandidates.mockResolvedValue({ ok: true, approved: true });
+      mockResolveGitHubTokenForRepo.mockResolvedValue({
+        token: "[REDACTED]",
+        scope: "company",
+        secretName: "github-token",
+      });
+      mockEnableAutoMerge.mockResolvedValue({ success: true, alreadyQueued: false, error: null, status: 200 });
+
+      const result = await service.sweep();
+      expect(result.reenqueued).toBe(0);
+      expect(mockEnableAutoMerge).not.toHaveBeenCalled();
     });
 
     // SUP-20772: a board release (paperclip/approved with a "released by" description) is a human
@@ -1791,7 +1889,7 @@ describe("createDoneCloseLandingBackstopService", () => {
         await armingFixture().sweep();
 
         expect(mockEnableAutoMerge).toHaveBeenCalledTimes(1);
-        expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+        expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       });
 
       it("never re-enqueues a done child attribution even when the carrier head is already approved", async () => {
@@ -1878,6 +1976,132 @@ describe("createDoneCloseLandingBackstopService", () => {
         expect(counts.reenqueued).toBe(0);
       });
 
+      const holdMarker = (verdict: string, association: string) => [{
+        body: `<!-- ra-grade:${LIVE_SHA.slice(0, 8)} -->\n**Release assurance: ${verdict}**`,
+        author_association: association,
+        updated_at: "2026-10-01T00:00:00Z",
+      }];
+
+      it("takes the arm back with a dequeue when the authority and the gate both change while the mutation is in flight", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          revoke(); // the authority change lands first, the gate marker lands with it
+          mockGateComments.value = holdMarker("HOLD", "MEMBER");
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockDisableAutoMerge.mock.calls[0]?.[1]).toBe("PRNode_abc123");
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
+      });
+
+      it("takes the arm back with a dequeue when only the gate changes while the mutation is in flight", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          mockGateComments.value = holdMarker("NO-GO", "OWNER");
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockDisableAutoMerge.mock.calls[0]?.[1]).toBe("PRNode_abc123");
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
+      });
+
+      it("does not dequeue when only the authority changes while the mutation is in flight", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          revoke();
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(false);
+        expect(counts.reenqueued).toBe(0);
+      });
+
+      it("takes the arm back when the gate recheck cannot read comments after the enable", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          mockGateCommentFailure.value = true;
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
+        expect(counts.reenqueued).toBe(0);
+        mockGateCommentFailure.value = false;
+      });
+
+      it("takes the arm back when the gate recheck hits a comment entry it cannot read", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          mockGateComments.value = [null] as never;
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
+      });
+
+      it("does not arm when the comment answer is not a list", async () => {
+        const service = armingFixture();
+        mockGateComments.value = { message: "not a list" } as never;
+        const counts = await service.sweep();
+        expect(mockEnableAutoMerge).not.toHaveBeenCalled();
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
+      });
+
+      it("keeps the take-back record when the dequeue fails after a gate change", async () => {
+        const service = armingFixture();
+        mockDisableAutoMerge.mockResolvedValue({ success: true, error: null });
+        mockGhFetchCalls.length = 0;
+        mockDequeueFails.value = true;
+        mockEnableAutoMerge.mockImplementation(async () => {
+          mockGateComments.value = holdMarker("HOLD", "MEMBER");
+          return { success: true, alreadyQueued: false, error: null, status: 200 };
+        });
+
+        const counts = await service.sweep();
+
+        expect(mockDisableAutoMerge).toHaveBeenCalledTimes(1);
+        expect(mockGhFetchCalls.some((call) => call.includes("dequeuePullRequest"))).toBe(true);
+        expect(mockForgetArm).not.toHaveBeenCalled();
+        // The failed take-back is kept, fenced to the arm's own generation,
+        // with the dequeue still owed.
+        expect(mockKeepDisarmPending).toHaveBeenCalledTimes(1);
+        expect(mockKeepDisarmPending.mock.calls[0]?.[6]).toBe("arm-gen-1");
+        expect(mockKeepDisarmPending.mock.calls[0]?.[9]).toBe(true);
+        expect(counts.reenqueued).toBe(0);
+        mockGateComments.value = [];
+        mockDequeueFails.value = false;
+      });
+
       it("says the arm could NOT be taken back when the disable fails, instead of claiming it was", async () => {
         const service = armingFixture();
         mockDisableAutoMerge.mockResolvedValue({ success: false, error: "timeout after 10000ms" });
@@ -1898,7 +2122,7 @@ describe("createDoneCloseLandingBackstopService", () => {
 
       it("opens the take-back record before the enable call and forgets it once the arm stands", async () => {
         const order: string[] = [];
-        mockOpenArmRecord.mockImplementation(async () => { order.push("open"); return { ok: true, forget: async () => { order.push("forget"); }, settleEnable: async () => { order.push("settle"); } }; });
+        mockOpenArmRecord.mockImplementation(async () => { order.push("open"); return { ok: true, since: "2026-12-25T00:00:00.000Z", forget: async () => { order.push("forget"); }, settleEnable: async () => { order.push("settle"); } }; });
         const service = armingFixture();
         mockEnableAutoMerge.mockImplementation(async () => { order.push("enable"); return { success: true, alreadyQueued: false, error: null, status: 200 }; });
 
@@ -2081,7 +2305,7 @@ describe("createDoneCloseLandingBackstopService", () => {
       });
 
       expect(mockFetchGitHubNodeId).toHaveBeenCalledWith("ghp_fetched", "paperclipai", "paperclip", 514);
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_fetched", "PRNode_fetched", { expectedHeadOid: expect.stringMatching(/^[0-9a-f]{40}$/), beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_fetched", "PRNode_fetched", { expectedHeadOid: expect.stringMatching(/^[0-9a-f]{40}$/), beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
     });
 
     it("re-examines and re-enqueues again on a later sweep while the cap is unexhausted (SUP-15073)", async () => {
@@ -2371,7 +2595,7 @@ describe("createDoneCloseLandingBackstopService", () => {
         reenqueued: 1,
         escalated: 0, draftStranded: 0, unarmable: [],
       });
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
         action: "issue.done_close_landing_reenqueued",
       }));
@@ -4113,7 +4337,7 @@ describe("SUP-16689: draft-stranded done cards", () => {
         draftStranded: 0, unarmable: [],
       });
       expect(mockEnableAutoMerge).toHaveBeenCalledTimes(1);
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       expect(mockLogActivity).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
@@ -4169,7 +4393,7 @@ describe("SUP-16689: draft-stranded done cards", () => {
 
       // Re-enqueue proceeded through the pre-existing path (guard inert).
       expect(mockEnableAutoMerge).toHaveBeenCalledTimes(1);
-      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function) });
+      expect(mockEnableAutoMerge).toHaveBeenCalledWith("ghp_test_token", "PRNode_abc123", { expectedHeadOid: LIVE_SHA, beforeAttempt: expect.any(Function), gate: expect.objectContaining({ respectOperatorDisarm: true }) });
       // No delivery-refusal / escalation was emitted and the card was not blocked.
       expect(mockUpdate).not.toHaveBeenCalled();
       for (const call of mockLogActivity.mock.calls) {

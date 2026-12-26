@@ -1832,6 +1832,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/issues/{id}/interactions/{interactionId}/skip",
   "POST /api/issues/{id}/delivery-receipt-recovery",
   "POST /api/issues/{id}/merge-arming/republish",
+  "POST /api/issues/{id}/merge-arming/disarm",
   "GET /api/issues/{id}/merge-arming/head-review",
   "POST /api/issues/{id}/merge-arming/approve-head",
   "GET /api/issues/{id}/release-decisions",
@@ -10443,6 +10444,27 @@ registry.registerPath({
     403: r.forbidden,
     404: r.notFound,
     409: r.conflict,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/merge-arming/disarm",
+  tags: ["issues"],
+  summary: "Undo a merge arm for a card",
+  description:
+    "The one supported undo of a merge arm: disables auto-merge and removes the card's linked pull " +
+    "request from the merge queue in one step. Board-only (company owner/admin); agent callers are " +
+    "refused 403 before any GitHub read or write. A partial failure records a pending disarm that the " +
+    "take-back sweep retries, and returns 502.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    502: r.serverError,
   },
 });
 
