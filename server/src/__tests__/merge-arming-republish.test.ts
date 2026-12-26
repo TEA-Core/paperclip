@@ -4740,21 +4740,21 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       const keyExpr = `hashtextextended('${releaseLockKey(companyId, OWNER, REPO, HEAD_SHA)}', 0)`;
       const adminUrl = tempDb!.connectionString.replace(/\/[^/?]*(\?|$)/, "/postgres$1");
       const foreignName = `paperclip_scope_foreign_${randomUUID().replaceAll("-", "")}`;
-      const adminApplicationName = `paperclip-scope-admin-${foreignName.slice(-32)}`;
+      const fixtureApplicationPrefix = `paperclip-scope-${foreignName.slice(-32)}`;
       const foreignUrl = tempDb!.connectionString.replace(/\/[^/?]*(\?|$)/, `/${foreignName}$1`);
       await ensurePostgresDatabase(adminUrl, foreignName);
       const [ownRow] = await db.$client<Array<{ name: string }>>`select current_database() as name`;
       const ownName = ownRow!.name;
 
       const foreignRequest = createDb(foreignUrl, { maxConnections: 1, applicationName: "paperclip-request-scope-control" });
-      const foreignHolder = createDb(foreignUrl, { maxConnections: 1 });
-      const foreignWaiter = createDb(foreignUrl, { maxConnections: 1 });
-      const foreignSleeper = createDb(foreignUrl, { maxConnections: 1 });
+      const foreignHolder = createDb(foreignUrl, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-foreign-holder` });
+      const foreignWaiter = createDb(foreignUrl, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-foreign-waiter` });
+      const foreignSleeper = createDb(foreignUrl, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-foreign-sleep` });
       const ownCancelRequest = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: "paperclip-request-cancel" });
       const ownRequest = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: "paperclip-request-scope-control" });
-      const ownHolder = createDb(tempDb!.connectionString, { maxConnections: 1 });
-      const ownWaiter = createDb(tempDb!.connectionString, { maxConnections: 1 });
-      const ownSleeper = createDb(tempDb!.connectionString, { maxConnections: 1 });
+      const ownHolder = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-own-holder` });
+      const ownWaiter = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-own-waiter` });
+      const ownSleeper = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-own-sleeper` });
       const clients = [foreignRequest, foreignHolder, foreignWaiter, foreignSleeper, ownCancelRequest, ownRequest, ownHolder, ownWaiter, ownSleeper];
       const foreignHold = Promise.withResolvers<void>();
       const ownHold = Promise.withResolvers<void>();
@@ -4856,19 +4856,19 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         ownHold.resolve();
         await Promise.allSettled([holderDone, waiterDone, sleeperDone, ownHolderDone, ownWaiterDone, ownSleeperDone]);
         await Promise.allSettled(clients.map((client) => client.$client.end({ timeout: 2 })));
-        const admin = createDb(adminUrl, { maxConnections: 1, applicationName: adminApplicationName });
+        const admin = createDb(adminUrl, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-admin` });
         try {
-          await admin.execute(sql`drop database if exists ${sql.identifier(foreignName)} with (force)`);
+          await admin.execute(sql`drop database if exists ${sql.identifier(foreignName)}`);
           const [remaining] = await admin.$client<Array<{ count: number }>>`select count(*)::int as count from pg_database where datname = ${foreignName}`;
           expect(remaining?.count).toBe(0);
         } finally {
           await admin.$client.end({ timeout: 2 });
         }
       }
-      const [remainingAdmin] = await db.$client<Array<{ count: number }>>`select count(*)::int as count from pg_stat_activity where application_name = ${adminApplicationName}`;
-      expect(remainingAdmin?.count).toBe(0);
-      const [remainingCancelRequest] = await db.$client<Array<{ count: number }>>`select count(*)::int as count from pg_stat_activity where datname = current_database() and application_name = 'paperclip-request-cancel'`;
-      expect(remainingCancelRequest?.count).toBe(0);
+      const [remainingFixtureSessions] = await db.$client<Array<{ count: number }>>`select count(*)::int as count from pg_stat_activity
+        where application_name like ${`${fixtureApplicationPrefix}-%`}
+          or (datname = current_database() and application_name in ('paperclip-request-cancel', 'paperclip-request-scope-control'))`;
+      expect(remainingFixtureSessions?.count).toBe(0);
     }, 60_000);
 
     // Round 9: one clock from the moment the request arrives, before authentication.
