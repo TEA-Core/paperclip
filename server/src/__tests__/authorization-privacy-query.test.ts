@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { agents, approvals, companies, companyMemberships, createDb, executionWorkspaces, issueAccessGrants, issueApprovals, issues, projectAccessMembers, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { approvalReadSqlCondition, canActorReadApproval, canActorReadExecutionWorkspace, canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
+import { approvalReadSqlCondition, authorizationService, canActorReadApproval, canActorReadExecutionWorkspace, canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
 import { issueService } from "../services/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { recursiveIssueWork, seedPrivacyFixture } from "./helpers/privacy-query-fixture.js";
@@ -44,6 +44,17 @@ describe("privacy ancestry query work", () => {
     // Only the single private-project task should invoke the recursive check.
     expect(projWork.inspectedRows).toBeLessThanOrEqual(3);
   });
+  it("rejects a malformed issue reference without querying it when existing issues are required", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Existing issue guard", issuePrefix: `E${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reader", adapterType: "process", status: "idle" });
+    const actor: AuthorizationActor = { type: "agent", companyId, agentId };
+    const [decision] = await authorizationService(db).decideReads(actor, [
+      { type: "issue", companyId, issueId: "not-a-uuid" },
+    ], { requireExistingIssues: true });
+    expect(decision).toMatchObject({ allowed: false });
+  });
+
   it("retains grant direction, private-only traversal, cycles and tenant boundaries", async () => {
     const companyId = randomUUID(), otherCompany = randomUUID(), userId = randomUUID();
     await db.insert(companies).values([companyId, otherCompany].map(id => ({ id, name: "Privacy graph", issuePrefix: `P${id.slice(0,7)}` })));

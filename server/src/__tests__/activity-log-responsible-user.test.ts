@@ -1,7 +1,7 @@
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
   agentApiKeys,
@@ -249,6 +249,28 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
       .then((rows) => rows[0]);
 
     expect(row?.responsibleUserId).toBe("key-user");
+  });
+
+  it("does not attach an existing run to a user's issue update from the run header alone", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Run header guard", issuePrefix: `H${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Run owner", adapterType: "process", status: "idle" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "User status update", status: "todo" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded",
+      contextSnapshot: { issueId } });
+
+    await logActivity(db, activityInput({
+      companyId,
+      actorType: "user",
+      actorId: "board-user",
+      entityId: issueId,
+      agentId: null,
+      runId,
+    }));
+
+    const [stored] = await db.select({ runId: activityLog.runId }).from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId)));
+    expect(stored?.runId).toBeNull();
   });
 
   it("reuses a supplied redactor and skips nested savepoints when persistActivity runs inside a PgTransaction", async () => {
