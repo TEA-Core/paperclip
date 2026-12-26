@@ -5660,9 +5660,9 @@ async function readBlockerGraphSingleQuery(
   // instead of re-expanding nodes across all 8 depths.
   const remainingNodes = BLOCKER_ATTENTION_MAX_NODES - baseNodeCount;
   const walkRowCap = Math.min(BLOCKER_ATTENTION_MAX_NODES, rootIds.length + remainingNodes) + 1;
-  const graphWalk = (name: "candidate_walk" | "walk", doneCondition: SQL) => sql`
+  const graphWalk = (name: "candidate_walk" | "walk", doneCondition: SQL, enabled: SQL = sql`true`) => sql`
     ${sql.raw(name)}(node_id, depth) as (
-      select id, 0 as depth from admitted_roots
+      select id, 0 as depth from admitted_roots where ${enabled}
       union
       select next_edge.blocker_id, w.depth + 1
       from ${sql.raw(name)} w
@@ -5737,7 +5737,8 @@ async function readBlockerGraphSingleQuery(
       select (count(*) >= ${sql.raw(String(walkRowCap))}) as capped from bounded_candidate_walk
     ),
     candidate_blocker_nodes as materialized (
-      select distinct node_id from bounded_candidate_walk where depth > 0
+      select distinct node_id from bounded_candidate_walk
+      where depth > 0 and not (select capped from candidate_status)
     ),
     candidate_done_blockers as materialized (
       select bi.id, bi.execution_workspace_id
@@ -5752,7 +5753,7 @@ async function readBlockerGraphSingleQuery(
         on blocker_workspace_facts.workspace_id = blocker_source.execution_workspace_id
       where ${pendingFinalizeBlockerCondition(companyId, sql`blocker_source.id`, sql`blocker_source.execution_workspace_id`)}
     ),
-    ${graphWalk("walk", sql`exists (select 1 from pending_done_nodes pending where pending.id = bi.id)`)},
+    ${graphWalk("walk", sql`exists (select 1 from pending_done_nodes pending where pending.id = bi.id)`, sql`not (select capped from candidate_status)`)},
     bounded_walk as materialized (
       select node_id, depth
       from walk
