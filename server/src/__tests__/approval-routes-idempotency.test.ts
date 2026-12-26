@@ -306,6 +306,10 @@ describe("approval routes idempotent retries", () => {
       .send({});
 
     expect(res.status).toBe(200);
+    expect(mockIssueApprovalService.listIssuesForApproval).toHaveBeenCalledWith(
+      "99999999-9999-4999-8999-999999999999",
+      { companyId: "company-1" },
+    );
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 

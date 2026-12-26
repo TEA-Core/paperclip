@@ -11324,6 +11324,52 @@ describe("ACPX issue #26122 regressions", () => {
     expect(closeSpy).toHaveBeenCalledWith(expect.objectContaining({ discardPersistentState: true }));
   });
 
+  it("does not attach transport-retry metadata when context exhaustion explains a failed terminal", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        startTurn: () => ({
+          events: (async function* () {})(),
+          cancel: async () => {},
+          result: Promise.resolve({
+            status: "failed",
+            error: { message: "Response stalled mid-stream; Prompt is too long", retryable: true },
+            _meta: {
+              jetbrains: {
+                air: {
+                  version: 1,
+                  sessionFailure: {
+                    severity: "error",
+                    category: "request",
+                    title: "Prompt is too long",
+                  },
+                },
+              },
+            },
+          }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "claude-context-exhaustion-not-transport-stall",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.errorFamily).toBeUndefined();
+    expect(result.resultJson?.errorFamily).toBeUndefined();
+  });
+
   it("resets the Claude ACP compaction count after a transient compaction abort so a retried compaction succeeds", async () => {
     const root = await makeTempRoot();
     const cwd = path.join(root, "worktree");

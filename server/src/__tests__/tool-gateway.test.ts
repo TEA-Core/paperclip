@@ -2151,7 +2151,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     await expect(gateway.executeTool({ sessionToken, runTarget: { ...binding, ref: tool!.ref }, parameters: { message: "echo" } }))
       .rejects.toMatchObject({ reasonCode: "approval_required" });
     const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
-    const review = { companyId, actionRequestId: request!.id, actor: { userId: "reviewer" } };
+    const review = { companyId, actionRequestId: request!.id, actor: { userId: "board-user" } };
     await db.update(toolCatalogEntries).set({ inputSchema: { type: "object" } }).where(eq(toolCatalogEntries.id, catalogEntry.id));
     await expect(gateway.approveActionRequest(review)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
     await db.update(toolActionRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(toolActionRequests.id, request!.id));

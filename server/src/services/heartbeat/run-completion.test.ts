@@ -1,4 +1,5 @@
 import { RepositoryBusyError, RepositoryNotWritableError } from "@paperclipai/adapter-utils/repository-lock";
+import { SpawnEnvelopeTooLargeError } from "@paperclipai/adapter-utils/server-utils";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { promises as fs } from "node:fs";
 import { createDurableRunLogStore } from "../run-log-store.js";
@@ -2410,6 +2411,16 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await f.completion.failRunSetup(f.setup(classifyManagedProjectAuthFailure(conflict, f.agent.id)));
     expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "configuration_incomplete",
       resultJson: { configurationIncomplete: { reason: "ai_connection_incompatible", actionUrl: `/agents/${f.agent.id}/runtime` } } });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("classifies a wrapped launch-envelope refusal as non-retryable spawn_envelope_too_large", async () => {
+    const f = await fixture();
+    const error = new SpawnEnvelopeTooLargeError("wake payload exceeds the process environment limit");
+    await f.completion.failRunSetup(f.setup(new Error("Adapter launch failed", { cause: error })));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "spawn_envelope_too_large" });
+    expect(continuesAutomatically(failed!)).toBe(false);
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 

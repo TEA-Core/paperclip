@@ -60,6 +60,8 @@ describe("buildMatchedRunsForIssuesSubquery selectedRunIds pushdown", () => {
 
     expect(query.sql).not.toMatch(/al\.run_id\s*=\s*any/i);
     expect(query.sql).not.toMatch(/hr2\.id\s*=\s*any/i);
+    expect(query.sql).toContain("hr2.context_snapshot ->> 'taskId'");
+    expect(query.sql).toContain("coalesce(hr2.native_issue_id::text, hr2.issue_id::text)");
   });
 
   it("bounds the activity_log arm with index-ordered LIMIT and direct-run created_at cutoff when limitPerIssue is set", () => {
