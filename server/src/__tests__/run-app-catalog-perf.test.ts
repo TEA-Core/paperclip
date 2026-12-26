@@ -244,7 +244,10 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     );
 
     expect(result.definitions).toHaveLength(120);
-    expect(queries.length).toBeLessThanOrEqual(32);
+    // The merged experimental-app gate adds one bounded instance_settings read.
+    // Every per-table contract below still rejects N+1 growth.
+    expect(queries.length, queries.map((entry) => entry.query.replace(/\s+/g, " ")).join("\n")).toBeLessThanOrEqual(33);
+    expect(queries.filter((q) => q.query.includes('from "instance_settings"'))).toHaveLength(1);
 
     const connectionGrantReads = queries.filter((q) =>
       q.query.includes('from "connection_grants"'),
