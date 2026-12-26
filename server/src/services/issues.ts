@@ -5693,44 +5693,30 @@ async function readBlockerGraphSingleQuery(
   // instead of re-expanding nodes across all 8 depths.
   const remainingNodes = BLOCKER_ATTENTION_MAX_NODES - baseNodeCount;
   const walkRowCap = Math.min(BLOCKER_ATTENTION_MAX_NODES, rootIds.length + remainingNodes) + 1;
-  const rows = await dbOrTx.execute<RecursiveBlockerGraphEdgeRow>(sql`
-    with recursive
-    admitted_roots(id) as (
-      select unnest(${sql.param(rootIds)}::uuid[])
-    ),
-    pending_done_blockers(blocker_id) as materialized (
-      select bi.id
-      from ${issues} bi
-      where bi.company_id = ${companyId}::uuid
-        and bi.status = 'done'
-        and ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
-    ),
-    open_explicit_blockers(issue_id, blocker_id) as materialized (
-      select ir.related_issue_id, bi.id
-      from ${issueRelations} ir
-      inner join ${issues} bi
-        on bi.id = ir.issue_id
-        and bi.company_id = ${companyId}::uuid
-      where ir.company_id = ${companyId}::uuid
-        and ir.type = 'blocks'
-        and bi.status <> 'done'
-    ),
-    walk(node_id, depth) as (
+  const graphWalk = (name: "candidate_walk" | "walk", doneCondition: SQL) => sql`
+    ${sql.raw(name)}(node_id, depth) as (
       select id, 0 as depth from admitted_roots
       union
       select next_edge.blocker_id, w.depth + 1
-      from walk w
+      from ${sql.raw(name)} w
       cross join lateral (
         select blocker_id
         from (
           -- All 3 branches are pairwise disjoint (open explicit vs done explicit vs
-          -- child-only not already linked by an explicit blocks relation). The
-          -- materialized CTEs evaluate each explicit blocker once, not per walk step.
+          -- child-only not already linked by an explicit blocks relation), so
+          -- UNION ALL streams lazily and never evaluates finalization for an
+          -- unrelated completed task.
           (
-            select open_edge.blocker_id
-            from open_explicit_blockers open_edge
-            where open_edge.issue_id = w.node_id
-              and open_edge.blocker_id <> w.node_id
+            select bi.id as blocker_id
+            from ${issueRelations} ir
+            inner join ${issues} bi
+              on bi.id = ir.issue_id
+              and bi.company_id = ${companyId}::uuid
+            where ir.company_id = ${companyId}::uuid
+              and ir.type = 'blocks'
+              and ir.related_issue_id = w.node_id
+              and bi.id <> w.node_id
+              and bi.status <> 'done'
             limit ${sql.raw(String(walkRowCap))}
           )
           union all
@@ -5758,26 +5744,49 @@ async function readBlockerGraphSingleQuery(
             inner join ${issues} bi
               on bi.id = ir.issue_id
               and bi.company_id = ${companyId}::uuid
-            inner join pending_done_blockers pdb on pdb.blocker_id = bi.id
             where ir.company_id = ${companyId}::uuid
               and ir.type = 'blocks'
               and ir.related_issue_id = w.node_id
               and bi.id <> w.node_id
               and bi.status = 'done'
+              and ${doneCondition}
             limit ${sql.raw(String(walkRowCap))}
           )
         ) step_edges
         limit ${sql.raw(String(walkRowCap))}
       ) next_edge
       where w.depth < ${sql.raw(String(BLOCKER_ATTENTION_MAX_DEPTH))}
+    )`;
+  const rows = await dbOrTx.execute<RecursiveBlockerGraphEdgeRow>(sql`
+    with recursive
+    admitted_roots(id) as (
+      select unnest(${sql.param(rootIds)}::uuid[])
     ),
+    ${graphWalk("candidate_walk", sql`true`)},
+    bounded_candidate_walk as materialized (
+      select node_id, depth from candidate_walk limit ${sql.raw(String(walkRowCap))}
+    ),
+    candidate_status as materialized (
+      select (count(*) >= ${sql.raw(String(walkRowCap))}) as capped from bounded_candidate_walk
+    ),
+    candidate_nodes as materialized (
+      select distinct node_id from bounded_candidate_walk
+    ),
+    pending_done_nodes as materialized (
+      select bi.id
+      from candidate_nodes candidate
+      inner join ${issues} bi on bi.id = candidate.node_id and bi.company_id = ${companyId}::uuid
+      where bi.status = 'done'
+        and ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
+    ),
+    ${graphWalk("walk", sql`exists (select 1 from pending_done_nodes pending where pending.id = bi.id)`)},
     bounded_walk as materialized (
       select node_id, depth
       from walk
       limit ${sql.raw(String(walkRowCap))}
     ),
     walk_status as materialized (
-      select (count(*) >= ${sql.raw(String(walkRowCap))}) as capped
+      select ((select capped from candidate_status) or count(*) >= ${sql.raw(String(walkRowCap))}) as capped
       from bounded_walk
     ),
     reachable_nodes as materialized (

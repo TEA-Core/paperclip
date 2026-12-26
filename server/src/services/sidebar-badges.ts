@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
@@ -58,7 +58,7 @@ async function loadFailureCandidates(
       and(
         eq(heartbeatRuns.companyId, companyId),
         eq(agents.companyId, companyId),
-        not(eq(agents.status, "terminated")),
+        notInArray(agents.status, ["terminated", "deleted"]),
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt))

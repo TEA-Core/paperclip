@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, not, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, approvals, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isHeartbeatRunVisibleInMine, latestFailedRunsByAgent } from "@paperclipai/shared";
 import type { sidebarBadgeService } from "../../services/sidebar-badges.js";
@@ -32,7 +32,7 @@ export async function observedSidebarFailures(db: Db, companyId: string, current
     scopeKind: heartbeatRuns.scopeKind, issueId: heartbeatRuns.issueId, status: heartbeatRuns.status,
     responsibleUserId: heartbeatRuns.responsibleUserId, createdAt: heartbeatRuns.createdAt,
   }).from(heartbeatRuns).innerJoin(agents, eq(heartbeatRuns.agentId, agents.id)).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(agents.companyId, companyId), not(eq(agents.status, "terminated")),
+    eq(heartbeatRuns.companyId, companyId), eq(agents.companyId, companyId), notInArray(agents.status, ["terminated", "deleted"]),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(200);
   return latestFailedRunsByAgent(rows).filter(row => currentUserId === undefined || isHeartbeatRunVisibleInMine(row, currentUserId));
 }
@@ -89,12 +89,14 @@ export async function seedSidebarFixture(db: Db, mode: "mixed" | "all-failed" | 
         const agentId = await add(name, { status, createdAt: new Date(origin + 3000) });
         runs.push({ companyId, agentId, status: status === "failed" ? "succeeded" : "failed", responsibleUserId: "user-1", createdAt: new Date(origin + 3000) });
       }
-      const terminated = randomUUID(), crossCompanyAgent = randomUUID();
+      const terminated = randomUUID(), deleted = randomUUID(), crossCompanyAgent = randomUUID();
       await tx.insert(agents).values([
         { id: terminated, companyId, name: "Terminated", status: "terminated" },
+        { id: deleted, companyId, name: "Deleted", status: "deleted" },
         { id: crossCompanyAgent, companyId: foreignCompanyId, name: "Foreign" },
       ]);
-      for (let index = 0; index < 220; index++) runs.push({ companyId, agentId: index % 2 ? terminated : crossCompanyAgent,
+      for (let index = 0; index < 220; index++) runs.push({ companyId,
+        agentId: index % 3 === 0 ? terminated : index % 3 === 1 ? deleted : crossCompanyAgent,
         status: "failed", responsibleUserId: "user-1", createdAt: new Date(origin + 10000 + index) });
       runs.push({ companyId: foreignCompanyId, agentId: crossCompanyAgent, status: "failed", createdAt: new Date(origin + 20000) });
     }

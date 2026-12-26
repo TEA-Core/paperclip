@@ -606,4 +606,26 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]?.boardApiKeyId).toBe(keyId);
   });
+
+  it("attributes a prioritization reset made by a board API key to that key", async () => {
+    const { companyId } = await seedCompany("RST", true);
+    const keyId = randomUUID();
+    await db.insert(authUsers).values({ id: SCOTT, name: "Scott", email: "scott@example.com", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(boardApiKeys).values({ id: keyId, userId: SCOTT, name: "Reset key", keyHash: `hash-${keyId}` });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).actor = { type: "board", source: "board_key", userId: SCOTT, keyId, companyIds: [companyId], isInstanceAdmin: false };
+      next();
+    });
+    app.use("/api", attentionRoutes(db));
+    app.use(errorHandler);
+
+    await request(app).post(`/api/companies/${companyId}/attention/prioritization/reset`).expect(200);
+
+    const entries = await db.select().from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "attention.prioritization_reset")));
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ actorType: "user", actorId: SCOTT, boardApiKeyId: keyId, entityId: companyId });
+  });
 });

@@ -3356,10 +3356,9 @@ export function heartbeatService(
         if (taskProjectId) context.projectId = taskProjectId;
         else delete context.projectId;
       }
-      let responsibleUserId: string | null = identityContext?.responsibleUserId
-        ?? run.responsibleUserId
-        ?? issueContext?.responsibleUserId
-        ?? null;
+      let responsibleUserId: string | null = identityContext
+        ? identityContext.responsibleUserId
+        : run.responsibleUserId ?? issueContext?.responsibleUserId ?? null;
       if (identityContext) {
         run = {
           ...run,

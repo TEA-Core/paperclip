@@ -34,7 +34,6 @@ import { writePluginJobChange, type PluginJobDatabase } from "./plugin-job-work-
  */
 
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
 import { plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
 import type {
   PluginJobDeclaration,
@@ -173,69 +172,43 @@ export function pluginJobStore(db: PluginJobDatabase) {
 
         const rowKey = (companyId: string, jobKey: string) => `${companyId}:${jobKey}`;
 
-        const existingByKey = new Map(
-          existingJobs
-            .filter((j) => j.companyId !== null)
-            .map((j) => [rowKey(j.companyId!, j.jobKey), j]),
-        );
-
-        const declaredKeys = new Set<string>();
-
-        // Upsert each declared job, once per enabled company
+        const existingByKey = new Map(existingJobs.map(job => [
+          job.companyId !== null ? rowKey(job.companyId, job.jobKey) : `legacy:${job.id}`,
+          job,
+        ]));
+        const declaredByKey = new Map<string, string>();
         for (const companyId of [...new Set(companyIds)].sort()) {
-          for (const decl of [...declarations].sort((a, b) => a.jobKey.localeCompare(b.jobKey))) {
-            const key = rowKey(companyId, decl.jobKey);
-            declaredKeys.add(key);
-
-            const existing = existingByKey.get(key);
-            const schedule = decl.schedule ?? "";
-
-            if (existing) {
-              // Update schedule if it changed; re-activate if it was paused
-              const updates: Record<string, unknown> = {
-                updatedAt: new Date(),
-              };
-              if (existing.schedule !== schedule) {
-                updates.schedule = schedule;
-                updates.nextRunAt = null;
-              }
-              if (existing.status === "paused") {
-                updates.status = "active";
-              }
-
-              await db
-                .update(pluginJobs)
-                .set(updates)
-                .where(eq(pluginJobs.id, existing.id));
-            } else {
-              // Insert new job
-              await db.insert(pluginJobs).values({
-                pluginId,
-                companyId,
-                jobKey: decl.jobKey,
-                schedule,
-                status: "active",
-              }).onConflictDoUpdate({
-                target: [pluginJobs.pluginId, pluginJobs.companyId, pluginJobs.jobKey],
-                set: {
-                  schedule,
-                  nextRunAt: sql`case when ${pluginJobs.schedule} = ${schedule} then ${pluginJobs.nextRunAt} else null end`,
-                  status: sql`case when ${pluginJobs.status} = 'paused' then 'active' else ${pluginJobs.status} end`,
-                  updatedAt: new Date(),
-                },
-              });
-            }
+          for (const declaration of [...declarations].sort((a, b) => a.jobKey.localeCompare(b.jobKey))) {
+            declaredByKey.set(rowKey(companyId, declaration.jobKey), declaration.schedule ?? "");
           }
         }
-        // Pause rows that no longer correspond to a declared job in an enabled
-        // company. Covers three cases at once: the job was dropped from the
-        // manifest, the company was disabled, and legacy rows with no company.
-        for (const existing of existingJobs) {
-          const stillDeclared =
-            existing.companyId !== null &&
-            declaredKeys.has(rowKey(existing.companyId, existing.jobKey));
 
-          if (!stillDeclared && existing.status !== "paused") {
+        // One sorted union covers upserts and pauses, including mixed sets.
+        // Concurrent syncs acquire row locks in the same company/job order.
+        const sortedAllKeys = [...new Set([...declaredByKey.keys(), ...existingByKey.keys()])].sort();
+        for (const key of sortedAllKeys) {
+          const schedule = declaredByKey.get(key);
+          const existing = existingByKey.get(key);
+          if (schedule !== undefined) {
+            const separator = key.indexOf(":");
+            const companyId = key.slice(0, separator);
+            const jobKey = key.slice(separator + 1);
+            await db.insert(pluginJobs).values({
+              pluginId,
+              companyId,
+              jobKey,
+              schedule,
+              status: "active",
+            }).onConflictDoUpdate({
+              target: [pluginJobs.pluginId, pluginJobs.companyId, pluginJobs.jobKey],
+              set: {
+                schedule,
+                nextRunAt: sql`case when ${pluginJobs.schedule} = ${schedule} then ${pluginJobs.nextRunAt} else null end`,
+                status: sql`case when ${pluginJobs.status} = 'paused' then 'active' else ${pluginJobs.status} end`,
+                updatedAt: new Date(),
+              },
+            });
+          } else if (existing && existing.status !== "paused") {
             await db
               .update(pluginJobs)
               .set({ status: "paused", updatedAt: new Date() })

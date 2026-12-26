@@ -254,7 +254,8 @@ describe("batched run secret redaction", () => {
       ...from.mock.calls.map(([source]) => dialect.sqlToQuery(source as import("drizzle-orm").SQL).sql),
       ...where.mock.calls.map(([predicate]) => dialect.sqlToQuery(predicate as import("drizzle-orm").SQL).sql),
     ].join("\n");
-    expect(sourceSql).toContain("jsonb_typeof");
+    expect(sourceSql).toContain("jsonb_typeof(hr_ctx.context_snapshot");
+    expect(sourceSql).toContain("jsonb_typeof(hr_legacy.context_snapshot");
     expect(sourceSql).toContain("jsonb_array_length");
     expect(sourceSql.toLowerCase()).toContain("union all");
 

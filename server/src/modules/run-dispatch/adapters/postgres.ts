@@ -340,6 +340,11 @@ export function createPostgresRunDispatchAdapter(
         let run: HeartbeatRun | null;
         if (mode === "accounting" && !input.recoveryLeaseOwner) {
           const lockableIssueId = canonicalUuid(hintedIssueId);
+          if (!lockableIssueId && !lockCheckoutIssue && hintedTaskKey) {
+            await typedTx.execute(
+              sql`select pg_advisory_xact_lock(hashtextextended(${`heartbeat-retry:${input.companyId}:${hintedTaskKey}`}, 0))`,
+            );
+          }
           // Pipeline shared admission fences + agent/issue/run locks using lazy
           // Drizzle queries so lock acquisition order stays strictly:
           // companies -> projects -> agents -> issues -> heartbeat_runs.

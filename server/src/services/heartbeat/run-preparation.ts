@@ -3168,9 +3168,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         reviewPolicy: issues.reviewPolicy,
         priority: issues.priority,
         projectId: issues.projectId,
-        // A legacy row may carry a project default beside agent_default. The
-        // preference wins at run time just as it does at the write boundary.
-        projectWorkspaceId: sql<string | null>`case when ${issues.executionWorkspacePreference} = 'agent_default' then null else ${issues.projectWorkspaceId} end`,
+        projectWorkspaceId: issues.projectWorkspaceId,
         deliveryRequirement: issues.deliveryRequirement,
         executionWorkspaceId: issues.executionWorkspaceId,
         executionWorkspacePreference: issues.executionWorkspacePreference,
@@ -3223,7 +3221,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       reviewPolicy: checkedOut.reviewPolicy,
       priority: checkedOut.priority,
       projectId: checkedOut.projectId,
-      projectWorkspaceId: checkedOut.executionWorkspacePreference === "agent_default" ? null : checkedOut.projectWorkspaceId,
+      projectWorkspaceId: checkedOut.projectWorkspaceId,
       executionWorkspaceId: checkedOut.executionWorkspaceId,
       executionWorkspacePreference: checkedOut.executionWorkspacePreference,
       assigneeAgentId: checkedOut.assigneeAgentId,
@@ -3497,6 +3495,9 @@ export function createHeartbeatRunPreparation(db: Db) {
       ReturnType<typeof getRoutineEnvForExecutionIssue>
     >;
   }) {
+    // An existing identity context owns the value, including an explicit null.
+    // Preparation-only runs have no context and retain the ordinary fallback.
+    if (input.run.activeIdentityContextId) return input.run.responsibleUserId;
     const operatorIdentity = await explicitOperatorRunIdentity(db, input.run);
     const responsibleUserId = operatorIdentity?.actorId ?? await resolveResponsibleUserIdForRunSeed({
       companyId: input.run.companyId,

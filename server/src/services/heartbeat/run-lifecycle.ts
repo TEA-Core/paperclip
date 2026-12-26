@@ -1,5 +1,5 @@
-import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
-import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../non-retryable-preflight-failure-codes.js";
+export { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES };
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -165,7 +165,6 @@ import {
   buildHeartbeatRunStopMetadata,
   mergeHeartbeatRunStopMetadata,
 } from "../heartbeat-stop-metadata.js";
-import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import {
   classifyRunLiveness,
   type RunLivenessClassificationInput,
@@ -309,27 +308,6 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "legacy.case_handoff_cleanup_verified",
 ];
 
-export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
-  "project_access_denied",
-  "permission_denied",
-  "github_repo_not_accessible",
-  "github_auth_required",
-  "codex_auth_required",
-  "ephemeral_execution_configuration_required",
-  "task_workspace_binding_unavailable",
-  "plugin_workspace_owner_mismatch",
-  "low_trust_isolation_unavailable",
-  "low_trust_requires_isolated_workspace",
-  "low_trust_boundary_mismatch",
-  "low_trust_requires_sandbox_environment",
-  "low_trust_runtime_services_denied",
-  "binding_not_allowed",
-  ...TRUST_PRESET_DENY_REASONS,
-  "chat_failed_run_retry_not_authorized",
-  CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
-  // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
-  ANTIGRAVITY_SWARM_UNAVAILABLE,
-]);
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never
 // started, so no agent could post an issue comment. The setup catch writes one

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -30,6 +30,7 @@ import { recoveryService } from "../services/recovery/service.js";
 import { buildIssueGraphLivenessIncidentKey } from "../services/recovery/origins.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { captureClientQueries, flattenRawPlan } from "./helpers/query-plan.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_BLOCKER_ATTENTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -2413,4 +2414,60 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
     expect(denseFallback.res.attention.get(denseRootId)).toEqual(denseCanonical.attention.get(denseRootId));
   });
+
+  it("evaluates finalization only for reached blockers with large unrelated history", async () => {
+    const { companyId, agentId } = await createCompany("PBUF");
+    const rootId = await insertIssue({
+      companyId, identifier: "PBUF-ROOT", title: "Blocked root", status: "blocked", assigneeAgentId: agentId,
+    });
+    const blockerWorkspaceId = randomUUID();
+    await db.insert(executionWorkspaces).values({
+      id: blockerWorkspaceId, companyId, name: "Reached blocker workspace", mode: "shared", strategyType: "project_primary",
+    });
+    const blockerId = await insertIssue({
+      companyId, identifier: "PBUF-BLOCKER", title: "Pending blocker", status: "done", assigneeAgentId: agentId,
+    });
+    await db.update(issues).set({ executionWorkspaceId: blockerWorkspaceId }).where(eq(issues.id, blockerId));
+    await db.insert(workspaceOperations).values({
+      companyId, executionWorkspaceId: blockerWorkspaceId, phase: "workspace_provision", status: "succeeded", startedAt: new Date(),
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: rootId });
+
+    await db.execute(sql`
+      with generated as (
+        select gen_random_uuid() as issue_id, gen_random_uuid() as workspace_id
+        from generate_series(1, 6000)
+      ), inserted_workspaces as (
+        insert into execution_workspaces (id, company_id, name, mode, strategy_type)
+        select workspace_id, ${companyId}::uuid, 'Unrelated ' || issue_id, 'shared', 'project_primary'
+        from generated
+      )
+      insert into issues (id, company_id, title, status, execution_workspace_id)
+      select issue_id, ${companyId}::uuid, 'Unrelated completed work', 'done', workspace_id
+      from generated
+    `);
+    await db.execute(sql`
+      insert into workspace_operations (id, company_id, execution_workspace_id, phase, status, started_at)
+      select gen_random_uuid(), ${companyId}::uuid, id, 'workspace_provision', 'succeeded', now()
+      from execution_workspaces
+      where company_id = ${companyId}::uuid and id <> ${blockerWorkspaceId}::uuid
+    `);
+    await db.execute(sql`analyze issues, execution_workspaces, workspace_operations, issue_relations`);
+
+    const roots = await svc.listBlockerAttentionRoots(companyId, { status: "blocked" });
+    expect(roots.map(root => root.id)).toEqual([rootId]);
+    const captured = await captureClientQueries(db, () => svc.listBlockerAttentionBatch(companyId, roots));
+    expect(captured.result.attention.has(rootId)).toBe(true);
+    const recursive = captured.queries.find(query =>
+      query.query.includes("with recursive") && query.query.includes("admitted_roots"));
+    expect(recursive).toBeDefined();
+    const [explained] = await db.$client.unsafe(
+      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${recursive!.query}`,
+      recursive!.params as never[],
+    );
+    const plan = (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
+    const bufferTouches = flattenRawPlan(plan).reduce((total, node) =>
+      total + Number(node["Shared Hit Blocks"] ?? 0) + Number(node["Shared Read Blocks"] ?? 0), 0);
+    expect(bufferTouches).toBeLessThan(20_000);
+  }, 120_000);
 });
