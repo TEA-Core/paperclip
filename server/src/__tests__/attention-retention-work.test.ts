@@ -658,6 +658,11 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
   }));
 
   it("does not archive an unknown truncated blocker tree during its fresh check", async () => {
+    const service = attentionRetentionService(db);
+    // Register quiet before introducing the capped graph. The authoritative
+    // fresh load/check below still reads it; a second startup would only repeat
+    // the same catch-up work before asserting the unchanged quiet state.
+    await start(service); await quiet();
     const root = await insertIssue("blocked");
     await db.execute(sql`with blockers as (
       insert into issues (company_id, title, status, updated_at)
@@ -665,12 +670,12 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       from generate_series(1, 2100) n returning id)
       insert into issue_relations (company_id, issue_id, related_issue_id, type)
       select ${companyId}::uuid, id, ${root.id}::uuid, 'blocks' from blockers`);
-    const service = attentionRetentionService(db), page = await service.load({ companyId, sourceKind: "blocker_attention" });
+    const page = await service.load({ companyId, sourceKind: "blocker_attention" });
     const entry = page.rows!.find(row => row.rootId === root.id && row.variant === "terminal")!;
     expect(entry).toBeTruthy(); expect(await service.check(entry)).toBeNull();
     expect(await db.select().from(decisionRetention)).toHaveLength(0);
     expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(0);
-    await start(); await quiet();
+    await quiet();
   });
 
   function simulateRecorderLogStorage() {
