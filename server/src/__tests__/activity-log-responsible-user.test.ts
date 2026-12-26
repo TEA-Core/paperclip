@@ -251,7 +251,7 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     expect(row?.responsibleUserId).toBe("key-user");
   });
 
-  it("does not attach an existing run to a user's issue update from the run header alone", async () => {
+  it("does not attach an existing run to an unauthenticated agent-key issue update", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Run header guard", issuePrefix: `H${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Run owner", adapterType: "process", status: "idle" });
@@ -261,10 +261,11 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
 
     await logActivitiesBatch(db, [activityInput({
       companyId,
-      actorType: "user",
-      actorId: "board-user",
+      actorType: "agent",
+      actorId: agentId,
       entityId: issueId,
       agentId,
+      agentApiKeyId: randomUUID(),
       runId,
     })], []);
 
