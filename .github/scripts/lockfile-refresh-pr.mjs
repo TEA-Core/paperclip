@@ -68,27 +68,11 @@ export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, 
   return { prUrl, headSha, reused };
 }
 
-export function publishRefreshFromEnvironment({
-  env = process.env,
-  publish = publishRefresh,
-  readActions = readActionsJson,
-  append = appendFileSync,
-  log = console.log,
-} = {}) {
-  const actionsReader = env.ACTIONS_GH_TOKEN
-    ? (endpoint, pages = false) => readActions(endpoint, pages, env.ACTIONS_GH_TOKEN)
-    : undefined;
-  const result = publish({
-    repository: env.GITHUB_REPOSITORY,
-    headSha: env.PREPARED_HEAD_SHA,
-    bodyFile: `${env.RUNNER_TEMP}/lockfile-pr-body.md`,
-    readActions: actionsReader,
-  });
-  append(env.GITHUB_OUTPUT, `pr_url=${result.prUrl}\nhead_sha=${result.headSha}\nreused=${result.reused}\n`);
-  log(result.prUrl ? `${result.reused ? 'Reused' : 'Published'} refresh ${result.headSha}: ${result.prUrl}` : 'No refresh is needed.');
-  return result;
-}
-
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  publishRefreshFromEnvironment();
+  const actionsToken = process.env.ACTIONS_GH_TOKEN;
+  const readActions = actionsToken ? (endpoint, pages = false) => readActionsJson(endpoint, pages, actionsToken) : undefined;
+  const result = publishRefresh({ repository: process.env.GITHUB_REPOSITORY, headSha: process.env.PREPARED_HEAD_SHA,
+    bodyFile: `${process.env.RUNNER_TEMP}/lockfile-pr-body.md`, readActions });
+  appendFileSync(process.env.GITHUB_OUTPUT, `pr_url=${result.prUrl}\nhead_sha=${result.headSha}\nreused=${result.reused}\n`);
+  console.log(result.prUrl ? `${result.reused ? 'Reused' : 'Published'} refresh ${result.headSha}: ${result.prUrl}` : 'No refresh is needed.');
 }

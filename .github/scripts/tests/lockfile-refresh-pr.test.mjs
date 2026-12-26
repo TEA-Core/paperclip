@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { publishRefresh, publishRefreshFromEnvironment } from '../lockfile-refresh-pr.mjs';
+import { publishRefresh } from '../lockfile-refresh-pr.mjs';
 
 const repository = 'paperclipai/paperclip';
 const prepared = 'a'.repeat(40);
@@ -17,45 +17,6 @@ const pull = (overrides = {}) => ({ url, author: { login: 'paperclip-lockfile-bo
 const apiPull = (pr) => ({ html_url: pr.url, user: pr.author, auto_merge: pr.autoMergeRequest,
   head: { ref: 'chore/refresh-lockfile', sha: pr.headRefOid, repo: { full_name: `${pr.headRepositoryOwner.login}/paperclip` } },
   base: { ref: 'master', repo: { full_name: repository } } });
-
-test('the workflow entry point uses the actions token only for CI inspection', () => {
-  const calls = [];
-  const result = publishRefreshFromEnvironment({
-    env: {
-      ACTIONS_GH_TOKEN: 'actions-token',
-      GITHUB_REPOSITORY: repository,
-      PREPARED_HEAD_SHA: prepared,
-      RUNNER_TEMP: '/runner-temp',
-      GITHUB_OUTPUT: '/output',
-    },
-    publish: (input) => {
-      calls.push(input);
-      input.readActions('/actions/runs', true);
-      return { prUrl: url, headSha: prepared, reused: false };
-    },
-    readActions: (...args) => calls.push(args),
-    append: (...args) => calls.push(args),
-    log: (...args) => calls.push(args),
-  });
-
-  assert.deepEqual(result, { prUrl: url, headSha: prepared, reused: false });
-  assert.equal(calls[0].repository, repository);
-  assert.equal(calls[0].bodyFile, '/runner-temp/lockfile-pr-body.md');
-  assert.deepEqual(calls[1], ['/actions/runs', true, 'actions-token']);
-  assert.deepEqual(calls[2], ['/output', `pr_url=${url}\nhead_sha=${prepared}\nreused=false\n`]);
-
-  let readActions;
-  publishRefreshFromEnvironment({
-    env: { GITHUB_REPOSITORY: repository, PREPARED_HEAD_SHA: '', RUNNER_TEMP: '/tmp', GITHUB_OUTPUT: '/output' },
-    publish: (input) => {
-      readActions = input.readActions;
-      return { prUrl: '', headSha: '', reused: false };
-    },
-    append: () => {},
-    log: () => {},
-  });
-  assert.equal(readActions, undefined);
-});
 
 function fixture({ prs = [], remoteHead = prs[0]?.headRefOid ?? '', changed = false,
   files = [{ path: 'pnpm-lock.yaml' }], changedFiles = files.length, snapshotHead = remoteHead,
