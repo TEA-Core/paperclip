@@ -264,7 +264,7 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
       actorType: "user",
       actorId: "board-user",
       entityId: issueId,
-      agentId: null,
+      agentId,
       runId,
     }));
 
