@@ -5201,16 +5201,22 @@ rl.on("line", (line) => {
         idempotencyKey: "same-read-replay",
       });
       await expect(call()).resolves.toMatchObject({ status: "completed" });
+      const priorAuditIds = new Set((await db.select({ id: toolAccessAuditEvents.id })
+        .from(toolAccessAuditEvents)
+        .where(eq(toolAccessAuditEvents.connectionId, tool.connection.id))).map(row => row.id));
       await expect(call()).resolves.toMatchObject({ status: "replayed" });
 
-      const [replayAudit] = await db.select({ details: toolAccessAuditEvents.details })
+      const replayAudits = (await db.select({ id: toolAccessAuditEvents.id, details: toolAccessAuditEvents.details })
         .from(toolAccessAuditEvents)
-        .where(eq(toolAccessAuditEvents.connectionId, tool.connection.id))
-        .orderBy(desc(toolAccessAuditEvents.createdAt))
-        .limit(1);
-      const details = replayAudit?.details as {
+        .where(and(
+          eq(toolAccessAuditEvents.connectionId, tool.connection.id),
+          eq(toolAccessAuditEvents.action, "tool_access.policy_decision"),
+        )))
+        .filter(row => !priorAuditIds.has(row.id));
+      expect(replayAudits).toHaveLength(1);
+      const details = replayAudits[0]!.details as {
         policyExplanation?: { consumedRateAdmissions?: unknown[] };
-      } | null | undefined;
+      } | null;
       expect(details?.policyExplanation?.consumedRateAdmissions ?? []).toEqual([]);
     } finally {
       await remote.close();
