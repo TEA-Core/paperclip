@@ -1,6 +1,6 @@
 {
-  "inputSha256": "8d0d3326609b2fc0925efdfe9260481026e88c90598590baebfc1c5495e44c5d",
-  "outputSha256": "8d0d3326609b2fc0925efdfe9260481026e88c90598590baebfc1c5495e44c5d",
+  "inputSha256": "a56866132ae23404814ff67b2686f4b160ba08b6f2dd99ba4a7303e7c65e8398",
+  "outputSha256": "a56866132ae23404814ff67b2686f4b160ba08b6f2dd99ba4a7303e7c65e8398",
   "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "basis": "Admitted after the captain's 2026-12-25 04:48Z vouch for this exact fold lockfile hash. No correction is needed."
+  "basis": "Admitted after the captain's 2026-12-26 vouch for this exact fold lockfile hash. No correction is needed."
 }
