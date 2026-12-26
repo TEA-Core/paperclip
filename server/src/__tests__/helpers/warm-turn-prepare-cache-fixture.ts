@@ -180,5 +180,5 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
     await removeRuntimeAssetTree(home);
   }
 
-  return { db, seedFixture, runPrepare, cleanup };
+  return { db, connectionString: database.connectionString, seedFixture, runPrepare, cleanup };
 }

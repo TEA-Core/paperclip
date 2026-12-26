@@ -115,6 +115,16 @@ function diffIssueSummaries(
 }
 
 export function issueReferenceService(db: Db) {
+  const plainNewComments = new Set<string>();
+
+  function noteNewPlainComment(commentId: string) {
+    if (plainNewComments.size >= 256) {
+      const oldest = plainNewComments.values().next().value;
+      if (oldest !== undefined) plainNewComments.delete(oldest);
+    }
+    plainNewComments.add(commentId);
+  }
+
   async function replaceSourceMentions(
     input: {
       companyId: string;
@@ -217,6 +227,7 @@ export function issueReferenceService(db: Db) {
   }
 
   async function syncComment(commentId: string, dbOrTx: any = db) {
+    if (plainNewComments.delete(commentId)) return;
     const comment = await dbOrTx
       .select({
         id: issueComments.id,
@@ -437,6 +448,7 @@ export function issueReferenceService(db: Db) {
   }
 
   return {
+    noteNewPlainComment,
     syncIssue,
     syncComment,
     syncAnnotationComment,

@@ -1843,6 +1843,7 @@ export function createHeartbeatRunState(db: Db) {
   }
 
   async function hasResolvablePriorSessionWorkspaceForWake(input: {
+    reader: Pick<Db, "select">;
     agent: typeof agents.$inferSelect;
     contextSnapshot: Record<string, unknown>;
     taskKey: string | null;

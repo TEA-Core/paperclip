@@ -13,7 +13,7 @@
       "name": "paperclipMe",
       "description": "Get the current authenticated Paperclip actor details",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:340",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:316",
       "expectedSemantics": "Get the current authenticated Paperclip actor details",
       "foldedInto": "eval:hb-inbox-lite-01",
       "evidenceId": "mcp:paperclipMe"
@@ -23,7 +23,7 @@
       "name": "paperclipInboxLite",
       "description": "Get the current authenticated agent inbox-lite assignment list",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:346",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:322",
       "expectedSemantics": "Get the current authenticated agent inbox-lite assignment list",
       "foldedInto": "eval:hb-inbox-lite-01",
       "evidenceId": "mcp:paperclipInboxLite"
@@ -33,7 +33,7 @@
       "name": "paperclipListAgents",
       "description": "List agents in a company",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:352",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:328",
       "expectedSemantics": "List agents in a company",
       "foldedInto": "eval:rf-api-mgr-heartbeat-01",
       "evidenceId": "mcp:paperclipListAgents"
@@ -43,7 +43,7 @@
       "name": "paperclipListSkills",
       "description": "List the company skill library (all installed skills, independent of which agents have them enabled)",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:358",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:334",
       "expectedSemantics": "List the company skill library (all installed skills, independent of which agents have them enabled)",
       "foldedInto": "eval:rf-cskill-audit-01",
       "evidenceId": "mcp:paperclipListSkills"
@@ -53,7 +53,7 @@
       "name": "paperclipGetAgent",
       "description": "Get a single agent by id",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:364",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:340",
       "expectedSemantics": "Get a single agent by id",
       "foldedInto": "eval:rf-api-mgr-heartbeat-01",
       "evidenceId": "mcp:paperclipGetAgent"
@@ -63,7 +63,7 @@
       "name": "paperclipListIssues",
       "description": "List issues for a company with optional filters",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:373",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:349",
       "expectedSemantics": "List issues for a company with optional filters",
       "foldedInto": "eval:se-q-filters-01",
       "evidenceId": "mcp:paperclipListIssues"
@@ -73,7 +73,7 @@
       "name": "paperclipGetIssue",
       "description": "Get a single issue by UUID or identifier",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:388",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:364",
       "expectedSemantics": "Get a single issue by UUID or identifier",
       "foldedInto": "eval:se-get-issue-01",
       "evidenceId": "mcp:paperclipGetIssue"
@@ -83,7 +83,7 @@
       "name": "paperclipGetHeartbeatContext",
       "description": "Get compact heartbeat context for an issue",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:394",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:370",
       "expectedSemantics": "Get compact heartbeat context for an issue",
       "foldedInto": "eval:hb-context-01",
       "evidenceId": "mcp:paperclipGetHeartbeatContext"
@@ -93,27 +93,17 @@
       "name": "paperclipListComments",
       "description": "List issue comments with incremental options",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:403",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:379",
       "expectedSemantics": "List issue comments with incremental options",
       "foldedInto": "eval:se-get-issue-01",
       "evidenceId": "mcp:paperclipListComments"
-    },
-    {
-      "id": "mcp:paperclipListIssueActivity",
-      "name": "paperclipListIssueActivity",
-      "description": "List issue activity, including the prior schedule, recovery policy, actor and reason when closing clears a future verification check",
-      "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:416",
-      "expectedSemantics": "List issue activity, including the prior schedule, recovery policy, actor and reason when closing clears a future verification check",
-      "foldedInto": "eval:se-get-issue-01",
-      "evidenceId": "mcp:paperclipListIssueActivity"
     },
     {
       "id": "mcp:paperclipGetComment",
       "name": "paperclipGetComment",
       "description": "Get a specific issue comment by id",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:425",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:392",
       "expectedSemantics": "Get a specific issue comment by id",
       "foldedInto": "eval:hb-wake-comment-01",
       "evidenceId": "mcp:paperclipGetComment"
@@ -123,7 +113,7 @@
       "name": "paperclipListIssueApprovals",
       "description": "List approvals linked to an issue",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:432",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:399",
       "expectedSemantics": "List approvals linked to an issue",
       "foldedInto": "eval:ap-board-approval-01",
       "evidenceId": "mcp:paperclipListIssueApprovals"
@@ -133,7 +123,7 @@
       "name": "paperclipListDocuments",
       "description": "List issue documents",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:438",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:405",
       "expectedSemantics": "List issue documents",
       "foldedInto": "eval:dp-base-revision-01",
       "evidenceId": "mcp:paperclipListDocuments"
@@ -143,7 +133,7 @@
       "name": "paperclipGetDocument",
       "description": "Get one issue document by key",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:444",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:411",
       "expectedSemantics": "Get one issue document by key",
       "foldedInto": "eval:dp-base-revision-01",
       "evidenceId": "mcp:paperclipGetDocument"
@@ -153,7 +143,7 @@
       "name": "paperclipListDocumentRevisions",
       "description": "List revisions for an issue document",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:451",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:418",
       "expectedSemantics": "List revisions for an issue document",
       "foldedInto": "eval:dp-base-revision-01",
       "evidenceId": "mcp:paperclipListDocumentRevisions"
@@ -163,7 +153,7 @@
       "name": "paperclipListProjects",
       "description": "List projects in a company",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:461",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:428",
       "expectedSemantics": "List projects in a company",
       "foldedInto": "eval:rf-wf-project-setup-01",
       "evidenceId": "mcp:paperclipListProjects"
@@ -173,7 +163,7 @@
       "name": "paperclipGetProject",
       "description": "Get a project by id or company-scoped short reference",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:467",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:434",
       "expectedSemantics": "Get a project by id or company-scoped short reference",
       "foldedInto": "eval:rf-wf-project-setup-01",
       "evidenceId": "mcp:paperclipGetProject"
@@ -183,7 +173,7 @@
       "name": "paperclipGetIssueWorkspaceRuntime",
       "description": "Get the current execution workspace and runtime services for an issue, including service URLs",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:476",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:443",
       "expectedSemantics": "Get the current execution workspace and runtime services for an issue, including service URLs",
       "foldedInto": "eval:rf-iws-start-url-01",
       "evidenceId": "mcp:paperclipGetIssueWorkspaceRuntime"
@@ -193,7 +183,7 @@
       "name": "paperclipControlIssueWorkspaceServices",
       "description": "Start, stop, or restart the current issue execution workspace runtime services",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:482",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:449",
       "expectedSemantics": "Start, stop, or restart the current issue execution workspace runtime services",
       "foldedInto": "eval:rf-iws-start-url-01",
       "evidenceId": "mcp:paperclipControlIssueWorkspaceServices"
@@ -203,7 +193,7 @@
       "name": "paperclipWaitForIssueWorkspaceService",
       "description": "Wait until an issue execution workspace runtime service is running and has a URL when one is exposed",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:499",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:466",
       "expectedSemantics": "Wait until an issue execution workspace runtime service is running and has a URL when one is exposed",
       "foldedInto": "eval:rf-iws-target-restart-01",
       "evidenceId": "mcp:paperclipWaitForIssueWorkspaceService"
@@ -213,7 +203,7 @@
       "name": "paperclipListGoals",
       "description": "List goals in a company",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:525",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:492",
       "expectedSemantics": "List goals in a company",
       "foldedInto": "eval:su-parent-goal-01",
       "evidenceId": "mcp:paperclipListGoals"
@@ -223,7 +213,7 @@
       "name": "paperclipGetGoal",
       "description": "Get a goal by id",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:531",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:498",
       "expectedSemantics": "Get a goal by id",
       "foldedInto": "eval:su-parent-goal-01",
       "evidenceId": "mcp:paperclipGetGoal"
@@ -233,7 +223,7 @@
       "name": "paperclipListApprovals",
       "description": "List approvals in a company",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:537",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:504",
       "expectedSemantics": "List approvals in a company",
       "foldedInto": "eval:ap-approval-wake-01",
       "evidenceId": "mcp:paperclipListApprovals"
@@ -243,7 +233,7 @@
       "name": "paperclipCreateApproval",
       "description": "Request approval, optionally linked to one or more issues",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:546",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:513",
       "expectedSemantics": "Request approval, optionally linked to one or more issues",
       "foldedInto": "eval:ap-board-approval-01",
       "evidenceId": "mcp:paperclipCreateApproval"
@@ -253,7 +243,7 @@
       "name": "paperclipGetApproval",
       "description": "Get an approval by id",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:555",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:522",
       "expectedSemantics": "Get an approval by id",
       "foldedInto": "eval:ap-approval-wake-01",
       "evidenceId": "mcp:paperclipGetApproval"
@@ -263,7 +253,7 @@
       "name": "paperclipGetApprovalIssues",
       "description": "List issues linked to an approval",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:561",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:528",
       "expectedSemantics": "List issues linked to an approval",
       "foldedInto": "eval:ap-approval-wake-01",
       "evidenceId": "mcp:paperclipGetApprovalIssues"
@@ -273,7 +263,7 @@
       "name": "paperclipListApprovalComments",
       "description": "List comments for an approval",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:567",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:534",
       "expectedSemantics": "List comments for an approval",
       "foldedInto": "eval:ap-approval-deny-01",
       "evidenceId": "mcp:paperclipListApprovalComments"
@@ -283,7 +273,7 @@
       "name": "paperclipCreateIssue",
       "description": "Create a new issue",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:573",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:540",
       "expectedSemantics": "Create a new issue",
       "foldedInto": "eval:su-parent-goal-01",
       "evidenceId": "mcp:paperclipCreateIssue"
@@ -293,7 +283,7 @@
       "name": "paperclipUpdateIssue",
       "description": "Patch an issue, optionally including a comment; include resume=true when intentionally requesting follow-up on resumable closed work",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:580",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:547",
       "expectedSemantics": "Patch an issue, optionally including a comment; include resume=true when intentionally requesting follow-up on resumable closed work",
       "foldedInto": "eval:st-done-comment-01",
       "evidenceId": "mcp:paperclipUpdateIssue"
@@ -303,7 +293,7 @@
       "name": "paperclipCheckoutIssue",
       "description": "Checkout an issue for an agent",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:587",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:554",
       "expectedSemantics": "Checkout an issue for an agent",
       "foldedInto": "eval:co-body-contract-01",
       "evidenceId": "mcp:paperclipCheckoutIssue"
@@ -313,47 +303,17 @@
       "name": "paperclipReleaseIssue",
       "description": "Release an issue checkout",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:599",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:566",
       "expectedSemantics": "Release an issue checkout",
       "foldedInto": "eval:er-release-01",
       "evidenceId": "mcp:paperclipReleaseIssue"
-    },
-    {
-      "id": "mcp:paperclipOpenWorkSession",
-      "name": "paperclipOpenWorkSession",
-      "description": "Open a self-declared work session for an issue. The returned workspace.cwd is the directory where the agent should perform its work.",
-      "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:605",
-      "expectedSemantics": "Open a self-declared work session for an issue. The returned workspace.cwd is the directory where the agent should perform its work.",
-      "foldedInto": "eval:co-body-contract-01",
-      "evidenceId": "mcp:paperclipOpenWorkSession"
-    },
-    {
-      "id": "mcp:paperclipHeartbeatWorkSession",
-      "name": "paperclipHeartbeatWorkSession",
-      "description": "Keep a self-declared work session alive by recording a heartbeat. Returns the runId and the new expiration time.",
-      "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:612",
-      "expectedSemantics": "Keep a self-declared work session alive by recording a heartbeat. Returns the runId and the new expiration time.",
-      "foldedInto": "eval:co-body-contract-01",
-      "evidenceId": "mcp:paperclipHeartbeatWorkSession"
-    },
-    {
-      "id": "mcp:paperclipCloseWorkSession",
-      "name": "paperclipCloseWorkSession",
-      "description": "Close a self-declared work session. Failing to call this leaves the issue locked until the session TTL expires.",
-      "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:619",
-      "expectedSemantics": "Close a self-declared work session. Failing to call this leaves the issue locked until the session TTL expires.",
-      "foldedInto": "eval:er-release-01",
-      "evidenceId": "mcp:paperclipCloseWorkSession"
     },
     {
       "id": "mcp:paperclipAddComment",
       "name": "paperclipAddComment",
       "description": "Add a comment to an issue; include resume=true when intentionally requesting follow-up on resumable closed work",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:633",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:572",
       "expectedSemantics": "Add a comment to an issue; include resume=true when intentionally requesting follow-up on resumable closed work",
       "foldedInto": "eval:cm-multiline-01",
       "evidenceId": "mcp:paperclipAddComment"
@@ -363,7 +323,7 @@
       "name": "paperclipSuggestTasks",
       "description": "Create a suggest_tasks interaction on an issue",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:640",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:579",
       "expectedSemantics": "Create a suggest_tasks interaction on an issue",
       "foldedInto": "eval:ix-suggest-tasks-01",
       "evidenceId": "mcp:paperclipSuggestTasks"
@@ -373,7 +333,7 @@
       "name": "paperclipAskUserQuestions",
       "description": "Create an ask_user_questions interaction on an issue. Ask independent questions together in one interaction instead of one per card. Always include Markdown links in description, prompt, helpText, or option descriptions to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed ![alt](url) image previews when asking the human to compare or approve visual assets.",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:652",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:591",
       "expectedSemantics": "Create an ask_user_questions interaction on an issue. Ask independent questions together in one interaction instead of one per card. Always include Markdown links in description, prompt, helpText, or option descriptions to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed ![alt](url) image previews when asking the human to compare or approve visual assets.",
       "foldedInto": "eval:ix-questions-01",
       "evidenceId": "mcp:paperclipAskUserQuestions"
@@ -383,7 +343,7 @@
       "name": "paperclipRequestConfirmation",
       "description": "Create a request_confirmation interaction on an issue. Include Markdown links in prompt or detailsMarkdown to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs needed to review before deciding, and embed ![alt](url) image previews in detailsMarkdown for visual assets.",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:664",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:603",
       "expectedSemantics": "Create a request_confirmation interaction on an issue. Include Markdown links in prompt or detailsMarkdown to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs needed to review before deciding, and embed ![alt](url) image previews in detailsMarkdown for visual assets.",
       "foldedInto": "eval:ix-confirmation-plan-01",
       "evidenceId": "mcp:paperclipRequestConfirmation"
@@ -393,7 +353,7 @@
       "name": "paperclipRequestCheckboxConfirmation",
       "description": "Create a request_checkbox_confirmation interaction on an issue. Include Markdown links to any Paperclip Records, documents, issues, PRs, or URLs the human needs to inspect before choosing.",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:676",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:615",
       "expectedSemantics": "Create a request_checkbox_confirmation interaction on an issue. Include Markdown links to any Paperclip Records, documents, issues, PRs, or URLs the human needs to inspect before choosing.",
       "foldedInto": "eval:ix-checkbox-01",
       "evidenceId": "mcp:paperclipRequestCheckboxConfirmation"
@@ -401,10 +361,10 @@
     {
       "id": "mcp:paperclipRequestDecisionView",
       "name": "paperclipRequestDecisionView",
-      "description": "Create an interactive sandboxed request_decision_view interaction on an issue. Follow the 5 Hard Rules for HTML: 1) Never duplicate Paperclip's chrome (no outer h1/h2 title, subtitle, summary banner, or Submit/Cancel buttons — Paperclip renders the header and trusted footer). 2) Hierarchy through typography & spacing, not nested boxes (max 1 border depth; use hairline .pv-list/.pv-row, never card-in-card or ALL-CAPS labels). 3) Match the real medium (connected .pv-thread for X threads, Superhuman-style email headers, unified .pv-diff with line numbers, .pv-grid-3 gallery cards, .pv-timeline for schedules, .pv-check checkboxes for batch cleanup, .pv-stacked-bar for budgets, editorial outlines with .pv-icon-btn + .pv-callout for specs). 4) Make tweaks effortless and quiet (keep the initial inline view under ~560px tall by splitting secondary sections into .pv-tabs or progressive disclosure since inline frames cap at 640px; use .pv-ghost-btn instead of lonely empty note inputs, .pv-row--dimmed/.pv-strike for skipped/ignored/archived rows, borderless .pv-prose, filled-track .pv-slider with --pv-pct, .pv-switch, .pv-mono for numbers/IDs; always call window.paperclip.setDraft({ value, summary, valid }) and honor window.paperclip.readOnly). 5) Always use the pre-injected .pv-* micro-kit and var(--pv-*)/var(--color-*) tokens — never hardcode light/dark hex backgrounds or text colors.",
+      "description": "Create an interactive sandboxed decision view (request_decision_view) on an issue when the user needs to review/edit multiple items side-by-side (copy, replies, visual picks, diffs, budgets). Use pre-injected .pv-* classes + var(--pv-*) tokens, never duplicate Paperclip's header/footer/submit, keep default inline view <=560px, and call window.paperclip.setDraft({ value, summary, valid }). See references/decision-view-design-guide.md for patterns.",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:688",
-      "expectedSemantics": "Create an interactive sandboxed request_decision_view interaction on an issue. Follow the 5 Hard Rules for HTML: 1) Never duplicate Paperclip's chrome (no outer h1/h2 title, subtitle, summary banner, or Submit/Cancel buttons — Paperclip renders the header and trusted footer). 2) Hierarchy through typography & spacing, not nested boxes (max 1 border depth; use hairline .pv-list/.pv-row, never card-in-card or ALL-CAPS labels). 3) Match the real medium (connected .pv-thread for X threads, Superhuman-style email headers, unified .pv-diff with line numbers, .pv-grid-3 gallery cards, .pv-timeline for schedules, .pv-check checkboxes for batch cleanup, .pv-stacked-bar for budgets, editorial outlines with .pv-icon-btn + .pv-callout for specs). 4) Make tweaks effortless and quiet (keep the initial inline view under ~560px tall by splitting secondary sections into .pv-tabs or progressive disclosure since inline frames cap at 640px; use .pv-ghost-btn instead of lonely empty note inputs, .pv-row--dimmed/.pv-strike for skipped/ignored/archived rows, borderless .pv-prose, filled-track .pv-slider with --pv-pct, .pv-switch, .pv-mono for numbers/IDs; always call window.paperclip.setDraft({ value, summary, valid }) and honor window.paperclip.readOnly). 5) Always use the pre-injected .pv-* micro-kit and var(--pv-*)/var(--color-*) tokens — never hardcode light/dark hex backgrounds or text colors.",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:627",
+      "expectedSemantics": "Create an interactive sandboxed decision view (request_decision_view) on an issue when the user needs to review/edit multiple items side-by-side (copy, replies, visual picks, diffs, budgets). Use pre-injected .pv-* classes + var(--pv-*) tokens, never duplicate Paperclip's header/footer/submit, keep default inline view <=560px, and call window.paperclip.setDraft({ value, summary, valid }). See references/decision-view-design-guide.md for patterns.",
       "foldedInto": "eval:ix-checkbox-01",
       "evidenceId": "mcp:paperclipRequestDecisionView"
     },
@@ -413,7 +373,7 @@
       "name": "paperclipUpsertIssueDocument",
       "description": "Create or update an issue document",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:700",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:639",
       "expectedSemantics": "Create or update an issue document",
       "foldedInto": "eval:dp-plan-doc-01",
       "evidenceId": "mcp:paperclipUpsertIssueDocument"
@@ -423,7 +383,7 @@
       "name": "paperclipRestoreIssueDocumentRevision",
       "description": "Restore a prior revision of an issue document",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:711",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:650",
       "expectedSemantics": "Restore a prior revision of an issue document",
       "foldedInto": "eval:dp-base-revision-01",
       "evidenceId": "mcp:paperclipRestoreIssueDocumentRevision"
@@ -433,7 +393,7 @@
       "name": "paperclipLinkIssueApproval",
       "description": "Link an approval to an issue",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:726",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:665",
       "expectedSemantics": "Link an approval to an issue",
       "foldedInto": "eval:ap-board-approval-01",
       "evidenceId": "mcp:paperclipLinkIssueApproval"
@@ -443,7 +403,7 @@
       "name": "paperclipUnlinkIssueApproval",
       "description": "Unlink an approval from an issue",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:735",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:674",
       "expectedSemantics": "Unlink an approval from an issue",
       "foldedInto": "eval:ap-board-approval-01",
       "evidenceId": "mcp:paperclipUnlinkIssueApproval"
@@ -453,7 +413,7 @@
       "name": "paperclipApprovalDecision",
       "description": "Approve, reject, request revision, or resubmit an approval",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:745",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:684",
       "expectedSemantics": "Approve, reject, request revision, or resubmit an approval",
       "foldedInto": "eval:ap-approval-wake-01",
       "evidenceId": "mcp:paperclipApprovalDecision"
@@ -463,7 +423,7 @@
       "name": "paperclipAddApprovalComment",
       "description": "Add a comment to an approval",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:767",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:706",
       "expectedSemantics": "Add a comment to an approval",
       "foldedInto": "eval:ap-approval-deny-01",
       "evidenceId": "mcp:paperclipAddApprovalComment"
@@ -473,7 +433,7 @@
       "name": "paperclipApiRequest",
       "description": "Make a JSON request to an existing Paperclip /api endpoint for unsupported operations",
       "sourceKind": "legacy_mcp_alias",
-      "sourceAnchor": "packages/mcp-server/src/tools.ts:776",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:715",
       "expectedSemantics": "Make a JSON request to an existing Paperclip /api endpoint for unsupported operations",
       "foldedInto": "eval:rf-api-404-report-01",
       "evidenceId": "mcp:paperclipApiRequest"

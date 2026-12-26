@@ -56,6 +56,7 @@
               "approval-reconciliation",
               "approval-final-delivery-preflight",
               "delivery-identity",
+              "guides/board-operator/low-trust-agents",
               "guides/board-operator/costs-and-budgets",
               "guides/board-operator/activity-log",
               "guides/board-operator/github-review-bots",

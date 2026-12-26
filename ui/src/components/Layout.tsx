@@ -1,4 +1,4 @@
-import { uiStyle } from "@/lib/ui-refresh";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChatReferences";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -6,6 +6,7 @@ import { useBrowserTimeZoneSync } from "@/hooks/useBrowserTimeZoneSync";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
+import { AiProviderConnectHostDialog } from "./ai-connections/AiProviderConnectHostDialog";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
@@ -585,6 +586,19 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     return () => main.removeEventListener("scroll", recordScroll);
   }, []);
 
+  const taskPage = !isMobile && uiRefresh && streamlinedUiEnabled && companyPathSegments[0] === "issues"
+    ? (isTaskDetailRoute ? "detail" : "list")
+    : null;
+  const previousTaskPage = useRef(taskPage);
+  useLayoutEffect(() => {
+    const previous = previousTaskPage.current;
+    previousTaskPage.current = taskPage;
+    const main = mainContentRef.current;
+    if (!main || !previous || !taskPage || previous === taskPage) return;
+    main.dataset.taskTransition = taskPage === "detail" ? "open" : "return";
+    return () => { delete main.dataset.taskTransition; };
+  }, [taskPage, location.pathname]);
+
   useLayoutEffect(() => {
     const main = mainContentRef.current;
     const shouldResetScroll = shouldResetScrollOnNavigation({
@@ -843,6 +857,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       <DeferredCommandPalette />
       <BoardDialogs />
       <CloudTrialGate />
+      <AiProviderConnectHostDialog />
       {shortcutsOpen ? (
         <Suspense fallback={null}>
           <KeyboardShortcutsCheatsheet
