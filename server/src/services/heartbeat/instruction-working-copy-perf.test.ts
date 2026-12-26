@@ -194,6 +194,7 @@ describe("heartbeat instruction working copy performance", () => {
       const chain: Record<string, unknown> = {
         innerJoin: () => chain,
         where: () => chain,
+        orderBy: () => chain,
         for: () => chain,
         limit: () => chain,
         then: (resolve: (value: unknown) => unknown, reject?: (err: unknown) => unknown) =>

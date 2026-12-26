@@ -483,12 +483,13 @@ describe.skipIf(!support.supported)("Loop 3 perf: environment_leases, heartbeat_
 
     const svc = recoveryService(db, { enqueueWakeup: vi.fn() });
 
-    // 1. sweepStaleIssueLocks with 0 locked issues executes ONLY 1 query (candidates)
+    // 1. Empty locked candidates still check for unlocked cards holding a wake:
+    // one candidate read plus one held-card read.
     const { result: emptySweep, statements: emptySweepStmts } = await captureStatements(db, () =>
       svc.sweepStaleIssueLocks({ companyId }),
     );
-    expect(emptySweep).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
-    expect(emptySweepStmts).toHaveLength(1);
+    expect(emptySweep).toEqual({ cleared: 0, skipped: 0, issueIds: [], terminalizedRunIds: [] });
+    expect(emptySweepStmts).toHaveLength(2);
 
     // 2. sweepStaleIssueLocks on a live running lock executes ZERO native_run_finalizations queries
     const liveRunId = randomUUID();
