@@ -7,6 +7,7 @@ import {
   deriveLegacyWorktreeInstanceId,
   deriveWorktreeInstanceId,
   readManagedWorktreeInstanceOwnership,
+  readWorktreeInstanceId,
   readWorktreeInstancePointer,
   stopEmbeddedPostgresIfRunning,
 } from "../services/workspace-instance-cleanup.js";
@@ -485,6 +486,34 @@ describe("worktree instance cleanup", () => {
   // no persisted instance root" above. Deleting an instance directory the
   // workspace row cannot prove it owns is not a fallback worth keeping.
 
+});
+
+describe("readWorktreeInstanceId", () => {
+  it("reads the canonical pointer by default and the scoped pointer for an explicit state directory", async () => {
+    const root = await makeTempRoot("paperclip-instance-pointer-");
+    // The default managed location: `.paperclip` is in the path twice.
+    const workspacePath = path.join(root, "repo", ".paperclip", "worktrees", "branch");
+    const canonicalDir = path.join(workspacePath, ".paperclip");
+    const scopedDir = path.join(canonicalDir, `uid-${process.getuid?.() ?? -1}`);
+    await fs.mkdir(scopedDir, { recursive: true });
+    await fs.writeFile(path.join(canonicalDir, ".env"), "PAPERCLIP_INSTANCE_ID=canonical-instance\n", "utf8");
+    await fs.writeFile(path.join(scopedDir, ".env"), "PAPERCLIP_INSTANCE_ID=scoped-instance\n", "utf8");
+
+    expect(readWorktreeInstanceId(workspacePath)).toBe("canonical-instance");
+    expect(readWorktreeInstanceId(workspacePath, canonicalDir)).toBe("canonical-instance");
+    expect(readWorktreeInstanceId(workspacePath, scopedDir)).toBe("scoped-instance");
+  });
+
+  it("does not fall back to a scoped pointer when no state directory is given", async () => {
+    const root = await makeTempRoot("paperclip-instance-pointer-scoped-");
+    const workspacePath = path.join(root, "repo");
+    const scopedDir = path.join(workspacePath, ".paperclip", "uid-1001");
+    await fs.mkdir(scopedDir, { recursive: true });
+    await fs.writeFile(path.join(scopedDir, ".env"), "PAPERCLIP_INSTANCE_ID=scoped-instance\n", "utf8");
+
+    expect(readWorktreeInstanceId(workspacePath)).toBeNull();
+    expect(readWorktreeInstanceId(workspacePath, scopedDir)).toBe("scoped-instance");
+  });
 });
 
 describe("deriveWorktreeInstanceId agrees with the script that names the directory", () => {

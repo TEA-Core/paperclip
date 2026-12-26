@@ -28,6 +28,7 @@ import {
   WORKSPACE_READINESS_USER_ID_HEADER,
 } from "../auth/workspace-login-handoff.js";
 import { logger } from "../middleware/logger.js";
+import { resolveWorktreeStateDir } from "../dev-runner-worktree.js";
 import {
   deriveWorktreeInstanceId,
   readWorktreeInstanceId,
@@ -53,13 +54,20 @@ export type ManagedWorkspaceIdentity = {
 /**
  * Resolve the isolated instance id a worktree actually runs as.
  *
- * The worktree's `.paperclip/.env` pointer is authoritative because it is what
- * the guest process itself loads. The path-derived id is only a fallback for a
- * worktree provisioned before the pointer existed, and the two agree by
- * construction for anything Paperclip provisioned.
+ * The worktree's active state-directory `.env` pointer is authoritative because
+ * it is what the guest process itself loads. The path-derived id is only a
+ * fallback for a worktree provisioned before the pointer existed, and the two
+ * agree by construction for anything Paperclip provisioned.
+ *
+ * `stateDir` is the state directory holding that pointer. It defaults to the
+ * canonical `.paperclip`; a caller that targets the uid-scoped state a running
+ * uid resolves passes that directory (`resolveWorktreeStateDir`).
  */
-export function resolveManagedWorkspaceInstanceId(workspaceCwd: string): string | null {
-  const recorded = readWorktreeInstanceId(workspaceCwd);
+export function resolveManagedWorkspaceInstanceId(
+  workspaceCwd: string,
+  stateDir: string = path.join(path.resolve(workspaceCwd), ".paperclip"),
+): string | null {
+  const recorded = readWorktreeInstanceId(workspaceCwd, stateDir);
   if (recorded) return recorded;
   const derived = deriveWorktreeInstanceId(workspaceCwd);
   return derived || null;
@@ -79,7 +87,11 @@ export function resolveManagedWorkspaceIdentity(input: {
   const root = resolveWorkspaceHandoffRootSecret(input.env ?? process.env);
   if (!root) return null;
 
-  const instanceId = resolveManagedWorkspaceInstanceId(path.resolve(workspaceCwd));
+  const resolvedWorkspaceCwd = path.resolve(workspaceCwd);
+  const instanceId = resolveManagedWorkspaceInstanceId(
+    resolvedWorkspaceCwd,
+    resolveWorktreeStateDir(resolvedWorkspaceCwd),
+  );
   if (!instanceId) return null;
 
   return {

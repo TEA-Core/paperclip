@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import type { WorkspaceReadinessProbeResult } from "@paperclipai/shared";
+import { deriveWorktreeInstanceId } from "../services/workspace-instance-cleanup.js";
 import {
   isManagedWorkspaceInstance,
   resetManagedWorkspaceInstanceCacheForTests,
@@ -655,11 +656,44 @@ describe("probeManagedWorkspaceReadiness", () => {
       companyId: "company-1",
       env: { PAPERCLIP_WORKSPACE_HANDOFF_SECRET: "root" },
     };
-    expect(resolveManagedWorkspaceIdentity(complete)).not.toBeNull();
+    // Without an instance pointer the id is derived from the worktree path itself.
+    expect(resolveManagedWorkspaceIdentity(complete)?.instanceId).toBe(deriveWorktreeInstanceId(complete.workspaceCwd));
     expect(resolveManagedWorkspaceIdentity({ ...complete, companyId: null })).toBeNull();
     expect(resolveManagedWorkspaceIdentity({ ...complete, executionWorkspaceId: null })).toBeNull();
     expect(resolveManagedWorkspaceIdentity({ ...complete, workspaceCwd: null })).toBeNull();
     expect(resolveManagedWorkspaceIdentity({ ...complete, env: {} })).toBeNull();
+  });
+
+  it("resolves managed identity from the uid-scoped runtime pointer", () => {
+    const workspaceCwd = mkdtempSync(path.join(os.tmpdir(), "paperclip-managed-identity-scoped-"));
+    tempDirs.push(workspaceCwd);
+    const canonicalDir = path.join(workspaceCwd, ".paperclip");
+    const scopedDir = path.join(canonicalDir, `uid-${process.getuid?.() ?? -1}`);
+    mkdirSync(scopedDir, { recursive: true });
+    writeFileSync(path.join(canonicalDir, ".env"), "PAPERCLIP_INSTANCE_ID=canonical-instance\n", "utf8");
+    writeFileSync(path.join(scopedDir, ".env"), "PAPERCLIP_INSTANCE_ID=scoped-instance\n", "utf8");
+
+    expect(resolveManagedWorkspaceIdentity({
+      workspaceCwd,
+      executionWorkspaceId: "ews-1",
+      companyId: "company-1",
+      env: { PAPERCLIP_WORKSPACE_HANDOFF_SECRET: "root" },
+    })?.instanceId).toBe("scoped-instance");
+  });
+
+  it("keeps resolving canonical managed identity when no uid-scoped pointer exists", () => {
+    const workspaceCwd = mkdtempSync(path.join(os.tmpdir(), "paperclip-managed-identity-canonical-"));
+    tempDirs.push(workspaceCwd);
+    const canonicalDir = path.join(workspaceCwd, ".paperclip");
+    mkdirSync(canonicalDir, { recursive: true });
+    writeFileSync(path.join(canonicalDir, ".env"), "PAPERCLIP_INSTANCE_ID=canonical-instance\n", "utf8");
+
+    expect(resolveManagedWorkspaceIdentity({
+      workspaceCwd,
+      executionWorkspaceId: "ews-1",
+      companyId: "company-1",
+      env: { PAPERCLIP_WORKSPACE_HANDOFF_SECRET: "root" },
+    })?.instanceId).toBe("canonical-instance");
   });
 
   it("derives distinct key material per company on the same workspace", () => {
