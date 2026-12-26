@@ -1945,7 +1945,8 @@ describeEmbeddedPostgres("issue blocker attention", () => {
         for (const count of loops) expect(count).toBe(0);
       }
     }
-    expect(recordedQueries).toHaveLength(1);
+    // The recursive graph is one query; the fork's carrier-park pre-probe is the second.
+    expect(recordedQueries).toHaveLength(2);
 
     // Now test with an open blocker and many historical closed liveness escalations:
     const blockerId = await insertIssue({
@@ -2350,7 +2351,8 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     expect(fast.res.edgeCount).toBe(canonical.res.edgeCount);
 
     // Dramatic query-count reduction: 1 single SQL query vs 10+ serial BFS + finalize queries!
-    expect(fast.sqls).toHaveLength(1);
+    // One recursive graph query plus the fork's carrier-park pre-probe.
+    expect(fast.sqls).toHaveLength(2);
     expect(canonical.sqls.length).toBeGreaterThanOrEqual(10);
 
     // Passing a `{ status: "capped" }` preloaded graph goes straight to the canonical

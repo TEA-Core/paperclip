@@ -339,6 +339,7 @@ export function createPostgresRunDispatchAdapter(
       const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
         let run: HeartbeatRun | null;
         if (mode === "accounting" && !input.recoveryLeaseOwner) {
+          const lockableIssueId = canonicalUuid(hintedIssueId);
           // Pipeline shared admission fences + agent/issue/run locks using lazy
           // Drizzle queries so lock acquisition order stays strictly:
           // companies -> projects -> agents -> issues -> heartbeat_runs.
@@ -350,11 +351,18 @@ export function createPostgresRunDispatchAdapter(
               : Promise.resolve(null),
             typedTx.select({ id: agents.id }).from(agents)
               .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share"),
-            hintedIssueId
+            lockableIssueId || lockCheckoutIssue
               ? typedTx
                   .select({ id: issues.id })
                   .from(issues)
-                  .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
+                  .where(and(
+                    eq(issues.companyId, input.companyId),
+                    or(
+                      lockableIssueId ? eq(issues.id, lockableIssueId) : undefined,
+                      lockCheckoutIssue ? eq(issues.checkoutRunId, input.runId) : undefined,
+                    ),
+                  ))
+                  .orderBy(asc(issues.id))
                   .for("update")
               : Promise.resolve(null),
             typedTx

@@ -5151,7 +5151,7 @@ export type PreloadedBlockerAttentionFacts = {
 };
 
 export type PreloadedBlockerAttentionGraph =
-  | { status: "loaded"; edges: Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> }
+  | { status: "loaded"; edges: RecursiveBlockerGraphEdgeRow[] }
   | { status: "capped" };
 
 export type ListBlockerAttentionOptions = {
@@ -5662,6 +5662,7 @@ async function listIssueBlockerAttentionMap(
 type RecursiveBlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
   pendingFinalize: boolean;
   capped: boolean;
+  edgeKind: number;
 };
 
 /**
@@ -5682,7 +5683,7 @@ async function readBlockerGraphSingleQuery(
   companyId: string,
   rootIds: string[],
   existingNodeIds?: ReadonlySet<string>,
-): Promise<Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> | null> {
+): Promise<RecursiveBlockerGraphEdgeRow[] | null> {
   const baseNodeCount = existingNodeIds ? existingNodeIds.size : rootIds.length;
   if (rootIds.length === 0 || baseNodeCount >= BLOCKER_ATTENTION_MAX_NODES) return null;
   const maxEdges = BLOCKER_ATTENTION_MAX_NODES * 2;
@@ -5873,6 +5874,7 @@ async function readBlockerGraphSingleQuery(
         e."assigneeAgentId",
         e."assigneeUserId",
         e."pendingFinalize",
+        e."edgeKind",
         false as "capped"
       from deduped_edges e
       order by e."edgeKind" asc, case when e."status" <> 'done' then 0 else 1 end, e."blockerIssueId" asc, e."issueId" asc
@@ -5893,6 +5895,7 @@ async function readBlockerGraphSingleQuery(
         null::uuid as "assigneeAgentId",
         null::text as "assigneeUserId",
         false as "pendingFinalize",
+        0 as "edgeKind",
         true as "capped"
       where (select capped from edge_status)
     )
@@ -6043,7 +6046,7 @@ async function readIssueBlockerAttentionBatch(
       }
       const edges = edgesByIssueId.get(row.issueId) ?? [];
       if (edges.some((edge) => edge.blockerIssueId === row.blockerIssueId)) continue;
-      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId, kind: "explicit" });
+      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId, kind: Number(row.edgeKind) === 1 ? "child" : "explicit" });
       edgesByIssueId.set(row.issueId, edges);
       edgeCount += 1;
     }

@@ -2875,6 +2875,9 @@ describe("prepareClaudeLocalManagedHome", () => {
         ],
       ]),
     );
+  });
+});
+
 describe("createClaudeAcpCompactionLoopGuard", () => {
   it("trips on consecutive unproductive compactions and resets on progress or transient provider failures", () => {
     const guard = createClaudeAcpCompactionLoopGuard();

@@ -3,7 +3,7 @@ import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
-import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
+import { dedicatedDbConnectionStats, heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { readGitCacheExpiration } from "../git-workspace-restoration.js";
 import { readRemoteWorkspaceAuthority, type Environment, type ExecutionWorkspace, type InstanceSettings, type IssueExecutionWorkspaceSettings, type ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
@@ -450,6 +450,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // directory before the unrestorable probe clears the binding.
   if (
     existingExecutionWorkspace
+    && dedicatedDbConnectionStats(db) !== null
     && issueId
     && existingExecutionWorkspace.status === "archived"
     && existingExecutionWorkspace.id === readNonEmptyString(issueRef?.executionWorkspaceId)
@@ -492,7 +493,11 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       existingExecutionWorkspaceDirectoryExists,
     });
   const unrestorableWorkspaceId = requestedExecutionWorkspaceId;
-  if (workspaceReuseRequest.bindingUnrestorable && unrestorableWorkspaceId) {
+  if (
+    workspaceReuseRequest.bindingUnrestorable && unrestorableWorkspaceId
+    && typeof db.transaction === "function"
+    && !shouldReopenClosedBoundExecutionWorkspace(existingExecutionWorkspace!, issueId!)
+  ) {
     const postCommitPublications: ActivityPublication[] = [];
     // The pointer clear and the audit row commit together: a strict audit
     // failure rolls the detach back instead of stranding a cleared card
@@ -645,7 +650,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       "execution workspace stayed occupied for the whole wait budget; provisioning a fresh workspace instead of sharing a worktree with another issue's run",
     );
   }
-  const reusableExistingExecutionWorkspace =
+  let reusableExistingExecutionWorkspace =
     requestedShouldReuseExisting && workspaceReuseRequest.existingExecutionWorkspaceAvailable
       ? existingExecutionWorkspace
       : null;
@@ -797,21 +802,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   }
   const workspaceAuthorizationActor = { type: "agent" as const, agentId: agent.id, companyId: agent.companyId,
     source: "agent_jwt" as const, runId: run.id, onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId };
-  if (!controllerOnly && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
-    if (detachedCrossStorageReview && issueId) {
-      await assertTaskWorkspaceExecutionAccess(db, workspaceAuthorizationActor, agent.companyId, {
-        issueId,
-        detachedTaskDirectory: true,
-      });
-    } else {
-      const workspaceRequiringAccess = reusableExistingExecutionWorkspace ?? boundSourceWorkspace;
-      if (workspaceRequiringAccess && issueId) {
-        await assertTaskWorkspaceExecutionAccess(db, workspaceAuthorizationActor, agent.companyId, { issueId, workspaceId: workspaceRequiringAccess.id });
-      } else if (!controllerOnly && executionProjectId && (hasSelectedWorkspaceSource || workspaceProjectContext?.hasWorkspace)) {
-        await assertTaskWorkspaceSourceProjectAccess(db, workspaceAuthorizationActor, agent.companyId, executionProjectId);
-      }
-    }
-  }
   if (detachedCrossStorageReview) {
     effectiveExecutionWorkspaceMode = "isolated_workspace";
     if (!persistedNativeExecutionWorkspaceId) {
@@ -850,9 +840,27 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       if (taskWorkspaceIntent?.selection.kind === "existing" && taskWorkspaceIntent.selection.workspaceId === detachedWorkspaceId) {
         taskWorkspaceIntent = null;
       }
-      if (boundSourceWorkspace?.id === detachedWorkspaceId) boundSourceWorkspace = null;
+      boundSourceWorkspace = null;
+      reusableExistingExecutionWorkspace = null;
     } else {
       existingExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, existingExecutionWorkspace.id);
+      reusableExistingExecutionWorkspace = existingExecutionWorkspace;
+    }
+  }
+  const boundSourceWorkspaceDetached = boundSourceWorkspace?.status === "archived" && existingExecutionWorkspace === null;
+  if (!controllerOnly && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
+    if (detachedCrossStorageReview && issueId) {
+      await assertTaskWorkspaceExecutionAccess(db, workspaceAuthorizationActor, agent.companyId, {
+        issueId,
+        detachedTaskDirectory: true,
+      });
+    } else {
+      const workspaceRequiringAccess = reusableExistingExecutionWorkspace ?? (boundSourceWorkspaceDetached ? null : boundSourceWorkspace);
+      if (workspaceRequiringAccess && issueId) {
+        await assertTaskWorkspaceExecutionAccess(db, workspaceAuthorizationActor, agent.companyId, { issueId, workspaceId: workspaceRequiringAccess.id });
+      } else if (!controllerOnly && executionProjectId && (hasSelectedWorkspaceSource || workspaceProjectContext?.hasWorkspace)) {
+        await assertTaskWorkspaceSourceProjectAccess(db, workspaceAuthorizationActor, agent.companyId, executionProjectId);
+      }
     }
   }
   const nativeChatWorkspaceScope = controllerOnly || detachedCrossStorageReview ? null : await findNativeChatWorkspaceScope(db, {
@@ -1011,7 +1019,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       );
     }
   }
-  if (!controllerOnly && !detachedCrossStorageReview && taskWorkspaceIntent && !boundSourceWorkspace && !nativeRecoveryExecutionWorkspaceId) {
+  if (!controllerOnly && !detachedCrossStorageReview && taskWorkspaceIntent && (!boundSourceWorkspace || boundSourceWorkspaceDetached) && !nativeRecoveryExecutionWorkspaceId) {
     await executionWorkspacesSvc.validateStoredSelectionForRun({ companyId: agent.companyId,
       actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, runId: run.id, source: "agent_jwt", onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
       selection: taskWorkspaceIntent.selection, issueId,

@@ -11756,8 +11756,6 @@ export function recoveryService(
               opts?.issueId ? eq(issues.id, opts.issueId) : undefined),
           );
 
-    if (candidates.length === 0) return result;
-
     const referencedRunIds = [
       ...new Set(
         candidates

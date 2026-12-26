@@ -1393,6 +1393,7 @@ export function isFailedSourceWorkspaceRecoveryCardIssue(issue: {
     issue &&
       issue.deliveryRequirement === "record_only" &&
       issue.executionWorkspaceId == null &&
+      issue.projectWorkspaceId == null &&
       issue.executionWorkspacePreference === "agent_default" &&
       isStrandedIssueRecoveryOriginKind(issue.originKind),
   );

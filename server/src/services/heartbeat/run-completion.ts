@@ -1622,8 +1622,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? describeRefusedExactResume(interruptedExactResume, thrownMessage)
       // A refused /swarm explains itself in one plain sentence (its provider failure); the
       // Runner's command JSON stays in the run's log and recovery history, not in the error.
-      : failureErrorCode === ANTIGRAVITY_SWARM_UNAVAILABLE && providerFailure?.message.trim()
-        ? redactFailureText(providerFailure.message.trim())
+      : failureErrorCode === ANTIGRAVITY_SWARM_UNAVAILABLE
+        ? redactFailureText((providerFailure?.message.trim() || thrownMessage).replace(/^\[[a-z0-9_]+\]\s*/i, ""))
       : !storageUnavailable ? thrownMessage
         : failureErrorCode === STORAGE_UNAVAILABLE_CODE ? storageUnavailableMessage(err) : storageUnavailableHeldMessage(err);
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(failureErrorCode) ? thrownFailureCause : null;
@@ -1762,7 +1762,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     };
     const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
-      errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
+      errorCode: failureErrorCode === ANTIGRAVITY_SWARM_UNAVAILABLE ? null : stopSnapshot?.errorCode ?? failureErrorCode,
       keepIdleOnFailure:
         workspaceValidationFailure != null ||
         autoRetryScheduled ||
@@ -2119,6 +2119,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const ownedAiSelectionRejection = isOwnedAiConnectionSelectionRejection(
       configurationIncompleteSetupFailure?.resultJson.configurationIncomplete);
     const setupFailureErrorCode =
+      (ownedAiSelectionRejection ? configurationIncompleteSetupFailure?.code : null) ??
       (controllerLeaseLost ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??
       runProcessCapExceededFailure?.code ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??

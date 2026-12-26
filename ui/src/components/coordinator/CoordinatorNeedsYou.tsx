@@ -58,7 +58,7 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
 const inboxFolders: ReadonlyArray<{ value: "needs" | "waiting" | "history"; label: string; description?: string }> = [
-  { value: "needs", label: "Needs you" },
+  { value: "needs", label: "Needs attention" },
   { value: "waiting", label: "Waiting", description: "See what you’ve snoozed and which tasks are waiting for an automatic retry." },
   { value: "history", label: "History", description: "Look back at past decisions and see what happened to failed runs." },
 ];

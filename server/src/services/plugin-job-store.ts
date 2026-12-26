@@ -182,8 +182,8 @@ export function pluginJobStore(db: PluginJobDatabase) {
         const declaredKeys = new Set<string>();
 
         // Upsert each declared job, once per enabled company
-        for (const companyId of companyIds) {
-          for (const decl of declarations) {
+        for (const companyId of [...new Set(companyIds)].sort()) {
+          for (const decl of [...declarations].sort((a, b) => a.jobKey.localeCompare(b.jobKey))) {
             const key = rowKey(companyId, decl.jobKey);
             declaredKeys.add(key);
 
@@ -215,6 +215,14 @@ export function pluginJobStore(db: PluginJobDatabase) {
                 jobKey: decl.jobKey,
                 schedule,
                 status: "active",
+              }).onConflictDoUpdate({
+                target: [pluginJobs.pluginId, pluginJobs.companyId, pluginJobs.jobKey],
+                set: {
+                  schedule,
+                  nextRunAt: sql`case when ${pluginJobs.schedule} = ${schedule} then ${pluginJobs.nextRunAt} else null end`,
+                  status: sql`case when ${pluginJobs.status} = 'paused' then 'active' else ${pluginJobs.status} end`,
+                  updatedAt: new Date(),
+                },
               });
             }
           }

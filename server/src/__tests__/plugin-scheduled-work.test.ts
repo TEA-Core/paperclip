@@ -373,7 +373,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       locked(); await barrier;
     });
     await acquired;
-    const updating = pluginRegistryService(db).upsertJob(pluginId, row.jobKey, { schedule: row.schedule });
+    const updating = pluginRegistryService(db).upsertJob(pluginId, row.jobKey, { schedule: row.schedule, companyId });
     try {
       await vi.waitFor(async () => {
         const [waiting] = await db.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
@@ -514,9 +514,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("handles concurrent pluginRegistryService.upsertJob for the same job key without unique violations", async () => {
     const registry = pluginRegistryService(db);
     const results = await Promise.all([
-      registry.upsertJob(pluginId, "concurrent-upsert", { schedule: "*/10 * * * *" }),
-      registry.upsertJob(pluginId, "concurrent-upsert", { schedule: "*/10 * * * *" }),
-      registry.upsertJob(pluginId, "concurrent-upsert", { schedule: "*/10 * * * *" }),
+      registry.upsertJob(pluginId, "concurrent-upsert", { schedule: "*/10 * * * *", companyId }),
+      registry.upsertJob(pluginId, "concurrent-upsert", { schedule: "*/10 * * * *", companyId }),
+      registry.upsertJob(pluginId, "concurrent-upsert", { schedule: "*/10 * * * *", companyId }),
     ]);
     const uniqueIds = new Set(results.map((r) => r?.id));
     expect(uniqueIds.size).toBe(1);

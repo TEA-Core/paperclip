@@ -787,19 +787,20 @@ export function pluginRegistryService(db: Db) {
     upsertJob: async (
       pluginId: string,
       jobKey: string,
-      input: { schedule: string; status?: PluginJobStatus },
+      input: { schedule: string; status?: PluginJobStatus; companyId: string },
     ) => {
       return writePluginJobChange(db, async db => {
         return db
           .insert(pluginJobs)
           .values({
             pluginId,
+            companyId: input.companyId,
             jobKey,
             schedule: input.schedule,
             status: input.status ?? "active",
           })
           .onConflictDoUpdate({
-            target: [pluginJobs.pluginId, pluginJobs.jobKey],
+            target: [pluginJobs.pluginId, pluginJobs.companyId, pluginJobs.jobKey],
             set: {
               schedule: input.schedule,
               nextRunAt: sql`case when ${pluginJobs.schedule} = ${input.schedule} then ${pluginJobs.nextRunAt} else null end`,

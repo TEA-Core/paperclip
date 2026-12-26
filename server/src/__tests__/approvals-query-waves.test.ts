@@ -23,6 +23,11 @@ const mockCanActorReadApproval = vi.hoisted(() => vi.fn());
 const mockRedactCurrentUserText = vi.hoisted(() => vi.fn());
 
 function registerModuleMocks() {
+  vi.doMock("@paperclipai/shared", async (importActual) => ({
+    ...await importActual<typeof import("@paperclipai/shared")>(),
+    // These query-wave fixtures use readable IDs; UUID rejection has its own route tests.
+    isUuidLike: () => true,
+  }));
   vi.doMock("../services/instance-settings.js", () => ({
     instanceSettingsService: () => ({
       getGeneral: mockInstanceSettingsGetGeneral,

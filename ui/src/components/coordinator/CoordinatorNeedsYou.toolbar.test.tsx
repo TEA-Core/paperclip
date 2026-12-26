@@ -207,7 +207,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     ] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours"]));
-    expect(container.querySelector('[aria-label="Inbox views"] [aria-current="page"]')?.textContent).toBe("Needs you");
+    expect(container.querySelector('[aria-label="Inbox views"] [aria-current="page"]')?.textContent).toBe("Needs attention");
     await chooseSectionOption("assignee", "All assignees");
     const row = (id: string) => container.querySelector(`[data-attention-card="${id}"]`)!;
     const label = (id: string) => row(id).querySelector("[data-attention-audience]");

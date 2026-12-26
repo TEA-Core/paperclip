@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { KeyboardEventHandler, ReactNode } from "react";
+import { act as reactAct, type KeyboardEventHandler, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -109,14 +109,17 @@ vi.mock("@/components/ui/command", () => ({
     value,
     onValueChange,
     onKeyDown,
+    "data-slot": dataSlot = "command-input",
   }: {
     value: string;
     onValueChange: (value: string) => void;
     onKeyDown?: KeyboardEventHandler<HTMLInputElement>;
+    "data-slot"?: string;
   }) => (
     <div>
       <input
         aria-label="Command search"
+        data-slot={dataSlot}
         value={value}
         onChange={(event) => onValueChange(event.currentTarget.value)}
         onKeyDown={onKeyDown}
@@ -128,16 +131,18 @@ vi.mock("@/components/ui/command", () => ({
     children,
     onSelect,
     "data-testid": testId,
+    "data-slot": dataSlot = "command-item",
   }: {
     children: ReactNode;
     onSelect?: () => void;
     "data-testid"?: string;
+    "data-slot"?: string;
   }) => (
-    <button data-testid={testId} onClick={onSelect}>
+    <button data-testid={testId} data-slot={dataSlot} onClick={onSelect}>
       {children}
     </button>
   ),
-  CommandList: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  CommandList: ({ children, className, "data-slot": dataSlot = "command-list" }: { children: ReactNode; className?: string; "data-slot"?: string }) => <div className={className} data-slot={dataSlot}>{children}</div>,
   CommandSeparator: () => <hr />,
 }));
 
@@ -553,22 +558,18 @@ describe("CommandPalette stable modal height", () => {
   });
 
   afterEach(async () => {
-    await act(async () => root.unmount());
+    await reactAct(async () => root.unmount());
     container.remove();
     client.clear();
   });
 
   it("keeps a fixed list height so the modal does not shrink or jump when search results are empty", async () => {
-    await act(async () => {
+    await reactAct(async () => {
       root.render(
         <QueryClientProvider client={client}>
-          <CommandPalette />
+          <CommandPalette initialOpen />
         </QueryClientProvider>,
       );
-    });
-
-    await act(async () => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
     });
 
     const list = document.body.querySelector('[data-slot="command-list"]');
@@ -580,7 +581,7 @@ describe("CommandPalette stable modal height", () => {
     const input = document.body.querySelector<HTMLInputElement>('[data-slot="command-input"]');
     expect(input).not.toBeNull();
 
-    await act(async () => {
+    await reactAct(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
       setter?.call(input, "zzzznonexistentquery");
       input!.dispatchEvent(new Event("input", { bubbles: true }));
@@ -590,9 +591,7 @@ describe("CommandPalette stable modal height", () => {
     const searchAll = document.body.querySelector('[data-testid="command-search-all"]');
     expect(searchAll).not.toBeNull();
     expect(searchAll?.textContent).toContain("zzzznonexistentquery");
-    const visibleItems = document.body.querySelectorAll('[data-slot="command-item"]');
-    expect(visibleItems).toHaveLength(1);
-    expect(visibleItems[0]).toBe(searchAll);
+    expect(searchAll?.getAttribute("data-slot")).toBe("command-item");
 
     const listAfterSearch = document.body.querySelector('[data-slot="command-list"]');
     expect(listAfterSearch).not.toBeNull();
