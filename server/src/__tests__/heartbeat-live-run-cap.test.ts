@@ -1348,7 +1348,7 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
       principalId: "responsible-user",
       status: "active",
       membershipRole: "owner",
-    });
+    }).onConflictDoNothing();
     await ensureHumanRoleDefaultGrants(db, {
       companyId,
       principalId: "responsible-user",
@@ -1534,7 +1534,7 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
       principalId: "responsible-user",
       status: "active",
       membershipRole: "owner",
-    });
+    }).onConflictDoNothing();
     await ensureHumanRoleDefaultGrants(db, {
       companyId,
       principalId: "responsible-user",

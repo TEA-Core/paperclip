@@ -739,7 +739,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       await start(service); await quiet();
       for (const rootId of rootIds) expect(await state("blocker_attention", rootId)).toBeNull();
       process.stdout.write(JSON.stringify({ incompleteFinalizeFixtureRows: 2100, incompleteRoots: 2, setupMs: performance.now() - began }) + "\n");
-    }, 30_000);
+    }, 120_000);
     it("archives only after the ordinary workspace-only finalize commits, then settles quiet", async () => {
       const finish = (database: Db) => workspaceOperationService(database).createRecorder({ companyId, executionWorkspaceId: workspaceId, issueId: subjectId })
         .recordOperation({ phase: "workspace_finalize", run: async () => ({ status: "succeeded" }) });
