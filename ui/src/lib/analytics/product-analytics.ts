@@ -1,10 +1,16 @@
-// Browser product-analytics helpers shared with deployment-managed plugins.
+// Browser product analytics (PostHog) for hosted Paperclip Cloud.
 //
-// Core no longer configures or loads posthog-js. An external plugin registers
-// its client through `PRODUCT_ANALYTICS_CLIENT_EVENT`; the event, identity,
-// consent, feature-flag, and privacy helpers below then use that client without
-// coupling Core to the plugin bundle. The legacy config-driven loader remains
-// available to focused tests, but no Core component mounts it.
+// This is the only module that talks to posthog-js. It runs only when the
+// signed-in session carries a `browserAnalytics` config, which the server
+// sends only for a cloud-managed instance with a PostHog project token and
+// `PAPERCLIP_POSTHOG_BROWSER_ENABLED=1`. Without a config nothing here runs
+// and posthog-js is never fetched.
+//
+// posthog-js is not an npm dependency of the board. It loads as PostHog's
+// browser script (`/static/array.js`) through the same-origin proxy, like the
+// extensions it loads itself (recorder, web vitals). So it is in no bundle
+// chunk, and self-hosted installs, which have no proxy, can never load it.
+// See `ProductAnalyticsGate.tsx` and `server/src/services/cloud-posthog-browser.ts`.
 //
 // To keep cold loads fast, posthog-js loads only after the page settles
 // (first paint, page reads finished, browser idle), or at a deadline.
@@ -123,7 +129,7 @@ export type ExternalProductAnalyticsRegistration = {
 };
 
 export type ProductAnalyticsOptions = {
-  /** Legacy config-driven loader override used by focused tests. */
+  /** Overridable for tests. Defaults to loading PostHog's script through the proxy. */
   load?: (config: BrowserAnalyticsConfig) => Promise<ProductAnalyticsClient>;
   /** Calls `start` when posthog-js may load; returns a cancel function. */
   schedule: (start: () => void) => () => void;
@@ -231,8 +237,8 @@ export function buildPostHogInitOptions(
     // Advertising click IDs in URLs are personal data.
     mask_personal_data_properties: true,
     before_send: scrubCapturedEvent,
-    // Features Core does not use. Plugin transports need not support their
-    // additional PostHog endpoints.
+    // Features we do not use. Off, so posthog-js only calls the endpoints the
+    // server proxy allows (server/src/routes/posthog-proxy.ts).
     disable_surveys: true,
     disable_product_tours: true,
     disable_web_experiments: true,
