@@ -7431,10 +7431,13 @@ export function isRaGradeGo(body: string): boolean {
   for (const line of body.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("**Release assurance")) continue;
-    const header = /^\*\*Release assurance[^:]*:\s*([^*]+?)(?:\*\*|$)/.exec(trimmed);
+    const header = /^\*\*Release assurance[^:*]*:\s*([^*]+?)(?:\*\*|$)/.exec(trimmed);
     if (!header) return false;
     const verdict = header[1]!.trim().toUpperCase();
-    return /^GO(?=\s|$)/.test(verdict);
+    // Only the complete verdict forms count: GO, GO WITH STATED RESIDUALS,
+    // either optionally pinned to a head. A verdict that continues past
+    // those forms (a comma, a later HOLD) is not a GO.
+    return /^GO(?:\s+WITH STATED RESIDUALS)?(?:\s+AT HEAD\s+\S+)?$/.test(verdict);
   }
   return false;
 }
