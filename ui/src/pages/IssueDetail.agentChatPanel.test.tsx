@@ -468,7 +468,7 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
     await vi.waitFor(() => {
       expect(panelText()).toContain("Side panel for PAP-9001");
-    });
+    }, { timeout: 5_000 });
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
   });

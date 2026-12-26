@@ -373,6 +373,7 @@ vi.mock("../context/SidebarContext", () => ({
 }));
 
 vi.mock("../context/BreadcrumbContext", () => ({
+  DOCUMENT_TITLE_SEPARATOR: " • ",
   useBreadcrumbs: () => ({
     setBreadcrumbs: mockSetBreadcrumbs,
     setBreadcrumbToolbar: mockSetBreadcrumbToolbar,
@@ -2134,13 +2135,13 @@ describe("IssueDetail", () => {
     expect(mockNavigate).not.toHaveBeenCalled();
     expect(mockIssuesApi.markRead).not.toHaveBeenCalled();
     const [breadcrumbs] = mockSetBreadcrumbs.mock.calls.at(-1)!;
-    expect(breadcrumbs).toEqual([{ label: "Chat" }]);
+    expect(breadcrumbs).toEqual([{ label: "Chat", documentTitle: "CodexCoder • Chat" }]);
     const updatedAgent = { ...agent, name: "Updated agent" };
     await act(async () => {
       renderIssueView(<TaskDetailSurface conversation={{ agent: updatedAgent, issue: canonical, ensureIssue: async () => canonical }} />);
     });
     await flushReact();
-    expect(mockSetBreadcrumbs.mock.calls.at(-1)![0]).toEqual([{ label: "Chat" }]);
+    expect(mockSetBreadcrumbs.mock.calls.at(-1)![0]).toEqual([{ label: "Chat", documentTitle: "Updated agent • Chat" }]);
 
   });
 
@@ -2833,7 +2834,7 @@ describe("IssueDetail", () => {
     const titleGroup = container.querySelector(
       '[data-slot="task-detail-title"]',
     );
-    const identifier = titleGroup?.querySelector(
+    const identifier = container.querySelector(
       '[data-slot="task-title-identifier"]',
     );
     const titleRow = titleGroup?.parentElement;
@@ -2841,7 +2842,7 @@ describe("IssueDetail", () => {
       '[data-slot="task-title-actions"]',
     );
     expect(titleGroup?.textContent?.replace(/\s+/g, " ").trim()).toBe(
-      "Issue detail smokePAP-1",
+      "Issue detail smoke",
     );
     expect(identifier?.textContent).toBe("PAP-1");
     expect(titleRow?.className).toContain("pr-8");
