@@ -7431,7 +7431,7 @@ export function isRaGradeGo(body: string): boolean {
   for (const line of body.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("**Release assurance")) continue;
-    const header = /^\*\*Release assurance[^:*]*:\s*([^*]+?)(?:\*\*|$)/.exec(trimmed);
+    const header = /^\*\*Release assurance(?: grade)?:\s*([^*]+?)(?:\*\*|$)/.exec(trimmed);
     if (!header) return false;
     const verdict = header[1]!.trim().toUpperCase();
     // Only the complete verdict forms count: GO, GO WITH STATED RESIDUALS,

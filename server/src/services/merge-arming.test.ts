@@ -551,6 +551,37 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     ], HEAD)).toBe("not-go");
   });
 
+  it("does not read GO from a header with text before the colon", () => {
+    for (const line of [
+      "**Release assurance HOLD** earlier verdict: GO",
+      "**Release assurance (last round: GO WITH STATED RESIDUALS, now: HOLD)**",
+      "**Release assurance HOLD, earlier verdict: GO**",
+      "**Release assurance ESCALATE, technical outcome: GO**",
+    ]) {
+      expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n${line}`)).toBe(false);
+    }
+  });
+
+  it("does not read GO from a verdict that continues past the complete forms", () => {
+    expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance: HOLD, earlier verdict: GO**`)).toBe(false);
+    expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance: GO at head cafe0000, now HOLD**`)).toBe(false);
+    expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance: GO WITH BLOCKING FINDINGS**`)).toBe(false);
+    expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance: GO at risk**`)).toBe(false);
+    expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance: GO* HOLD**`)).toBe(false);
+  });
+
+  it("takes the first grade header in a comment, not a later one", () => {
+    expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance: HOLD**\n**Release assurance: GO**`)).toBe(false);
+    expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance HOLD** **Release assurance: GO**`)).toBe(false);
+  });
+
+  it("matches the grade marker after other text on its line", () => {
+    expect(raGradeMarkerMatchesHead(`Regrade: <!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance: HOLD**`, HEAD)).toBe(true);
+    expect(evaluateRaGradeSignal([
+      { body: `Regrade: <!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance: HOLD**`, authorAssociation: "MEMBER", updatedAt: "2026-12-24T02:00:00Z" },
+    ], HEAD)).toBe("not-go");
+  });
+
   it("bounds and aborts a stalled comment response body", async () => {
     const signals: AbortSignal[] = [];
     mockGhFetch.mockImplementation((_url: string, init?: RequestInit) => {
@@ -6636,6 +6667,21 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
       const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
       expect(approval?.autoMergeDisarm).toMatchObject({ reason: "someone else's take-back" });
+    });
+
+    it.each([
+      ["an owner the record's owner ends with", "Other-TEA-Core", REPO],
+      ["a repo the record's repo ends with", OWNER, "other-paperclip"],
+    ])("an undo refuses to replace a take-back record of %s", async (_label, recordOwner, recordRepo) => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: recordOwner as string, repo: recordRepo as string, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "someone else's take-back", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: "x", state: "pending", dequeueRequired: true,
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("disarm-pending");
     });
 
     it("an undo on a second card is not refused by the first card's record", async () => {
