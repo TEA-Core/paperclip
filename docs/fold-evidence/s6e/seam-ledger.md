@@ -1,6 +1,6 @@
 # Slice 6e seam ledger
 
-Pinned to repaired fold revision `b9e492fa0624b5fb5c99674de4408478a64fd206`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
+Pinned to repaired fold revision `9dc68f109d6b7f570f7c437bac4a230249194fcb`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
 
 The first table is regenerated from the exact 183-path set identified against that plain merge: 92 conflicted paths and 91 unmatched-present paths. Current relations are recalculated against both parents and the plain tree, so later repairs and snapshot pruning are visible rather than inherited from the original review. Generated files, documents, tests, absent files, and production files each have a row. A separate six-row table records repair-only paths outside that historical set.
 
