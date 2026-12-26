@@ -364,6 +364,17 @@ export async function resolveActorSourceTrustStateForIssue(input: {
       : Promise.resolve(null),
   ]);
 
+  if (!agent) {
+    return {
+      kind: "low_trust_review",
+      sourceTrust: buildLowTrustSourceTrust({
+        issueId: input.issue.id,
+        runId: input.actor.runId ?? null,
+        agentId: input.actor.agentId,
+      }),
+    };
+  }
+
   if (input.actor.runId && (!run || run.agentId !== input.actor.agentId)) {
     // Fail closed on writes: an unknown or mismatched run cannot prove higher trust, so tag the write as quarantined.
     // Callers on read paths use `kind` via `isPositivelyLowTrustReaderForIssue` so unverifiable runs also fail closed.

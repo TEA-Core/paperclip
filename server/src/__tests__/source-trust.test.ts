@@ -336,6 +336,44 @@ describeEmbeddedPostgres("resolveActorSourceTrustForIssue", () => {
     });
   });
 
+  it("quarantines an acting agent from a different company", async () => {
+    const actorCompany = await createCompany();
+    const issueCompany = await createCompany();
+    const actorAgent = await createAgent(actorCompany.id);
+    const [issue] = await db
+      .insert(issues)
+      .values({
+        companyId: issueCompany.id,
+        title: "Cross-company actor issue",
+        status: "in_progress",
+        assigneeAgentId: actorAgent.id,
+      })
+      .returning();
+
+    const sourceTrust = await resolveActorSourceTrustForIssue({
+      db,
+      issue: {
+        id: issue!.id,
+        companyId: issueCompany.id,
+        projectId: null,
+        executionPolicy: null,
+      },
+      actor: {
+        actorType: "agent",
+        actorId: actorAgent.id,
+        agentId: actorAgent.id,
+        runId: null,
+      },
+    });
+
+    expect(sourceTrust).toMatchObject({
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "quarantined",
+      sourceIssueId: issue!.id,
+      sourceAgentId: actorAgent.id,
+    });
+  });
+
   it("surfaces denied trust policy resolution instead of treating it as higher trust", async () => {
     const company = await createCompany();
     const agent = await createAgent(company.id, {
