@@ -1501,13 +1501,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         className,
       )}
       onInputCapture={(event) => {
+        const inputType = event.nativeEvent instanceof InputEvent ? event.nativeEvent.inputType : "";
         if (
           !readOnly
+          && inputType.startsWith("delete")
           && event.target instanceof HTMLElement
           && event.target.closest('[contenteditable="true"]')
         ) {
-          // Actual input may be the editor's first change. An intentional clear
-          // must not be mistaken for its programmatic empty mount reset.
+          // Deletion input is an intentional clear, including mobile/input-only
+          // editing. An untyped programmatic mount reset must not disarm the guard.
           initialChildOnChangeRef.current = false;
         }
       }}
