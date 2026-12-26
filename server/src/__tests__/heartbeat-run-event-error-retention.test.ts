@@ -320,10 +320,15 @@ describeEmbeddedPostgres("heartbeat_run_events error column (embedded Postgres)"
       },
     });
     await appendHeartbeatRunEventBatch(db, [nativeSource(1, "native-first-error")]);
+    await db.update(heartbeatRuns).set({ nativeSourceCursors: { "native-source": 1 } }).where(eq(heartbeatRuns.id, runId));
     await appendHeartbeatRunEventBatch(db, [nativeSource(2, "native-continued-error"), nativeSource(3, "native-contiguous-error")]);
-    await db.transaction(async (tx) => {
-      await appendHeartbeatRunEventBatch(tx as unknown as ReturnType<typeof createDb>, [nativeSource(10, "native-gap-error")]);
+    const fallbackDb = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === "$client") return { ...target.$client, unsafe: undefined };
+        return Reflect.get(target, property, receiver);
+      },
     });
+    await appendHeartbeatRunEventBatch(fallbackDb, [nativeSource(10, "native-gap-error")]);
 
     const rows = await db.select({ message: heartbeatRunEvents.message, error: heartbeatRunEvents.error })
       .from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
