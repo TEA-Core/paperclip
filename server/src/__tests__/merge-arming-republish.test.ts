@@ -31,7 +31,6 @@ import {
   issues,
   projectWorkspaces,
   projects,
-  resetPostgresDatabase,
   type Db,
 } from "@paperclipai/db";
 import {
@@ -4750,11 +4749,12 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       const foreignHolder = createDb(foreignUrl, { maxConnections: 1 });
       const foreignWaiter = createDb(foreignUrl, { maxConnections: 1 });
       const foreignSleeper = createDb(foreignUrl, { maxConnections: 1 });
+      const ownCancelRequest = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: "paperclip-request-cancel" });
       const ownRequest = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: "paperclip-request-scope-control" });
       const ownHolder = createDb(tempDb!.connectionString, { maxConnections: 1 });
       const ownWaiter = createDb(tempDb!.connectionString, { maxConnections: 1 });
       const ownSleeper = createDb(tempDb!.connectionString, { maxConnections: 1 });
-      const clients = [foreignRequest, foreignHolder, foreignWaiter, foreignSleeper, ownRequest, ownHolder, ownWaiter, ownSleeper];
+      const clients = [foreignRequest, foreignHolder, foreignWaiter, foreignSleeper, ownCancelRequest, ownRequest, ownHolder, ownWaiter, ownSleeper];
       const foreignHold = Promise.withResolvers<void>();
       const ownHold = Promise.withResolvers<void>();
 
@@ -4816,6 +4816,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         expect(await countWaitingAdvisory()).toBe(0);
         expect(await countAdvisoryLocks()).toBe(0);
 
+        await ownCancelRequest.execute(sql`select 1`);
+        expect(await countRequestBackends()).toBe(0);
         await ownRequest.execute(sql`select 1`);
         ownHolderDone = holdAdvisoryLock(ownHolder, ownHold.promise);
         expect(await eventually(async () => (await readAdvisoryLocks(ownName)).granted === 1, 15_000)).toBe(true);
@@ -4825,6 +4827,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
           return activity.sleepers === 1 && activity.waiters === 0;
         }, 15_000)).toBe(true);
         // A granted holder is not a waiter; a sleeping backend is not lock-waiting.
+        expect(await countSleepers()).toBe(1);
         expect(await countWaitingAdvisory()).toBe(0);
         expect(await countWaitingOnLocks()).toBe(0);
         ownWaiterDone = holdAdvisoryLock(ownWaiter, Promise.resolve());
@@ -4852,7 +4855,14 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         ownHold.resolve();
         await Promise.allSettled([holderDone, waiterDone, sleeperDone, ownHolderDone, ownWaiterDone, ownSleeperDone]);
         await Promise.allSettled(clients.map((client) => client.$client.end({ timeout: 2 })));
-        await resetPostgresDatabase(adminUrl, foreignName);
+        const admin = createDb(adminUrl, { maxConnections: 1 });
+        try {
+          await admin.execute(sql`drop database if exists ${sql.identifier(foreignName)} with (force)`);
+          const [remaining] = await admin.$client<Array<{ count: number }>>`select count(*)::int as count from pg_database where datname = ${foreignName}`;
+          expect(remaining?.count).toBe(0);
+        } finally {
+          await admin.$client.end({ timeout: 2 });
+        }
       }
     }, 60_000);
 
