@@ -734,7 +734,7 @@ export function setupLiveEventsWebSocketServer(
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }
-    const delivery = createLiveEventDelivery({ socket, authorize: async (event, reads) => {
+    const delivery = createLiveEventDelivery({ socket, companyId: context.companyId, authorize: async (event, reads) => {
       // Upstream's read checks run first; the fork's per-recipient issue
       // visibility filter then withholds issue content this subscriber
       // cannot read. A failed lookup or filter error withholds the event

@@ -135,11 +135,15 @@ export async function createTaskThroughUi(input: {
   // The prompt-only composer generates a provisional title which the provider
   // can rename immediately. Bind the fixture to the actual creation response.
   await input.beforeDispatch?.();
+  const createButton = dialog.getByRole("button", { name: "Create task", exact: true });
+  // Rich-text paste updates React state asynchronously. Wait for the composer
+  // to accept the text before using the disabled button as an actionability wait.
+  await expect(createButton).toBeEnabled();
   const submittedAtMs = Date.now();
   const [response] = await Promise.all([
     input.page.waitForResponse(response => response.request().method() === "POST"
       && /^\/api\/companies\/[^/]+\/issues$/.test(new URL(response.url()).pathname)),
-    dialog.getByRole("button", { name: "Create task", exact: true }).click(),
+    createButton.click(),
   ]);
   expect(response.status()).toBe(201);
   const issue = await response.json() as { id: string; companyId: string; title: string; titleNeedsGeneration: boolean };

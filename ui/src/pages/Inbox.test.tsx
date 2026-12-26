@@ -839,7 +839,7 @@ describe("Inbox toolbar", () => {
       separator.querySelectorAll("[data-date-group-rule]").length === 2
     ))).toBe(true);
     expect(separators.every((separator) => (
-      separator.querySelector("[data-date-group-label]")?.classList.contains("text-muted-foreground/70")
+      separator.querySelector("[data-date-group-label]")?.className.includes("text-muted-foreground")
     ))).toBe(true);
 
     act(() => root.unmount());
@@ -2725,22 +2725,22 @@ describe("InboxIssueMetaLeading", () => {
     const statusIcon = Array.from(container.querySelectorAll("svg")).find((svg) =>
       (svg.getAttribute("style") ?? "").includes("--status-task-icon"),
     );
-    const liveBadge = container.querySelector('span[class*="px-1.5"][class*="bg-blue-500/10"]');
+    const liveBadge = Array.from(container.querySelectorAll("span.rounded-full")).find((node) => node.textContent === "Live");
     const liveBadgeLabel = Array.from(container.querySelectorAll("span")).find(
       // The pill chassis is a Badge (itself a span with textContent "Live");
       // the label is the inner span without the rounded-full chassis class.
       (node) => node.textContent === "Live" && node.className.includes("text-") && !node.className.includes("rounded-full"),
     );
-    const liveDot = container.querySelector('span[class*="bg-blue-500"]');
+    const liveDot = container.querySelector('span[class*="bg-blue-500"], span[class*="bg-interactive"]');
     const pulseRing = container.querySelector('span[class*="animate-pulse"]');
 
     expect(statusIcon).not.toBeUndefined();
     // Status accent stays visible — not neutralized to muted.
     expect(statusIcon?.getAttribute("class") ?? "").not.toContain("!text-muted-foreground");
     expect(liveBadge).not.toBeNull();
-    expect(liveBadge?.className).toContain("bg-blue-500/10");
+    expect(liveBadge?.className).toMatch(/bg-(?:blue-500\/10|info-surface)/);
     expect(liveBadgeLabel).not.toBeNull();
-    expect(liveBadgeLabel?.className).toContain("text-blue-600");
+    expect(liveBadgeLabel?.className).toMatch(/text-(?:blue-600|info)/);
     expect(liveDot).not.toBeNull();
     expect(pulseRing).not.toBeNull();
 

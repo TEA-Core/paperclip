@@ -36,8 +36,8 @@ test("the workflow generates a commitperclip bot token from TEA_CORE_APP_PRIVATE
 
 test("the PR step uses the bot token, not the blocked GITHUB_TOKEN", () => {
   const body = stepBody("Create or update pull request").join("\n");
-  assert.match(body, /GH_TOKEN:\s*\${{ steps\.bot-token\.outputs\.token }}/, "must use the generated bot token");
-  assert.doesNotMatch(body, /GH_TOKEN:\s*\${{ github\.token }}/, "must not create the PR with GITHUB_TOKEN");
+  assert.match(body, /^\s*GH_TOKEN:\s*\${{ steps\.bot-token\.outputs\.token }}/m, "must use the generated bot token");
+  assert.doesNotMatch(body, /^\s*GH_TOKEN:\s*\${{ github\.token }}/m, "must not create the PR with GITHUB_TOKEN");
 });
 
 test("the generated lockfile PR includes the required review sections", () => {

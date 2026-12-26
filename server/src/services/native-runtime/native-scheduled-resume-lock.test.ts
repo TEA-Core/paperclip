@@ -128,6 +128,20 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await readIssue(f.issueId)).toMatchObject({ executionRunId: f.runId, checkoutRunId: f.runId });
   });
 
+  it("keeps the task locks when a native resume becomes pending after the sweep precheck", async () => {
+    const f = await seed();
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    const beforeStaleLockClear = vi.fn(async (issueId: string) => {
+      if (issueId !== f.issueId) return;
+      await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", nextAttemptAt: new Date() })
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+    });
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(), beforeStaleLockClear }).sweepStaleIssueLocks();
+    expect(result.issueIds).not.toContain(f.issueId);
+    expect(await readIssue(f.issueId)).toMatchObject({ executionRunId: f.runId, checkoutRunId: f.runId });
+  });
+
   it("still clears a closed task's locks for a failed run with a scheduled resume", async () => {
     const f = await seed();
     await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, f.issueId));

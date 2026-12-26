@@ -64,6 +64,7 @@ export function createCancelStaleQueuedRun(deps: { writer: RunDispatchWriter }) 
     runId: string;
     companyId: string;
     expectedStatus: "queued" | "running";
+    issueId?: string;
     now?: Date;
     worktreeExecutionCutoff?: Date | null;
   }) => deps.writer.cancelStaleQueuedRun({ ...input, now: input.now ?? new Date() });

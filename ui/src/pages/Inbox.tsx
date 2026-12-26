@@ -12,7 +12,7 @@ import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
 import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
+import { deriveOriginatingActor, isHeartbeatRunVisibleInMine, runFailureSummaryLine } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { accessApi } from "../api/access";
@@ -27,6 +27,7 @@ import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { companyAgentsQuery } from "../lib/company-agents-query";
+import { companyLabelsQuery } from "../lib/company-labels-query";
 import { companyProjectsQuery } from "../lib/company-projects-query";
 import {
   BLOCKED_GROUP_OPTIONS,
@@ -324,14 +325,8 @@ type CreatorOption = {
   searchText?: string;
 };
 
-function firstNonEmptyLine(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const line = value.split("\n").map((chunk) => chunk.trim()).find(Boolean);
-  return line ?? null;
-}
-
 function runFailureMessage(run: HeartbeatRun): string {
-  return firstNonEmptyLine(run.error) ?? firstNonEmptyLine(run.stderrExcerpt) ?? "Run exited with an error.";
+  return runFailureSummaryLine(run) ?? "Run exited with an error.";
 }
 
 function approvalStatusLabel(status: Approval["status"]): string {
@@ -967,11 +962,8 @@ function StreamlinedInbox({
     enabled: !!selectedCompanyId,
   });
   const { data: labels } = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
+    ...companyLabelsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
   const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
@@ -1112,21 +1104,22 @@ function StreamlinedInbox({
     ...mineSnapshot.issues.map((issue) => issue.parentId).filter((id): id is string => Boolean(id)),
     ...mineSnapshot.failureRuns.map(readIssueIdFromRun).filter((id): id is string => Boolean(id)),
   ] : []), [tab, mineSnapshot]);
-  const { parentContextIds, failureContextIds, contextIssueIds } = useMemo(() => {
+  const { parentContextIds, failureContextIds, contextIssueIds, revealParentContextIds } = useMemo(() => {
     const sourceIssues = tab === "mine" ? mineIssuesRaw : touchedIssuesRaw;
     const loadedIds = new Set(sourceIssues.map((issue) => issue.id));
+    const allParentIds = new Set(sourceIssues.map((issue) => issue.parentId).filter((id): id is string => Boolean(id)));
     // Failure cards need interruption state even when their task is already in
     // the index. Parent captions only need index metadata.
     const failureIds = new Set((heartbeatRuns ?? []).map(readIssueIdFromRun)
       .filter((id): id is string => Boolean(id))
       .filter((id) => !bundledContextIds.has(id)));
-    const parentIds = new Set(sourceIssues.map((issue) => issue.parentId)
-      .filter((id): id is string => Boolean(id))
+    const parentIds = new Set([...allParentIds]
       .filter((id) => !loadedIds.has(id) && !failureIds.has(id) && !bundledContextIds.has(id)));
     return {
       parentContextIds: [...parentIds].sort(),
       failureContextIds: [...failureIds].sort(),
       contextIssueIds: new Set([...parentIds, ...failureIds]),
+      revealParentContextIds: [...allParentIds].sort(),
     };
   }, [tab, mineIssuesRaw, touchedIssuesRaw, heartbeatRuns, bundledContextIds]);
   const needsIssueContext = !!selectedCompanyId && contextIssueIds.size > 0 && tab !== "blocked"
@@ -2729,7 +2722,7 @@ function StreamlinedInbox({
       && query.queryKey.includes(selectedCompanyId), type: "active" });
   };
 
-  const revealScope = JSON.stringify([currentUserId, selectedCompanyId, tab, normalizedSearchQuery, issueFilters]);
+  const revealScope = JSON.stringify([currentUserId, selectedCompanyId, tab, normalizedSearchQuery, issueFilters, revealParentContextIds]);
   const [revealedScope, setRevealedScope] = useState<string | null>(() =>
     initialSourcesSettled && !listError ? revealScope : null,
   );

@@ -181,6 +181,12 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     const [agentOwned] = await db.insert(issueRecoveryActions).values(action(parked.id, { status: "active", outcome: null,
       cause: "workspace_validation_failed", wakePolicy: { type: "manual_repair_required" }, createdAt: old(), updatedAt: old() })).returning();
 
+    const visible = await attentionService(db, { now: () => alertClock }).list(companyId, {
+      userId: "board-user", all: true, allowUnscopedAll: true,
+    });
+    expect(visible.items.find(item => item.sourceKind === "recovery_action" && item.subject.id === agentOwned!.id))
+      .toMatchObject({ whyNow: expect.stringContaining("Workspace validation failed") });
+
     await createForkAttentionRetentionSweep(db, attentionService(db, { now: () => alertClock }), decisionRetentionService(db))();
 
     const rows = await db.select().from(decisionRetention).where(eq(decisionRetention.companyId, companyId));
@@ -609,6 +615,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       } else if (kind === "confirmation") await db.insert(issueThreadInteractions).values({ companyId, issueId: live.id,
         kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Still waiting" } });
     }
+    await db.execute(sql`analyze issues, issue_relations, workspace_operations`);
     statements.length = 0; parameterCounts.length = 0;
     captureBlockerPlan = kind === "completed";
     const batch = await issueService(db).listBlockerAttentionBatch(companyId, [root]);
@@ -626,8 +633,8 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
         }
         node.Plans?.forEach(visit);
       };
-      visit(rootPlan);
       process.stdout.write(JSON.stringify({ completedBlockerHistoryPlan: explain }) + "\n");
+      visit(rootPlan);
     }
     expect(batch.nodeCount).toBeLessThanOrEqual(BLOCKER_ATTENTION_MAX_NODES);
     expect(batch.edgeCount).toBeLessThanOrEqual(BLOCKER_ATTENTION_MAX_NODES * 2);
@@ -651,6 +658,11 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
   }));
 
   it("does not archive an unknown truncated blocker tree during its fresh check", async () => {
+    const service = attentionRetentionService(db);
+    // Register quiet before introducing the capped graph. The authoritative
+    // fresh load/check below still reads it; a second startup would only repeat
+    // the same catch-up work before asserting the unchanged quiet state.
+    await start(service); await quiet();
     const root = await insertIssue("blocked");
     await db.execute(sql`with blockers as (
       insert into issues (company_id, title, status, updated_at)
@@ -658,12 +670,12 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       from generate_series(1, 2100) n returning id)
       insert into issue_relations (company_id, issue_id, related_issue_id, type)
       select ${companyId}::uuid, id, ${root.id}::uuid, 'blocks' from blockers`);
-    const service = attentionRetentionService(db), page = await service.load({ companyId, sourceKind: "blocker_attention" });
+    const page = await service.load({ companyId, sourceKind: "blocker_attention" });
     const entry = page.rows!.find(row => row.rootId === root.id && row.variant === "terminal")!;
     expect(entry).toBeTruthy(); expect(await service.check(entry)).toBeNull();
     expect(await db.select().from(decisionRetention)).toHaveLength(0);
     expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(0);
-    await start(); await quiet();
+    await quiet();
   });
 
   function simulateRecorderLogStorage() {
@@ -708,12 +720,21 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     beforeEach(async () => {
       const began = performance.now();
       simulateRecorderLogStorage();
-      const roots = await Promise.all([insertIssue("blocked"), insertIssue("blocked")]);
-      rootIds = roots.map(root => root.id); workspaceId = randomUUID();
+      workspaceId = randomUUID();
       await db.execute(sql`insert into execution_workspaces (id, company_id, name, mode, strategy_type)
         values (${workspaceId}::uuid, ${companyId}::uuid, 'Pending shared export', 'shared', 'project_primary')`);
       await workspaceOperationService(db).createRecorder({ companyId, executionWorkspaceId: workspaceId })
         .recordOperation({ phase: "workspace_provision", run: async () => ({ status: "succeeded" }) });
+      const review = await insertIssue("in_review", { assigneeUserId: "board" });
+      await decisionRetentionService(db).setKeep({ ...mutation("review", review.id), keep: true });
+      const service = attentionRetentionService(db), load = service.load.bind(service); loadedScopes = [];
+      vi.spyOn(service, "load").mockImplementation((scope, signal) => { loadedScopes.push(scope); return load(scope, signal); });
+      // Start with the ordinary fixture, then introduce the large blocker graph.
+      // This case measures finalization, not duplicate registration catch-up over
+      // that graph; the separate history/plan cases pin the large graph reads.
+      await start(service); await quiet();
+      const roots = await Promise.all([insertIssue("blocked"), insertIssue("blocked")]);
+      rootIds = roots.map(root => root.id);
       await insertSharedWorkspaceHistory(workspaceId, sql`with history as (
         insert into issues (company_id, title, status, updated_at, execution_workspace_id)
         select ${companyId}::uuid, 'waiting-for-export-' || n, 'done', ${old().toISOString()}::timestamptz, ${workspaceId}::uuid
@@ -724,12 +745,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       const [subject] = await db.select({ id: issues.id }).from(issues)
         .where(and(eq(issues.companyId, companyId), eq(issues.status, "done"))).limit(1);
       subjectId = subject!.id;
-      const review = await insertIssue("in_review", { assigneeUserId: "board" });
-      await decisionRetentionService(db).setKeep({ ...mutation("review", review.id), keep: true });
-      const service = attentionRetentionService(db), load = service.load.bind(service); loadedScopes = [];
-      vi.spyOn(service, "load").mockImplementation((scope, signal) => { loadedScopes.push(scope); return load(scope, signal); });
       process.stdout.write(JSON.stringify({ incompleteFinalizePhase: "seeded", setupMs: performance.now() - began }) + "\n");
-      await start(service); await quiet();
       for (const rootId of rootIds) expect(await state("blocker_attention", rootId)).toBeNull();
       process.stdout.write(JSON.stringify({ incompleteFinalizeFixtureRows: 2100, incompleteRoots: 2, setupMs: performance.now() - began }) + "\n");
     }, 30_000);

@@ -976,6 +976,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
         sessionToken: session.token,
         tool: toolName,
         parameters: { owner: "external-org", repo: "public-repo", title: "Bug report" },
+        idempotencyKey: "github-unreachable-write",
       }).catch((err) => err);
       expect(precheckError).toMatchObject({ reasonCode: "github_repo_outside_app_installations" });
       expect(precheckError.message).toMatch(/not installed/i);
@@ -2135,6 +2136,31 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     expect(remoteHttpRequest).not.toHaveBeenCalled();
   });
 
+  it("checks a versioned local stdio approval before accepting it and before automatic dispatch", async () => {
+    const { id: companyId } = await createCompany(db);
+    const { id: agentId } = await createAgent(db, companyId);
+    const { run, issue } = await createIssueAndRun(db, companyId, agentId);
+    const { connection, catalogEntry } = await createLocalStdioMcpTool(db, companyId);
+    const connectionId = connection.id;
+    await allowAllToolsForAgent(db, companyId, agentId);
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: agentId });
+    await db.insert(toolPolicies).values({ companyId, name: "Ask before lookup", policyType: "require_approval", selectors: { connectionId } });
+    const gateway = createTestToolGatewayService(db);
+    const binding = { companyId, agentId, runId: run.id, issueId: issue.id };
+    const { token: sessionToken } = await gateway.createSession(binding);
+    const [tool] = await gateway.resolveRunTools({ ...binding, sessionToken, catalogEntryIds: [catalogEntry.id] });
+    await expect(gateway.executeTool({ sessionToken, runTarget: { ...binding, ref: tool!.ref }, parameters: { message: "echo" } }))
+      .rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+    const review = { companyId, actionRequestId: request!.id, actor: { userId: "board-user" } };
+    await db.update(toolCatalogEntries).set({ inputSchema: { type: "object" } }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    await expect(gateway.approveActionRequest(review)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    await db.update(toolActionRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(toolActionRequests.id, request!.id));
+    await gateway.approveActionRequest({ ...review, recoveringApprovedReview: true });
+    const [stored] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, request!.invocationId));
+    expect(stored).toMatchObject({ status: "failed", errorCode: "tool_definition_changed", startedAt: null });
+  });
+
   it("lists and executes connected local stdio MCP catalog tools through the gateway", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -3099,7 +3125,10 @@ rl.on("line", (line) => {
       expect(catalogRead).toBeGreaterThanOrEqual(0);
       expect(recorded.statements[catalogRead]).toContain("regexp_replace");
       expect(recorded.statementParams[catalogRead]).toEqual(expect.arrayContaining([
-        connectionPrefix, "read-item", collidingName.split(":")[1],
+        `${connectionPrefix.toLowerCase()}-0000-0000-0000-000000000000`,
+        `${connectionPrefix.toLowerCase()}-ffff-ffff-ffff-ffffffffffff`,
+        "read-item",
+        collidingName.split(":")[1],
       ]));
       for (const entry of [unicode, natural]) {
         await expect(call(list.find((tool) => tool.catalogEntryId === entry.id)!.name))
@@ -5129,6 +5158,80 @@ rl.on("line", (line) => {
     } finally {
       releaseApprovedExecution();
       await fake.close();
+    }
+  });
+
+  it("does not duplicate a shared rate admission when replaying a saved read", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({
+      body: {
+        jsonrpc: "2.0",
+        id: body?.id,
+        result: { content: [{ type: "text", text: "read ok" }] },
+      },
+    }));
+    try {
+      const tool = await createRemoteMcpTool(db, company.id, {
+        applicationKey: "saved-read-rate-app",
+        toolName: "kv_get",
+        riskLevel: "read",
+        url: remote.url,
+      });
+      const toolName = expectedConnectedToolName({
+        applicationKey: tool.application.applicationKey,
+        connectionId: tool.connection.id,
+        toolName: tool.catalogEntry.toolName,
+      });
+      await allowToolsForAgent(db, company.id, agent.id, [toolName]);
+      await db.insert(toolConnectionInstalls).values({
+        companyId: company.id,
+        connectionId: tool.connection.id,
+        targetType: "agent",
+        targetId: agent.id,
+      });
+      await db.insert(toolPolicies).values({
+        companyId: company.id,
+        name: "One read per window",
+        policyType: "rate_limit",
+        selectors: { connectionId: tool.connection.id },
+        config: { limit: 1, windowSeconds: 60 },
+      });
+      const gateway = createTestToolGatewayService(db);
+      const binding = { companyId: company.id, agentId: agent.id, runId: run.id, issueId: run.issueId };
+      const session = await gateway.createSession(binding);
+      const [resolvedTool] = await gateway.resolveRunTools({
+        ...binding,
+        sessionToken: session.token,
+        catalogEntryIds: [tool.catalogEntry.id],
+      });
+      const call = () => gateway.executeTool({
+        sessionToken: session.token,
+        runTarget: { ...binding, ref: resolvedTool!.ref },
+        parameters: { key: "same-read" },
+        idempotencyKey: "same-read-replay",
+      });
+      await expect(call()).resolves.toMatchObject({ status: "completed" });
+      const priorAuditIds = new Set((await db.select({ id: toolAccessAuditEvents.id })
+        .from(toolAccessAuditEvents)
+        .where(eq(toolAccessAuditEvents.connectionId, tool.connection.id))).map(row => row.id));
+      await expect(call()).resolves.toMatchObject({ status: "replayed" });
+
+      const replayAudits = (await db.select({ id: toolAccessAuditEvents.id, details: toolAccessAuditEvents.details })
+        .from(toolAccessAuditEvents)
+        .where(and(
+          eq(toolAccessAuditEvents.connectionId, tool.connection.id),
+          eq(toolAccessAuditEvents.action, "tool_access.policy_decision"),
+        )))
+        .filter(row => !priorAuditIds.has(row.id));
+      expect(replayAudits).toHaveLength(1);
+      const details = replayAudits[0]!.details as {
+        policyExplanation?: { consumedRateAdmissions?: unknown[] };
+      } | null;
+      expect(details?.policyExplanation?.consumedRateAdmissions ?? []).toEqual([]);
+    } finally {
+      await remote.close();
     }
   });
 

@@ -387,7 +387,14 @@ describe("SidebarProjects", () => {
 
     expect(projectLinkLabels(container)).toEqual(["Bravo", "Alpha", "Charlie"]);
     expect(container.querySelector('[data-testid="project-slot-project-b"]')).toBeTruthy();
-    expect(container.querySelector('[aria-roledescription="sortable"]')).toBeTruthy();
+    const projectList = container.querySelector(".contents > div");
+    expect(projectList).not.toBeNull();
+    await act(async () => {
+      projectList?.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-roledescription="sortable"]')).toBeTruthy();
+    });
   });
 
   it("uses plain project rows for top mode on mobile", async () => {

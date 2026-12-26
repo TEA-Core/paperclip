@@ -208,7 +208,7 @@ export async function cancelApprovalAndNotify(input: {
   }
 
   const reviewPath = approvalReviewPathWakes(db, heartbeat);
-  const linkedIssues = await issueApprovalService(db).listIssuesForApproval(approval.id);
+  const linkedIssues = await issueApprovalService(db).listIssuesForApproval(approval.id, { companyId: approval.companyId });
   const linkedIssueIds = linkedIssues.map((issue) => issue.id);
   const primaryIssueId = linkedIssueIds[0] ?? null;
   const lostReviewIssueIds = await reviewPath.lostReviewPathIssueIds(approval.companyId, linkedIssues);
@@ -473,9 +473,11 @@ export function approvalRoutes(
   router.get("/companies/:companyId/approvals", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const readConditionPromise = approvalReadSqlCondition(db, req.actor);
+    readConditionPromise.catch(() => {});
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     const status = req.query.status as string | undefined;
-    const result = await svc.list(companyId, status, await approvalReadSqlCondition(db, req.actor));
+    const result = await svc.list(companyId, status, await readConditionPromise);
     res.json(result.map((approval) => redactApprovalPayload(approval)));
   });
 
@@ -555,7 +557,7 @@ export function approvalRoutes(
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
     if (!(await assertApprovalAccessAllowed(req, res, approval.companyId))) return;
-    const issues = await issueApprovalsSvc.listIssuesForApproval(id);
+    const issues = await issueApprovalsSvc.listIssuesForApproval(id, { companyId: approval.companyId });
     res.json(issues);
   });
 
@@ -572,7 +574,7 @@ export function approvalRoutes(
     const { approval, applied } = await svc.approve(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
-      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
+      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
       const linkedIssueIds = linkedIssues.map((issue) => issue.id);
       const primaryIssueId = linkedIssueIds[0] ?? null;
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
@@ -637,7 +639,7 @@ export function approvalRoutes(
     const { approval, applied } = await svc.reject(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
-      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
+      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
       const linkedIssueIds = linkedIssues.map((issue) => issue.id);
       const primaryIssueId = linkedIssueIds[0] ?? null;
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
@@ -797,7 +799,7 @@ export function approvalRoutes(
     const id = req.params.id as string;
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
-    const comments = await svc.listComments(id);
+    const comments = await svc.listComments(id, { companyId: approval.companyId });
     res.json(comments);
   });
 

@@ -167,8 +167,9 @@ describe("batched run secret redaction", () => {
 
   function fixture(rows: unknown[]) {
     const where = vi.fn(async (_predicate: import("drizzle-orm").SQL | undefined) => rows);
-    const select = vi.fn((_columns: { contextSnapshot: import("drizzle-orm").SQL }) => ({ from: () => ({ where }) }));
-    return { registry: createRunSecretRedactionRegistry({ select } as unknown as Db), select, where };
+    const from = vi.fn((_source: unknown) => ({ where }));
+    const select = vi.fn((_columns: { contextSnapshot: import("drizzle-orm").SQL }) => ({ from }));
+    return { registry: createRunSecretRedactionRegistry({ select } as unknown as Db), select, from, where };
   }
 
   it("reads only registry JSON once for 200 runs and resolves shared secrets once", async () => {
@@ -234,7 +235,7 @@ describe("batched run secret redaction", () => {
     const sharedEntry = { fingerprintSha256: "shared-fp", material: { value: secret } };
     const onlyBEntry = { fingerprintSha256: "only-b-fp", material: { value: "only-b-secret" } };
     const dualBoundEntry = { fingerprintSha256: "dual-fp", material: { value: "dual-bound-secret" } };
-    const { registry, select, where } = fixture([
+    const { registry, select, from, where } = fixture([
       { contextIssueId: "issue-a", paperclipIssueId: null, contextSnapshot: { paperclipSecretRedactions: [sharedEntry] } },
       { contextIssueId: null, paperclipIssueId: "issue-b", contextSnapshot: { paperclipSecretRedactions: [sharedEntry, onlyBEntry] } },
       { contextIssueId: "issue-a", paperclipIssueId: "issue-c", contextSnapshot: { paperclipSecretRedactions: [dualBoundEntry] } },
@@ -249,10 +250,14 @@ describe("batched run secret redaction", () => {
     expect(resolveVersion).toHaveBeenCalledTimes(3);
 
     const dialect = new PgDialect();
-    const predicate = dialect.sqlToQuery(where.mock.calls[0][0]!);
-    expect(predicate.sql).toContain("jsonb_typeof");
-    expect(predicate.sql).toContain("jsonb_array_length");
-    expect(predicate.sql.toLowerCase()).toContain("union");
+    const sourceSql = [
+      ...from.mock.calls.map(([source]) => dialect.sqlToQuery(source as import("drizzle-orm").SQL).sql),
+      ...where.mock.calls.map(([predicate]) => dialect.sqlToQuery(predicate as import("drizzle-orm").SQL).sql),
+    ].join("\n");
+    expect(sourceSql).toContain("jsonb_typeof(hr_ctx.context_snapshot");
+    expect(sourceSql).toContain("jsonb_typeof(hr_legacy.context_snapshot");
+    expect(sourceSql).toContain("jsonb_array_length");
+    expect(sourceSql.toLowerCase()).toContain("union all");
 
     expect(redact("issue-a", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
       body: `${REDACTED_EVENT_VALUE} and only-b-secret and ${REDACTED_EVENT_VALUE}`,
@@ -269,10 +274,12 @@ describe("batched run secret redaction", () => {
     const { registry, where } = fixture([]);
     expect(await registry.redactionValuesForIssue("company-1", "issue-a")).toEqual([]);
     const dialect = new PgDialect();
-    const predicate = dialect.sqlToQuery(where.mock.calls[0][0]!);
-    expect(predicate.sql).toContain("jsonb_typeof");
-    expect(predicate.sql).toContain("jsonb_array_length");
-    expect(predicate.sql.toLowerCase()).toContain("union");
+    const sourceSql = where.mock.calls
+      .map(([predicate]) => dialect.sqlToQuery(predicate as import("drizzle-orm").SQL).sql)
+      .join("\n");
+    expect(sourceSql).toContain("jsonb_typeof");
+    expect(sourceSql).toContain("jsonb_array_length");
+    expect(sourceSql.toLowerCase()).toContain("union");
   });
 });
 

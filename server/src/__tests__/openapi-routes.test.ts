@@ -26,7 +26,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROUTES_DIR = path.resolve(__dirname, "../routes");
 
 const apiPrefixes: Record<string, string> = {
-  "smoke-lab.ts": "/api",
   "access.ts": "/api",
   "activity.ts": "/api",
   "adapters.ts": "/api",
@@ -57,7 +56,6 @@ const apiPrefixes: Record<string, string> = {
   "chat-channels.ts": "/api",
   "slack-tools.ts": "/api",
   "email.ts": "/api",
-  "cloud.ts": "/api/cloud",
   "cloud-inference.ts": "/api",
   "onboarding-telemetry.ts": "/api",
   "customer-success.ts": "/api/customer-success/v1",
@@ -2241,6 +2239,7 @@ const ISSUE_BOARD_ROUTES = [
   "POST /api/approvals/{id}/reject",
   "POST /api/approvals/{id}/request-revision",
   "GET /api/companies/{companyId}/attention",
+  "GET /api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap",
   "GET /api/companies/{companyId}/costs/quota-windows",
   "PATCH /api/agents/{agentId}/budgets",
   "PATCH /api/companies/{companyId}/budgets",
@@ -2796,8 +2795,8 @@ describe("openapi auth parity (SUP-14798)", () => {
     return security.some((req: Record<string, unknown>) => AGENT_BEARER in req);
   }
 
-  it("reproduces the issue's 50 board + 7 instance-admin closure counts", () => {
-    expect(ISSUE_BOARD_ROUTES).toHaveLength(50);
+  it("reproduces the issue's 51 board + 7 instance-admin closure counts", () => {
+    expect(ISSUE_BOARD_ROUTES).toHaveLength(51);
     expect(ISSUE_INSTANCE_ADMIN_ROUTES).toHaveLength(7);
     expect(DISCOVERED_BOARD_ROUTES).toHaveLength(10);
     expect(SUP16341_BOARD_ROUTES).toHaveLength(38);

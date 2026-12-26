@@ -24,6 +24,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -161,6 +162,13 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
       issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       defaultResponsibleUserId: "responsible-user",
       requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(authUsers).values({
+      id: "responsible-user", name: "Responsible User", email: "responsible@example.test",
+      createdAt: new Date(), updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: "responsible-user", membershipRole: "admin", status: "active",
     });
     loadAgentId = await seedAgent("Load", { maxConcurrentRuns: 50 });
   }
@@ -737,6 +745,31 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued));
     expect(run?.activeIdentityContextId ?? null).toBeNull();
     expect(await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, queued))).toEqual([]);
+  });
+
+  it("(l2b) an existing identity's explicit null responsible user does not fall back to the task", async () => {
+    await seedCompany();
+    await setCap(10);
+    const queued = await seedQueuedRun(await seedAgent("ExplicitNullIdentity"), "human_board");
+    const [before] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued));
+    const issueId = before!.contextSnapshot?.issueId as string;
+    await initializeRunIdentity(db, { companyId, runId: queued, issueId, responsibleUserId: null, cause: "legacy" });
+    const [initialized] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued));
+    expect(initialized!.responsibleUserId).toBeNull();
+    expect(initialized!.activeIdentityContextId).not.toBeNull();
+    await db.update(issues).set({ responsibleUserId: "user-B" }).where(eq(issues.id, issueId));
+
+    await heartbeat.resumeQueuedRuns();
+    await vi.waitFor(async () => {
+      const [current] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, queued));
+      expect(current?.status).toBe("running");
+    });
+
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued));
+    expect(after!.activeIdentityContextId).not.toBeNull();
+    expect(after!.responsibleUserId).toBeNull();
+    const identities = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, queued));
+    expect(identities.map(identity => identity.responsibleUserId)).toEqual([null]);
   });
 
   // ─── (m) round 2: a corrupt stored setting fails closed ──────────────────
@@ -1341,7 +1374,7 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
       principalId: "responsible-user",
       status: "active",
       membershipRole: "owner",
-    });
+    }).onConflictDoNothing();
     await ensureHumanRoleDefaultGrants(db, {
       companyId,
       principalId: "responsible-user",
@@ -1527,7 +1560,7 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
       principalId: "responsible-user",
       status: "active",
       membershipRole: "owner",
-    });
+    }).onConflictDoNothing();
     await ensureHumanRoleDefaultGrants(db, {
       companyId,
       principalId: "responsible-user",

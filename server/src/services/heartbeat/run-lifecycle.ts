@@ -1,5 +1,5 @@
-import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
-import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../non-retryable-preflight-failure-codes.js";
+export { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES };
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -165,7 +165,6 @@ import {
   buildHeartbeatRunStopMetadata,
   mergeHeartbeatRunStopMetadata,
 } from "../heartbeat-stop-metadata.js";
-import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../non-retryable-preflight-failure-codes.js";
 import {
   classifyRunLiveness,
   type RunLivenessClassificationInput,
@@ -309,8 +308,6 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "legacy.case_handoff_cleanup_verified",
 ];
 
-// Keep the set in the leaf module used by recovery without an import cycle.
-export { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES };
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never
 // started, so no agent could post an issue comment. The setup catch writes one

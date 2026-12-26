@@ -4,6 +4,7 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
+import type * as ReactRouterDom from "react-router-dom";
 import { AGENT_ADAPTER_TYPES, getEnvironmentCapabilities } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanyEnvironments } from "./CompanyEnvironments";
@@ -11,6 +12,18 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 
 const mockCompaniesApi = vi.hoisted(() => ({
   update: vi.fn(),
+}));
+const stopStatusMock = vi.hoisted(() => vi.fn());
+const emergencyStopMock = vi.hoisted(() => vi.fn());
+const emergencyResumeMock = vi.hoisted(() => vi.fn());
+const listMembersMock = vi.hoisted(() => vi.fn());
+const listAgentsMock = vi.hoisted(() => vi.fn());
+const listJoinRequestsMock = vi.hoisted(() => vi.fn());
+const listInvitesMock = vi.hoisted(() => vi.fn());
+
+vi.mock("react-router-dom", async (importOriginal) => ({
+  ...(await importOriginal<typeof ReactRouterDom>()),
+  useNavigate: () => vi.fn(),
 }));
 
 const mockAccessApi = vi.hoisted(() => ({
@@ -67,6 +80,11 @@ vi.mock("../api/instanceSettings", () => ({
 
 vi.mock("../api/secrets", () => ({
   secretsApi: mockSecretsApi,
+}));
+vi.mock("@/api/issues", () => ({
+  issuesApi: {
+    list: vi.fn().mockResolvedValue([]),
+  },
 }));
 
 vi.mock("../context/BreadcrumbContext", () => ({
@@ -167,6 +185,13 @@ describe("CompanyEnvironments", () => {
   beforeEach(() => {
     container = document.createElement("div");
     document.body.appendChild(container);
+    stopStatusMock.mockReset();
+    emergencyStopMock.mockReset();
+    emergencyResumeMock.mockReset();
+    listMembersMock.mockReset();
+    listAgentsMock.mockReset();
+    listJoinRequestsMock.mockReset();
+    listInvitesMock.mockReset();
 
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({
       enableEnvironments: true,
@@ -184,6 +209,9 @@ describe("CompanyEnvironments", () => {
       logoUrl: null,
       issuePrefix: "PAP",
     });
+    listAgentsMock.mockResolvedValue([]);
+    listJoinRequestsMock.mockResolvedValue([]);
+    listInvitesMock.mockResolvedValue({ invites: [], nextOffset: null });
   });
 
   afterEach(() => {
