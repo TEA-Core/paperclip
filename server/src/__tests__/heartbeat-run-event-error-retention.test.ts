@@ -6,6 +6,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import {
   boundHeartbeatRunEventPayloadForStorage,
   buildRunEventInsertValues,
@@ -288,5 +289,47 @@ describeEmbeddedPostgres("heartbeat_run_events error column (embedded Postgres)"
       .where(eq(heartbeatRunEvents.runId, runId));
     expect(row?.error).toBe(bigError);
     expect(row?.error!.length).toBeGreaterThan(PAYLOAD_STRING_BOUND);
+  });
+
+  it("retains errors through ordinary, continued, new, and fallback native append paths", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Append paths", issuePrefix: "AP" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Append writer", adapterType: "process", status: "running" });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "running",
+      contextSnapshot: { issueId: randomUUID() },
+    });
+
+    await appendHeartbeatRunEvent(db, {
+      companyId, runId, agentId, eventType: "log", level: "info", message: "ordinary", error: "ordinary-error",
+    });
+    const nativeSource = (sourceSeq: number, error: string) => ({
+      companyId, runId, agentId, eventType: "log", level: "info", message: `native-${sourceSeq}`, error,
+      nativeSource: {
+        sourceInstanceId: "native-source",
+        sourceEventId: `event-${sourceSeq}`,
+        sourceSeq,
+        protocolSchemaVersion: 1,
+        canonicalPayload: { sourceSeq },
+      },
+    });
+    await appendHeartbeatRunEventBatch(db, [nativeSource(1, "native-first-error")]);
+    await appendHeartbeatRunEventBatch(db, [nativeSource(2, "native-continued-error")]);
+    await appendHeartbeatRunEventBatch(db, [nativeSource(10, "native-gap-error")]);
+
+    const rows = await db.select({ message: heartbeatRunEvents.message, error: heartbeatRunEvents.error })
+      .from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    expect(rows).toEqual(expect.arrayContaining([
+      { message: "ordinary", error: "ordinary-error" },
+      { message: "native-1", error: "native-first-error" },
+      { message: "native-2", error: "native-continued-error" },
+      { message: "native-10", error: "native-gap-error" },
+    ]));
   });
 });
