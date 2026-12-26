@@ -908,7 +908,7 @@ async function runSerializedSuites(suites, shardIndex, shardCount) {
         ...parallelTests.map((test) => test.repoPath),
         "--pool=forks",
         "--isolate",
-        "--fileParallelism",
+        ...(workers > 1 ? ["--fileParallelism"] : ["--no-file-parallelism"]),
         `--maxWorkers=${workers}`,
       ],
       `serialized shard ${shardIndex + 1}/${shardCount}`,
@@ -1144,7 +1144,7 @@ try {
         : hasSharedTestDatabase
           ? ["--pool=forks", "--isolate", ...serializedServerVitestArgs]
           : options.mode === serializedModeName
-            ? ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("serialized")}`]
+            ? ["--pool=forks", "--isolate", ...(resolveWorkers("serialized") > 1 ? ["--fileParallelism"] : ["--no-file-parallelism"]), `--maxWorkers=${resolveWorkers("serialized")}`]
             : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("general")}`];
       await runVitest(["--project", project, ...serverArgs, ...selectedFiles],
         `selected ${project}: ${selectedFiles.length} files`, true);
