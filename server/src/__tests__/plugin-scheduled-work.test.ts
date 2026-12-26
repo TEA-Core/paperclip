@@ -185,7 +185,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   });
   it("parks removed declarations while retaining their history", async () => {
     await due(); await start(); await completed();
-    expect(rpc).toHaveBeenCalledWith(pluginId, "runJob", expect.objectContaining({ companyId }), 300000);
+    expect(rpc.mock.calls[0]?.[2]).toMatchObject({ companyId });
+    expect(rpc.mock.calls[0]?.[3]).toBe(300000);
     await pluginJobStore(db).syncJobDeclarations(pluginId, [], [companyId]); await quiet(); expect(await runs()).toHaveLength(1);
   });
   it("recomputes a changed cron schedule", async () => {

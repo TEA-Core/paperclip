@@ -976,6 +976,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
         sessionToken: session.token,
         tool: toolName,
         parameters: { owner: "external-org", repo: "public-repo", title: "Bug report" },
+        idempotencyKey: "github-unreachable-write",
       }).catch((err) => err);
       expect(precheckError).toMatchObject({ reasonCode: "github_repo_outside_app_installations" });
       expect(precheckError.message).toMatch(/not installed/i);
@@ -5157,6 +5158,62 @@ rl.on("line", (line) => {
     } finally {
       releaseApprovedExecution();
       await fake.close();
+    }
+  });
+
+  it("does not duplicate a shared rate admission when replaying a saved read", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({
+      body: {
+        jsonrpc: "2.0",
+        id: body?.id,
+        result: { content: [{ type: "text", text: "read ok" }] },
+      },
+    }));
+    try {
+      const tool = await createRemoteMcpTool(db, company.id, {
+        applicationKey: "saved-read-rate-app",
+        toolName: "kv_get",
+        riskLevel: "read",
+        url: remote.url,
+      });
+      const toolName = expectedConnectedToolName({
+        applicationKey: tool.application.applicationKey,
+        connectionId: tool.connection.id,
+        toolName: tool.catalogEntry.toolName,
+      });
+      await allowToolsForAgent(db, company.id, agent.id, [toolName]);
+      await db.insert(toolPolicies).values({
+        companyId: company.id,
+        name: "One read per window",
+        policyType: "rate_limit",
+        selectors: { connectionId: tool.connection.id },
+        config: { limit: 1, windowSeconds: 60 },
+      });
+      const gateway = createTestToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+      const call = () => gateway.executeTool({
+        sessionToken: session.token,
+        tool: toolName,
+        parameters: { key: "same-read" },
+        idempotencyKey: "same-read-replay",
+      });
+      await expect(call()).resolves.toMatchObject({ status: "completed" });
+      await expect(call()).resolves.toMatchObject({ status: "replayed" });
+
+      const [replayAudit] = await db.select({ details: toolAccessAuditEvents.details })
+        .from(toolAccessAuditEvents)
+        .where(eq(toolAccessAuditEvents.connectionId, tool.connection.id))
+        .orderBy(desc(toolAccessAuditEvents.createdAt))
+        .limit(1);
+      const details = replayAudit?.details as {
+        policyExplanation?: { consumedRateAdmissions?: unknown[] };
+      } | null | undefined;
+      expect(details?.policyExplanation?.consumedRateAdmissions ?? []).toEqual([]);
+    } finally {
+      await remote.close();
     }
   });
 

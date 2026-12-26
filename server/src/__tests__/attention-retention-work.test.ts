@@ -181,6 +181,12 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     const [agentOwned] = await db.insert(issueRecoveryActions).values(action(parked.id, { status: "active", outcome: null,
       cause: "workspace_validation_failed", wakePolicy: { type: "manual_repair_required" }, createdAt: old(), updatedAt: old() })).returning();
 
+    const visible = await attentionService(db, { now: () => alertClock }).list(companyId, {
+      userId: "board-user", all: true, allowUnscopedAll: true,
+    });
+    expect(visible.items.find(item => item.sourceKind === "recovery_action" && item.subject.id === agentOwned!.id))
+      .toMatchObject({ whyNow: expect.stringContaining("Workspace validation failed") });
+
     await createForkAttentionRetentionSweep(db, attentionService(db, { now: () => alertClock }), decisionRetentionService(db))();
 
     const rows = await db.select().from(decisionRetention).where(eq(decisionRetention.companyId, companyId));

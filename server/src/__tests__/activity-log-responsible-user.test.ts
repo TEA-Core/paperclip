@@ -255,9 +255,10 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Run header guard", issuePrefix: `H${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Run owner", adapterType: "process", status: "idle" });
-    await db.insert(issues).values({ id: issueId, companyId, title: "User status update", status: "todo" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "User status update", status: "todo",
+      responsibleUserId: "issue-owner" });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded",
-      contextSnapshot: { issueId } });
+      responsibleUserId: "run-owner", contextSnapshot: { issueId } });
 
     await logActivitiesBatch(db, [activityInput({
       companyId,
@@ -269,9 +270,9 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
       runId,
     })], []);
 
-    const [stored] = await db.select({ runId: activityLog.runId }).from(activityLog)
+    const [stored] = await db.select({ runId: activityLog.runId, responsibleUserId: activityLog.responsibleUserId }).from(activityLog)
       .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId)));
-    expect(stored?.runId).toBeNull();
+    expect(stored).toEqual({ runId: null, responsibleUserId: "issue-owner" });
   });
 
   it("reuses a supplied redactor and skips nested savepoints when persistActivity runs inside a PgTransaction", async () => {
