@@ -1,6 +1,6 @@
 # Fold slice 6e deviations
 
-Pinned through repair commit `dcf0d3ea51dfc50e12e6a534f5c24581eb2f67b1`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
+Pinned through repair commit `023f97abc8cd1b6cdb87cfe75f4b4a6f5bba8c8c`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
 
 ## Forward commits
 
@@ -31,6 +31,7 @@ Pinned through repair commit `dcf0d3ea51dfc50e12e6a534f5c24581eb2f67b1`. The ori
 | `90154f9dd725db0a4aa50a927eb5545d1b550fe4` | Repair prepared-query test doubles and hidden server-shard fixtures without weakening assertions. |
 | `8d2104464e25e26e5ffbe10f4a427f9f4f1885c2` | Pin the merged app-catalog query budget; exact-head run 51967842500 passed before the later assurance findings. |
 | `dcf0d3ea51dfc50e12e6a534f5c24581eb2f67b1` | Repair deleted-agent badges, canonical failure codes, retry locks, explicit-null identities, snapshot lineage, deterministic plugin sync, reached-only blocker work, and missing fix-check/browser assertions. |
+| `023f97abc8cd1b6cdb87cfe75f4b4a6f5bba8c8c` | Repair the exact-head runner task-creation failure: an untyped programmatic input no longer disarms the rich editor's initial empty-reset guard. The new ordering test failed before the production edit; all 107 editor tests pass after it. |
 
 ## Previously undeclared production changes
 
