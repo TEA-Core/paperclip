@@ -484,10 +484,9 @@ describe("merge-arm gate labels and RA marker parsing", () => {
     ]);
   });
 
-  it("treats a marker whose grade header cannot be read as not a GO, even when an older GO exists", () => {
+  it("treats a marker whose grade header cannot be read as not a GO, even when a GO line follows it", () => {
     const comments = [
-      { body: marker("GO"), authorAssociation: "MEMBER", updatedAt: "2026-12-24T01:00:00Z" },
-      { body: `<!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance GO**`, authorAssociation: "MEMBER", updatedAt: "2026-12-24T02:00:00Z" },
+      { body: `<!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance HOLD**\n**Release assurance: GO**`, authorAssociation: "MEMBER", updatedAt: "2026-12-24T02:00:00Z" },
     ];
     expect(evaluateRaGradeSignal(comments, HEAD)).toBe("not-go");
   });
@@ -5056,6 +5055,14 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(graphqlBodies.some((body) => body.includes("dequeuePullRequest"))).toBe(true);
     });
 
+    it("refuses when a HOLD marker has no space before the closing arrow", async () => {
+      const issueId = await insertGateCard();
+      gateRoutes([{ body: `<!-- ra-grade:${GATE_HEAD8}-->\n**Release assurance: HOLD**`, author_association: "MEMBER", updated_at: "2026-12-24T02:00:00Z" }]);
+      const outcome = await armMergeOnApproval(db, companyId, issueId, { ...armDecision }, null, { expectedHeadOid: GATE_HEAD });
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("ra-grade");
+    });
+
     it("arms a grade-required card when the newest trusted marker is a GO", async () => {
       const issueId = await insertGateCard({ "grade-required": "true" });
       gateRoutes([
@@ -6558,6 +6565,24 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(outcome.message).toContain("disarm-pending");
     });
 
+    it.each([
+      ["owner that is the start of the certified owner", "TEA", REPO],
+      ["repo that is the start of the certified repo", OWNER, "paper"],
+    ])("an undo refuses to replace a take-back record of an %s", async (_label, recordOwner, recordRepo) => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: recordOwner as string, repo: recordRepo as string, number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "someone else's take-back", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: "x", state: "pending", dequeueRequired: true,
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("disarm-pending");
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const approval = (row?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      expect(approval?.autoMergeDisarm).toMatchObject({ reason: "someone else's take-back" });
+    });
+
     it("an undo on a second card is not refused by the first card's record", async () => {
       const firstId = await insertGateCard();
       await recordPendingAutoMergeDisarm(db, companyId, firstId, {
@@ -7035,6 +7060,39 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
 
       expect(armingOutcome.kind).toBe("skipped");
       expect(mergeQueries).toEqual([]);
+    });
+    it("does not direct-merge when a HOLD marker appears before the merge retry", async () => {
+      const issueId = await insertApprovedCardWithPublishedHead(PUBLISHED_HEAD);
+      const mergeQueries: string[] = [];
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === `https://api.github.com/repos/${OWNER}/${REPO}/issues/125/comments?per_page=100&page=1`) {
+          return mergeQueries.length > 0
+            ? { ok: true, status: 200, json: async () => [{ body: `<!-- ra-grade:${PUBLISHED_HEAD.slice(0, 8)} -->\n**Release assurance: HOLD**`, author_association: "MEMBER", updated_at: "2026-12-24T02:00:00Z" }], headers: new Headers() } as unknown as Response
+            : { ok: true, status: 200, json: async () => [], headers: new Headers() } as unknown as Response;
+        }
+        if (url === GRAPHQL_URL) {
+          const query = String(JSON.parse((init?.body as string) ?? "{}").query ?? "");
+          if (query.includes("mergePullRequest")) {
+            mergeQueries.push(query);
+            return { ok: false, status: 502, json: async () => ({}) } as unknown as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({ errors: [{ message: "Pull request Pull request is in clean status" }] }) } as unknown as Response;
+        }
+        if (url === REPO_URL) {
+          return { ok: true, status: 200, json: async () => ({ default_merge_method: "merge" }) } as unknown as Response;
+        }
+        throw new Error(`unmocked ghFetch URL: ${url}`);
+      });
+
+      const armingOutcome = await armMergeOnApproval(
+        db, companyId, issueId,
+        { stageId: "stage-a", stageType: "review", outcome: "approved", body: "LGTM" },
+        certifiedPr,
+        { expectedHeadOid: PUBLISHED_HEAD },
+      );
+
+      expect(armingOutcome.kind).not.toBe("armed");
+      expect(mergeQueries).toHaveLength(1);
     });
     it("does not direct-merge a head that carries a board-release confirmation", async () => {
       const issueId = await insertApprovedCardWithPublishedHead(VERIFIED_HEAD);
@@ -7553,6 +7611,23 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
           await opening.settleEnable({ success: false, error: "Resource not accessible", status: 403, mayHaveApplied: false });
 
           expect(await disarmRecord(issueId)).toMatchObject({ since: newerSince, dequeueRequired: true, reason: "operator undo during an in-flight arm" });
+        });
+
+        it("a first arm settling after a take-back and a second arm does not erase the second record", async () => {
+          const { issueId } = await seedAuthorityCard();
+          const guard = await createAuthorityGuard(db, companyId, issueId, { requireApprovedLadder: true, headSha: AUTH_HEAD });
+          const first = await openArmRecord(db, companyId, issueId, { owner: OWNER, repo: REPO, number: 125 }, "test", "PR_node_125", AUTH_HEAD, guard);
+          if (!first.ok) throw new Error(first.message);
+          // The sweep takes the first arm back and clears its record; a second arm opens.
+          await compareAndWriteAutoMergeDisarm(db, companyId, issueId, first.generation, null);
+          const second = await openArmRecord(db, companyId, issueId, { owner: OWNER, repo: REPO, number: 125 }, "test", "PR_node_125", AUTH_HEAD, guard);
+          if (!second.ok) throw new Error(second.message);
+          const secondRecord = await disarmRecord(issueId);
+
+          await first.settleEnable({ success: false, error: "Resource not accessible", status: 403, mayHaveApplied: false });
+          await first.forget();
+
+          expect(await disarmRecord(issueId)).toMatchObject({ since: secondRecord?.since });
         });
 
         it("refuses a second arm while the card holds a record", async () => {
