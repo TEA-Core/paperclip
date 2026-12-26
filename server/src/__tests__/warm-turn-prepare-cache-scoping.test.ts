@@ -16,12 +16,13 @@ import {
   toolProfileEntries,
   toolProfiles,
 } from "@paperclipai/db";
+import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
 import * as agentObservability from "../services/agent-observability.js";
 import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
 import * as agentInstructionsPolicy from "../services/agent-instructions-policy.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import { bindHeartbeatRunnerHomeMode } from "../services/heartbeat/execution-configuration.js";
-import { prefetchHeartbeatWarmExecutionConfiguration } from "../services/heartbeat/warm-prepare-speculation.js";
+import { prefetchHeartbeatWarmExecutionConfiguration, resolveWarmPrepareInputState } from "../services/heartbeat/warm-prepare-speculation.js";
 import { secretService } from "../services/secrets.js";
 import {
   WarmTurnPrepareCache,
@@ -787,7 +788,8 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       cleanup: earlyFailCleanup,
     } as never);
 
-    const earlySpec = prefetchHeartbeatWarmExecutionConfiguration(db, {
+    expect(cache.has({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId })).toBe(true);
+    const earlyInput = {
       run: turn1.run,
       agent: agentRow!,
       issueId: f.issueId,
@@ -799,19 +801,23 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       sourceWorkspaceConfig: agentRow!.adapterConfig as Record<string, unknown>,
       aiBinding,
       policy: {
-        trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+        trustPreset: { kind: "standard" as const, preset: "standard" as const, boundary: null, sourcePresets: {} },
         useIsolatedTaskDirectory: false,
         explicitTaskDirectory: false,
-        requestedExecutionWorkspaceMode: "agent_default",
+        requestedExecutionWorkspaceMode: "agent_default" as const,
       },
       environment: {
-        selectedEnvironmentId: null,
-        selectedEnvironmentForConfig: null,
+        selectedEnvironmentId: f.environment.id,
+        selectedEnvironmentForConfig: f.environment as never,
         persistedNativeExecutionInput: null,
       },
       warmPrepareCache: cache,
       bindHomeMode: bindHeartbeatRunnerHomeMode,
-    });
+      isCloudTrial: isAgentUsingCloudTrialInference(agentRow!.runtimeConfig),
+    };
+    const warmInput = resolveWarmPrepareInputState(earlyInput);
+    expect(warmInput.warmIneligibilityReason).toBeNull();
+    const earlySpec = prefetchHeartbeatWarmExecutionConfiguration(db, earlyInput);
     expect(earlySpec).not.toBeNull();
 
     const instructionsSpy = vi
@@ -846,14 +852,14 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       sourceWorkspaceConfig: agentRow!.adapterConfig as Record<string, unknown>,
       aiBinding,
       policy: {
-        trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+        trustPreset: { kind: "standard" as const, preset: "standard" as const, boundary: null, sourcePresets: {} },
         useIsolatedTaskDirectory: false,
         explicitTaskDirectory: false,
-        requestedExecutionWorkspaceMode: "agent_default",
+        requestedExecutionWorkspaceMode: "agent_default" as const,
       },
       environment: {
-        selectedEnvironmentId: null,
-        selectedEnvironmentForConfig: null,
+        selectedEnvironmentId: f.environment.id,
+        selectedEnvironmentForConfig: f.environment as never,
         persistedNativeExecutionInput: null,
       },
       warmPrepareCache: cache,

@@ -30734,15 +30734,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             select query from pg_stat_activity
             where datname = current_database()
               and ${settlementPid} = any(pg_blocking_pids(pid))
-              and (query like 'insert into "chat_deliveries"%'
-                or (query like 'select %' and query like '%"chat_endpoints"%for %update%'))
           `)) as unknown as Array<{ query: string }>;
           expect(rows).toHaveLength(1);
           blockedQuery = rows[0]!.query;
         });
-        // The old order waits at the delivery unique index while owning the
-        // endpoint; endpoint-first settlement instead makes admission wait at
-        // its endpoint lock. Both are real, observed PostgreSQL dependencies.
+        // Admission may wait on the endpoint, conversation, or delivery row
+        // depending on the merged lock order. Read the real blocked statement
+        // rather than assuming one of those orders.
         console.info("duplicate settlement blocked statement", blockedQuery);
         releaseSettlement();
         const outcomes = await Promise.all([first, duplicate]);

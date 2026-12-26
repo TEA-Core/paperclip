@@ -278,12 +278,13 @@ export function recoveryObservabilityService(db: Db) {
       db.execute(sql`
         SELECT
           to_char(date_trunc('week', ${issueRecoveryActions.createdAt} AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS week_start,
-          count(*)::int AS actions
+          count(DISTINCT (${issueRecoveryActions.sourceIssueId}, ${issueRecoveryActions.fingerprint}))::int AS incidents,
+          count(*)::int AS action_rows
         FROM ${issueRecoveryActions}
         WHERE ${issueRecoveryActions.companyId} = ${companyId}
           AND ${issueRecoveryActions.createdAt} >= ${sinceIso}::timestamptz
         GROUP BY week_start
-      `) as unknown as Promise<Iterable<{ week_start: string; actions: number | string }>>,
+      `) as unknown as Promise<Iterable<{ week_start: string; incidents: number | string; action_rows: number | string }>>,
       db.execute(sql`
         SELECT
           ${issueRecoveryActions.cause} AS cause,
@@ -332,7 +333,11 @@ export function recoveryObservabilityService(db: Db) {
     const runsByWeek = new Map<string, number>();
     for (const row of runRows) runsByWeek.set(String(row.week_start), Number(row.runs));
     const actionsByWeek = new Map<string, number>();
-    for (const row of weeklyActionRows) actionsByWeek.set(String(row.week_start), Number(row.actions));
+    const incidentsByWeek = new Map<string, number>();
+    for (const row of weeklyActionRows) {
+      actionsByWeek.set(String(row.week_start), Number(row.action_rows));
+      incidentsByWeek.set(String(row.week_start), Number(row.incidents));
+    }
 
     const byCause: RecoveryCauseGroup[] = Array.from(causeRows).map((row) => ({
       cause: String(row.cause),
@@ -346,7 +351,7 @@ export function recoveryObservabilityService(db: Db) {
     const weekly: WeeklyRecoveryRate[] = Array.from({ length: weeks }, (_, index) => {
       const weekStart = utcWeekStart(now, weeks - 1 - index).toISOString().slice(0, 10);
       const runs = runsByWeek.get(weekStart) ?? 0;
-      const recoveryActions = actionsByWeek.get(weekStart) ?? 0;
+      const recoveryActions = incidentsByWeek.get(weekStart) ?? 0;
       return {
         weekStart,
         runs,

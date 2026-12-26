@@ -1735,16 +1735,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     // A durable authentication card owns recovery. Uncarded provider access
     // failures also wait for the user. The caller can predate classification.
     if (!promotionOnly && !options.suppressImmediateRecovery) {
-      const [source] = await db.select({
-        errorCode: heartbeatRuns.errorCode,
-        livenessState: heartbeatRuns.livenessState,
-        resultJson: sql<Record<string, unknown>>`jsonb_build_object(
-          'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
-          'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
-        )`,
-      }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
-      ));
+      const [source] = await releaseSourceRunStatement(db).execute({
+        runId: run.id,
+        companyId: run.companyId,
+      });
       if (isAiAuthenticationBlocked(source) || isProviderAccessRecoverySuppressed(source)) {
         options = { ...options, suppressImmediateRecovery: true };
       }
@@ -3790,6 +3784,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           logger.error({ err, runId: run.id, issueId }, "failed to promote wakes held behind a finished run");
         }
       }
+    }
+    if (!promotionOnly) {
       const [completed] = await releaseCompletedRunStatement(db).execute({
         runId: run.id,
         companyId: run.companyId,

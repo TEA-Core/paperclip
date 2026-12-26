@@ -535,7 +535,7 @@ const deferredLatestIssueRunStatement = preparedStatement<any, Db>((db) =>
 
 const deferredInterruptedQueuesStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
   db
-    .select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
+    .select({ run: heartbeatRuns })
     .from(agentWakeupRequests)
     .innerJoin(heartbeatRuns, and(
       sql`${heartbeatRuns.resultJson}->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text`,
@@ -5548,24 +5548,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Normal admission still checks process ownership, leases, pauses, and scope.
     // Fold D9: select the whole run row; the fork's in-file releaseIssueExecutionAndPromote needs
     // more than upstream's { id, companyId }.
-    const interruptedQueues = await db
-      .select({ run: heartbeatRuns })
-      .from(agentWakeupRequests)
-      .innerJoin(heartbeatRuns, and(
-        sql`${heartbeatRuns.resultJson}->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text`,
-        eq(heartbeatRuns.companyId, agentWakeupRequests.companyId),
-        eq(heartbeatRuns.agentId, agentWakeupRequests.agentId),
-      ))
-      .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
-      .where(and(
-        scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
-        scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-        sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
-        sql`${heartbeatRuns.status} = 'cancelled'`,
-        sql`${heartbeatRuns.runtimeMode} = 'legacy'`,
-        eq(companies.status, "active"),
-        cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
-      ));
+    const interruptedQueues = usePrepared
+      ? await deferredInterruptedQueuesStatements(db, scopeShape).execute(scopeParams)
+      : await db
+        .select({ run: heartbeatRuns })
+        .from(agentWakeupRequests)
+        .innerJoin(heartbeatRuns, and(
+          sql`${heartbeatRuns.resultJson}->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text`,
+          eq(heartbeatRuns.companyId, agentWakeupRequests.companyId),
+          eq(heartbeatRuns.agentId, agentWakeupRequests.agentId),
+        ))
+        .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
+        .where(and(
+          scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
+          scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
+          sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+          sql`${heartbeatRuns.status} = 'cancelled'`,
+          sql`${heartbeatRuns.runtimeMode} = 'legacy'`,
+          eq(companies.status, "active"),
+          cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+        ));
     for (const { run } of interruptedQueues) {
       await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }).catch((err) => {
         scope.onError?.(err);

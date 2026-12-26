@@ -50,7 +50,7 @@ export function agentObservabilityRoutes(db: Db, options: { deploymentMode?: str
     await service.remove(companyId, userId, req.body.expectedRevision, boardApiKeyId);
     res.json({ canManage: true, settings: null });
   });
-  router.post("/companies/:companyId/observability", validate(agentObservabilityRevisionSchema), async (req, res) => {
+  router.post("/companies/:companyId/observability/test", validate(agentObservabilityRevisionSchema), async (req, res) => {
     const { companyId, userId, boardApiKeyId } = assertObservabilityBoardAccess(req);
     const revision = req.body.expectedRevision as string;
     const resolved = await service.resolve(companyId, { forTest: true, expectedRevision: revision, userId });

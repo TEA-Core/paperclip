@@ -432,9 +432,9 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     await attentionService(db).list(company.companyId, options);
     const list = await metered(() => attentionService(db).list(company.companyId, options));
     const summary = await metered(() => attentionService(db).summary(company.companyId, options));
-    // The merged set-based queue/enrichment plan uses 52 list and 37 summary
+    // The merged set-based queue/enrichment plan uses 47 list and 37 summary
     // statements; the 1/10/100-card cold-feed bound below rejects N+1 growth.
-    expect(list.statements).toBe(52);
+    expect(list.statements).toBe(47);
     expect(summary.statements).toBe(37);
 
     meter.startLog();

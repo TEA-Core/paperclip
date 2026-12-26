@@ -232,6 +232,7 @@ export function attentionRoutes(
       actorId: actor.actorId,
       agentId: actor.agentId,
       runId: actor.runId,
+      boardApiKeyId: actor.boardApiKeyId,
       action: "attention.prioritization_reset",
       entityType: "company",
       entityId: companyId,

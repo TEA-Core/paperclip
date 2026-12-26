@@ -156,10 +156,10 @@ describeEmbeddedPostgres("recovery observability parallel wave", () => {
     const { companyId } = await seedCompany("EMP1");
     const report = await recoveryObservabilityService(db).report(companyId, { now, weeks: 4 });
     expect(report.weekly).toEqual([
-      { weekStart: "2026-06-22", runs: 0, recoveryActions: 0, ratePercent: 0 },
-      { weekStart: "2026-06-29", runs: 0, recoveryActions: 0, ratePercent: 0 },
-      { weekStart: "2026-07-06", runs: 0, recoveryActions: 0, ratePercent: 0 },
-      { weekStart: "2026-07-13", runs: 0, recoveryActions: 0, ratePercent: 0 },
+      { weekStart: "2026-06-22", runs: 0, recoveryActions: 0, recoveryActionRows: 0, ratePercent: 0 },
+      { weekStart: "2026-06-29", runs: 0, recoveryActions: 0, recoveryActionRows: 0, ratePercent: 0 },
+      { weekStart: "2026-07-06", runs: 0, recoveryActions: 0, recoveryActionRows: 0, ratePercent: 0 },
+      { weekStart: "2026-07-13", runs: 0, recoveryActions: 0, recoveryActionRows: 0, ratePercent: 0 },
     ]);
     expect(report.alert).toMatchObject({ breached: false, breachedWeeks: [], latestWeekBreached: false });
     expect(report.byCause).toEqual([]);
@@ -190,10 +190,10 @@ describeEmbeddedPostgres("recovery observability parallel wave", () => {
 
     const report = await recoveryObservabilityService(db).report(companyId, { now, weeks: 4, thresholdPercent: 2 });
     expect(report.weekly).toEqual([
-      { weekStart: "2026-06-22", runs: 0, recoveryActions: 0, ratePercent: 0 },
-      { weekStart: "2026-06-29", runs: 0, recoveryActions: 1, ratePercent: 0 },
-      { weekStart: "2026-07-06", runs: 50, recoveryActions: 2, ratePercent: 4 },
-      { weekStart: "2026-07-13", runs: 100, recoveryActions: 1, ratePercent: 1 },
+      { weekStart: "2026-06-22", runs: 0, recoveryActions: 0, recoveryActionRows: 0, ratePercent: 0 },
+      { weekStart: "2026-06-29", runs: 0, recoveryActions: 1, recoveryActionRows: 1, ratePercent: 0 },
+      { weekStart: "2026-07-06", runs: 50, recoveryActions: 2, recoveryActionRows: 2, ratePercent: 4 },
+      { weekStart: "2026-07-13", runs: 100, recoveryActions: 1, recoveryActionRows: 1, ratePercent: 1 },
     ]);
     expect(report.alert.breached).toBe(true);
     expect(report.alert.breachedWeeks.map((w) => w.weekStart)).toEqual(["2026-07-06"]);

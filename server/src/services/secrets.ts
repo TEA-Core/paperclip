@@ -1399,7 +1399,7 @@ function createSecretService(db: Db | DbTransaction) {
     version: number | "latest",
     source: Pick<Db | DbTransaction, "select"> = db,
   ) {
-    const useCache = source === db && readCache !== null;
+    const useCache = !isTransactionHandle(source) && readCache !== null;
     const cacheKey = useCache ? `${secretId.toLowerCase()}\0${version === "latest" ? "latest" : String(version)}` : "";
     const now = useCache ? Date.now() : 0;
     if (useCache) {

@@ -359,11 +359,13 @@ export function createRunSecretRedactionRegistry(db: Db) {
           from ${heartbeatRuns} hr_ctx
           where hr_ctx.company_id = ${companyId}::uuid
             and (hr_ctx.context_snapshot ->> 'issueId') = any(${sql.param(issueIds)}::text[])
+            and ${hasRegisteredSecretRedactionsFor("hr_ctx")}
           union
           select hr_legacy.id
           from ${heartbeatRuns} hr_legacy
           where hr_legacy.company_id = ${companyId}::uuid
             and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = any(${sql.param(issueIds)}::text[])
+            and ${hasRegisteredSecretRedactionsFor("hr_legacy")}
         )`,
       ));
     const valuesByIssue = new Map<string, Promise<string[]>>();

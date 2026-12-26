@@ -67,6 +67,8 @@ vi.mock("@/plugins/slots", () => ({
     return {
       slots: entityType === "project_workspace" ? mockPluginSlotState.slots : [],
       isLoading: mockPluginSlotState.isLoading,
+      isDiscoveryLoading: mockPluginSlotState.isLoading,
+      isSlotLoading: () => mockPluginSlotState.isLoading,
       errorMessage: mockPluginSlotState.errorMessage,
     };
   },

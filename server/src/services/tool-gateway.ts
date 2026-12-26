@@ -13919,9 +13919,13 @@ export function createToolGatewayService(
       actorId?: string;
       createdByUserId?: string | null;
     }): Promise<ToolGatewaySession> {
+      const canonicalRunId = canonicalizeUuid(input.runId);
+      if (canonicalRunId === null) {
+        throw new ToolGatewayHttpError(403, "Run does not belong to company", "run_company_mismatch");
+      }
       const [agentCheck, runContextResult] = await Promise.allSettled([
         assertAgentInCompany(input.companyId, input.agentId),
-        resolveRunContext(input),
+        resolveRunContext({ ...input, runId: canonicalRunId }),
       ]);
       if (agentCheck.status === "rejected") throw agentCheck.reason;
       if (runContextResult.status === "rejected") throw runContextResult.reason;

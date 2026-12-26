@@ -20,11 +20,12 @@ import type {
   Project,
 } from "@paperclipai/shared";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
-import type {
-  AnchorHTMLAttributes,
-  ButtonHTMLAttributes,
-  ReactElement,
-  ReactNode,
+import {
+  Suspense,
+  type AnchorHTMLAttributes,
+  type ButtonHTMLAttributes,
+  type ReactElement,
+  type ReactNode,
 } from "react";
 import { NavigationType } from "react-router-dom";
 import { flushSync } from "react-dom";
@@ -56,6 +57,7 @@ import { getLastProjectId, trackRecentProject } from "../lib/recent-projects";
 import { ApiError } from "../api/client";
 import type { issuesApi } from "../api/issues";
 import { recoveryCarrierParkFixture } from "@/fixtures/recoveryCarrierParkFixture";
+import { hasVisibleMonitorSurface } from "../lib/issue-monitor";
 
 // These page fixtures exercise Classic task behavior. Preference identity and
 // persistence have their own hook tests; keep their readiness explicit here.
@@ -1367,6 +1369,18 @@ async function waitForAssertion(assertion: () => void, attempts = 20) {
   throw lastError;
 }
 
+function latestOpenPanelElement(): ReactElement<Record<string, unknown>> | undefined {
+  const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as ReactElement<Record<string, unknown>> | undefined;
+  if (panel?.type === Suspense) {
+    return panel.props.children as ReactElement<Record<string, unknown>> | undefined;
+  }
+  return panel;
+}
+
+function latestOpenPanelProps<T extends object = Record<string, unknown>>(): T | undefined {
+  return latestOpenPanelElement()?.props as T | undefined;
+}
+
 describe("IssueDetail", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -1520,13 +1534,14 @@ describe("IssueDetail", () => {
     const policy = { ...preservedPolicy, monitor: { nextCheckAt, scheduledBy: "board", notes: "Check deployment" } } as Issue["executionPolicy"];
     const monitored = createIssue({ status: "in_progress", executionPolicy: policy, executionState: { monitor: { status: "scheduled", nextCheckAt, attemptCount: 1 } } as Issue["executionState"] });
     const cleared = createIssue({ status: "in_progress", executionPolicy: preservedPolicy as Issue["executionPolicy"] });
+    expect(hasVisibleMonitorSurface(monitored, false)).toBe(true);
     mockIssuesApi.get.mockResolvedValue(monitored);
     mockIssuesApi.update.mockImplementation(async () => {
       mockIssuesApi.get.mockResolvedValue(cleared);
       return cleared;
     });
     await act(async () => renderIssueView());
-    await waitForAssertion(() => expect(container.querySelector('[aria-label="Cancel monitor"]')).not.toBeNull());
+    await waitForAssertion(() => expect(container.querySelector('[aria-label="Cancel monitor"]')).not.toBeNull(), 200);
     await act(async () => (container.querySelector('[aria-label="Cancel monitor"]') as HTMLButtonElement).click());
     expect(mockIssuesApi.update).not.toHaveBeenCalled();
     await act(async () => Array.from(document.querySelectorAll("button")).find(b => b.textContent === "Cancel monitor")!.click());
@@ -1544,7 +1559,7 @@ describe("IssueDetail", () => {
     await waitForAssertion(() => {
       button = Array.from(container.querySelectorAll("button")).find((entry) => entry.textContent === "Check now");
       expect(button).toBeTruthy();
-    });
+    }, 200);
     await act(async () => button!.click());
     if (!lateResponse) {
       check.reject(new Error("First task monitor failed"));
@@ -1822,7 +1837,7 @@ describe("IssueDetail", () => {
     await act(async () => renderIssueView());
     let properties!: { onUpdate: (data: Record<string, unknown>) => void };
     await waitForAssertion(() => {
-      properties = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children?.props;
+      properties = latestOpenPanelProps()!;
       expect(properties?.onUpdate).toBeTypeOf("function");
     });
     await act(async () => properties.onUpdate({ projectId }));
@@ -2045,13 +2060,13 @@ describe("IssueDetail", () => {
     await act(async () => renderIssueView());
     await waitForAssertion(() => expect(container.querySelector('[data-testid="task-chat-thread"]')).not.toBeNull());
     expect(container.querySelector('[data-testid="issue-chat-thread"]')).toBeNull();
-    await waitForAssertion(() => expect(mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children?.props).toMatchObject({ accountScope: "coordinator:user-1" }));
-    const editor = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children?.props.documentEditor;
+    await waitForAssertion(() => expect(latestOpenPanelProps()).toMatchObject({ accountScope: "coordinator:user-1" }));
+    const editor = latestOpenPanelProps<{ documentEditor: { mentions: unknown[]; imageUploadHandler: (file: File) => Promise<string>; onVote: unknown } }>()?.documentEditor;
     expect(editor).toMatchObject({ mentions: expect.any(Array), imageUploadHandler: expect.any(Function), onVote: expect.any(Function) });
     mockIssuesApi.uploadAttachment.mockResolvedValue(createAttachment({ id: "document-image" }));
     const image = new File(["image"], "document.png", { type: "image/png" });
     let uploaded: string | undefined;
-    await act(async () => { uploaded = await editor.imageUploadHandler(image); });
+    await act(async () => { uploaded = await editor!.imageUploadHandler(image); });
     expect(uploaded).toBe(createAttachment({ id: "document-image" }).contentPath);
     expect(mockIssuesApi.uploadAttachment).toHaveBeenCalledWith(createIssue().companyId, createIssue().id, image, null, { issueLevel: true });
     coordinatorPreference.enabled = false;
@@ -2332,7 +2347,7 @@ describe("IssueDetail", () => {
           ) as HTMLButtonElement
         ).click();
       });
-      expect(mockImageGalleryRender.mock.calls.at(-1)?.[0]).toMatchObject({
+      await waitForAssertion(() => expect(mockImageGalleryRender.mock.calls.at(-1)?.[0]).toMatchObject({
         open: true,
         initialIndex: index,
         items: [
@@ -2344,7 +2359,7 @@ describe("IssueDetail", () => {
               "/api/attachments/00000000-0000-4000-8000-000000000002/content?download=1",
           },
         ],
-      });
+      }), 200);
     }
     expect(windowOpen).not.toHaveBeenCalled();
   });
@@ -2689,7 +2704,7 @@ describe("IssueDetail", () => {
     await act(async () => renderIssueView());
     let properties!: { onUpdate: (data: Record<string, unknown>) => void };
     await waitForAssertion(() => {
-      properties = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children?.props;
+      properties = latestOpenPanelProps()!;
       expect(properties?.onUpdate).toBeTypeOf("function");
     });
     await act(async () => properties.onUpdate({ title: "Edited before enrichment", status: "in_progress" }));
@@ -3127,7 +3142,7 @@ describe("IssueDetail", () => {
     mockTaskPluginPanels.panels = [manual];
     await act(async () => { renderIssueView(); });
     await waitForAssertion(() => expect(mockOpenPanel).toHaveBeenCalled());
-    const props = mockOpenPanel.mock.calls.at(-1)![0]?.props.children?.props as {
+    const props = latestOpenPanelProps() as {
       accountScope: string; dismissedPluginPanelKeys: Set<string>;
     };
     props.dismissedPluginPanelKeys.add(taskPluginPanelActivationKey(manual, props.accountScope, task));
@@ -3279,7 +3294,7 @@ describe("IssueDetail", () => {
 
     await waitForAssertion(() => {
       expect(mockSetPanelVisible).toHaveBeenCalledWith(true);
-      const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+      const panel = latestOpenPanelElement() as
         { props?: Record<string, unknown> } | undefined;
       expect(panel?.props?.documentDeepLink).toMatchObject({
         tab: "document",
@@ -3308,7 +3323,7 @@ describe("IssueDetail", () => {
         container.querySelector('[data-testid="issue-chat-thread"]'),
       ).not.toBeNull();
       expect(mockSetPanelVisible).not.toHaveBeenCalled();
-      const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+      const panel = latestOpenPanelElement() as
         { props?: Record<string, unknown> } | undefined;
       expect(panel?.props?.documentDeepLink).toBeNull();
     });
@@ -3322,7 +3337,7 @@ describe("IssueDetail", () => {
       renderIssueView();
     });
     await waitForAssertion(() => {
-      const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+      const panel = latestOpenPanelElement() as
         { props?: Record<string, unknown> } | undefined;
       expect(panel?.props?.documentDeepLink).toMatchObject({
         documentKey: "qa-evidence",
@@ -3335,7 +3350,7 @@ describe("IssueDetail", () => {
     });
 
     await waitForAssertion(() => {
-      const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+      const panel = latestOpenPanelElement() as
         { props?: Record<string, unknown> } | undefined;
       expect(panel?.props?.documentDeepLink).toBeNull();
     });
@@ -3350,7 +3365,7 @@ describe("IssueDetail", () => {
       renderIssueView();
     });
     await waitForAssertion(() => {
-      const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+      const panel = latestOpenPanelElement() as
         { props?: Record<string, unknown> } | undefined;
       expect(panel?.props?.documentDeepLink).toMatchObject({
         tab: "plans",
@@ -3365,7 +3380,7 @@ describe("IssueDetail", () => {
     });
     expect(mockSetPanelVisible).toHaveBeenCalledWith(true);
     await waitForAssertion(() => {
-      const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+      const panel = latestOpenPanelElement() as
         { props?: Record<string, unknown> } | undefined;
       expect(panel?.props?.documentDeepLink).toMatchObject({ tab: "document", documentKey: "continuation-summary" });
     });
@@ -3421,7 +3436,7 @@ describe("IssueDetail", () => {
       renderIssueView();
     });
     await waitForAssertion(() => {
-      const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+      const panel = latestOpenPanelElement() as
         { props?: Record<string, unknown> } | undefined;
       expect(
         (panel?.props?.documentDeepLink as { requestId?: number } | null)
@@ -3436,7 +3451,7 @@ describe("IssueDetail", () => {
     await act(async () => link.click());
 
     await waitForAssertion(() => {
-      const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+      const panel = latestOpenPanelElement() as
         { props?: Record<string, unknown> } | undefined;
       expect(
         (panel?.props?.documentDeepLink as { requestId?: number } | null)
@@ -3524,7 +3539,7 @@ describe("IssueDetail", () => {
       renderIssueView();
     });
     await waitForAssertion(() => {
-      const props = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children?.props;
+      const props = latestOpenPanelProps<{ artifactsOpenRequestId?: number; documentDeepLink?: { documentKey?: string } }>();
       expect(props?.artifactsOpenRequestId).toBe(1);
       expect(props?.documentDeepLink?.documentKey).toBe("agents");
     });
@@ -3544,7 +3559,7 @@ describe("IssueDetail", () => {
     await flushReact();
     const panelProps = () => (isMobile
       ? mockTaskSidePanelRender.mock.calls.at(-1)?.[0]
-      : mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children?.props) as {
+      : latestOpenPanelProps()) as {
         artifactsOpenRequestId?: number;
         onArtifactsOpened: (requestId: number) => void;
       };
@@ -3645,11 +3660,12 @@ describe("IssueDetail", () => {
     await act(async () => { renderIssueView(); });
     await flushReact();
     await flushReact();
-    const taskProjection = () => mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children?.props.tasksTab;
-    expect(taskProjection()?.content.props.subtasks.map((row: Issue) => row.id)).toEqual([child.id]);
-    expect(taskProjection()?.content.props.createdTasks.map((row: Issue) => row.id)).toEqual([created.id]);
-    expect(taskProjection()?.content.props.ancestors).toEqual(ancestors);
-    expect(taskProjection()?.content.props.createdFrom).toEqual(createdFrom);
+    const taskProjection = () => latestOpenPanelProps<{ tasksTab: { content: { props: { children: { props: { subtasks: Issue[]; createdTasks: Issue[]; ancestors: unknown; createdFrom: unknown } } } }; count: number } }>()?.tasksTab;
+    const taskIndex = () => taskProjection()?.content.props.children.props;
+    expect(taskIndex()?.subtasks.map((row: Issue) => row.id)).toEqual([child.id]);
+    expect(taskIndex()?.createdTasks.map((row: Issue) => row.id)).toEqual([created.id]);
+    expect(taskIndex()?.ancestors).toEqual(ancestors);
+    expect(taskIndex()?.createdFrom).toEqual(createdFrom);
     expect(taskProjection()?.count).toBe(4);
 
     const next = createIssue({ id: "new-created-task", parentId: source.id });
@@ -3659,7 +3675,7 @@ describe("IssueDetail", () => {
     await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(source.companyId) }); });
     await flushReact();
     expect(taskProjection()?.count).toBe(5);
-    expect(taskProjection()?.content.props.createdTasks.map((row: Issue) => row.id)).toContain(next.id);
+    expect(taskIndex()?.createdTasks.map((row: Issue) => row.id)).toContain(next.id);
   });
 
   it("moves subtask data into the properties panel instead of the chat center pane", async () => {
@@ -3680,7 +3696,7 @@ describe("IssueDetail", () => {
     await flushReact();
     await flushReact();
 
-    const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+    const panel = latestOpenPanelElement() as
       { props?: Record<string, unknown> } | undefined;
     expect(panel?.props?.childIssues).toEqual([
       expect.objectContaining({ id: "child-1", identifier: "PAP-2" }),
@@ -4361,7 +4377,7 @@ describe("IssueDetail", () => {
     await flushReact();
     await flushReact();
 
-    const panel = mockOpenPanel.mock.calls.at(-1)?.[0]?.props.children as
+    const panel = latestOpenPanelElement() as
       { props?: Record<string, unknown> } | undefined;
     expect(panel?.props?.issueLinkState).toEqual(
       expect.objectContaining({

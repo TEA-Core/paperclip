@@ -481,8 +481,8 @@ describe.skipIf(!support.supported)("Loop 4 hot Drizzle prepared statements", ()
       expect(secondDispatch.recovered).toBe(1);
 
       const builtSql = spy.mock.results.map((r) => String((r.value as { sql?: string } | undefined)?.sql ?? ""));
-      expect(builtSql.some((s) => s.includes('"agent_wakeup_requests"'))).toBe(false);
-      expect(builtSql.some((s) => s.includes('"issues"'))).toBe(false);
+      expect(builtSql.some((s) => s.includes('"agent_wakeup_requests"')), builtSql.join("\n")).toBe(false);
+      expect(builtSql.some((s) => s.includes('"issues"')), builtSql.join("\n")).toBe(false);
     } finally {
       spy.mockRestore();
     }

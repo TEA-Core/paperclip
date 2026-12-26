@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  connectionGrants, createDb, issueThreadInteractions, toolActionRequests, toolInvocations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles,
+  authUsers, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueThreadInteractions, toolActionRequests, toolInvocations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles,
 } from "@paperclipai/db";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { assignedToolName } from "../services/native-runtime/assigned-mcp-tools.js";
@@ -33,6 +33,9 @@ const secret = "run-search-test";
     const f = await createListingFixture(db, size, { connectionCount });
     const companyId = f.company.id;
     const agentId = f.agent.id;
+    await db.insert(authUsers).values({ id: "board-user", name: "Board User", email: "board-user@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user", membershipRole: "admin", status: "active" });
+    await db.update(heartbeatRuns).set({ responsibleUserId: "board-user" }).where(eq(heartbeatRuns.id, f.run.id));
     const binding = { companyId, agentId, runId: f.run.id, issueId: f.issue.id };
     const connections = await db.select().from(toolConnections).where(eq(toolConnections.companyId, companyId));
     await db.insert(toolConnectionInstalls).values(connections.map(({ id }) => ({

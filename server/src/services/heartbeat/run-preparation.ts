@@ -3168,7 +3168,9 @@ export function createHeartbeatRunPreparation(db: Db) {
         reviewPolicy: issues.reviewPolicy,
         priority: issues.priority,
         projectId: issues.projectId,
-        projectWorkspaceId: issues.projectWorkspaceId,
+        // A legacy row may carry a project default beside agent_default. The
+        // preference wins at run time just as it does at the write boundary.
+        projectWorkspaceId: sql<string | null>`case when ${issues.executionWorkspacePreference} = 'agent_default' then null else ${issues.projectWorkspaceId} end`,
         deliveryRequirement: issues.deliveryRequirement,
         executionWorkspaceId: issues.executionWorkspaceId,
         executionWorkspacePreference: issues.executionWorkspacePreference,
@@ -3221,7 +3223,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       reviewPolicy: checkedOut.reviewPolicy,
       priority: checkedOut.priority,
       projectId: checkedOut.projectId,
-      projectWorkspaceId: checkedOut.projectWorkspaceId,
+      projectWorkspaceId: checkedOut.executionWorkspacePreference === "agent_default" ? null : checkedOut.projectWorkspaceId,
       executionWorkspaceId: checkedOut.executionWorkspaceId,
       executionWorkspacePreference: checkedOut.executionWorkspacePreference,
       assigneeAgentId: checkedOut.assigneeAgentId,

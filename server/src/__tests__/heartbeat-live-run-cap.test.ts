@@ -162,6 +162,13 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
       defaultResponsibleUserId: "responsible-user",
       requireBoardApprovalForNewAgents: false,
     });
+    await db.insert(authUsers).values({
+      id: "responsible-user", name: "Responsible User", email: "responsible@example.test",
+      createdAt: new Date(), updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: "responsible-user", membershipRole: "admin", status: "active",
+    });
     loadAgentId = await seedAgent("Load", { maxConcurrentRuns: 50 });
   }
 

@@ -1104,21 +1104,22 @@ function StreamlinedInbox({
     ...mineSnapshot.issues.map((issue) => issue.parentId).filter((id): id is string => Boolean(id)),
     ...mineSnapshot.failureRuns.map(readIssueIdFromRun).filter((id): id is string => Boolean(id)),
   ] : []), [tab, mineSnapshot]);
-  const { parentContextIds, failureContextIds, contextIssueIds } = useMemo(() => {
+  const { parentContextIds, failureContextIds, contextIssueIds, revealParentContextIds } = useMemo(() => {
     const sourceIssues = tab === "mine" ? mineIssuesRaw : touchedIssuesRaw;
     const loadedIds = new Set(sourceIssues.map((issue) => issue.id));
+    const allParentIds = new Set(sourceIssues.map((issue) => issue.parentId).filter((id): id is string => Boolean(id)));
     // Failure cards need interruption state even when their task is already in
     // the index. Parent captions only need index metadata.
     const failureIds = new Set((heartbeatRuns ?? []).map(readIssueIdFromRun)
       .filter((id): id is string => Boolean(id))
       .filter((id) => !bundledContextIds.has(id)));
-    const parentIds = new Set(sourceIssues.map((issue) => issue.parentId)
-      .filter((id): id is string => Boolean(id))
+    const parentIds = new Set([...allParentIds]
       .filter((id) => !loadedIds.has(id) && !failureIds.has(id) && !bundledContextIds.has(id)));
     return {
       parentContextIds: [...parentIds].sort(),
       failureContextIds: [...failureIds].sort(),
       contextIssueIds: new Set([...parentIds, ...failureIds]),
+      revealParentContextIds: [...allParentIds].sort(),
     };
   }, [tab, mineIssuesRaw, touchedIssuesRaw, heartbeatRuns, bundledContextIds]);
   const needsIssueContext = !!selectedCompanyId && contextIssueIds.size > 0 && tab !== "blocked"
@@ -2721,7 +2722,7 @@ function StreamlinedInbox({
       && query.queryKey.includes(selectedCompanyId), type: "active" });
   };
 
-  const revealScope = JSON.stringify([currentUserId, selectedCompanyId, tab, normalizedSearchQuery, issueFilters]);
+  const revealScope = JSON.stringify([currentUserId, selectedCompanyId, tab, normalizedSearchQuery, issueFilters, revealParentContextIds]);
   const [revealedScope, setRevealedScope] = useState<string | null>(() =>
     initialSourcesSettled && !listError ? revealScope : null,
   );

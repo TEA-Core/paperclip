@@ -8,7 +8,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   toolAccessAuditEvents, toolCatalogEntries,
-  agents, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolGatewaySessions, toolPolicies, toolActionRequests, issueThreadInteractions,
+  agents, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolGatewaySessions, toolPolicies, toolActionRequests, issueThreadInteractions,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { toolAccessRoutes } from "../routes/tool-access.js";
@@ -79,6 +79,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   async function setup() {
     const [company] = await db.insert(companies).values({ name: "Install gate", issuePrefix: `IG${randomUUID().slice(0, 6).toUpperCase()}` }).returning();
+    await db.insert(authUsers).values({ id: "board-user", name: "Board User", email: "board-user@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
     await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: "board-user", status: "active", membershipRole: "admin" });
     const [agentA, agentB] = await db.insert(agents).values([
       { companyId: company!.id, name: "Installed", role: "engineer", adapterType: "process" },

@@ -1648,6 +1648,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/agent-setup-progress/{id}/oauth-client",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
+  "GET /api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap",
   "PATCH /api/agents/{id}/permission-grants",
   "GET /api/agents/{id}/runtime-state",
   "POST /api/agents/{id}/runtime-state/reset-session",

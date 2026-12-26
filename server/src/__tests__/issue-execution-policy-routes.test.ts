@@ -387,6 +387,7 @@ function dbChainNode(rows: unknown[]): Record<string, unknown> {
     leftJoin: () => dbChainNode([]),
     leftJoinLateral: () => dbChainNode([]),
     returning: () => dbChainNode([]),
+    prepare: () => ({ execute: async () => rows }),
     getSelectedFields: () => ({}),
     addSetOperators: () => dbChainNode([]),
     then: (onFulfilled: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
@@ -471,7 +472,7 @@ describe("issue execution policy routes", () => {
       // every close look landing-indebted.
       if (["activity_log", "issue_execution_decisions"].includes(name)) return { where: () => dbChainNode([]), innerJoin: () => dbChainNode([]), leftJoinLateral: () => dbChainNode([]) };
       if (name !== "issues" && name !== "agents") return { where: mockDbSelectWhere, innerJoin: () => dbChainNode([]), leftJoinLateral: () => dbChainNode([]) };
-      return { leftJoinLateral: () => dbChainNode([]), where: (condition: SQL) => {
+      return { leftJoinLateral: () => dbChainNode([]), innerJoin: () => dbChainNode([]), where: (condition: SQL) => {
         const ids = [...new Set(new PgDialect().sqlToQuery(condition).params
           .filter((value): value is string => typeof value === "string" && value !== "company-1"))];
         const rows = async () => name === "issues"

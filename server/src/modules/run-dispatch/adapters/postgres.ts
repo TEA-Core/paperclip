@@ -1706,7 +1706,7 @@ export function createPostgresRunDispatchAdapter(
     input: CancelStaleQueuedRunInput,
   ): Promise<CancelStaleQueuedRunOutcome> {
     if (input.expectedStatus === "queued") {
-      const hintedIssueId =
+      const hintedIssueId = canonicalUuid(
         input.issueId ??
         (await db
           .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
@@ -1722,7 +1722,8 @@ export function createPostgresRunDispatchAdapter(
               );
             }
             return readNonEmptyString(parseObject(row.contextSnapshot).issueId);
-          }));
+          })),
+      );
       if (hintedIssueId) {
         const fastPathOutcome = await db.transaction(
           async (rawTx) => {
@@ -1768,7 +1769,7 @@ export function createPostgresRunDispatchAdapter(
               lockedRun,
               input.now,
               undefined,
-              undefined,
+              input.worktreeExecutionCutoff,
               lockedIssueRows[0] ?? null,
             );
             if (decision.stale || !facts) return { kind: "fallback" as const };

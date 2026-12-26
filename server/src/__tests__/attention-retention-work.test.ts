@@ -615,6 +615,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       } else if (kind === "confirmation") await db.insert(issueThreadInteractions).values({ companyId, issueId: live.id,
         kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Still waiting" } });
     }
+    await db.execute(sql`analyze issues, issue_relations, workspace_operations`);
     statements.length = 0; parameterCounts.length = 0;
     captureBlockerPlan = kind === "completed";
     const batch = await issueService(db).listBlockerAttentionBatch(companyId, [root]);
@@ -632,8 +633,8 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
         }
         node.Plans?.forEach(visit);
       };
-      visit(rootPlan);
       process.stdout.write(JSON.stringify({ completedBlockerHistoryPlan: explain }) + "\n");
+      visit(rootPlan);
     }
     expect(batch.nodeCount).toBeLessThanOrEqual(BLOCKER_ATTENTION_MAX_NODES);
     expect(batch.edgeCount).toBeLessThanOrEqual(BLOCKER_ATTENTION_MAX_NODES * 2);

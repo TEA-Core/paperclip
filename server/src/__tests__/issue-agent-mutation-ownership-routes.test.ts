@@ -537,6 +537,9 @@ function createRunContextDb(
   const buildQuery = (selection: Record<string, unknown>, chatBindingQuery = false, settledRecoveryQuery = false, heartbeatRunQuery = false, tableName?: string) => {
     const whereResult = {
       orderBy: vi.fn((): unknown => whereResult),
+      prepare: vi.fn(() => ({
+        execute: async () => await rowsForSelection(selection, chatBindingQuery, settledRecoveryQuery, heartbeatRunQuery, tableName),
+      })),
       limit: vi.fn(() => ({
         then: async (resolve: (limitedRows: unknown[]) => unknown) => resolve(await rowsForSelection(selection, chatBindingQuery, settledRecoveryQuery, heartbeatRunQuery, tableName)),
         for: vi.fn(() => ({
@@ -550,6 +553,7 @@ function createRunContextDb(
     };
     const query = {
       innerJoin: vi.fn(() => query),
+      leftJoin: vi.fn(() => query),
       where: vi.fn((condition: SQL) => {
         const predicate = new PgDialect().sqlToQuery(condition);
         if (chatBindingQuery) chatBindingQueries.push(predicate);

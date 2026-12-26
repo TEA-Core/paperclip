@@ -230,7 +230,10 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
     expect(count(activityCompanyRead)).toBe(1);
     // Unconfigured prompt-injection prevention never needs the run's identity again.
     expect(count(identityRead)).toBe(1);
-    expect(recorder.statements.length).toBeLessThanOrEqual(50);
+    // Allowed and completed activity rows persist separately around the side
+    // effect. Their merged run-attribution read adds one statement; the
+    // identity, policy, issue and company dedup assertions above stay fixed.
+    expect(recorder.statements.length).toBeLessThanOrEqual(51);
 
     recorder.statements.length = 0;
     const candidates = listed.filter((tool) => tool.connectionId).slice(0, 3);

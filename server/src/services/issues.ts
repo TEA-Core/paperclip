@@ -5698,6 +5698,23 @@ async function readBlockerGraphSingleQuery(
     admitted_roots(id) as (
       select unnest(${sql.param(rootIds)}::uuid[])
     ),
+    pending_done_blockers(blocker_id) as materialized (
+      select bi.id
+      from ${issues} bi
+      where bi.company_id = ${companyId}::uuid
+        and bi.status = 'done'
+        and ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
+    ),
+    open_explicit_blockers(issue_id, blocker_id) as materialized (
+      select ir.related_issue_id, bi.id
+      from ${issueRelations} ir
+      inner join ${issues} bi
+        on bi.id = ir.issue_id
+        and bi.company_id = ${companyId}::uuid
+      where ir.company_id = ${companyId}::uuid
+        and ir.type = 'blocks'
+        and bi.status <> 'done'
+    ),
     walk(node_id, depth) as (
       select id, 0 as depth from admitted_roots
       union
@@ -5707,20 +5724,13 @@ async function readBlockerGraphSingleQuery(
         select blocker_id
         from (
           -- All 3 branches are pairwise disjoint (open explicit vs done explicit vs
-          -- child-only not already linked by an explicit blocks relation), so
-          -- UNION ALL streams lazily and stops at walkRowCap without evaluating
-          -- isDoneBlockerPendingFinalizeSql when open blockers already fill the cap.
+          -- child-only not already linked by an explicit blocks relation). The
+          -- materialized CTEs evaluate each explicit blocker once, not per walk step.
           (
-            select bi.id as blocker_id
-            from ${issueRelations} ir
-            inner join ${issues} bi
-              on bi.id = ir.issue_id
-              and bi.company_id = ${companyId}::uuid
-            where ir.company_id = ${companyId}::uuid
-              and ir.type = 'blocks'
-              and ir.related_issue_id = w.node_id
-              and bi.id <> w.node_id
-              and bi.status <> 'done'
+            select open_edge.blocker_id
+            from open_explicit_blockers open_edge
+            where open_edge.issue_id = w.node_id
+              and open_edge.blocker_id <> w.node_id
             limit ${sql.raw(String(walkRowCap))}
           )
           union all
@@ -5748,12 +5758,12 @@ async function readBlockerGraphSingleQuery(
             inner join ${issues} bi
               on bi.id = ir.issue_id
               and bi.company_id = ${companyId}::uuid
+            inner join pending_done_blockers pdb on pdb.blocker_id = bi.id
             where ir.company_id = ${companyId}::uuid
               and ir.type = 'blocks'
               and ir.related_issue_id = w.node_id
               and bi.id <> w.node_id
               and bi.status = 'done'
-              and ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
             limit ${sql.raw(String(walkRowCap))}
           )
         ) step_edges

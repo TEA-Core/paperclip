@@ -1151,6 +1151,8 @@ export async function assertGitWorktreeBaseWorkspaceReady(input: {
     projectWorkspaceId: string | null;
     executionWorkspaceId?: string | null;
     executionWorkspacePreference?: string | null;
+    deliveryRequirement?: "repository_delivery" | "record_only" | null;
+    originKind?: string | null;
   } | null;
   base: ExecutionWorkspaceInput;
   /**
@@ -1166,6 +1168,9 @@ export async function assertGitWorktreeBaseWorkspaceReady(input: {
   } | null;
 }) {
   if (!input.issue) return;
+  // The exhausted-recovery mint is a record-only board card with no source
+  // checkout. Keep the same exemption on this earlier generic validation path.
+  if (isFailedSourceWorkspaceRecoveryCardIssue(input.issue)) return;
   if (
     input.requestedExecutionWorkspaceMode !== "isolated_workspace" &&
     input.requestedExecutionWorkspaceMode !== "operator_branch"
@@ -1278,6 +1283,8 @@ export async function assertProjectPrimaryBaseWorkspaceReady(input: {
     projectWorkspaceId: string | null;
     executionWorkspaceId?: string | null;
     executionWorkspacePreference?: string | null;
+    deliveryRequirement?: "repository_delivery" | "record_only" | null;
+    originKind?: string | null;
   } | null;
   base: ExecutionWorkspaceInput;
 }) {
@@ -1373,13 +1380,12 @@ export function reconcileReusedExecutionWorkspaceProjectWorkspaceId(
 
 /**
  * The exhausted-recovery mint (SUP-23493) shape: a record_only board card that
- * carries no execution workspace and no project checkout binding, minted by
- * the stranded-issue recovery path with `agent_default`. The mint refused the
- * failed source workspace, so dispatch may resolve a project checkout for the
- * owner's wake, but the card is a control-plane record and is not required to
- * use it. ONLY this shape may skip git-sensitive workspace validation and
- * issue binding; any other record_only card, including one with a bound
- * workspace or a checkout binding, keeps every workspace check
+ * carries no execution workspace, minted by the stranded-issue recovery path
+ * with `agent_default`. A legacy row or dispatch read can still carry a project
+ * source binding beside that preference; the preference discards it at run time.
+ * The card is a control-plane record and does not use the source checkout.
+ * ONLY this shape may skip git-sensitive workspace validation and issue binding;
+ * any other origin, or a card with a bound execution workspace, keeps every check
  * (release-assurance pc1145a-adv: the record_only-only skip was too wide).
  */
 export function isFailedSourceWorkspaceRecoveryCardIssue(issue: {
@@ -1393,7 +1399,6 @@ export function isFailedSourceWorkspaceRecoveryCardIssue(issue: {
     issue &&
       issue.deliveryRequirement === "record_only" &&
       issue.executionWorkspaceId == null &&
-      issue.projectWorkspaceId == null &&
       issue.executionWorkspacePreference === "agent_default" &&
       isStrandedIssueRecoveryOriginKind(issue.originKind),
   );

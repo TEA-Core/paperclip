@@ -235,7 +235,7 @@ describe("batched run secret redaction", () => {
     const sharedEntry = { fingerprintSha256: "shared-fp", material: { value: secret } };
     const onlyBEntry = { fingerprintSha256: "only-b-fp", material: { value: "only-b-secret" } };
     const dualBoundEntry = { fingerprintSha256: "dual-fp", material: { value: "dual-bound-secret" } };
-    const { registry, select, from } = fixture([
+    const { registry, select, where } = fixture([
       { contextIssueId: "issue-a", paperclipIssueId: null, contextSnapshot: { paperclipSecretRedactions: [sharedEntry] } },
       { contextIssueId: null, paperclipIssueId: "issue-b", contextSnapshot: { paperclipSecretRedactions: [sharedEntry, onlyBEntry] } },
       { contextIssueId: "issue-a", paperclipIssueId: "issue-c", contextSnapshot: { paperclipSecretRedactions: [dualBoundEntry] } },
@@ -250,7 +250,7 @@ describe("batched run secret redaction", () => {
     expect(resolveVersion).toHaveBeenCalledTimes(3);
 
     const dialect = new PgDialect();
-    const sourceSql = dialect.sqlToQuery(from.mock.calls[0]![0] as import("drizzle-orm").SQL);
+    const sourceSql = dialect.sqlToQuery(where.mock.calls[0]![0] as import("drizzle-orm").SQL);
     expect(sourceSql.sql).toContain("jsonb_typeof");
     expect(sourceSql.sql).toContain("jsonb_array_length");
     expect(sourceSql.sql.toLowerCase()).toContain("union all");
@@ -267,10 +267,10 @@ describe("batched run secret redaction", () => {
   });
 
   it("filters single-issue valuesForIssue SQL to rows with non-empty paperclipSecretRedactions arrays", async () => {
-    const { registry, from } = fixture([]);
+    const { registry, where } = fixture([]);
     expect(await registry.redactionValuesForIssue("company-1", "issue-a")).toEqual([]);
     const dialect = new PgDialect();
-    const sourceSql = dialect.sqlToQuery(from.mock.calls[0]![0] as import("drizzle-orm").SQL);
+    const sourceSql = dialect.sqlToQuery(where.mock.calls[0]![0] as import("drizzle-orm").SQL);
     expect(sourceSql.sql).toContain("jsonb_typeof");
     expect(sourceSql.sql).toContain("jsonb_array_length");
     expect(sourceSql.sql.toLowerCase()).toContain("union all");

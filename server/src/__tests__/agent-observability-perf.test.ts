@@ -4,6 +4,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { DEFAULT_AGENT_OBSERVABILITY_CAPTURE } from "@paperclipai/shared";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const mockCanManageAiConnections = vi.fn();
 const mockSettings = vi.fn();
@@ -51,7 +52,7 @@ function createTestApp(actor: Record<string, unknown>) {
     req.actor = actor as typeof req.actor;
     next();
   });
-  app.use("/api", agentObservabilityRoutes({} as Db));
+  app.use("/api", agentObservabilityRoutes(makeRouteDbStub() as unknown as Db));
   app.use(errorHandler);
   return app;
 }

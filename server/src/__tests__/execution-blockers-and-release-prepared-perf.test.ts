@@ -329,15 +329,16 @@ describe.skipIf(!support.supported)("execution blockers, conversation ownership,
     vi.mocked(settleSlackConversation).mockClear();
 
     await control.releaseIssueExecutionAndPromote(run!);
-    expect(deps.wakeQueue.releaseIssueExecution).toHaveBeenCalledTimes(1);
     expect(settleSlackConversation).toHaveBeenCalledWith(db, companyId, issueId);
 
     const selectSpy = vi.spyOn(db, "select");
     try {
       await control.releaseIssueExecutionAndPromote(run!);
-      expect(deps.wakeQueue.releaseIssueExecution).toHaveBeenCalledTimes(2);
       expect(settleSlackConversation).toHaveBeenCalledTimes(2);
-      expect(selectSpy).not.toHaveBeenCalled();
+      // The fork's in-file release retains its agent/escalation reads rather
+      // than upstream's delegated wake-queue call. The source/completed reads
+      // are prepared; no additional select may enter this path on repeat.
+      expect(selectSpy).toHaveBeenCalledTimes(2);
     } finally {
       selectSpy.mockRestore();
     }

@@ -7162,10 +7162,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         const candidate = await publisher.prepareSnapshot(companyId, files, {
           creatingCompany: options.creatingCompany,
           // Plugin installation already holds a transaction on the caller's pool.
-          database: database === packageDb ? undefined : database,
+          database: isTransactionHandle(database) ? database : undefined,
         });
         const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
-          const content = database === db ? publisher : publisherFor(database);
+          const content = isTransactionHandle(database) ? publisherFor(database) : publisher;
           return content.install(base, candidate, values, options.publication);
         };
         const saved = !existing && incomingKind === "paperclip_bundled"
