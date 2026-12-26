@@ -2382,7 +2382,7 @@ type IssueWithLabelsAndRun = IssueWithLabels & {
  * `'decomposition'` are read identically by every consumer that still sees a
  * real edge.
  */
-type IssueDetailParentLinkKind = Omit<IssueWithLabels, "parentLinkKind"> & {
+export type IssueDetailParentLinkKind = Omit<IssueWithLabels, "parentLinkKind"> & {
   parentLinkKind: string | null;
 };
 function normalizeIssueDetailParentLinkKind(

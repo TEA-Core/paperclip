@@ -26,7 +26,7 @@ import {
   recordDatabases,
   records,
 } from "@paperclipai/db";
-import * as schema from "@paperclipai/db";
+import * as schema from "@paperclipai/db/schema/index";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import { activityRoutes } from "../routes/activity.js";
 import {

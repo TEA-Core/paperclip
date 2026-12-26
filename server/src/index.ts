@@ -3124,7 +3124,6 @@ async function startServerWithDatabaseTeardown(
     // SUP-14227: surface the latch in the liveness snapshot so a reader can
     // tell "scheduler stopped (all sweeps frozen)" from "ran, found nothing".
     sweepLivenessTracker.setSchedulerStopped(true);
-    skillVersionRetentionWorker?.unsubscribe();
     await preDrain.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
     await preDrain.run("skill_source_sync_stop", () => skillSourceSync.stop());
@@ -3146,8 +3145,6 @@ async function startServerWithDatabaseTeardown(
     await preDrain.run("tool_connection_content_deletion_stop", () => toolConnectionContentDeletionWork.stop());
     await preDrain.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
     await preDrain.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
-    await preDrain.run("skill_version_retention_dispose", async () => {
-    });
     const workspaceRecoveryStop = workspaceRecoveryWork.stop();
     await afterStalledShutdownStep(await preDrain.run("workspace_recovery_stop", () => workspaceRecoveryStop),
       () => abortStuckMultipartUploads(signal));

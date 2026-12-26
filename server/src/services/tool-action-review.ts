@@ -23,6 +23,7 @@ import { toolAccessPolicyService } from "./tool-access-policy.js";
 // back instead of committing it unaudited; upstream's single `logActivity` already propagates.
 // Sites are marked "Fold 2c / SUP-9856". Revisit if the fork drops the two-variant split.
 import {
+  logActivity,
   logActivityInTransaction,
   publishActivity,
   type ActivityPublication,

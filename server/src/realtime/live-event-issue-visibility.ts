@@ -49,6 +49,7 @@ const LIVE_EVENT_ISSUE_SCOPE: Record<LiveEventType, "none" | "activity" | "run" 
   "agent.runtime_state.updated": "none",
   "agent_setup_progress.updated": "none",
   "cloud_trial.status.updated": "none",
+  "ai_provider.budget_exhausted": "none",
   "activity.logged": "activity",
   "external_object.updated": "none",
   "plugin.ui.updated": "none",

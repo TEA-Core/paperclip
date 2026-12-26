@@ -814,6 +814,7 @@ describe("selectHeartbeatEnvironment", () => {
           hasSelectedWorkspaceSource: false,
           issueRef: {
             id: "issue-1",
+            identifier: "ISSUE-1",
             projectWorkspaceId: null,
             executionWorkspaceId: retainedWorkspace.id,
             executionWorkspacePreference: "reuse_existing",
@@ -837,6 +838,7 @@ describe("selectHeartbeatEnvironment", () => {
         services: {
           executionWorkspacesSvc: {
             getStoredById: vi.fn(async () => retainedWorkspace),
+            findActiveRunOccupyingWorkspace: vi.fn(async () => null),
             validateStoredSelectionForRun: vi.fn(async () => ({}) as never),
             reopenClosedIsolatedExecutionWorkspaceForIssue: vi.fn(async () => ({ ok: true, reopened: false, generation: 1 }) as never),
             clearReopenPendingConsumptionForUnconsumedReopen: vi.fn(async () => undefined as never),

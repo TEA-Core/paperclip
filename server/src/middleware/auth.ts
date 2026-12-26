@@ -652,7 +652,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
                 },
               }
             : {}),
-        }, _res);
+        }, res);
       }
       next();
       return;

@@ -1,6 +1,5 @@
 import { logger } from "../middleware/logger.js";
 import { emitArtifactCreatedAfterCommit } from "./product-telemetry.js";
-import { or } from "drizzle-orm";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";

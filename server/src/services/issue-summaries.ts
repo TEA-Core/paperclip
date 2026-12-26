@@ -342,6 +342,7 @@ export async function listIssueSummaries(
         executionRunId: issues.executionRunId,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        createdByAgentId: issues.createdByAgentId,
       }).from(issues).where(and(
         eq(issues.companyId, companyId),
         sql`${issues.id} = any(${sql.param(uniqueIds)}::uuid[])`,
@@ -381,6 +382,7 @@ export async function listIssueReadAuthzRows(
     parentId: issues.parentId,
     assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId,
+    createdByAgentId: issues.createdByAgentId,
   }).from(issues).where(and(
     eq(issues.companyId, companyId),
     sql`${issues.id} = any(${sql.param(uniqueIds)}::uuid[])`,

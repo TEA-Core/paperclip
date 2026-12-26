@@ -1993,6 +1993,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
             findExecutionWorkspaceHolder: async () => null,
           },
         });
+        if (selection.deferred) throw new Error("Expected environment selection to proceed");
         const { mergedConfig, configSnapshot } = buildHeartbeatWorkspaceConfiguration(
           sourceWorkspaceConfig,
           {
@@ -2032,6 +2033,8 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
             requestedShouldReuseExisting: selection.requestedShouldReuseExisting,
             workspaceReuseRequest: selection.workspaceReuseRequest,
             nativeRecoveryExecutionWorkspaceId: selection.nativeRecoveryExecutionWorkspaceId,
+            recordedDeliveryBranch: selection.recordedDeliveryBranch,
+            existingExecutionWorkspaceDirectoryExists: selection.existingExecutionWorkspaceDirectoryExists,
             persistedNativeExecutionInput: selection.persistedNativeExecutionInput,
             isDotRun: selection.isDotRun,
             runOptions: {},

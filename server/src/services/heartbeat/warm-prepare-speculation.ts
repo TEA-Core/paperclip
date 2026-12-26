@@ -295,11 +295,11 @@ export function resolveWarmPrepareInputState(input: {
     ? {
         companyId: agent.companyId,
         agentId: agent.id,
-        actingUserId: responsibleUserId,
+        actingUserId: responsibleUserId ?? null,
         adapterType: agent.adapterType,
         workspacePolicyScope: computeWarmTurnWorkspacePolicyScope({
           projectId: input.taskProjectContext?.id ?? null,
-          selectedEnvironmentId,
+          selectedEnvironmentId: selectedEnvironmentId ?? null,
           trustPreset: input.policy.trustPreset,
           requestedExecutionWorkspaceMode: input.policy.requestedExecutionWorkspaceMode,
           useIsolatedTaskDirectory: input.policy.useIsolatedTaskDirectory,

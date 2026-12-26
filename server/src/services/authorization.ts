@@ -1975,7 +1975,6 @@ function createAuthorizationService(
                 privacyRootIssueId: row.privacyRootIssueId,
                 responsibleUserId: row.responsibleUserId,
                 createdByUserId: row.createdByUserId,
-                createdByAgentId: row.createdByAgentId,
                 readable: row.readable,
               };
               const projectSnapshot = row.projectId && row.projectCompanyId !== null && row.projectVisibility !== null

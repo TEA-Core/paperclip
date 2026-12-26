@@ -1,1 +1,2 @@
+-- paperclip:migration-compat online_compatible: nullable jsonb column addition is metadata-only and old readers continue to see null.
 ALTER TABLE "company_skill_versions" ADD COLUMN "runtime_receipt" jsonb;

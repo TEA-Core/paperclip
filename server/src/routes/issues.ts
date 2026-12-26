@@ -1,3 +1,4 @@
+import type { IssueDetailParentLinkKind } from "../services/issues.js";
 import { decideQueuedCommentQueueSteering } from "../services/issue-queued-comment-queue.js";
 import { runIsIssueAuthor } from "../services/issue-execution-lease.js";
 import { resolveConfirmationRunUser } from "../services/interaction-addressability.js";
@@ -3858,7 +3859,7 @@ async function queueResolvedInteractionContinuationWakeup(input: {
         ...(workspaceRefreshReason ? { workspaceRefreshReason } : {}),
       },
     })
-    .catch((err) =>
+    .catch((err: unknown) =>
       logger.warn(
         {
           err,
@@ -17143,7 +17144,7 @@ export function issueRoutes(
       requestedByRunId: actor.runId ?? null,
     });
     if (executionStageWakeup) {
-      void enqueueExecutionStageWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup).catch((err) => {
+      void enqueueExecutionStageWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup).catch((err: unknown) => {
         logger.warn({ err, issueId: id }, "failed to enqueue board stage decision wakeup");
       });
     } else {
@@ -17185,7 +17186,7 @@ export function issueRoutes(
             source: "issue.execution_stage",
             ...(actor.runId ? { runId: actor.runId } : {}),
           },
-        }).catch((err) => {
+        }).catch((err: unknown) => {
           logger.warn({ err, issueId: id }, "failed to enqueue board stage decision assignment wakeup");
         });
       }
@@ -22434,7 +22435,7 @@ export function issueRoutes(
         const relayWake = await recordStopRelay(stopRelay, updated, actor);
         if (relayWake) {
           await heartbeat.wakeup(relayWake.agentId, relayWake.wakeup)
-            .catch((err) => logger.warn({ err, issueId: updated.id }, "failed to wake parent after record-only disposition"));
+            .catch((err: unknown) => logger.warn({ err, issueId: updated.id }, "failed to wake parent after record-only disposition"));
         }
       }
       await queueTaskWatchdogEvaluation(updated, actor.runId);
@@ -29696,46 +29697,7 @@ export function issueRoutes(
           },
           postCommitActivityPublications,
         );
-      };
-      // Reopen the closed isolated workspace only after every access, validation,
-      // and policy gate passes, and just before the update persists. A rejected
-      // update must not rebuild and republish the workspace as active, because the
-      // issue stays terminal and the reaper then skips the leaked workspace.
-      let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
-      let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate)) {
-        const reopenOutcome =
-          await reopenClosedIssueExecutionWorkspaceOrRespond(
-            req,
-            res,
-            existing,
-            closedExecutionWorkspace,
-            { deferForOtherTask: true },
-          );
-        if (reopenOutcome === null) {
-          return;
-        }
-        // Install the guard only when this request set the reopen-pending flag. A
-        // concurrent request that found the workspace already open must not clear
-        // the flag that the actual reopener still owns.
-        if (reopenOutcome.outcome === "reopened") {
-          reopenedWorkspace = closedExecutionWorkspace;
-          reopenedGeneration = reopenOutcome.generation;
-        }
-      }
-      let issue: Awaited<ReturnType<typeof updateIssue>>;
-      // Clear the reopen-pending flag if this update leaves the issue terminal, so
-      // the rebuilt worktree does not leak. The guard reads `issue` when the
-      // response ends, so it also covers a null return and a thrown error. It clears
-      // only the fence this request installed, keyed by its generation.
-      guardReopenedWorkspaceConsumption({
-        req,
-        res,
-        issue: existing,
-        workspace: reopenedWorkspace,
-        generation: reopenedGeneration,
-        finalIssueStatus: () => issue?.status,
-      });
+        });
         await postTerminalStatusRefusalComment(svc, existing.id, {
           httpStatus: 409,
           code: MISSING_APPROVAL_STAGE_ERROR_CODE,
@@ -30403,6 +30365,7 @@ export function issueRoutes(
 
     await completeSkillTestRun(issue, existing.status, actor);
 
+    const minimalIssueUpdateResponse = prefersMinimalIssueUpdateResponse(req);
     comment ??= attachmentComment;
     let goalCommentSteered = false;
     let lostReviewPathRef: string | null = null;
@@ -30423,27 +30386,11 @@ export function issueRoutes(
             nextStatus: issue.status,
             actorType: actor.actorType,
             actorId: actor.actorId,
-            agentId: actor.agentId,
-            runId: actor.runId,
-            agentApiKeyId: actor.agentApiKeyId,
-            action: "company.skill_test_run_completed",
-            entityType: "company_skill_test_run",
-            entityId: completedRun.id,
-            issueId: issue.id,
-            details: {
-              issueId: issue.id,
-              status: completedRun.status,
-              outputDocumentKey: completedRun.outputDocumentKey,
-            },
-          });
-        }
-      }
-
-      let comment: Awaited<ReturnType<typeof svc.addComment>> | null =
-        transactionalComment;
-      let goalCommentSteered = false;
-      let lostReviewPathRef: string | null = null;
-      if (commentBody) {
+            commentBody,
+          }) ||
+          null
+        : null;
+      if (commentBody && commentHandledInTransaction && comment) {
         const hasPatchCommentReferences = extractIssueReferenceMatches(commentBody).length > 0;
         const shouldLoadPatchReferenceSummary =
           hasPatchCommentReferences || !minimalIssueUpdateResponse;
@@ -30559,7 +30506,7 @@ export function issueRoutes(
         });
         const expiredInteractions = await issueThreadInteractionService(db).expireRequestConfirmationsSupersededByComment(
           issue,
-          createdComment,
+          comment,
           {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
@@ -30583,9 +30530,10 @@ export function issueRoutes(
           }
         }
       }
-    } else if (commentBody && commentHandledInTransaction) {
+    if (commentBody && commentHandledInTransaction && !comment) {
       comment = null;
-    } else if (commentBody && suppressibleDuplicateComment) {
+    }
+    if (commentBody && !commentHandledInTransaction && suppressibleDuplicateComment) {
       // SUP-17808: an already-terminal issue whose most recent agent comment is
       // byte-identical to the incoming close comment. The status transition and the
       // execution decision already succeeded / are already idempotent, so skip the
@@ -30593,7 +30541,8 @@ export function issueRoutes(
       // tells the difference from an append via `commentDeduplicated`.
       commentDeduplicated = true;
       deduplicatedFromCommentId = suppressibleDuplicateComment.id;
-    } else if (commentBody) {
+    }
+    if (commentBody && !commentHandledInTransaction && !suppressibleDuplicateComment) {
       const commentReferenceSummaryBefore = updateReferenceSummaryAfter
         ?? await issueReferencesSvc.listIssueReferenceSummary(issue.id);
       const addCommentAndReceipt = async (tx: Db) => {
@@ -30752,7 +30701,8 @@ export function issueRoutes(
         }
       }
 
-    } else if (updateReferenceSummaryAfter) {
+    }
+    if (!commentBody && updateReferenceSummaryAfter) {
       const visibleUpdateReferenceSummary = await redactIssueReferenceEdges(req, issue.companyId, updateReferenceSummaryAfter);
       issueResponse = {
         ...issueResponse,
@@ -31230,7 +31180,7 @@ export function issueRoutes(
         for (const { agentId, wakeup } of wakeups.values()) {
           heartbeat
             .wakeup(agentId, wakeup)
-            .then((wakeRun) => {
+            .then((wakeRun: Awaited<ReturnType<typeof heartbeat.wakeup>>) => {
               if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
@@ -31264,7 +31214,7 @@ export function issueRoutes(
                 },
               });
             })
-            .catch((err) =>
+            .catch((err: unknown) =>
               logger.warn(
                 { err, issueId: issue.id, agentId },
                 "failed to wake agent on issue update",
@@ -31606,7 +31556,7 @@ export function issueRoutes(
             requestedByActorId: actor.actorId,
             contextSnapshot: { issueId: issue.id, source: "issue.checkout" },
           })
-          .catch((err) =>
+          .catch((err: unknown) =>
             logger.warn(
               { err, issueId: issue.id },
               "failed to wake assignee on issue checkout",
@@ -32453,7 +32403,7 @@ export function issueRoutes(
               source: "issue.interaction.created",
             },
           })
-          .catch((err) =>
+          .catch((err: unknown) =>
             logger.warn(
               {
                 err,
@@ -35011,7 +34961,7 @@ export function issueRoutes(
       }
       reopened = isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers);
       reopenFromStatus = reopened ? issue.status : null;
-      currentIssue = reopenedIssue;
+      currentIssue = (await svc.getById(id) ?? reopenedIssue) as IssueDetailParentLinkKind;
 
       // Audit parity with the PATCH route and auto-approve path: the transition's
       // done/cancelled reset prunes retired-revision stage ids out of the stale
@@ -35421,7 +35371,7 @@ export function issueRoutes(
         });
       }
       comment = txResult.comment;
-      currentIssue = txResult.issue;
+      currentIssue = (await svc.getById(id) ?? txResult.issue) as IssueDetailParentLinkKind;
       // The guard-skip row is written only after the comment close commits,
       // and only when the comment actually closed the card.
       if (currentIssue.status === "done") {
@@ -36152,7 +36102,7 @@ export function issueRoutes(
         }
         heartbeat
           .wakeup(agentId, wakeup)
-          .then((wakeRun) => {
+          .then((wakeRun: Awaited<ReturnType<typeof heartbeat.wakeup>>) => {
             if (wakeup.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && wakeRun) {
               return logIssueBlockersResolvedWakeEmitted({
                 companyId: currentIssue.companyId,
@@ -36166,7 +36116,7 @@ export function issueRoutes(
               });
             }
           })
-          .catch((err) => {
+          .catch((err: unknown) => {
             logger.warn({ err, issueId: currentIssue.id, agentId }, "failed to wake agent on issue comment");
           });
       }

@@ -1,4 +1,3 @@
-import { inspectFileManifest } from "../file-manifest-cache.js";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";

@@ -1035,7 +1035,6 @@ export function heartbeatService(
   options: HeartbeatServiceOptions = {},
 ) {
   const { finalizeAgentStatus, trackExternalPullFirstHeartbeat } = createHeartbeatAgentStatus(db);
-  const { finalizeAgentStatus } = createHeartbeatAgentStatus(db);
   const agentPrewarm =
     options.agentPrewarmCoordinator ??
     createAgentPrewarmCoordinator(db, {
@@ -4683,77 +4682,12 @@ export function heartbeatService(
         });
 
         const currentRun = run;
-        const [runStartedEventResult, runOutputBeginResult, workspaceValidationResult] = await Promise.allSettled([
-          timePreparation("execution_start", () => appendRunEvent(currentRun, {
-            eventType: "lifecycle",
-            stream: "system",
-            level: "info",
-            message: "run started",
-          })),
-          timePreparation("run_output", () => runOutput.begin(currentRun)),
-          timePreparation("workspace_validation", () => assertGitSensitiveAdapterWorkspaceValid({
-            adapterType: agent.adapterType,
-            agentId: agent.id,
-            issue: issueRef
-              ? {
-                  id: issueRef.id,
-                  identifier: issueRef.identifier,
-                  projectId: issueRef.projectId,
-                  projectWorkspaceId: issueRef.projectWorkspaceId,
-                  deliveryRequirement: issueRef.deliveryRequirement,
-                  executionWorkspaceId: issueRef.executionWorkspaceId,
-                  executionWorkspacePreference: issueRef.executionWorkspacePreference,
-                  originKind: issueRef.originKind,
-                }
-              : null,
-            resolvedWorkspace,
-            executionWorkspace,
-            persistedExecutionWorkspace,
-            executionTarget,
-            environmentDriver: selectedEnvironment?.driver ?? "provider_api",
-            leaseMetadata: activeEnvironmentLease?.lease.metadata ?? {},
-          })),
-        ]);
-        if (runStartedEventResult.status === "rejected") throw runStartedEventResult.reason;
-        if (runOutputBeginResult.status === "rejected") throw runOutputBeginResult.reason;
-        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
-          runOutputBeginResult.value;
-        if (runScopedMentionedSkillKeys.length > 0) {
-          await onLog(
-            "stdout",
-            `[paperclip] Enabled run-scoped skills from issue mentions: ${runScopedMentionedSkillKeys.join(", ")}\n`,
-          );
-        }
-        for (const warning of runtimeWorkspaceWarnings) {
-          const logEntry = formatRuntimeWorkspaceWarningLog(warning);
-          await onLog(logEntry.stream, logEntry.chunk);
-        }
-        if (workspaceValidationResult.status === "rejected") throw workspaceValidationResult.reason;
-        // I8 / SUP-15639: the push-remote checkout validation is never waived, even
-        // when the broker waiver lets a run push without a PAT binding.
-        await assertPushCapabilityCheckoutValid({
-          enabled:
-            pushCapabilityPreflightRequired === true &&
-            executionTarget?.kind === "local" === true,
-          issue: issueRef
-            ? {
-                id: issueRef.id,
-                identifier: issueRef.identifier,
-              }
-            : null,
-          cwd: executionWorkspace.cwd,
-        });
         const adapterEnv = Object.fromEntries(
           Object.entries(parseObject(runtimeConfig.env)).filter(
             (entry): entry is [string, string] =>
               typeof entry[0] === "string" && typeof entry[1] === "string",
           ),
         );
-        const runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
-          run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
-          guardContextSnapshotWrite: guardHeartbeatRunContextSnapshotWrite,
-          persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
-        }));
         const adapter = getServerAdapter(agent.adapterType);
         const durableGoalControlRun =
           readNonEmptyString(context.goalControlRequestId) !== null ||
@@ -4822,6 +4756,10 @@ export function heartbeatService(
                   identifier: issueRef.identifier,
                   projectId: issueRef.projectId,
                   projectWorkspaceId: issueRef.projectWorkspaceId,
+                  deliveryRequirement: issueRef.deliveryRequirement,
+                  executionWorkspaceId: issueRef.executionWorkspaceId,
+                  executionWorkspacePreference: issueRef.executionWorkspacePreference,
+                  originKind: issueRef.originKind,
                 }
               : null,
             resolvedWorkspace,
@@ -4851,6 +4789,19 @@ export function heartbeatService(
               await output.onLog(logEntry.stream, logEntry.chunk);
             }
             if (workspaceValidationResult.status === "rejected") throw workspaceValidationResult.reason;
+            // I8 / SUP-15639: never waive the push-remote checkout validation.
+            await assertPushCapabilityCheckoutValid({
+              enabled:
+                pushCapabilityPreflightRequired === true &&
+                executionTarget?.kind === "local" === true,
+              issue: issueRef
+                ? {
+                    id: issueRef.id,
+                    identifier: issueRef.identifier,
+                  }
+                : null,
+              cwd: executionWorkspace.cwd,
+            });
             settledRunStartOutput = output;
             return output;
           })());
@@ -4964,12 +4915,14 @@ export function heartbeatService(
           const readyOutput = await ensureRunStartReady();
           runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
             run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog: readyOutput.onLog,
+            guardContextSnapshotWrite: guardHeartbeatRunContextSnapshotWrite,
             persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
           }));
         } else {
           const readyOutput = await ensureRunStartReady();
           runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
             run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog: readyOutput.onLog,
+            guardContextSnapshotWrite: guardHeartbeatRunContextSnapshotWrite,
             persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
           }));
           runtimeSelection = await runRuntimeSelection({
