@@ -1,6 +1,5 @@
-// The browser tracing SDK. Loaded only by `controller.ts` through a dynamic
-// import, after the page settles, so it is a separate chunk that a self-hosted
-// install, a signed-out page, or an unsampled session never downloads.
+// Browser tracing helpers retained for deployment-managed plugin integrations.
+// Core no longer mounts a tracing controller or loads this module at runtime.
 //
 // Plain OpenTelemetry web packages are used rather than
 // `@honeycombio/opentelemetry-web`: that distribution adds the full page URL,
@@ -8,7 +7,7 @@
 // resource by default, and bundles log and metric pipelines this feature does
 // not use. Honeycomb needs only OTLP/HTTP plus its ingest-key header.
 //
-// Emitted spans (see doc/browser-performance-tracing.md):
+// Span shapes supported by these helpers:
 //   page.load            one per hard load or client-side navigation
 //   web_vital.lcp|inp|cls Core Web Vitals
 //   GET|POST|…           same-origin `/api/` fetches that start while a

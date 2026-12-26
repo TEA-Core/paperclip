@@ -202,10 +202,9 @@ export type CurrentUserProfile = z.infer<typeof currentUserProfileSchema>;
 
 /**
  * Browser performance tracing settings for a hosted Paperclip Cloud instance.
- * The server sends a value only when the instance is cloud managed and an
- * operator configured an endpoint; see `doc/browser-performance-tracing.md`.
- * `ingestKey` is a Honeycomb ingest-only key (or null for a collector that
- * needs no key); it is never a configuration key.
+ * Legacy browser-tracing configuration retained for compatibility and focused
+ * tests. Core authenticated sessions now return `null`; deployment-managed
+ * plugins own live browser tracing. See `doc/browser-performance-tracing.md`.
  */
 export const browserTracingConfigSchema = z.object({
   instanceHost: z.string().min(1).optional(),
@@ -219,14 +218,9 @@ export const browserTracingConfigSchema = z.object({
 export type BrowserTracingConfig = z.infer<typeof browserTracingConfigSchema>;
 
 /**
- * Browser product analytics (PostHog) settings for a hosted Paperclip Cloud
- * instance. The server sends a value only when the instance is cloud managed,
- * `PAPERCLIP_POSTHOG_PROJECT_TOKEN` and `PAPERCLIP_CLOUD_STACK_ID` are set, and
- * `PAPERCLIP_POSTHOG_BROWSER_ENABLED=1`. `token` is a PostHog project token,
- * which is public by design (it can only send events). `apiHost` is the
- * same-origin reverse proxy path, and `uiHost` is the PostHog app host for
- * links, or null when it is not a PostHog Cloud host. `environment` is
- * always set, so every browser event carries it.
+ * Legacy browser product-analytics configuration retained for compatibility
+ * and focused tests. Core authenticated sessions now return `null`;
+ * deployment-managed plugins register their client through the browser bridge.
  */
 export const browserAnalyticsConfigSchema = z.object({
   token: z.string().min(1),
