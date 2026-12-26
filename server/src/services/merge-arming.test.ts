@@ -581,6 +581,41 @@ describe("merge-arm gate labels and RA marker parsing", () => {
       { body: `Regrade: <!-- ra-grade:${HEAD.slice(0, 8)} -->\n**Release assurance: HOLD**`, authorAssociation: "MEMBER", updatedAt: "2026-12-24T02:00:00Z" },
     ], HEAD)).toBe("not-go");
   });
+  it.each([
+    "**Release assurance HOLD: GO**",
+    "**Release assurance hold: GO**",
+    "**Release assurance HOLD earlier verdict: GO**",
+    "**Release assurance grade HOLD: GO**",
+    "**Release assurance grade HOLD, earlier verdict: GO**",
+    "**Release assurance grade grade: GO**",
+    "**Release assurance  grade: GO**",
+    "**Release assurance GRADE: GO**",
+    "**Release assurance:** GO",
+    "**Release assurance: GO WITH STATED RESIDUALS, now HOLD**",
+    "**Release assurance: GO WITH OPEN RESIDUALS**",
+    "**Release assurance: GO WITH RESIDUALS**",
+    "**Release assurance: GO WITH STATED BLOCKERS**",
+    "**Release assurance: GO WITH STATED RESIDUAL**",
+    "**Release assurance: GO at head cafe0000 now HOLD**",
+    "**Release assurance: GO at head cafe0000 at head HOLD**",
+    "**Release assurance: GO at risk now**",
+    "**Release assurance: GO withdrawn**",
+    "**Release assurance: GO?**",
+    "**Release assurance: GO; now HOLD**",
+    "  **Release assurance: HOLD**\n**Release assurance: GO**",
+  ])("does not read GO from: %s", (header) => {
+    expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n${header}`)).toBe(false);
+  });
+// --- after the repair ---
+  it.each([
+    "**Release assurance: GO\nis withdrawn, now HOLD**",
+    "**Release assurance: GO\nWITH BLOCKING FINDINGS**",
+    "**Release assurance: GO at head HOLD**",
+    "**Release assurance: GO at head cafe0000,HOLD**",
+  ])("does not read GO from a wrapped verdict or a pin that is not a head: %s", (header) => {
+    expect(isRaGradeGo(`<!-- ra-grade:${HEAD.slice(0, 8)} -->\n${header}`)).toBe(false);
+  });
+
 
   it("bounds and aborts a stalled comment response body", async () => {
     const signals: AbortSignal[] = [];
@@ -6801,6 +6836,17 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
       expect(approval?.autoMergeDisarm).toMatchObject({ headSha: GATE_HEAD });
     });
 
+    it("an undo refuses to replace another pull request's take-back record that owes no dequeue", async () => {
+      const issueId = await insertGateCard();
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        owner: OWNER, repo: "other-repo", number: 42, nodeId: "PR_node_id_12345", headSha: GATE_HEAD,
+        reason: "someone else's take-back", since: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 1, lastError: "x", state: "pending", dequeueRequired: false,
+      });
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("skipped");
+      expect(outcome.message).toContain("disarm-pending");
+    });
     it("undo refuses when the card links multiple PRs", async () => {
       const issueId = await insertGateCard();
       await insertMention(issueId, { number: 43 });
