@@ -1,6 +1,6 @@
 # Fold slice 6e deviations
 
-Pinned through repair commit `9dc68f109d6b7f570f7c437bac4a230249194fcb`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
+Pinned through repair commit `36b91cba3cf372e3d1513dda8ec671c6449cc043`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
 
 ## Forward commits
 
@@ -36,6 +36,7 @@ Pinned through repair commit `9dc68f109d6b7f570f7c437bac4a230249194fcb`. The ori
 | `40bbd056c967e121a12264d634879b845745b0fe` | Keep the retention setup at 30 seconds by starting quiet before introducing the blocked roots and 2,100-row history. Finalization still drives every graph read and assertion; setup completes in about 0.48 seconds locally. The prior diagnostic timeout/tracing edits were removed. |
 | `b9e492fa0624b5fb5c99674de4408478a64fd206` | Skip pending evaluation and the final recursive walk when the candidate walk is capped, preserving canonical fallback. The previously timing-out truncated-tree case, all 54 graph tests, and both retention cases pass. The same CI run's unrelated ACP-stop and restored-title browser failures received no source edit. |
 | `9dc68f109d6b7f570f7c437bac4a230249194fcb` | Start the same retention service quiet before introducing the capped graph instead of starting a second service after its fresh check. All assertions remain; the focused case passes in about 11 seconds locally. |
+| `36b91cba3cf372e3d1513dda8ec671c6449cc043` | Use the existing deliberate-motion token for the onboarding choice reveal after the restored multi-frame assertion failed in CI. The sampler and assertion are unchanged; exact-head browser CI supplies acceptance. Local token-gate failures are pre-existing unrelated files and are not counted as a pass. |
 
 ## Previously undeclared production changes
 

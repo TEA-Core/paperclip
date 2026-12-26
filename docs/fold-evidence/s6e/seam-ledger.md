@@ -1,8 +1,8 @@
 # Slice 6e seam ledger
 
-Pinned to repaired fold revision `9dc68f109d6b7f570f7c437bac4a230249194fcb`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
+Pinned to repaired fold revision `36b91cba3cf372e3d1513dda8ec671c6449cc043`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
 
-The first table is regenerated from the exact 183-path set identified against that plain merge: 92 conflicted paths and 91 unmatched-present paths. Current relations are recalculated against both parents and the plain tree, so later repairs and snapshot pruning are visible rather than inherited from the original review. Generated files, documents, tests, absent files, and production files each have a row. A separate six-row table records repair-only paths outside that historical set.
+The first table is regenerated from the exact 183-path set identified against that plain merge: 92 conflicted paths and 91 unmatched-present paths. Current relations are recalculated against both parents and the plain tree, so later repairs and snapshot pruning are visible rather than inherited from the original review. Generated files, documents, tests, absent files, and production files each have a row. A separate seven-row table records repair-only paths outside that historical set.
 
 Every existing row has a current source anchor and a reason. Coverage identifies a pinning test or **no test**; it is not a claim that every listed file ran in the final focused round. `third` means the current blob differs from both parents and the plain merge. `absent=*` records a deliberate removal, not an omitted row.
 
@@ -194,7 +194,7 @@ Every existing row has a current source anchor and a reason. Coverage identifies
 
 ## Later repair-only paths
 
-These six current paths differ from the plain merge but were not in the historical 183-row appendix. They are included separately so the historical set-equality check remains unambiguous.
+These seven current paths differ from the plain merge but were not in the historical 183-row appendix. They are included separately so the historical set-equality check remains unambiguous.
 
 | Path | Class | Current anchor | Reason | Coverage |
 |---|---|---|---|---|
@@ -204,6 +204,7 @@ These six current paths differ from the plain merge but were not in the historic
 | `server/src/services/non-retryable-preflight-failure-codes.ts` | later-repair | `server/src/services/non-retryable-preflight-failure-codes.ts:1` | Own the canonical non-retryable launch-failure set, including lifecycle and payload-size failures. | `server/src/__tests__/trust-preset-resolver.test.ts` |
 | `ui/src/components/MarkdownEditor.tsx` | later-repair | `ui/src/components/MarkdownEditor.tsx:1503` | Keep untyped programmatic mount input from disarming the initial empty-reset guard; preserve intentional deletion. | `ui/src/components/MarkdownEditor.test.tsx` |
 | `ui/src/components/MarkdownEditor.test.tsx` | later-repair | `ui/src/components/MarkdownEditor.test.tsx:497` | Reproduce the CI-observed input-before-empty-reset ordering and prove prompt preservation. | self |
+| `ui/src/index.css` | later-repair | `ui/src/index.css:1859` | Use the deliberate-motion token for a reliable multi-frame onboarding choice reveal; the restored sampler/assertion is unchanged. | `tests/e2e/conference-room-typing-intro.spec.ts` |
 
 ## Fresh whole-merge guard audit
 
