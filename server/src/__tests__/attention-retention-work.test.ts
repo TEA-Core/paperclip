@@ -715,12 +715,21 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     beforeEach(async () => {
       const began = performance.now();
       simulateRecorderLogStorage();
-      const roots = await Promise.all([insertIssue("blocked"), insertIssue("blocked")]);
-      rootIds = roots.map(root => root.id); workspaceId = randomUUID();
+      workspaceId = randomUUID();
       await db.execute(sql`insert into execution_workspaces (id, company_id, name, mode, strategy_type)
         values (${workspaceId}::uuid, ${companyId}::uuid, 'Pending shared export', 'shared', 'project_primary')`);
       await workspaceOperationService(db).createRecorder({ companyId, executionWorkspaceId: workspaceId })
         .recordOperation({ phase: "workspace_provision", run: async () => ({ status: "succeeded" }) });
+      const review = await insertIssue("in_review", { assigneeUserId: "board" });
+      await decisionRetentionService(db).setKeep({ ...mutation("review", review.id), keep: true });
+      const service = attentionRetentionService(db), load = service.load.bind(service); loadedScopes = [];
+      vi.spyOn(service, "load").mockImplementation((scope, signal) => { loadedScopes.push(scope); return load(scope, signal); });
+      // Start with the ordinary fixture, then introduce the large blocker graph.
+      // This case measures finalization, not duplicate registration catch-up over
+      // that graph; the separate history/plan cases pin the large graph reads.
+      await start(service); await quiet();
+      const roots = await Promise.all([insertIssue("blocked"), insertIssue("blocked")]);
+      rootIds = roots.map(root => root.id);
       await insertSharedWorkspaceHistory(workspaceId, sql`with history as (
         insert into issues (company_id, title, status, updated_at, execution_workspace_id)
         select ${companyId}::uuid, 'waiting-for-export-' || n, 'done', ${old().toISOString()}::timestamptz, ${workspaceId}::uuid
@@ -731,12 +740,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       const [subject] = await db.select({ id: issues.id }).from(issues)
         .where(and(eq(issues.companyId, companyId), eq(issues.status, "done"))).limit(1);
       subjectId = subject!.id;
-      const review = await insertIssue("in_review", { assigneeUserId: "board" });
-      await decisionRetentionService(db).setKeep({ ...mutation("review", review.id), keep: true });
-      const service = attentionRetentionService(db), load = service.load.bind(service); loadedScopes = [];
-      vi.spyOn(service, "load").mockImplementation((scope, signal) => { loadedScopes.push(scope); return load(scope, signal); });
       process.stdout.write(JSON.stringify({ incompleteFinalizePhase: "seeded", setupMs: performance.now() - began }) + "\n");
-      await start(service); await quiet();
       for (const rootId of rootIds) expect(await state("blocker_attention", rootId)).toBeNull();
       process.stdout.write(JSON.stringify({ incompleteFinalizeFixtureRows: 2100, incompleteRoots: 2, setupMs: performance.now() - began }) + "\n");
     }, 30_000);
