@@ -19,6 +19,7 @@ import {
   companyMemberships,
   createDb,
   createRequestScopedDb,
+  ensurePostgresDatabase,
   executionWorkspaces,
   externalObjectMentions,
   externalObjects,
@@ -4289,12 +4290,25 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
 
     // ---- Round 8: the deadline cancels database work on the server, and a failed release never commits ----
 
+    // Shared by the inspection sites below and by the database-scope control,
+    // so the control exercises the same SQL as the route tests. Every count is
+    // scoped to this suite's own database: pg_stat_activity by datname, pg_locks
+    // by database oid.
+    const countRows = async (query: ReturnType<typeof sql>) => Number(
+      ((await db.execute(query)) as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+    const countRequestBackends = () => countRows(sql`select count(*)::int as n from pg_stat_activity
+      where datname = current_database()
+        and application_name like 'paperclip-request-%' and application_name <> 'paperclip-request-cancel'`);
+    const countSleepers = () => countRows(sql`select count(*)::int as n from pg_stat_activity
+      where datname = current_database() and query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`);
+    const countWaitingAdvisory = () => countRows(sql`select count(*)::int as n from pg_locks
+      where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())`);
+    const countWaitingOnLocks = () => countRows(sql`select count(*)::int as n from pg_stat_activity
+      where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()`);
+    const countAdvisoryLocks = () => countRows(sql`select count(*)::int as n from pg_locks
+      where locktype = 'advisory' and database = (select oid from pg_database where datname = current_database())`);
     // Sessions this request opened (they carry a name of their own) that are still alive.
-    const requestBackends = async () => {
-      const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity
-        where application_name like 'paperclip-request-%' and application_name <> 'paperclip-request-cancel'`);
-      return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
-    };
+    const requestBackends = countRequestBackends;
     const eventually = async (check: () => Promise<boolean>, ms = 3000) => {
       const until = Date.now() + ms;
       while (Date.now() < until) {
@@ -4371,8 +4385,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       expect(res.body.outcome).toBe("failed");
       expect(res.body.message).toContain("deadline");
       expect(await eventually(async () => (await requestBackends()) === 0)).toBe(true);
-      const sleeping = await db.execute(sql`select count(*)::int as n from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`);
-      expect(Number((sleeping as unknown as Array<{ n: number }>)[0]?.n)).toBe(0);
+      expect(await countSleepers()).toBe(0);
     }, 20_000);
 
     it("cancels the wait for the publication lock on the server, and frees the lock", async () => {
@@ -4388,8 +4401,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         expect(res.body.outcome).toBe("failed");
         expect(res.body.message).toContain("deadline");
         expect(statusWrites()).toEqual([]);
-        const waiting = async () => Number(((await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted`)) as unknown as Array<{ n: number }>)[0]?.n);
-        expect(await eventually(async () => (await waiting()) === 0)).toBe(true);
+        expect(await eventually(async () => (await countWaitingAdvisory()) === 0)).toBe(true);
       } finally {
         await release();
       }
@@ -4516,11 +4528,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       pooled.use(errorHandler);
       return pooled;
     };
-    const waitingOnLocks = async () => {
-      const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity
-        where wait_event_type = 'Lock' and pid <> pg_backend_pid()`);
-      return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
-    };
+    const waitingOnLocks = countWaitingOnLocks;
 
     it("releases on a pooled (prepare: false) client", async () => {
       const { issueId } = await seedReleasable();
@@ -4629,8 +4637,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         const sleeper = (async () => await scope.db.execute(sql`select pg_sleep(30)`))().catch(() => "cancelled");
         await new Promise((resolve) => setTimeout(resolve, 100));
         await scope.cancel();
-        const alive = Number(((await db.execute(sql`select count(*)::int as n from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`)) as unknown as Array<{ n: number }>)[0]?.n);
-        expect(alive).toBe(0);
+        expect(await countSleepers()).toBe(0);
         expect(await sleeper).toBe("cancelled");
       }
     }, 30_000);
@@ -4707,8 +4714,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
           if (!ghCalls) expect(mockGhFetch).not.toHaveBeenCalled();
           // Nothing of the request is still waiting on the server while the lock is still held.
           expect(await eventually(async () => (await waitingOnLocks()) === 0)).toBe(true);
-          const sleeping = async () => Number(((await db.execute(sql`select count(*)::int as n from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`)) as unknown as Array<{ n: number }>)[0]?.n);
-          expect(await eventually(async () => (await sleeping()) === 0)).toBe(true);
+          expect(await eventually(async () => (await countSleepers()) === 0)).toBe(true);
           if (mode === "direct") expect(await eventually(async () => (await requestBackends()) === 0)).toBe(true);
         } finally {
           await operation.release();
@@ -4726,6 +4732,144 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         if (name === "the outcome audit insert") expect((await db.select().from(activityLog)).filter((event) => event.action === "issue.merge_release_outcome")).toEqual([]);
       }, 30_000);
     });
+
+    // Exercise every inspection shape through the same helpers as the route
+    // tests. Foreign rows must be invisible; matching own rows must be visible.
+    it("counts own-database rows only and never rows from another database on the shared server", async () => {
+      const { companyId } = await seedReleasable();
+      const keyExpr = `hashtextextended('${releaseLockKey(companyId, OWNER, REPO, HEAD_SHA)}', 0)`;
+      const adminUrl = tempDb!.connectionString.replace(/\/[^/?]*(\?|$)/, "/postgres$1");
+      const foreignName = `paperclip_scope_foreign_${randomUUID().replaceAll("-", "")}`;
+      const fixtureApplicationPrefix = `paperclip-scope-${foreignName.slice(-32)}`;
+      const foreignUrl = tempDb!.connectionString.replace(/\/[^/?]*(\?|$)/, `/${foreignName}$1`);
+      await ensurePostgresDatabase(adminUrl, foreignName);
+      const [ownRow] = await db.$client<Array<{ name: string }>>`select current_database() as name`;
+      const ownName = ownRow!.name;
+
+      const foreignRequest = createDb(foreignUrl, { maxConnections: 1, applicationName: "paperclip-request-scope-control" });
+      const foreignHolder = createDb(foreignUrl, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-foreign-holder` });
+      const foreignWaiter = createDb(foreignUrl, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-foreign-waiter` });
+      const foreignSleeper = createDb(foreignUrl, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-foreign-sleep` });
+      const ownCancelRequest = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: "paperclip-request-cancel" });
+      const ownRequest = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: "paperclip-request-scope-control" });
+      const ownHolder = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-own-holder` });
+      const ownWaiter = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-own-waiter` });
+      const ownSleeper = createDb(tempDb!.connectionString, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-own-sleeper` });
+      const clients = [foreignRequest, foreignHolder, foreignWaiter, foreignSleeper, ownCancelRequest, ownRequest, ownHolder, ownWaiter, ownSleeper];
+      const foreignHold = Promise.withResolvers<void>();
+      const ownHold = Promise.withResolvers<void>();
+
+      const readActivity = async (databaseName: string) => {
+        const [row] = await db.$client<Array<{
+          requests: number;
+          sleepers: number;
+          waiters: number;
+        }>>`select
+          count(*) filter (where application_name = 'paperclip-request-scope-control')::int as requests,
+          count(*) filter (where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid())::int as sleepers,
+          count(*) filter (where wait_event_type = 'Lock')::int as waiters
+          from pg_stat_activity where datname = ${databaseName}`;
+        return row!;
+      };
+      const readAdvisoryLocks = async (databaseName: string) => {
+        const [row] = await db.$client<Array<{ granted: number; waiting: number }>>`select
+          count(*) filter (where granted)::int as granted,
+          count(*) filter (where not granted)::int as waiting
+          from pg_locks where locktype = 'advisory'
+            and database = (select oid from pg_database where datname = ${databaseName})`;
+        return row!;
+      };
+      const holdAdvisoryLock = async (client: Db, held: Promise<void>) => {
+        await client.$client.unsafe("begin");
+        await client.$client.unsafe(`select pg_advisory_xact_lock(${keyExpr})`);
+        await held;
+        await client.$client.unsafe("rollback");
+      };
+
+      const holderDone = holdAdvisoryLock(foreignHolder, foreignHold.promise);
+      let waiterDone: Promise<void> | undefined;
+      const sleeperDone = (async () => await foreignSleeper.execute(sql`select pg_sleep(30)`))().catch(() => "cancelled");
+      const requestDone = (async () => await foreignRequest.execute(sql`select 1`))();
+      let ownHolderDone: Promise<void> | undefined;
+      let ownWaiterDone: Promise<void> | undefined;
+      let ownSleeperDone: Promise<unknown> | undefined;
+
+      try {
+        await requestDone;
+        expect(await eventually(async () => (await readAdvisoryLocks(foreignName)).granted === 1, 15_000)).toBe(true);
+        waiterDone = holdAdvisoryLock(foreignWaiter, Promise.resolve());
+        let foreignSnapshot = "";
+        const foreignReady = await eventually(async () => {
+          const [activity, locks] = await Promise.all([readActivity(foreignName), readAdvisoryLocks(foreignName)]);
+          foreignSnapshot = JSON.stringify({ activity, locks });
+          return activity.requests === 1 && activity.sleepers === 1 && activity.waiters === 1
+            && locks.granted === 1 && locks.waiting === 1;
+        }, 15_000);
+        expect(foreignReady, foreignSnapshot).toBe(true);
+        expect(JSON.parse(foreignSnapshot)).toEqual({
+          activity: { requests: 1, sleepers: 1, waiters: 1 },
+          locks: { granted: 1, waiting: 1 },
+        });
+
+        expect(await countRequestBackends()).toBe(0);
+        expect(await countSleepers()).toBe(0);
+        expect(await countWaitingOnLocks()).toBe(0);
+        expect(await countWaitingAdvisory()).toBe(0);
+        expect(await countAdvisoryLocks()).toBe(0);
+
+        await ownCancelRequest.execute(sql`select 1`);
+        expect(await countRequestBackends()).toBe(0);
+        await ownRequest.execute(sql`select 1`);
+        ownHolderDone = holdAdvisoryLock(ownHolder, ownHold.promise);
+        expect(await eventually(async () => (await readAdvisoryLocks(ownName)).granted === 1, 15_000)).toBe(true);
+        ownSleeperDone = (async () => await ownSleeper.execute(sql`select pg_sleep(30)`))().catch(() => "cancelled");
+        expect(await eventually(async () => {
+          const activity = await readActivity(ownName);
+          return activity.sleepers === 1 && activity.waiters === 0;
+        }, 15_000)).toBe(true);
+        // A granted holder is not a waiter; a sleeping backend is not lock-waiting.
+        expect(await countSleepers()).toBe(1);
+        expect(await countWaitingAdvisory()).toBe(0);
+        expect(await countWaitingOnLocks()).toBe(0);
+        ownWaiterDone = holdAdvisoryLock(ownWaiter, Promise.resolve());
+        let ownSnapshot = "";
+        const ownReady = await eventually(async () => {
+          const [activity, locks] = await Promise.all([readActivity(ownName), readAdvisoryLocks(ownName)]);
+          ownSnapshot = JSON.stringify({ activity, locks });
+          return activity.requests === 1 && activity.sleepers === 1 && activity.waiters === 1
+            && locks.granted === 1 && locks.waiting === 1;
+        }, 15_000);
+        expect(ownReady, ownSnapshot).toBe(true);
+
+        expect(await countRequestBackends()).toBe(1);
+        expect(await countSleepers()).toBe(1);
+        expect(await countWaitingOnLocks()).toBe(1);
+        expect(await countWaitingAdvisory()).toBe(1);
+        expect(await countAdvisoryLocks()).toBe(2);
+      } finally {
+        // Cancel active sleeps before closing their clients; postgres.js otherwise
+        // waits for the thirty-second statements during teardown.
+        await db.$client`select pg_cancel_backend(pid) from pg_stat_activity
+          where datname in (${foreignName}, ${ownName})
+            and query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()`;
+        foreignHold.resolve();
+        ownHold.resolve();
+        await Promise.allSettled([holderDone, waiterDone, sleeperDone, ownHolderDone, ownWaiterDone, ownSleeperDone]);
+        await Promise.allSettled(clients.map((client) => client.$client.end({ timeout: 2 })));
+        const admin = createDb(adminUrl, { maxConnections: 1, applicationName: `${fixtureApplicationPrefix}-admin` });
+        try {
+          await admin.execute(sql`drop database if exists ${sql.identifier(foreignName)}`);
+          const [remaining] = await admin.$client<Array<{ count: number }>>`select count(*)::int as count from pg_database where datname = ${foreignName}`;
+          expect(remaining?.count).toBe(0);
+        } finally {
+          await admin.$client.end({ timeout: 2 });
+        }
+      }
+      const [remainingFixtureSessions] = await db.$client<Array<{ count: number }>>`select count(*)::int as count from pg_stat_activity
+        where application_name like ${`${fixtureApplicationPrefix}-%`}
+          or (datname = current_database() and application_name in ('paperclip-request-cancel', 'paperclip-request-scope-control'))`;
+      expect(remainingFixtureSessions?.count).toBe(0);
+    }, 60_000);
 
     // Round 9: one clock from the moment the request arrives, before authentication.
     describe("the request clock that starts before authentication", () => {
@@ -4884,10 +5028,9 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
               }
             }
           }
-          const advisory = Number(((await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory'`)) as unknown as Array<{ n: number }>)[0]?.n);
           expect(cells).toBe(336);
           expect(mismatches).toEqual([]);
-          expect(advisory).toBe(0);
+          expect(await countAdvisoryLocks()).toBe(0);
           expect(statusWrites()).toEqual([]);
         }, 600_000);
       });
