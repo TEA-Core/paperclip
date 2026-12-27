@@ -53,8 +53,6 @@ function clampPluginJobDurationMs(durationMs: number): number {
   return Math.min(2_147_483_647, Math.max(0, durationMs));
 }
 
-
-
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
