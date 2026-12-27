@@ -1,6 +1,6 @@
 # Slice 6e seam ledger
 
-Pinned to repaired fold revision `18310eff39a0cde230386feae7a4e833b260602c`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
+Pinned to repaired fold revision `7a8cb3e84d86fff1dddc80b4ac1875667135d75a`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
 
 The first table is regenerated from the exact 183-path set identified against that plain merge: 92 conflicted paths and 91 unmatched-present paths. Current relations are recalculated against both parents and the plain tree, so later repairs and snapshot pruning are visible rather than inherited from the original review. Generated files, documents, tests, absent files, and production files each have a row. A separate 13-row table records repair-only paths outside that historical set.
 
@@ -204,7 +204,7 @@ These 13 current paths differ from the plain merge but were not in the historica
 | `server/src/services/non-retryable-preflight-failure-codes.ts` | later-repair | `server/src/services/non-retryable-preflight-failure-codes.ts:1` | Own the canonical non-retryable launch-failure set, including lifecycle and payload-size failures. | `server/src/__tests__/trust-preset-resolver.test.ts` |
 | `ui/src/components/MarkdownEditor.tsx` | later-repair | `ui/src/components/MarkdownEditor.tsx:1503` | Keep untyped programmatic mount input from disarming the initial empty-reset guard; preserve intentional deletion. | `ui/src/components/MarkdownEditor.test.tsx` |
 | `ui/src/components/MarkdownEditor.test.tsx` | later-repair | `ui/src/components/MarkdownEditor.test.tsx:497` | Reproduce the CI-observed input-before-empty-reset ordering and prove prompt preservation. | self |
-| `ui/src/index.css` | later-repair | `ui/src/index.css:1859` | Use the deliberate-motion token for a reliable multi-frame onboarding choice reveal; the restored sampler/assertion is unchanged. | `tests/e2e/conference-room-typing-intro.spec.ts` |
+| `ui/src/index.css` | later-repair | `ui/src/index.css:1859` | Use the dedicated 960 ms onboarding token for welcome and choices, with zero-duration reduced motion; the restored sampler/assertions are unchanged. | `tests/e2e/conference-room-typing-intro.spec.ts` |
 
 | `packages/db/src/migration-snapshot-drift.test.ts` | later-repair | `packages/db/src/migration-snapshot-drift.test.ts:55` | Require exactly five retained snapshots and an unbroken id/prevId chain; this detects the prior deletion and sixth-file variants. | self |
 | `packages/db/src/migrations/meta/0569_snapshot.json` | later-repair | — | Removed by the five-newest-snapshot rule after restoring 0591 and 0593. | `packages/db/src/migration-snapshot-drift.test.ts` |

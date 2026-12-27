@@ -1,6 +1,6 @@
 # Fold slice 6e deviations
 
-Pinned through repair commit `18310eff39a0cde230386feae7a4e833b260602c`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
+Pinned through repair commit `7a8cb3e84d86fff1dddc80b4ac1875667135d75a`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
 
 ## Forward commits
 
@@ -39,6 +39,7 @@ Pinned through repair commit `18310eff39a0cde230386feae7a4e833b260602c`. The ori
 | `36b91cba3cf372e3d1513dda8ec671c6449cc043` | Use the existing deliberate-motion token for the onboarding choice reveal after the restored multi-frame assertion failed in CI. The sampler and assertion are unchanged; exact-head browser CI supplies acceptance. Local token-gate failures are pre-existing unrelated files and are not counted as a pass. |
 | `7f3802ebc0b01814989d83e56b91bbdbff21761e` | Restore “Needs you”; pin disjoint 40-by-40 plugin syncs over 25 rounds, adapter arrival with explicit-null identity, unrelated-task lock avoidance, and a task-context worktree cutoff. Add exact five-snapshot retention/chain coverage and redaction predicates on `valuesForIssues`. Each D1–D4 test was also red on the grader's exact edit: sort removal caused deadlock `40P01`; identity fallback prevented adapter arrival; checkout-filter removal waited on the unrelated lock; cutoff omission returned `not_stale`. Production was restored byte-for-byte before the final green run. |
 | `18310eff39a0cde230386feae7a4e833b260602c` | Test only: allow ten seconds for real setup before asserting adapter arrival. The grader's fallback edit remains red, and restored production passes D1–D4 in `d1-d4-restored-green.log`. |
+| `7a8cb3e84d86fff1dddc80b4ac1875667135d75a` | After the welcome frame assertion also failed at 520 ms, use a dedicated 960 ms onboarding token for both welcome and choices. Reduced motion remains zero; the original sampler and both `> 1` assertions are unchanged. Exact-head browser CI supplies acceptance. |
 
 ## Previously undeclared production changes
 
