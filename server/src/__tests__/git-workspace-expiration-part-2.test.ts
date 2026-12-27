@@ -785,9 +785,9 @@ describeEmbeddedPostgres("reconstructable Git expiration (part 2)", () => {
       const siblingWorkspace = { ...row, id: randomUUID(), cwd: f.siblingCwd, providerRef: f.siblingCwd, providerType: "local_fs",
         metadata: { createdByRuntime: true } };
       expect(await cleanupExecutionWorkspaceArtifacts({ workspace: siblingWorkspace, runCleanupCommands: false }))
-        .toMatchObject({ cleaned: true, warnings: [] });
-      expect(await worktrees(base)).not.toContain(siblingPath);
-      expect(() => git(base, "rev-parse", "--verify", "-q", siblingBranch)).toThrow();
+        .toMatchObject({ cleaned: false, warnings: [expect.stringContaining("because it contains a git repository")] });
+      expect(await worktrees(base)).toContain(siblingPath);
+      expect(git(base, "rev-parse", "--verify", "-q", siblingBranch)).toEqual(expect.any(String));
       expect(git(base, "rev-parse", ownBranch)).toBe(unpushed);
     });
   });
