@@ -1,14 +1,14 @@
 # Fold slice 6e evidence
 
-Public evidence for the true merge `a641a1ebdc6274b912ec582fbec4ffd4942eeaef` and forward repairs through `36b91cba3cf372e3d1513dda8ec671c6449cc043`. The merge retains fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream cutoff `8da8cafe406a1a9482f68dc5a0b43e704477ac29`.
+Public evidence for the true merge `a641a1ebdc6274b912ec582fbec4ffd4942eeaef` and forward repairs through `7f3802ebc0b01814989d83e56b91bbdbff21761e`. The merge retains fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream cutoff `8da8cafe406a1a9482f68dc5a0b43e704477ac29`.
 
 | Area | Evidence | Contents |
 |---|---|---|
-| Complete seam accounting | [`seam-ledger.md`](seam-ledger.md) | All 183 historical paths differing from the plain merge—92 conflicted and 91 unmatched-present—plus seven later repair-only paths, with current relation, anchor, reason, and coverage. |
+| Complete seam accounting | [`seam-ledger.md`](seam-ledger.md) | All 183 historical paths differing from the plain merge—92 conflicted and 91 unmatched-present—plus 13 later repair-only paths, with current relation, anchor, reason, and coverage. |
 | Integration deviations | [`deviations.md`](deviations.md) | Every first-parent integration commit, forward reverts, previously undeclared production changes, and their final dispositions. |
 | Fork behavior | Focused server tests named by the ledger | Lifecycle badges, canonical retry classification, checkout/task-key locks, identity null preservation, workspace reset/reopen, secret transaction fate, and board-key reset attribution. |
 | Blocker performance | `server/src/__tests__/issue-blocker-attention.test.ts`, `attention-retention-work.test.ts`, and `attention-summary-counts.test.ts` | Reached-candidate finalization, 6,000 unrelated completed tasks, exact buffer bounds, 54 graph cases, and the restored 30-second setup bound. |
-| Migration integrity | `packages/db/src/check-migration-numbering.test.ts` and `migration-snapshot-drift.test.ts` | Numbering, five-snapshot retention, and schema drift; SQL and journal bytes are unchanged by the snapshot repair. |
+| Migration integrity | `packages/db/src/check-migration-numbering.test.ts` and `migration-snapshot-drift.test.ts` | Numbering, exact five-snapshot count, unbroken id/prevId chain, and schema drift. The retention case fails on either deleted parents or a sixth retained snapshot; SQL and journal bytes are unchanged. |
 
 The final snapshot set is exactly `0573`, `0586`, `0591`, `0593`, and `0603`. The twelve folded SQL migrations retain their fork numbers `0594`–`0605` with byte-identical SQL under the upstream filename mapping.
 

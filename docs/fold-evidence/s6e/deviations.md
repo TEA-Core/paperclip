@@ -1,6 +1,6 @@
 # Fold slice 6e deviations
 
-Pinned through repair commit `36b91cba3cf372e3d1513dda8ec671c6449cc043`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
+Pinned through repair commit `7f3802ebc0b01814989d83e56b91bbdbff21761e`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
 
 ## Forward commits
 
@@ -37,6 +37,7 @@ Pinned through repair commit `36b91cba3cf372e3d1513dda8ec671c6449cc043`. The ori
 | `b9e492fa0624b5fb5c99674de4408478a64fd206` | Skip pending evaluation and the final recursive walk when the candidate walk is capped, preserving canonical fallback. The previously timing-out truncated-tree case, all 54 graph tests, and both retention cases pass. The same CI run's unrelated ACP-stop and restored-title browser failures received no source edit. |
 | `9dc68f109d6b7f570f7c437bac4a230249194fcb` | Start the same retention service quiet before introducing the capped graph instead of starting a second service after its fresh check. All assertions remain; the focused case passes in about 11 seconds locally. |
 | `36b91cba3cf372e3d1513dda8ec671c6449cc043` | Use the existing deliberate-motion token for the onboarding choice reveal after the restored multi-frame assertion failed in CI. The sampler and assertion are unchanged; exact-head browser CI supplies acceptance. Local token-gate failures are pre-existing unrelated files and are not counted as a pass. |
+| `7f3802ebc0b01814989d83e56b91bbdbff21761e` | Local-only, not pushed: restore “Needs you”; pin disjoint 40-by-40 plugin syncs over 25 rounds, adapter arrival with explicit-null identity, unrelated-task lock avoidance, and a task-context worktree cutoff. Add exact five-snapshot retention/chain coverage and redaction predicates on `valuesForIssues`. |
 
 ## Previously undeclared production changes
 
@@ -48,7 +49,12 @@ Pinned through repair commit `36b91cba3cf372e3d1513dda8ec671c6449cc043`. The ori
 | Swarm refusal and setup-failure ordering | Retained in `run-completion.ts` with focused completion coverage; no guard is reverted merely to match the parent text. |
 | Secret read cache and audit | Retained for non-transaction handles only. A forced activity-audit failure now proves rollback of the caller transaction. |
 | Kanban opacity and Inbox reveal scope | Retained as reviewed UI integration changes with their component tests. |
+| Coordinator inbox label | The upstream “Needs attention” replacement was an undeclared fork-behavior loss. The local assurance repair restores “Needs you” and updates the toolbar expectations; the existing test-drive guide remains accurate. |
 | Attention statement counts | Final warm measurements are 47 list statements and 32 summary statements. Restoring reached-only blocker SQL does not change those values: the current blocker function before the set-based optimization was equivalent to recovered `3f2b6b49e7`, so the earlier claim that the CTE revert would restore 52/37 was incorrect. The 30-second retention setup bound is restored and passes. |
+
+## Owned upstream follow-up
+
+**Owner: Native Runtime.** `server/src/services/native-runtime/propose-pull-request-extractors.ts:202` copies the Git index without preserving its timestamp. A same-size edit in the index-write timing window can be omitted from a proposed pull request without an error; this is identical to upstream and is not a fold blocker. Preserve the index timestamp when copying it and add a same-size/same-second regression test. The 15/15 reproduction and 0/15 timestamp-preserved control are recorded in the assurance evidence. No remote issue was opened during the local-only no-push gate.
 
 ## Generated and protected state
 
