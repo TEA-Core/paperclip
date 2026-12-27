@@ -633,7 +633,7 @@ jobs:
         continue-on-error: true
         env:
           IMAGE_NAME: ghcr.io/${{ env.REPO_SLUG }}
-          CACHE_REF: ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
+          CACHE_REF: ghcr.io/${{ env.REPO_SLUG }}:buildcache-${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
           PROBE_IMAGE: paperclip-pid1-probe:${{ matrix.arch }}
           PID_FILE: ${{ runner.temp }}/pid1-prewarm.pid
@@ -868,7 +868,7 @@ jobs:
         env:
           DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
           CANONICAL_MASTER: ${{ github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' }}
-          IMAGE: ghcr.io/${{ github.repository }}
+          IMAGE: ghcr.io/${{ env.REPO_SLUG }}
         run: |
           set -euo pipefail
           full_sha_tag="${IMAGE,,}:sha-${GITHUB_SHA}"
@@ -962,9 +962,11 @@ jobs:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute lowercase repository slug
+        run: echo "REPO_SLUG=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
       - name: Promote verified master tags
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
+          IMAGE: ghcr.io/${{ env.REPO_SLUG }}
           STANDARD_DIGEST: ${{ needs.merge-and-push.outputs.digest }}
           DEFERRED_TAGS: ${{ needs.merge-and-push.outputs.deferred_tags }}
         run: |
