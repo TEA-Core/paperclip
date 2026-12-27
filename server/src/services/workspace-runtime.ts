@@ -8669,20 +8669,21 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
       } catch (err) {
         scanError = err instanceof Error ? err.message : String(err);
       }
+      const managedNestedGitMarker = gitMarker && nestedWorktrees.some(worktree => path.resolve(gitMarker) === path.join(worktree.checkout, ".git"));
       if (scanError) {
         warnings.push(
           `Refusing to remove path "${workspacePath}" because the git repository safety scan failed: ${scanError}.`,
         );
       } else if (gitMarker === path.join(resolvedWorkspacePath, ".git")) {
         warnings.push(`Refusing to remove path "${workspacePath}" because it is a git repository.`);
-      } else if (gitMarker) {
+      } else if (gitMarker && !managedNestedGitMarker) {
         warnings.push(
           `Refusing to remove path "${workspacePath}" because it contains a git repository at "${path.dirname(gitMarker)}".`,
         );
       } else if (
         isSummaryNonGitWorkspacePath(resolvedWorkspacePath)
           ? !(input.db != null && await summaryNonGitReclaimAllowed(input.workspace, input.db))
-          : !isInsideLocalWorkspaceManagedRoot(resolvedWorkspacePath)
+          : !managedNestedGitMarker && !isInsideLocalWorkspaceManagedRoot(resolvedWorkspacePath)
       ) {
         if (isSummaryNonGitWorkspacePath(resolvedWorkspacePath)) summaryKept = true;
         else warnings.push(
