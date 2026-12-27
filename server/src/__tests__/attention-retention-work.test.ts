@@ -457,7 +457,9 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     await attentionRetentionService(db).check(entry);
     expect((await state("blocker_attention", terminal.id))?.archivedAt).toBeInstanceOf(Date);
     expect(await db.select().from(decisionArchiveNotificationOutbox).where(eq(decisionArchiveNotificationOutbox.sourceId, terminal.id))).toHaveLength(1);
-  });
+    // Both root orderings exercise the canonical cap fallback over 2,000 rows.
+    // Keep every assertion; allow the loaded CI lane more than the default 30s.
+  }, 60_000);
 
   it("keeps root-specific reachability and cycle budgets when another root explores farther", async () => {
     const root = await insertIssue("blocked");

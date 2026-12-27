@@ -28,9 +28,16 @@ export async function withBrowserEvent<T>(observe: () => Promise<T>, action: () 
 
 /** Rich editors interpret pasted Markdown; fill inserts literal paragraph text. */
 export async function fillTaskPrompt(editor: Locator, prompt: string): Promise<void> {
-  if (!/^ {0,3}(?:`{3,}|~{3,})/m.test(prompt)
-    || await editor.evaluate(element => element.tagName === "TEXTAREA")) {
-    await editor.fill(prompt);
+  const isTextarea = await editor.evaluate(element => element.tagName === "TEXTAREA");
+  if (!/^ {0,3}(?:`{3,}|~{3,})/m.test(prompt) || isTextarea) {
+    if (isTextarea) {
+      await editor.fill(prompt);
+    } else {
+      // Once the rich chunk is loaded, use actual keyboard input rather than
+      // asking Playwright to replace a controlled contenteditable in one step.
+      await editor.fill("");
+      await editor.pressSequentially(prompt);
+    }
     return;
   }
   await editor.fill("");

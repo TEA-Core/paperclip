@@ -477,6 +477,7 @@
   --motion-duration-base: 240ms;
   --motion-duration-slow: 360ms;
   --motion-duration-deliberate: 520ms;
+  --motion-duration-onboarding: 960ms;
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */
   --motion-marker-enter: var(--motion-duration-base);
@@ -1768,6 +1769,7 @@ html[data-fixed-task-viewport] #root {
     --motion-duration-base: 0ms;
     --motion-duration-slow: 0ms;
     --motion-duration-deliberate: 0ms;
+    --motion-duration-onboarding: 0ms;
     --motion-cot-line-stagger: 0ms;
     --motion-approval-pulse: 0ms;
     --motion-plan-entry-stagger: 0ms;
@@ -1886,10 +1888,10 @@ html[data-fixed-task-viewport] #root {
   to { opacity: 1; transform: translateY(0); }
 }
 .tc-onboarding-welcome {
-  animation: tc-onboarding-arrive var(--motion-duration-deliberate) var(--motion-ease-standard) var(--motion-duration-base) both;
+  animation: tc-onboarding-arrive var(--motion-duration-onboarding) var(--motion-ease-standard) var(--motion-duration-base) both;
 }
 .tc-onboarding-choices {
-  animation: tc-onboarding-arrive var(--motion-duration-deliberate) var(--motion-ease-standard) var(--motion-duration-fast) both;
+  animation: tc-onboarding-arrive var(--motion-duration-onboarding) var(--motion-ease-standard) var(--motion-duration-fast) both;
 }
 .tc-enter-bubble { animation: tc-fade-rise var(--motion-bubble-enter) var(--motion-ease-out-expo) both; }
 .tc-enter-marker { animation: tc-fade-in var(--motion-marker-enter) var(--motion-ease-out) both; }

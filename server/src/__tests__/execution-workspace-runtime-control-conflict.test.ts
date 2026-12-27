@@ -178,11 +178,19 @@ async function createApp(actorType: "agent" | "board" = "agent") {
 
 function createRegisteredRepairFixture(
   prefix: string,
-  options: { targetInstanceId?: string; withCli?: boolean } = {},
+  options: { targetInstanceId?: string; withCli?: boolean; scoped?: boolean; managedLocation?: boolean } = {},
 ) {
-  const workspaceCwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   const baseCwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}base-`)));
-  const configDir = path.join(workspaceCwd, ".paperclip");
+  // Paperclip creates a managed worktree in `<repo>/.paperclip/worktrees/<branch>` by default.
+  const worktreeParentDir = options.managedLocation ? path.join(baseCwd, ".paperclip", "worktrees") : os.tmpdir();
+  fs.mkdirSync(worktreeParentDir, { recursive: true });
+  const workspaceCwd = fs.realpathSync(fs.mkdtempSync(path.join(worktreeParentDir, prefix)));
+  const canonicalConfigDir = path.join(workspaceCwd, ".paperclip");
+  // A scoped fixture holds the repairable state in the uid-scoped directory the
+  // running uid resolves, and leaves the canonical directory to another instance.
+  const configDir = options.scoped
+    ? path.join(canonicalConfigDir, `uid-${process.getuid?.() ?? -1}`)
+    : canonicalConfigDir;
   const sourceConfigPath = path.join(baseCwd, ".paperclip", "config.json");
   const targetInstanceId = options.targetInstanceId ?? "repair-target";
   const cliRunner = path.join(baseCwd, "cli", "node_modules", "tsx", "dist", "cli.mjs");
@@ -193,6 +201,10 @@ function createRegisteredRepairFixture(
   fs.writeFileSync(path.join(path.dirname(sourceConfigPath), ".env"), "PAPERCLIP_INSTANCE_ID=repair-source\n");
   fs.writeFileSync(path.join(configDir, "config.json"), "{}\n");
   fs.writeFileSync(path.join(configDir, ".env"), `PAPERCLIP_INSTANCE_ID=${targetInstanceId}\n`);
+  if (options.scoped) {
+    fs.writeFileSync(path.join(canonicalConfigDir, "config.json"), "{}\n");
+    fs.writeFileSync(path.join(canonicalConfigDir, ".env"), "PAPERCLIP_INSTANCE_ID=canonical-target\n");
+  }
   if (options.withCli !== false) {
     fs.mkdirSync(path.dirname(cliRunner), { recursive: true });
     fs.mkdirSync(path.dirname(cliEntry), { recursive: true });
@@ -212,7 +224,7 @@ function createRegisteredRepairFixture(
     projectId,
     projectWorkspaceId,
   }));
-  return { workspaceCwd, baseCwd, configDir, sourceConfigPath, targetInstanceId };
+  return { workspaceCwd, baseCwd, configDir, canonicalConfigDir, sourceConfigPath, targetInstanceId };
 }
 
 function removeRegisteredRepairFixture(fixture: { workspaceCwd: string; baseCwd: string }) {
@@ -654,9 +666,11 @@ describe("execution workspace runtime control conflict and failure reconciliatio
     }
   });
 
-  it("uses the recorded instance pointer consistently for readiness, handoff, and repair", async () => {
+  it.each([false, true])("uses the recorded instance pointer consistently for readiness, handoff, and repair (default worktree location: %s)", async (managedLocation) => {
     const recordedInstanceId = "recorded-repair-instance";
-    const fixture = createRegisteredRepairFixture("paperclip-route-repair-success-", {
+    // The workspace name holds "uid-", as a branch name can: only the state directory selects the target option.
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-success-", {
+      managedLocation,
       targetInstanceId: recordedInstanceId,
     });
     try {
@@ -680,10 +694,11 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         healthStatus: "healthy",
       }]);
       mockSpawn.mockImplementation((_command: string, args: string[], options: { env?: NodeJS.ProcessEnv }) => {
-        expect(args).toEqual(expect.arrayContaining([
+        expect(args.slice(args.indexOf("worktree"))).toEqual([
           "worktree", "reseed", "--from-config", fixture.sourceConfigPath,
+          "--to", fixture.workspaceCwd,
           "--seed-mode", "full", "--yes", "--backup-target",
-        ]));
+        ]);
         expect(options.env).toMatchObject({
           PAPERCLIP_SEED_EXPECTED_COMPANY_ID: "company-1",
           PAPERCLIP_WORKSPACE_BASE_CWD: fixture.baseCwd,
@@ -731,6 +746,207 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         expect.anything(),
         expect.objectContaining({ action: "execution_workspace.runtime_repair" }),
       );
+    } finally {
+      removeRegisteredRepairFixture(fixture);
+    }
+  });
+
+  it.each([false, true])("repairs the uid-scoped state directory the running uid resolves instead of the canonical .paperclip (default worktree location: %s)", async (managedLocation) => {
+    const scopedInstanceId = "repair-target-uid-scoped";
+    // The running uid is not the owner of the workspace directory: only the running uid selects the state.
+    const getuid = vi.spyOn(process, "getuid").mockReturnValue(4242);
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-scoped-", {
+      managedLocation,
+      scoped: true,
+      targetInstanceId: scopedInstanceId,
+    });
+    try {
+      const {
+        resolveManagedWorkspaceIdentity,
+        resolveManagedWorkspaceInstanceId,
+      } = await import("../services/managed-workspace-identity.js");
+      expect(resolveManagedWorkspaceInstanceId(fixture.workspaceCwd)).toBe("canonical-target");
+      mockEnsurePersistedExecutionWorkspaceAvailable.mockResolvedValue({ cwd: fixture.workspaceCwd });
+      mockStartRuntimeServices.mockImplementation(async (input: { workspace: { cwd: string } }) => {
+        expect(resolveManagedWorkspaceIdentity({
+          workspaceCwd: input.workspace.cwd,
+          executionWorkspaceId,
+          companyId: "company-1",
+          env: { PAPERCLIP_WORKSPACE_HANDOFF_SECRET: "root" },
+        })?.instanceId).toBe(scopedInstanceId);
+        return [{ id: "service-1", status: "running", healthStatus: "healthy" }];
+      });
+      mockVerifiedReseed(fixture);
+
+      const res = await request(await createApp())
+        .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
+        .send({});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      const args = mockSpawn.mock.calls[0]![1] as string[];
+      expect(args.slice(args.indexOf("worktree"))).toEqual([
+        "worktree", "reseed", "--from-config", fixture.sourceConfigPath,
+        "--to-config", path.join(fixture.configDir, "config.json"),
+        "--seed-mode", "full", "--yes", "--backup-target",
+      ]);
+      expect(JSON.parse(fs.readFileSync(path.join(fixture.configDir, "seed-manifest.json"), "utf8")))
+        .toMatchObject({ state: "verified", targetInstanceId: scopedInstanceId });
+      expect(fs.existsSync(path.join(fixture.canonicalConfigDir, "seed-manifest.json"))).toBe(false);
+      expect(mockStartRuntimeServices).toHaveBeenCalledTimes(1);
+      expect(mockLogActivity).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: "execution_workspace.runtime_repair" }),
+      );
+    } finally {
+      getuid.mockRestore();
+      removeRegisteredRepairFixture(fixture);
+    }
+  });
+
+  it.each([[[]], [["config.json"]], [["config.json", "seed-manifest.json"]]])("repairs the canonical state when the running uid's own state directory holds no .env, only %j", async (files) => {
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-empty-uid-dir-");
+    try {
+      const { resolveManagedWorkspaceIdentity } = await import("../services/managed-workspace-identity.js");
+      // The provisioner creates this directory and its config before it writes the `.env`.
+      const ownDir = path.join(fixture.configDir, `uid-${process.getuid?.() ?? -1}`);
+      fs.mkdirSync(ownDir);
+      for (const file of files) fs.writeFileSync(path.join(ownDir, file), "{}\n");
+      expect(resolveManagedWorkspaceIdentity({
+        workspaceCwd: fixture.workspaceCwd,
+        executionWorkspaceId,
+        companyId: "company-1",
+        env: { PAPERCLIP_WORKSPACE_HANDOFF_SECRET: "test-root-secret" },
+      })?.instanceId).toBe(fixture.targetInstanceId);
+      mockEnsurePersistedExecutionWorkspaceAvailable.mockResolvedValue({ cwd: fixture.workspaceCwd });
+      mockStartRuntimeServices.mockResolvedValue([{ id: "service-1", status: "running", healthStatus: "healthy" }]);
+      mockVerifiedReseed(fixture);
+
+      const res = await request(await createApp())
+        .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
+        .send({});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const args = mockSpawn.mock.calls[0]![1] as string[];
+      expect(args.slice(args.indexOf("worktree"))).toEqual([
+        "worktree", "reseed", "--from-config", fixture.sourceConfigPath,
+        "--to", fixture.workspaceCwd,
+        "--seed-mode", "full", "--yes", "--backup-target",
+      ]);
+    } finally {
+      removeRegisteredRepairFixture(fixture);
+    }
+  });
+
+  it.each([true, false])("returns 422 when the uid-scoped state has no seed manifest, also when the canonical state has one (own config.json: %s)", async (hasConfig) => {
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-scoped-no-manifest-", { scoped: true });
+    try {
+      // The provisioner leaves this layout: a fresh uid-scoped state beside a seeded canonical one.
+      const manifestPath = path.join(fixture.configDir, "seed-manifest.json");
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      fs.rmSync(manifestPath);
+      if (!hasConfig) fs.rmSync(path.join(fixture.configDir, "config.json"));
+      fs.writeFileSync(path.join(fixture.canonicalConfigDir, "seed-manifest.json"), JSON.stringify({ ...manifest, targetInstanceId: "canonical-target" }));
+
+      const res = await request(await createApp())
+        .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
+        .send({});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body).toMatchObject({
+        code: "workspace_repair_precondition_failed",
+        reason: "seed_manifest_malformed",
+        repairPhase: "precondition_validation",
+      });
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(mockStopRuntimeServicesForExecutionWorkspace).not.toHaveBeenCalled();
+    } finally {
+      removeRegisteredRepairFixture(fixture);
+    }
+  });
+
+  it.each([
+    { variant: "state_directory", reason: "seed_manifest_malformed" },
+    { variant: "config", reason: "source_registration_invalid" },
+    { variant: "workspace", reason: "source_registration_invalid" },
+  ] as const)(
+    "rejects a uid-scoped repair target whose $variant is a symlink to state outside the workspace",
+    async ({ variant, reason }) => {
+      const fixture = createRegisteredRepairFixture(`paperclip-route-repair-uid-scoped-${variant}-`, { scoped: true });
+      const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), `paperclip-route-repair-outside-${variant}-`));
+      try {
+        if (variant === "state_directory") {
+          const outsideState = path.join(outsideDir, "state");
+          fs.renameSync(fixture.configDir, outsideState);
+          fs.symlinkSync(outsideState, fixture.configDir);
+        } else if (variant === "workspace") {
+          const outsideWorkspace = path.join(outsideDir, "workspace");
+          fs.renameSync(fixture.workspaceCwd, outsideWorkspace);
+          fs.symlinkSync(outsideWorkspace, fixture.workspaceCwd);
+        } else {
+          const outsideConfig = path.join(outsideDir, "config.json");
+          fs.renameSync(path.join(fixture.configDir, "config.json"), outsideConfig);
+          fs.symlinkSync(outsideConfig, path.join(fixture.configDir, "config.json"));
+        }
+
+        const res = await request(await createApp())
+          .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
+          .send({});
+
+        expect(res.status, JSON.stringify(res.body)).toBe(422);
+        expect(res.body).toMatchObject({
+          code: "workspace_repair_precondition_failed",
+          reason,
+          repairPhase: "precondition_validation",
+        });
+        expect(mockSpawn).not.toHaveBeenCalled();
+        expect(mockStopRuntimeServicesForExecutionWorkspace).not.toHaveBeenCalled();
+        expect(mockWorkspaceOperationService.createRecorder).not.toHaveBeenCalled();
+        expect(mockWorkspaceOperationService.assertRuntimeControlAvailable).not.toHaveBeenCalled();
+      } finally {
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+        removeRegisteredRepairFixture(fixture);
+      }
+    },
+  );
+
+  it.each([{}, { managedLocation: true }, { scoped: true }])("fails repair when the verified manifest names another source than the registered base workspace (layout: %j)", async (layout) => {
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-other-source-", layout);
+    try {
+      const otherConfigPath = path.join(fixture.workspaceCwd, "other", "config.json");
+      fs.mkdirSync(path.dirname(otherConfigPath), { recursive: true });
+      fs.writeFileSync(otherConfigPath, "{}\n");
+      mockEnsurePersistedExecutionWorkspaceAvailable.mockResolvedValue({ cwd: fixture.workspaceCwd });
+      mockStartRuntimeServices.mockResolvedValue([{ id: "service-1", status: "running", healthStatus: "healthy" }]);
+      mockVerifiedReseed({ ...fixture, sourceConfigPath: otherConfigPath });
+
+      const res = await request(await createApp())
+        .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
+        .send({});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockStartRuntimeServices).not.toHaveBeenCalled();
+    } finally {
+      removeRegisteredRepairFixture(fixture);
+    }
+  });
+
+  it("returns 422 with a stable reason when the uid-scoped verified manifest names another instance", async () => {
+    const fixture = createRegisteredRepairFixture("paperclip-route-repair-uid-scoped-wrong-instance-", { scoped: true });
+    try {
+      mockVerifiedReseed(fixture, "another-workspace-instance");
+
+      const res = await request(await createApp())
+        .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
+        .send({});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body).toMatchObject({
+        code: "workspace_repair_precondition_failed",
+        reason: "seed_manifest_instance_mismatch",
+        repairPhase: "full_reseed",
+      });
+      expect(mockStartRuntimeServices).not.toHaveBeenCalled();
     } finally {
       removeRegisteredRepairFixture(fixture);
     }

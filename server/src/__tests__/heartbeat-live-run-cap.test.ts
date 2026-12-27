@@ -764,6 +764,9 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
       const [current] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, queued));
       expect(current?.status).toBe("running");
     });
+    await vi.waitFor(() => {
+      expect(mockAdapterExecute.mock.calls.some(([context]) => context.runId === queued)).toBe(true);
+    }, { timeout: 10_000 });
 
     const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued));
     expect(after!.activeIdentityContextId).not.toBeNull();

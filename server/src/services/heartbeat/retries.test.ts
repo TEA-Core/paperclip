@@ -940,6 +940,43 @@ describePostgres("heartbeat retry module database wiring", () => {
     }
   }, 30_000);
 
+  it("does not lock an unrelated task during stale-run cancellation", async () => {
+    const seeded = await fixture();
+    await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: {} }).where(eq(heartbeatRuns.id, seeded.run.id));
+    const [unrelated] = await db.insert(issues).values({
+      companyId: seeded.companyId, title: "Unrelated checked-out task", status: "todo",
+    }).returning();
+    const holderDb = createDb(external ?? database.connectionString, { maxConnections: 1 });
+    let release!: () => void;
+    let acquired!: () => void;
+    const releasePromise = new Promise<void>(resolve => { release = resolve; });
+    const acquiredPromise = new Promise<void>(resolve => { acquired = resolve; });
+    let cancellation: Promise<unknown> | undefined;
+    let timeout: NodeJS.Timeout | undefined;
+    const holding = holderDb.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, unrelated.id)).for("update");
+      acquired();
+      await releasePromise;
+    });
+    try {
+      await acquiredPromise;
+      cancellation = createRunDispatch(db).cancelStaleQueuedRun({
+        companyId: seeded.companyId, runId: seeded.run.id, expectedStatus: "queued", now,
+      });
+      await Promise.race([
+        cancellation,
+        new Promise<never>((_resolve, reject) => {
+          timeout = setTimeout(() => reject(new Error("Cancellation waited for an unrelated task lock")), 2_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+      release();
+      await Promise.allSettled([holding, ...(cancellation ? [cancellation] : [])]);
+      await holderDb.$client.end({ timeout: 1 });
+    }
+  }, 30_000);
+
   it("canonicalizes malformed issue hints during stale-run validation", async () => {
     const seeded = await fixture();
     await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: { issueId: "not-a-uuid" } })
@@ -952,7 +989,7 @@ describePostgres("heartbeat retry module database wiring", () => {
   it("passes the armed worktree cutoff through the stale-run fast path", async () => {
     const seeded = await fixture();
     const cutoff = new Date(now.getTime() + 1000);
-    await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: {}, createdAt: now })
+    await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: { issueId: seeded.issue.id }, createdAt: now })
       .where(eq(heartbeatRuns.id, seeded.run.id));
     await expect(createRunDispatch(db).cancelStaleQueuedRun({
       companyId: seeded.companyId, runId: seeded.run.id, expectedStatus: "queued", now,

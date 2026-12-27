@@ -207,7 +207,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     ] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours"]));
-    expect(container.querySelector('[aria-label="Inbox views"] [aria-current="page"]')?.textContent).toBe("Needs attention");
+    expect(container.querySelector('[aria-label="Inbox views"] [aria-current="page"]')?.textContent).toBe("Needs you");
     await chooseSectionOption("assignee", "All assignees");
     const row = (id: string) => container.querySelector(`[data-attention-card="${id}"]`)!;
     const label = (id: string) => row(id).querySelector("[data-attention-audience]");
@@ -449,7 +449,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(selectedOptionText("assignee")).toBe("No owner yet");
   });
 
-  it("keeps saved filters when switching to Waiting and back to Needs attention, and loads Waiting without waiting for board access", async () => {
+  it("keeps saved filters when switching to Waiting and back to Needs you, and loads Waiting without waiting for board access", async () => {
     fixture.boardAccess = member("admin");
     const dottas = card("dottas", 1, { userId: "dotta", agentId: "agent-cos", project: website });
     const other = card("other", 2);
@@ -470,7 +470,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     await vi.waitFor(() => expect(cards()).toEqual(["waiting-1"]));
     expect(folderDescription()).toContain("snoozed");
 
-    const needsTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) => link.textContent === "Needs attention")!;
+    const needsTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) => link.textContent === "Needs you")!;
     expect(needsTab.getAttribute("href")).toBe("/decisions");
     await act(async () => needsTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["dottas"]));
