@@ -1,9 +1,11 @@
 import { CONVERSATION_CONTINUATION_POLICY, isConversationAdapter, runUsedConversationAdapter } from "./conversation-continuation.js";
 import { issueComments } from "@paperclipai/db";
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, sql, type SQL } from "drizzle-orm";
-import { PgDialect } from "drizzle-orm/pg-core";
+import { PgDialect, type PreparedQueryConfig } from "drizzle-orm/pg-core";
+import { PostgresJsPreparedQuery } from "drizzle-orm/postgres-js";
+import { fillPlaceholders } from "drizzle-orm/sql";
 import { agents, companies, createDb, heartbeatRuns, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
@@ -57,31 +59,24 @@ describePostgres("execution identity query contracts", () => {
     return rows.map((row) => row.id).sort();
   }
 
-  /** Captures the statement the service issues without executing it. */
+  /** Captures the prepared ownership statement as the real fixture executes it. */
   async function captureOwnershipQuery(f: Fixture, issueId: string) {
     let captured: { sql: string; params: unknown[] } | undefined;
-    const stop = new Error("captured");
-    const proxy = new Proxy(db, {
-      get(target, key) {
-        if (key !== "select") return Reflect.get(target, key);
-        return (...fields: Parameters<Db["select"]>) => {
-          const builder = target.select(...fields);
-          const from = builder.from.bind(builder);
-          builder.from = ((...args: Parameters<typeof from>) => {
-            const selection = from(...args);
-            selection.execute = async () => {
-              captured = selection.toSQL();
-              throw stop;
-            };
-            return selection;
-          }) as typeof builder.from;
-          return builder;
-        };
-      },
+    const execute = PostgresJsPreparedQuery.prototype.execute;
+    const spy = vi.spyOn(PostgresJsPreparedQuery.prototype, "execute").mockImplementation(async function (
+      this: PostgresJsPreparedQuery<PreparedQueryConfig>, placeholderValues = {},
+    ) {
+      const query = this.getQuery();
+      if (query.sql.includes("ownership_result_json")) {
+        captured = { sql: query.sql, params: fillPlaceholders(query.params, placeholderValues) };
+      }
+      return execute.call(this, placeholderValues);
     });
-    await getConversationOwnershipBlocker(proxy, f.companyId, issueId).catch((error) => {
-      if (error !== stop) throw error;
-    });
+    try {
+      await getConversationOwnershipBlocker(db, f.companyId, issueId);
+    } finally {
+      spy.mockRestore();
+    }
     expect(captured).toBeDefined();
     return captured!;
   }

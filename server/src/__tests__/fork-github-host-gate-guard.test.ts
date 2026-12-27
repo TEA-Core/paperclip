@@ -119,7 +119,9 @@ describe("fold decision D1 call-site guard", () => {
       resolveManagedGitHubIdentitySelection: {
         "services/heartbeat/execution-configuration.ts": 1,
         "services/git-credentials.ts": 3,
-        "services/tool-gateway.ts": 3,
+        // Upstream's extra batched branch remains TOOL-PLANE: it resolves the
+        // same server-side connection, never a credential for the run host.
+        "services/tool-gateway.ts": 4,
         // The additional completed-auth check only decides whether to show a
         // connection card. It does not project credentials into a run host.
         "services/connection-intents.ts": 2,
@@ -153,6 +155,9 @@ describe("fold decision D1 call-site guard", () => {
       filterResolvedGitHubConnectionsForRun: {
         "services/heartbeat/run-preparation.ts": 2,
         "services/native-runtime/runtime-context.ts": 1,
+        // TOOL-PLANE: this filters consented connections for a gateway listing;
+        // it does not project credentials into the run environment.
+        "services/tool-gateway.ts": 1,
       },
       // D3: executeRun reaches the probe only through prepareGitExecutionEnvironmentWithHostFallback,
       // which receives the binding by reference (see git-context-probe-fallback.test.ts).

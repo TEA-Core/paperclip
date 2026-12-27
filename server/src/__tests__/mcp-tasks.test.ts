@@ -551,6 +551,19 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(server.count("tools/call")).toBe(1);
   });
 
+  it("attaches a keyed retry while the original invocation is still executing", async () => {
+    const server = taskServer();
+    const { call, org } = await setup(server);
+    await expect(call("build", { timeoutMs: 400, idempotencyKey: "deploy-executing" }))
+      .rejects.toMatchObject({ reasonCode: "provider_task_pending" });
+    await db.update(toolInvocations).set({ status: "executing", errorCode: null, errorMessage: null, completedAt: null })
+      .where(eq(toolInvocations.companyId, org.id));
+    server.finish();
+    await expect(call("build", { timeoutMs: 2_000, idempotencyKey: "deploy-executing" }))
+      .resolves.toMatchObject({ status: "completed", result: { content: "build finished" } });
+    expect(server.count("tools/call")).toBe(1);
+  });
+
   it("keeps a keyed retry intact when the same key is reused with other arguments", async () => {
     const server = taskServer();
     const { call, org } = await setup(server);

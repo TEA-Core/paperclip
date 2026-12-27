@@ -39,6 +39,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     listCompanyOrgAgentRows,
     listCompanyAgentEligibilityRows,
     getById,
+    getRestrictedById,
     getScopeById,
     getRuntimeScopeById,
     getSkillConfigById,
@@ -135,6 +136,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     },
 
     getById,
+    getRestrictedById,
     getScopeById,
     getRuntimeScopeById,
     getSkillConfigById,

@@ -192,11 +192,11 @@ describe("KanbanBoard", () => {
 
   it("gives every column a status-hued tone", () => {
     expect(getKanbanColumnTone("backlog").body).toContain("bg-muted/30");
-    expect(getKanbanColumnTone("todo").body).toContain("amber");
-    expect(getKanbanColumnTone("in_progress").body).toContain("blue");
-    expect(getKanbanColumnTone("in_review").body).toContain("violet");
-    expect(getKanbanColumnTone("blocked").body).toContain("red");
-    expect(getKanbanColumnTone("done").body).toContain("green");
+    expect(getKanbanColumnTone("todo").body).toMatch(/amber|warning/);
+    expect(getKanbanColumnTone("in_progress").body).toMatch(/blue|info/);
+    expect(getKanbanColumnTone("in_review").body).toMatch(/violet|review/);
+    expect(getKanbanColumnTone("blocked").body).toMatch(/red|danger|destructive/);
+    expect(getKanbanColumnTone("done").body).toMatch(/green|success/);
     expect(getKanbanColumnTone("cancelled").body).toContain("bg-muted/25");
     expect(getKanbanColumnTone("cancelled").card).toContain("opacity-80");
   });

@@ -5,6 +5,7 @@ const recoveryResultKeys = [
   "errorFamily", "workspaceValidation", "configurationIncomplete",
   "cancelledByActorType", "retryNotBefore", "transientRetryNotBefore",
   "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure",
+  "workspaceProviderFailure", "connectionFailure",
   "claudeCodeEngine", "requiredClaudeCodeVersion", "detectedClaudeCodeVersion",
   // The pre-dispatch environment-provider classifier reads only this key;
   // without it an environment-provider failure can never classify as one.

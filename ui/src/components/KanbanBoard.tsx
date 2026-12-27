@@ -128,7 +128,7 @@ export const kanbanColumnTones: Partial<Record<IssueDisplayStatus, typeof defaul
     count: uiStyle("text-muted-foreground/50", "text-muted-foreground"),
     body: "bg-muted/25 ring-1 ring-inset ring-border/50",
     bodyOver: uiStyle("bg-muted/45 ring-1 ring-inset ring-neutral-400/25", "bg-muted/45 ring-1 ring-inset ring-muted-foreground/30"),
-    card: uiStyle("bg-muted/35 text-muted-foreground opacity-80 hover:shadow-none", "bg-muted/35 text-muted-foreground hover:shadow-none"),
+    card: uiStyle("bg-muted/35 text-muted-foreground opacity-80 hover:shadow-none", "bg-muted/35 text-muted-foreground opacity-80 hover:shadow-none"),
   },
 };
 

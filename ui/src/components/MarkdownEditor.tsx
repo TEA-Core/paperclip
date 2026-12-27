@@ -90,7 +90,7 @@ export interface MentionOption {
 
 /* ---- Editor props ---- */
 
-interface MarkdownEditorProps {
+export interface MarkdownEditorProps {
   value: string;
   onChange: (value: string) => void;
   ariaLabel?: string;
@@ -1156,6 +1156,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     setMentionState(result);
   }, [mentions, slashCommands.length]);
 
+  const hasMentionOptions = Boolean(mentions?.length);
+  const hadMentionOptions = useRef(hasMentionOptions);
+  useEffect(() => {
+    const becameAvailable = hasMentionOptions && !hadMentionOptions.current;
+    hadMentionOptions.current = hasMentionOptions;
+    // Input may have arrived before the directory loaded. The caret can
+    // stay still after that, so there may be no further selection event.
+    if (becameAvailable && containerRef.current?.contains(document.activeElement)) {
+      checkMention();
+    }
+  }, [checkMention, hasMentionOptions]);
+
   useEffect(() => {
     if ((!mentions || mentions.length === 0) && slashCommands.length === 0) return;
 
@@ -1489,13 +1501,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         className,
       )}
       onInputCapture={(event) => {
+        const inputType = event.nativeEvent instanceof InputEvent ? event.nativeEvent.inputType : "";
         if (
           !readOnly
+          && inputType.startsWith("delete")
           && event.target instanceof HTMLElement
           && event.target.closest('[contenteditable="true"]')
         ) {
-          // Actual input may be the editor's first change. An intentional clear
-          // must not be mistaken for its programmatic empty mount reset.
+          // Deletion input is an intentional clear, including mobile/input-only
+          // editing. An untyped programmatic mount reset must not disarm the guard.
           initialChildOnChangeRef.current = false;
         }
       }}

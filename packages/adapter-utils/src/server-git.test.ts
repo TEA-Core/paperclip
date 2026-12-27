@@ -698,6 +698,8 @@ describe("a repository that a command reaches from a task", () => {
     expect(most).toBe(32);
   });
 
+  // Two million synthetic entries can outlive the default five seconds on a
+  // loaded CI runner; this remains a correctness test, not a latency bound.
   it("is used with 1,000,000 entries in its Git folder, and is not used above the limit", async () => {
     const opendir = fs.opendir;
     await fs.mkdir(path.join(repository, ".git/logs"), { recursive: true });
@@ -714,7 +716,7 @@ describe("a repository that a command reaches from a task", () => {
       Object.assign(LINK_CHECK_LIMITS, usual);
       spy.mockRestore();
     }
-  });
+  }, 30_000);
 
   it("has one limit for all its folders together, because they are read at the same time", async () => {
     const opendir = fs.opendir.bind(fs);

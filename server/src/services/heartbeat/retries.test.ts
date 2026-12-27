@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { HttpError } from "../../errors.js";
@@ -868,6 +868,168 @@ describePostgres("heartbeat retry module database wiring", () => {
     await Promise.all(reads);
     expect(committedStatuses).toEqual(["queued"]);
     expect(deps.applyRunDispatchPostCommitEffects).toHaveBeenCalledWith([expect.objectContaining({ kind: "run_queued", runId: scheduled.run.id })]);
+  });
+
+  it("waits for the task-key retry lock before promoting an issue-less run", async () => {
+    const companyId = randomUUID();
+    const taskKey = `plugin:fixture:${randomUUID()}`;
+    await db.insert(companies).values({ id: companyId, name: "Task retry lock", issuePrefix: `L${companyId.slice(0, 8)}` });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Task retry agent", adapterType: "codex_local", status: "active" }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, status: "scheduled_retry", scheduledRetryAt: now,
+      contextSnapshot: { taskKey }, createdAt: now,
+    }).returning();
+    const holderDb = createDb(external ?? database.connectionString, { maxConnections: 1 });
+    let release!: () => void;
+    let acquired!: () => void;
+    const releasePromise = new Promise<void>(resolve => { release = resolve; });
+    const acquiredPromise = new Promise<void>(resolve => { acquired = resolve; });
+    try {
+      const holding = holderDb.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`heartbeat-retry:${companyId}:${taskKey}`}, 0))`);
+        acquired();
+        await releasePromise;
+      });
+      await acquiredPromise;
+      const promotion = createRunDispatch(db).promoteScheduledRetry({ companyId, runId: run.id, now });
+      await vi.waitFor(async () => {
+        const waiting = await db.execute(sql`select pid from pg_stat_activity
+          where datname = current_database() and pid <> pg_backend_pid()
+            and state = 'active' and wait_event_type = 'Lock'`);
+        expect(waiting.length).toBeGreaterThan(0);
+      });
+      release();
+      await expect(promotion).resolves.toMatchObject({ outcome: "promoted" });
+      await holding;
+    } finally {
+      release();
+      await holderDb.$client.end({ timeout: 1 });
+    }
+  }, 30_000);
+
+  it("pins the checkout-row lock during stale-run cancellation", async () => {
+    const seeded = await fixture();
+    await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: {} }).where(eq(heartbeatRuns.id, seeded.run.id));
+    const holderDb = createDb(external ?? database.connectionString, { maxConnections: 1 });
+    let release!: () => void;
+    let acquired!: () => void;
+    const releasePromise = new Promise<void>(resolve => { release = resolve; });
+    const acquiredPromise = new Promise<void>(resolve => { acquired = resolve; });
+    try {
+      const holding = holderDb.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, seeded.issue.id)).for("update");
+        acquired();
+        await releasePromise;
+      });
+      await acquiredPromise;
+      const cancellation = createRunDispatch(db).cancelStaleQueuedRun({
+        companyId: seeded.companyId, runId: seeded.run.id, expectedStatus: "queued", now,
+      });
+      await vi.waitFor(async () => {
+        const waiting = await db.execute(sql`select pid from pg_stat_activity
+          where datname = current_database() and pid <> pg_backend_pid()
+            and state = 'active' and wait_event_type = 'Lock'`);
+        expect(waiting.length).toBeGreaterThan(0);
+      });
+      release();
+      await cancellation;
+      await holding;
+    } finally {
+      release();
+      await holderDb.$client.end({ timeout: 1 });
+    }
+  }, 30_000);
+
+  it("does not lock an unrelated task during stale-run cancellation", async () => {
+    const seeded = await fixture();
+    await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: {} }).where(eq(heartbeatRuns.id, seeded.run.id));
+    const [unrelated] = await db.insert(issues).values({
+      companyId: seeded.companyId, title: "Unrelated checked-out task", status: "todo",
+    }).returning();
+    const holderDb = createDb(external ?? database.connectionString, { maxConnections: 1 });
+    let release!: () => void;
+    let acquired!: () => void;
+    const releasePromise = new Promise<void>(resolve => { release = resolve; });
+    const acquiredPromise = new Promise<void>(resolve => { acquired = resolve; });
+    let cancellation: Promise<unknown> | undefined;
+    let timeout: NodeJS.Timeout | undefined;
+    const holding = holderDb.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, unrelated.id)).for("update");
+      acquired();
+      await releasePromise;
+    });
+    try {
+      await acquiredPromise;
+      cancellation = createRunDispatch(db).cancelStaleQueuedRun({
+        companyId: seeded.companyId, runId: seeded.run.id, expectedStatus: "queued", now,
+      });
+      await Promise.race([
+        cancellation,
+        new Promise<never>((_resolve, reject) => {
+          timeout = setTimeout(() => reject(new Error("Cancellation waited for an unrelated task lock")), 2_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+      release();
+      await Promise.allSettled([holding, ...(cancellation ? [cancellation] : [])]);
+      await holderDb.$client.end({ timeout: 1 });
+    }
+  }, 30_000);
+
+  it("takes the context task lock before the run lock when a running run is checked for staleness", async () => {
+    const seeded = await fixture();
+    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, seeded.run.id));
+    await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, seeded.issue.id));
+    const holderDb = createDb(external ?? database.connectionString, { maxConnections: 1 });
+    let release!: () => void;
+    let acquired!: () => void;
+    const releasePromise = new Promise<void>(resolve => { release = resolve; });
+    const acquiredPromise = new Promise<void>(resolve => { acquired = resolve; });
+    const holding = holderDb.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, seeded.issue.id)).for("update");
+      acquired();
+      await releasePromise;
+    });
+    try {
+      await acquiredPromise;
+      const cancellation = createRunDispatch(db).cancelStaleQueuedRun({
+        companyId: seeded.companyId, runId: seeded.run.id, expectedStatus: "running", now,
+      });
+      const first = await Promise.race([
+        cancellation.then(result => result.outcome),
+        new Promise<string>(resolve => { setTimeout(() => resolve("waiting"), 1_500); }),
+      ]);
+      expect(first).toBe("waiting");
+      await expect(db.transaction(tx => tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, seeded.run.id)).for("update", { noWait: true }))).resolves.toHaveLength(1);
+      release();
+      await cancellation;
+    } finally {
+      release();
+      await holding;
+      await holderDb.$client.end({ timeout: 1 });
+    }
+  }, 30_000);
+
+  it("canonicalizes malformed issue hints during stale-run validation", async () => {
+    const seeded = await fixture();
+    await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: { issueId: "not-a-uuid" } })
+      .where(eq(heartbeatRuns.id, seeded.run.id));
+    await expect(createRunDispatch(db).cancelStaleQueuedRun({
+      companyId: seeded.companyId, runId: seeded.run.id, expectedStatus: "queued", now,
+    })).resolves.toMatchObject({ outcome: "cancelled", errorCode: "issue_not_found" });
+  });
+
+  it("passes the armed worktree cutoff through the stale-run fast path", async () => {
+    const seeded = await fixture();
+    const cutoff = new Date(now.getTime() + 1000);
+    await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: { issueId: seeded.issue.id }, createdAt: now })
+      .where(eq(heartbeatRuns.id, seeded.run.id));
+    await expect(createRunDispatch(db).cancelStaleQueuedRun({
+      companyId: seeded.companyId, runId: seeded.run.id, expectedStatus: "queued", now,
+      worktreeExecutionCutoff: cutoff,
+    })).resolves.toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
   });
 
   it("binds retry-now to the requested issue and persists its actor before promotion", async () => {

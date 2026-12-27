@@ -2597,6 +2597,42 @@ describeEmbeddedPostgres("recovery reconcileBlockedWithoutBlockers", () => {
       expect(mockAdapterExecute).toHaveBeenCalled();
     }, 60_000);
 
+    it("preserves project workspace validation for a legacy agent_default pair at dispatch", async () => {
+      const { companyId, agentId, projectId, projectWorkspaceId } = await seedIsolatedDefaultProjectWithNonGitBase();
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        projectWorkspaceId,
+        title: "Legacy agent_default pair",
+        status: "todo",
+        assigneeAgentId: agentId,
+        deliveryRequirement: "record_only",
+        executionWorkspacePreference: "agent_default",
+      });
+
+      mockAdapterExecute.mockClear();
+      await heartbeatService(db).wakeup(agentId, {
+        source: "on_demand",
+        triggerDetail: "manual",
+        reason: "issue_assigned",
+        requestedByActorType: "user",
+        requestedByActorId: "local-board",
+        payload: { issueId },
+        contextSnapshot: { issueId, taskKey: issueId },
+      });
+      await drainAgentRuns(agentId);
+
+      expect(await runErrorCodesForIssue(agentId, issueId)).toContain("workspace_validation_failed");
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+      const [stored] = await db.select({
+        executionWorkspacePreference: issues.executionWorkspacePreference,
+        projectWorkspaceId: issues.projectWorkspaceId,
+      }).from(issues).where(eq(issues.id, issueId));
+      expect(stored).toEqual({ executionWorkspacePreference: "agent_default", projectWorkspaceId });
+    }, 60_000);
+
     it("keeps an ordinary record-only card on the project isolated-workspace policy", async () => {
       const { companyId, agentId, projectId } = await seedIsolatedDefaultProjectWithNonGitBase();
       const ordinary = await issueService(db).create(companyId, {
