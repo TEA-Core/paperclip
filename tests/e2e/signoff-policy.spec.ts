@@ -448,6 +448,19 @@ async function agentCheckoutAndPatch(
     ? assignedRun.id
     : await invokeHeartbeat(board, agent.agentId, issueId);
   await waitForFixtureRun(board, agent, issueId, runId);
+  const patchBoardWithReassignmentRetry = async () => {
+    let res = await board.patch(`${BASE_URL}/api/issues/${issueId}`, { data: patchData });
+    for (let attempt = 1; attempt < 8 && res.status() === 409; attempt++) {
+      if ((await res.json())?.details?.code !== "issue_reassignment_run_stale") break;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, Math.min(500, 50 * 2 ** (attempt - 1)));
+      await promise;
+      const issueRunLock = await getIssueRunLockState(board, issueId);
+      if (issueRunLock.assigneeAgentId !== agent.agentId) break;
+      res = await board.patch(`${BASE_URL}/api/issues/${issueId}`, { data: patchData });
+    }
+    return res;
+  };
   const directPatchRes = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
     headers: { "X-Paperclip-Run-Id": runId },
     data: patchData,
@@ -482,10 +495,7 @@ async function agentCheckoutAndPatch(
       throw new Error(`Board checkout failed: ${await boardCheckout.text()}`);
     }
     // Board PATCH (executor mark-done triggers signoff regardless of actor)
-    const res = await board.patch(`${BASE_URL}/api/issues/${issueId}`, {
-      data: patchData,
-    });
-    return res;
+    return patchBoardWithReassignmentRetry();
   }
   // PATCH with agent identity
   const res = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
@@ -508,7 +518,7 @@ async function agentCheckoutAndPatch(
   // the post-checkout PATCH exhausts its bounded lock retries.
   const issueRunLock = await getIssueRunLockState(board, issueId);
   if (issueRunLock.assigneeAgentId !== agent.agentId) return retried;
-  return board.patch(`${BASE_URL}/api/issues/${issueId}`, { data: patchData });
+  return patchBoardWithReassignmentRetry();
 }
 
 async function setupCompany(boardRequest: APIRequestContext): Promise<TestContext> {

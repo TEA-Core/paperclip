@@ -281,6 +281,8 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
       : undefined;
   }
   if (root === "primary-agent" && third === userId && key.length === 3) return second;
+  if (root === "recentTasks" && second === "list" && key.length === 5 && key[4] === userId) return third;
+  if (root === "issues" && third === "summaries" && key.length === 5 && key[3] === userId && Array.isArray(key[4])) return second;
   if (root === "issues" && third === "mine-context" && key.length === 4 && key[3] === userId && object(data)?.userId === userId) return second;
   if (root === "inbox" && third === "mine-reveal-sources" && key.length === 4 && key[3] === userId
     && object(data)?.userId === userId && object(data)?.companyId === second) return second;

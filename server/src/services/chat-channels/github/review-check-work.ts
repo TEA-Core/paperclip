@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, or, sql } from "drizzle-orm";
 import { chatActions, chatEndpointLeases, chatGitHubReviews, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
@@ -62,67 +62,57 @@ export function registerGitHubReviewCheckWork(
     if (!scope && !cursor && actionId) {
       return reviewCheckActionByIdStatement(db).execute({ actionId });
     }
-    let issueReviewEndpoints: string[] | undefined;
-    let issueReviewRepos: string[] | undefined;
-    let issueReviewShas: string[] | undefined;
-    let latestIssueReviews: Map<string, typeof chatGitHubReviews.$inferSelect> | undefined;
-    if (scope?.issueId && !actionId) {
-      // Probe chat_github_reviews by (company_id, issue_id) first so
-      // run-milestone wakes on non-GitHub issues short-circuit in one index
-      // lookup instead of scanning every open github_review_check action and
-      // running the correlated reviewIssueIdSql subquery per row.
-      const reviews = await db
-        .selectDistinctOn([
-          chatGitHubReviews.endpointId,
-          chatGitHubReviews.repositoryId,
-          chatGitHubReviews.headSha,
-        ])
-        .from(chatGitHubReviews)
-        .where(
-          and(
-            eq(chatGitHubReviews.companyId, scope.companyId),
-            eq(chatGitHubReviews.issueId, scope.issueId),
-            scope.endpointId ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
-            scope.repositoryId ? eq(chatGitHubReviews.repositoryId, scope.repositoryId) : undefined,
-            scope.number ? eq(chatGitHubReviews.pullNumber, scope.number) : undefined,
-          ),
-        )
-        .orderBy(
-          chatGitHubReviews.endpointId,
-          chatGitHubReviews.repositoryId,
-          chatGitHubReviews.headSha,
-          desc(chatGitHubReviews.createdAt),
-        );
-      if (reviews.length === 0) return [];
-      latestIssueReviews = new Map();
-      for (const review of reviews) {
-        const key = `${review.endpointId}\0${review.repositoryId}\0${review.headSha}`;
-        if (!latestIssueReviews.has(key)) latestIssueReviews.set(key, review);
-      }
-      issueReviewEndpoints = [...new Set(reviews.map((r) => r.endpointId))];
-      issueReviewRepos = [...new Set(reviews.map((r) => r.repositoryId))];
-      issueReviewShas = [...new Set(reviews.map((r) => r.headSha))];
-    }
     const query = db.select({ action: chatActions, reviewIssueId: reviewIssueIdSql, leaseExpiresAt: leaseExpiresAtSql })
       .from(chatActions).where(and(sql`${chatActions.kind} = 'github_review_check'`,
       sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
       scope ? eq(chatActions.companyId, scope.companyId) : undefined,
       scope?.endpointId ? eq(chatActions.endpointId, scope.endpointId) : undefined,
-      issueReviewEndpoints ? sql`${chatActions.endpointId} = any(${sql.param(issueReviewEndpoints)}::uuid[])` : undefined,
       scope?.repositoryId ? sql`${chatActions.payload}->'event'->>'repositoryId' = ${scope.repositoryId}` : undefined,
-      issueReviewRepos ? sql`(${chatActions.payload}->'event'->>'repositoryId') = any(${sql.param(issueReviewRepos)}::text[])` : undefined,
-      issueReviewShas ? sql`(${chatActions.payload}->'event'->>'headSha') = any(${sql.param(issueReviewShas)}::text[])` : undefined,
       scope?.number ? sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(scope.number)}` : undefined,
       scope?.issueId ? sql`${reviewIssueIdSql} = ${scope.issueId}` : undefined,
       cursor ? gt(chatActions.id, cursor) : undefined, actionId ? eq(chatActions.id, actionId) : undefined,
     )).orderBy(asc(chatActions.id)).limit(100);
     const rows = await query;
-    if (!latestIssueReviews) return rows;
+    if (!scope?.issueId || rows.length === 0) return rows;
+    const reviewKeys = new Map(rows.map(row => {
+      const event = row.action.payload.event as GitHubReviewEventContext;
+      const key = `${row.action.endpointId}\0${event.repositoryId}\0${event.pullNumber}\0${event.headSha}`;
+      return [key, { endpointId: row.action.endpointId, repositoryId: event.repositoryId,
+        pullNumber: event.pullNumber, headSha: event.headSha }] as const;
+    }));
+    const reviews = await db
+      .selectDistinctOn([
+        chatGitHubReviews.endpointId,
+        chatGitHubReviews.repositoryId,
+        chatGitHubReviews.pullNumber,
+        chatGitHubReviews.headSha,
+      ])
+      .from(chatGitHubReviews)
+      .where(and(
+        eq(chatGitHubReviews.companyId, scope.companyId),
+        or(...[...reviewKeys.values()].map(key => and(
+          eq(chatGitHubReviews.endpointId, key.endpointId),
+          eq(chatGitHubReviews.repositoryId, key.repositoryId),
+          eq(chatGitHubReviews.pullNumber, key.pullNumber),
+          eq(chatGitHubReviews.headSha, key.headSha),
+        ))),
+      ))
+      .orderBy(
+        chatGitHubReviews.endpointId,
+        chatGitHubReviews.repositoryId,
+        chatGitHubReviews.pullNumber,
+        chatGitHubReviews.headSha,
+        desc(chatGitHubReviews.createdAt),
+      );
+    const latestReviews = new Map(reviews.map(review => [
+      `${review.endpointId}\0${review.repositoryId}\0${review.pullNumber}\0${review.headSha}`,
+      review,
+    ]));
     return rows.map(row => {
       const event = row.action.payload.event as GitHubReviewEventContext;
       return {
         ...row,
-        latestReview: latestIssueReviews.get(`${row.action.endpointId}\0${event.repositoryId}\0${event.headSha}`),
+        latestReview: latestReviews.get(`${row.action.endpointId}\0${event.repositoryId}\0${event.pullNumber}\0${event.headSha}`),
       };
     });
   }

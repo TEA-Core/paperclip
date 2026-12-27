@@ -1,193 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
-import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  agents,
-  companies,
-  companySecrets,
-  companySecretVersions,
-  createDb,
-  heartbeatRuns,
-  issues,
-  projects,
-  type Db,
-} from "@paperclipai/db";
-import {
-  getEmbeddedPostgresTestSupport,
-  startEmbeddedPostgresTestDatabase,
-  type EmbeddedPostgresTestDatabase,
-} from "./helpers/embedded-postgres.js";
-import { accessService } from "../services/access.js";
-import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
-import type * as RoutinesModule from "../services/routines.js";
-import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
+import { expect, it } from "vitest";
+import { companySecrets, companySecretVersions, heartbeatRuns, issues } from "@paperclipai/db";
+import { describeEmbeddedRoutinePostgres, useRoutineRoutesE2eHarness } from "./helpers/routine-routes-e2e-harness.js";
 
-function registerRoutineServiceMock() {
-  vi.doMock("../services/routines.js", async () => {
-    const actual = await vi.importActual<typeof RoutinesModule>("../services/routines.js");
-
-    return {
-      ...actual,
-      routineService: (db: Db) =>
-        actual.routineService(db, {
-          heartbeat: {
-            wakeup: async (agentId: string, wakeupOpts: Parameters<IssueAssignmentWakeupDeps["wakeup"]>[1]) => {
-              const issueId =
-                (typeof wakeupOpts?.payload?.issueId === "string" && wakeupOpts.payload.issueId) ||
-                (typeof wakeupOpts?.contextSnapshot?.issueId === "string" && wakeupOpts.contextSnapshot.issueId) ||
-                null;
-              if (!issueId) return null;
-
-              const issue = await db
-                .select({ companyId: issues.companyId })
-                .from(issues)
-                .where(eq(issues.id, issueId))
-                .then((rows: Array<{ companyId: string }>) => rows[0] ?? null);
-              if (!issue) return null;
-
-              const queuedRunId = randomUUID();
-              await db.insert(heartbeatRuns).values({
-                id: queuedRunId,
-                companyId: issue.companyId,
-                agentId,
-                invocationSource: wakeupOpts?.source ?? "assignment",
-                triggerDetail: wakeupOpts?.triggerDetail ?? null,
-                status: "queued",
-                contextSnapshot: { ...(wakeupOpts?.contextSnapshot ?? {}), issueId },
-              });
-              await db
-                .update(issues)
-                .set({
-                  executionRunId: queuedRunId,
-                  executionLockedAt: new Date(),
-                })
-                .where(eq(issues.id, issueId));
-              return { id: queuedRunId };
-            },
-          },
-        }),
-    };
-  });
-}
-
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
-
-if (!embeddedPostgresSupport.supported) {
-  console.warn(
-    `Skipping embedded Postgres routine revision activity tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
-  );
-}
-
-describeEmbeddedPostgres("routine revision activity end-to-end", () => {
-  let db!: Db;
-  let tempDb: EmbeddedPostgresTestDatabase | null = null;
-
-  beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-routine-revision-activity-e2e-");
-    db = createDb(tempDb.connectionString);
-  }, 20_000);
-
-  afterAll(async () => {
-    await tempDb?.cleanup();
-  });
-
-  beforeEach(() => {
-    // Dynamic imports intentionally follow resetModules so this test retains
-    // the original harness's fresh module-registry and mock boundaries.
-    vi.resetModules();
-    vi.doUnmock("@paperclipai/shared/telemetry");
-    vi.doUnmock("../telemetry.js");
-    vi.doUnmock("../services/access.js");
-    vi.doUnmock("../services/issues.js");
-    vi.doUnmock("../services/companies.js");
-    vi.doUnmock("../services/projects.js");
-    vi.doUnmock("../services/company-skills.js");
-    vi.doUnmock("../services/assets.js");
-    vi.doUnmock("../services/agent-instructions.js");
-    vi.doUnmock("../services/workspace-runtime.js");
-    vi.doUnmock("../services/index.js");
-    vi.doUnmock("../services/routines.js");
-    vi.doUnmock("../routes/routines.js");
-    vi.doUnmock("../routes/authz.js");
-    vi.doUnmock("../middleware/index.js");
-    registerRoutineServiceMock();
-    vi.doMock("../services/index.js", async () => {
-      const { accessService } = await import("../services/access.js");
-      const { documentAnnotationService } = await import("../services/document-annotations.js");
-      const { logActivity } = await import("../services/activity-log.js");
-      const { routineService } = await import("../services/routines.js");
-      return { accessService, documentAnnotationService, logActivity, routineService };
-    });
-    vi.doMock("../routes/authz.js", async () => vi.importActual("../routes/authz.js"));
-    vi.clearAllMocks();
-  });
-
-  async function createApp(actor: Record<string, unknown>) {
-    const { errorHandler } = await import("../middleware/index.js");
-    const { routineRoutes } = await import("../routes/routines.js");
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      Object.assign(req, { actor });
-      next();
-    });
-    app.use("/api", routineRoutes(db));
-    app.use(reportUnexpectedRouteError("routine-revision-activity-e2e"));
-    app.use(errorHandler);
-    return app;
-  }
-
-  async function seedFixture() {
-    const companyId = randomUUID();
-    const agentId = randomUUID();
-    const projectId = randomUUID();
-    const userId = randomUUID();
-    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
-
-    await db.insert(companies).values({
-      id: companyId,
-      name: "Paperclip",
-      issuePrefix,
-      requireBoardApprovalForNewAgents: false,
-    });
-
-    await db.insert(agents).values({
-      id: agentId,
-      companyId,
-      name: "CodexCoder",
-      role: "engineer",
-      status: "active",
-      adapterType: "codex_local",
-      adapterConfig: {},
-      runtimeConfig: {},
-      permissions: {},
-    });
-
-    await db.insert(projects).values({
-      id: projectId,
-      companyId,
-      name: "Routine Project",
-      status: "in_progress",
-    });
-
-    const access = accessService(db);
-    const membership = await access.ensureMembership(companyId, "user", userId, "owner", "active");
-    await access.setMemberPermissions(
-      companyId,
-      membership.id,
-      [{ permissionKey: "tasks:assign" }],
-      userId,
-    );
-
-    return { companyId, agentId, userId };
-  }
+describeEmbeddedRoutinePostgres("routine revision activity end-to-end", () => {
+  const harness = useRoutineRoutesE2eHarness("paperclip-routine-revision-activity-e2e-");
+  const { createApp, seedFixture } = harness;
 
   it("stamps sourceIssueId on routine revision activity, surfaces it in activityService.forIssue/forIssues, and serves sanitized revision diffs", async () => {
     const { companyId, agentId, userId } = await seedFixture();
-    const [issue] = await db
+    const [issue] = await harness.db
       .insert(issues)
       .values({
         companyId,
@@ -199,7 +22,7 @@ describeEmbeddedPostgres("routine revision activity end-to-end", () => {
         identifier: "TST-1",
       })
       .returning();
-    const [otherIssue] = await db
+    const [otherIssue] = await harness.db
       .insert(issues)
       .values({
         companyId,
@@ -210,7 +33,7 @@ describeEmbeddedPostgres("routine revision activity end-to-end", () => {
         identifier: "TST-2",
       })
       .returning();
-    const [run] = await db
+    const [run] = await harness.db
       .insert(heartbeatRuns)
       .values({
         companyId,
@@ -222,7 +45,7 @@ describeEmbeddedPostgres("routine revision activity end-to-end", () => {
       })
       .returning();
 
-    const [secret] = await db
+    const [secret] = await harness.db
       .insert(companySecrets)
       .values({
         companyId,
@@ -232,7 +55,7 @@ describeEmbeddedPostgres("routine revision activity end-to-end", () => {
         latestVersion: 1,
       })
       .returning();
-    await db.insert(companySecretVersions).values({
+    await harness.db.insert(companySecretVersions).values({
       secretId: secret!.id,
       version: 1,
       material: { cipher: "super-secret-value-never-returned" },
@@ -275,7 +98,7 @@ describeEmbeddedPostgres("routine revision activity end-to-end", () => {
     expect(rev2Id).not.toBe(rev1Id);
 
     const { activityService } = await import("../services/activity.js");
-    const actSvc = activityService(db);
+    const actSvc = activityService(harness.db);
     const forIssueRows = await actSvc.forIssue(issue!.id, 50, companyId);
     const routineEvents = forIssueRows.filter((row) => row.entityType === "routine" && row.entityId === routineId);
     expect(routineEvents.map((row) => row.action)).toEqual([
