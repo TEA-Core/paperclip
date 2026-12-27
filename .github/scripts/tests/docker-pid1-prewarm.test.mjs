@@ -28,7 +28,7 @@ test("docker.yml pre-warms tiny base probe image, inspects pushed OCI entrypoint
   const prewarm = step("Pre-warm base layers for PID 1 probe");
   assert.equal(prewarm.if, "steps.promote.outputs.digest == '' && vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'");
   assert.equal(prewarm["continue-on-error"], true);
-  assert.equal(prewarm.env.CACHE_REF, "ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}");
+  assert.equal(prewarm.env.CACHE_REF, "ghcr.io/${{ env.REPO_SLUG }}:buildcache-${{ matrix.arch }}");
   assert.equal(prewarm.env.PROBE_IMAGE, "paperclip-pid1-probe:${{ matrix.arch }}");
   assert.equal(prewarm.run, "bash scripts/docker-pid1-prewarm.sh start");
   assert.ok(order("Docker meta") < order("Pre-warm base layers for PID 1 probe"));
