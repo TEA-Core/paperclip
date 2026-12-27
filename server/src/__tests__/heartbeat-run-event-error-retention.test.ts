@@ -320,20 +320,24 @@ describeEmbeddedPostgres("heartbeat_run_events error column (embedded Postgres)"
       },
     });
     await appendHeartbeatRunEventBatch(db, [nativeSource(1, "native-first-error")]);
+    await appendHeartbeatRunEvent(db, {
+      companyId, runId, agentId, eventType: "lifecycle", message: "locked", error: "locked-error", runUpdate: { processPid: 4321 },
+    });
     await db.update(heartbeatRuns).set({ nativeSourceCursors: { "native-source": 1 } }).where(eq(heartbeatRuns.id, runId));
-    await appendHeartbeatRunEventBatch(db, [nativeSource(2, "native-continued-error"), nativeSource(3, "native-contiguous-error")]);
     const fallbackDb = new Proxy(db, {
       get(target, property, receiver) {
         if (property === "$client") return { ...target.$client, unsafe: undefined };
         return Reflect.get(target, property, receiver);
       },
     });
-    await appendHeartbeatRunEventBatch(fallbackDb, [nativeSource(10, "native-gap-error")]);
+    await appendHeartbeatRunEventBatch(fallbackDb, [nativeSource(2, "native-continued-error"), nativeSource(3, "native-contiguous-error")]);
+    await appendHeartbeatRunEventBatch(db, [nativeSource(10, "native-gap-error")]);
 
     const rows = await db.select({ message: heartbeatRunEvents.message, error: heartbeatRunEvents.error })
       .from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
     expect(rows).toEqual(expect.arrayContaining([
       { message: "ordinary", error: "ordinary-error" },
+      { message: "locked", error: "locked-error" },
       { message: "native-1", error: "native-first-error" },
       { message: "native-2", error: "native-continued-error" },
       { message: "native-3", error: "native-contiguous-error" },
