@@ -1837,8 +1837,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .filter((candidate) => !candidate.exempt)
       .sort((left, right) => compareLiveRunCapPrecedence(left, right, Date.now()))
       .map((candidate) => candidate.agentId);
-    await mapWithConcurrency([...new Set([...exemptAgentIds, ...countedAgentIds])], QUEUED_RUN_RESUME_AGENT_CONCURRENCY, (agentId) =>
-      startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true, retryRefused }));
+    // Cap admission is a global ordering decision: a later agent must not
+    // claim a freed slot while an earlier waiter is still committing.
+    for (const agentId of new Set([...exemptAgentIds, ...countedAgentIds])) {
+      await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true, retryRefused });
+    }
   }
 
   /**
