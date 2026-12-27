@@ -23,7 +23,6 @@ import {
 import { companySkillService } from "../services/company-skills.js";
 import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
-import * as gitCredentials from "../services/git-credentials.js";
 import * as assignedMcpTools from "../services/native-runtime/assigned-mcp-tools.js";
 import {
   WarmTurnPrepareCache,
@@ -64,12 +63,11 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
-    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
 
     const turn1 = await runPrepare(f, cache);
     expect(turn1.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
-    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(turn1.prepared).toMatchObject({ useHostGitHub: true });
     expect(cache.size).toBe(1);
 
     const [comment] = await db.insert(issueComments).values({
@@ -80,14 +78,13 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     }).returning();
 
     connectorSpy.mockClear();
-    githubSpy.mockClear();
 
     const turn2 = await runPrepare(f, cache, {
       context: { wakeCommentId: comment!.id },
     });
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
-    expect(githubSpy).not.toHaveBeenCalled();
+    expect(turn2.prepared).toMatchObject({ useHostGitHub: true });
     expect(turn2.elapsedMs).toBeLessThan(150);
     console.info(JSON.stringify({
       metric: "warm_turn_prepare_cache_hit",
@@ -356,7 +353,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     }).where(eq(agents.id, f.agentId));
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
 
-    const turn1 = await runPrepare(f, cache);
+    const turn1 = await runPrepare(f, cache, { useGenericSandboxEnvironment: true });
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(1);
     expect(turn1.prepared.prepared).toBe(true);
@@ -673,15 +670,13 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
-    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
 
     const turn1 = await runPrepare(f, cache, { existingExecutionWorkspace: null });
     expect(turn1.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
-    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(turn1.prepared).toMatchObject({ useHostGitHub: true });
     expect(cache.size).toBe(1);
     connectorSpy.mockClear();
-    githubSpy.mockClear();
 
     const [workspace] = await db.insert(executionWorkspaces).values({
       companyId: f.companyId,
@@ -722,7 +717,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     });
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
-    expect(githubSpy).not.toHaveBeenCalled();
+    expect(turn2.prepared).toMatchObject({ useHostGitHub: true });
     console.log(JSON.stringify({
       metric: "warm_turn_prepare_cache_t1_t2_lifecycle_hit",
       coldMs: Math.round(turn1.elapsedMs),
@@ -741,7 +736,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     });
     expect(turn3.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
-    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(turn3.prepared).toMatchObject({ useHostGitHub: true });
   });
 
   it("caches routine runs by routineId + routineEnv and invalidates fail-closed when routineEnv or secrets change", async () => {
@@ -749,7 +744,6 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     const cache = new WarmTurnPrepareCache();
     const routineId = randomUUID();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
-    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
 
     const turn1 = await runPrepare(f, cache, {
       routineEnvContext: {
@@ -760,10 +754,9 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     });
     expect(turn1.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
-    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(turn1.prepared).toMatchObject({ useHostGitHub: true });
     expect(cache.size).toBe(1);
     connectorSpy.mockClear();
-    githubSpy.mockClear();
 
     const turn2 = await runPrepare(f, cache, {
       routineEnvContext: {
@@ -774,7 +767,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     });
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
-    expect(githubSpy).not.toHaveBeenCalled();
+    expect(turn2.prepared).toMatchObject({ useHostGitHub: true });
 
     const turn3 = await runPrepare(f, cache, {
       routineEnvContext: {
@@ -785,9 +778,8 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     });
     expect(turn3.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
-    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(turn3.prepared).toMatchObject({ useHostGitHub: true });
     connectorSpy.mockClear();
-    githubSpy.mockClear();
 
     await db.insert(companySecrets).values({
       companyId: f.companyId,
@@ -805,21 +797,19 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     });
     expect(turn4.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
-    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(turn4.prepared).toMatchObject({ useHostGitHub: true });
   });
 
   it("hits WarmTurnPrepareCache for persistedNativeExecutionInput retries and fails closed if AI account identity changed", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
-    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
 
     const turn1 = await runPrepare(f, cache, { useGenericSandboxEnvironment: true });
     expect(turn1.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
-    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(turn1.prepared).toMatchObject({ useHostGitHub: false });
     connectorSpy.mockClear();
-    githubSpy.mockClear();
 
     const persistedInput = {
       session: { homeMode: "isolated" },
@@ -830,7 +820,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     });
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
-    expect(githubSpy).not.toHaveBeenCalled();
+    expect(turn2.prepared).toMatchObject({ useHostGitHub: false });
 
     const aiCache = new WarmTurnPrepareCache();
     const aiSpy = vi.spyOn(aiConnectionRuntime, "prepareManagedAiRuntime").mockResolvedValue({
@@ -878,7 +868,6 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
-    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
     const routineId = randomUUID();
     const providerConfigId = randomUUID();
 
@@ -901,12 +890,11 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     const turn1 = await runPrepare(f, cache, { routineEnvContext });
     expect(turn1.prepared.prepared).toBe(true);
     connectorSpy.mockClear();
-    githubSpy.mockClear();
 
     const turn2 = await runPrepare(f, cache, { routineEnvContext });
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
-    expect(githubSpy).not.toHaveBeenCalled();
+    expect(turn2.prepared).toMatchObject({ useHostGitHub: true });
 
     const beforeFp = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
       companyId: f.companyId,
@@ -932,7 +920,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     const turn3 = await runPrepare(f, cache, { routineEnvContext });
     expect(turn3.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
-    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(turn3.prepared).toMatchObject({ useHostGitHub: true });
   });
 
   it("preserves preparedSkill symbol metadata when cloning cached runtimeConfig", () => {
