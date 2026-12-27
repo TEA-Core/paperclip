@@ -129,6 +129,30 @@ describe("admitted unversioned runtime skill preservation", () => {
     expect(await fs.readFile(path.join(f.bundle.rootPath, "SKILL.md"), "utf8")).toBe("# original admitted skill\n");
     expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
   });
+  it("preserves runtime skill state when its activity append fails", async () => {
+    const f = await fixture();
+    await db.execute(sql`
+      create function fail_runtime_skill_activity() returns trigger language plpgsql as $$
+      begin
+        if new.action = 'native_runtime_skill_assets_preserved' then raise exception 'activity unavailable'; end if;
+        return new;
+      end $$;
+    `);
+    await db.execute(sql`
+      create trigger fail_runtime_skill_activity before insert on activity_log
+      for each row execute function fail_runtime_skill_activity()
+    `);
+    try {
+      expect(await preserveRuntimeSkillAssets(db, f, storage)).toEqual({ preserved: 1 });
+      expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId)))[0])
+        .toMatchObject({ phase: "terminal_failure", recoveryState: "blocked", leaseOwner: null });
+      expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+        eq(activityLog.action, "native_runtime_skill_assets_preserved"), eq(activityLog.runId, f.runId)))).toEqual([]);
+    } finally {
+      await db.execute(sql`drop trigger fail_runtime_skill_activity on activity_log`);
+      await db.execute(sql`drop function fail_runtime_skill_activity`);
+    }
+  });
   it("reuses an authenticated local bundle during a storage outage and restores a damaged cache from its package", async () => {
     const f = await fixture();
     await preserveRuntimeSkillAssets(db, f, storage);

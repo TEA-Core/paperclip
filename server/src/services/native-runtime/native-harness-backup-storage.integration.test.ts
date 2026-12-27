@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, stat, symlink, readlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults,
   nativeProviderArtifacts, nativeProviderArtifactReferences, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
@@ -942,6 +942,30 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     const [preserved] = await f.db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
       eq(activityLog.action, "native_harness_backup_preserved"), eq(activityLog.runId, f.runId)));
     expect(preserved).toMatchObject({ actorId: "native-harness-preservation", details: { scopeDigest: f.scopeDigest, originalFilesRetained: true } });
+  });
+  it("keeps a settled backup durable when its activity append fails", async () => {
+    const [f] = await offlineFixtures(1);
+    await f.db.execute(sql`
+      create function fail_native_backup_activity() returns trigger language plpgsql as $$
+      begin
+        if new.action = 'native_harness_backup_preserved' then raise exception 'activity unavailable'; end if;
+        return new;
+      end $$;
+    `);
+    await f.db.execute(sql`
+      create trigger fail_native_backup_activity before insert on activity_log
+      for each row execute function fail_native_backup_activity()
+    `);
+    try {
+      expect(await prestageNativeHarnessBackups(f.db, { storage: f.storage, signal: AbortSignal.timeout(15_000) }))
+        .toEqual({ inspected: 1, published: 1, current: 0, deferred: {} });
+      expect((await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest)))[0].status).toBe("current");
+      expect(await f.db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+        eq(activityLog.action, "native_harness_backup_preserved"), eq(activityLog.runId, f.runId)))).toEqual([]);
+    } finally {
+      await f.db.execute(sql`drop trigger fail_native_backup_activity on activity_log`);
+      await f.db.execute(sql`drop function fail_native_backup_activity`);
+    }
   });
   it("defers a source being replaced online while offline migration still refuses it", async () => {
     const f = await inactiveFixture();

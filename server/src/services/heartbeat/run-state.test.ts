@@ -66,6 +66,26 @@ function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
 }
 
 describe("heartbeat run state module", () => {
+  it("reads resumable task sessions through the caller's transaction", async () => {
+    const pool = { select: vi.fn(() => { throw new Error("pool read during transaction"); }) };
+    const executor = {
+      select: vi.fn(() => ({
+        from: () => ({ where: async () => [] }),
+      })),
+    };
+    const state = extracted.createHeartbeatRunState(pool as unknown as Db);
+
+    await expect(state.hasResolvablePriorSessionWorkspaceForWake({
+      reader: executor as unknown as Db,
+      agent: { companyId: "company", id: "agent", adapterType: "codex_local" } as typeof agents.$inferSelect,
+      contextSnapshot: {},
+      taskKey: "task",
+      explicitResumeSession: null,
+      executor: executor as unknown as Db,
+    })).resolves.toBe(false);
+    expect(pool.select).not.toHaveBeenCalled();
+    expect(executor.select).toHaveBeenCalledOnce();
+  });
   it("preserves the legacy public helper identities", () => {
     expect(legacy.resolveNextSessionState).toBe(extracted.resolveNextSessionState);
     expect(legacy.buildExplicitResumeSessionOverride).toBe(extracted.buildExplicitResumeSessionOverride);
