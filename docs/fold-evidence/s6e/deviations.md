@@ -1,6 +1,6 @@
 # Fold slice 6e deviations
 
-Pinned through carrier commit `234f083d8d17e3c8cde325d7988e46afb027919c`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
+Pinned through carrier-test commit `ab89a4f10a02eaca77ab0859eaa46bd2b3d39b87`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
 
 ## Forward commits
 
@@ -41,6 +41,7 @@ Pinned through carrier commit `234f083d8d17e3c8cde325d7988e46afb027919c`. The or
 | `18310eff39a0cde230386feae7a4e833b260602c` | Test only: allow ten seconds for real setup before asserting adapter arrival. The grader's fallback edit remains red, and restored production passes D1–D4 in `d1-d4-restored-green.log`. |
 | `7a8cb3e84d86fff1dddc80b4ac1875667135d75a` | After the welcome frame assertion also failed at 520 ms, use a dedicated 960 ms onboarding token for both welcome and choices. Reduced motion remains zero; the original sampler and both `> 1` assertions are unchanged. Exact-head browser CI supplies acceptance. |
 | `234f083d8d17e3c8cde325d7988e46afb027919c` | True, conflict-free carrier merge of PR 1487 fold tip `c341f1a85319a7a01fa48f3c30343622ea93bf53` into `c7b73c0414e72bc2dba044218d2eaa7fc2d57c3c`. Preserve UID-scoped worktree repair/reseed identity across nine paths; add all nine to the ledger. Lock and report-lock hashes are unchanged. |
+| `ab89a4f10a02eaca77ab0859eaa46bd2b3d39b87` | Test only: type into loaded rich editors with real sequential keyboard input rather than synthetic contenteditable replacement. Give both canonical 2,000-row fallback orderings a 60-second loaded-CI allowance; every assertion is unchanged and both pass locally. |
 
 ## Previously undeclared production changes
 
