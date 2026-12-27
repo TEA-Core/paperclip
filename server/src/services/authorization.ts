@@ -4238,7 +4238,7 @@ function createAuthorizationService(
         runs: new Map(),
         memo: new Map(),
       };
-      return createAuthorizationService(db, ephemeralSnapshot).decide(input, options);
+      return createAuthorizationService(db, ephemeralSnapshot, memoContext).decide(input, options);
     }
     const agentDecision = await measureWorkspaceAuthorization("authorization.base", () => decideBase(input));
     const responsibleDecision = await measureWorkspaceAuthorization("authorization.responsible_user", () => applyResponsibleUserIntersection(input, agentDecision));

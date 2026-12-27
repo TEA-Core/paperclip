@@ -387,7 +387,7 @@ export function healthRoutes(
     const probeDb = healthDb(db);
     const probePromise = measureCloudBootstrapPhase("health.database_probe", () => probeDb.execute(sql`SELECT 1`));
     const workspaceReadinessPromise = exposeWorkspaceReadiness
-      ? measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch((error) => {
+      ? measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db: probeDb, handoffSubject })).catch((error) => {
           logger.warn({ err: error }, "workspace readiness probe failed");
           return null;
         })
@@ -426,12 +426,12 @@ export function healthRoutes(
     const devServerPromise: Promise<ReturnType<typeof toDevServerHealthStatus> | undefined> =
       exposeDevServerDetails && persistedDevServerStatus && hasSelect
         ? (async () => {
-            const instanceSettings = instanceSettingsService(db);
+            const instanceSettings = instanceSettingsService(probeDb);
             const [settledExperimental, settledActiveRuns] = await Promise.allSettled([
               measureCloudBootstrapPhase("health.details", () => instanceSettings.getExperimental()),
-              (supportsPreparedStatements(db)
-                ? activeHeartbeatRunCountStatement(db).execute()
-                : db
+              (supportsPreparedStatements(probeDb)
+                ? activeHeartbeatRunCountStatement(probeDb).execute()
+                : probeDb
                     .select({ count: count() })
                     .from(heartbeatRuns)
                     .where(sql`${heartbeatRuns.status} in ('queued', 'running')`))
@@ -463,11 +463,11 @@ export function healthRoutes(
           try {
             const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
             const [unexpectedCountRows, latestUnexpected] = await Promise.all([
-              db
+              probeDb
                 .select({ count: count() })
                 .from(secretsDirectoryObservations)
                 .where(and(eq(secretsDirectoryObservations.classification, "unexpected"), gte(secretsDirectoryObservations.createdAt, since))),
-              db
+              probeDb
                 .select({
                   fileName: secretsDirectoryObservations.observedFileName,
                   sha256FingerprintPrefix: secretsDirectoryObservations.sha256FingerprintPrefix,
