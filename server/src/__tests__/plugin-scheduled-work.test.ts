@@ -593,6 +593,20 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     }
   });
 
+  it.each(["succeeded", "failed", "cancelled"] as const)("stores in-range durations unchanged and clamps the rest for %s runs", async (status) => {
+    const row = await job("duration-range");
+    const store = pluginJobStore(db);
+    for (const [input, stored] of [
+      [undefined, null], [null, null],
+      [-3_600_000, 0], [0, 0], [1_500, 1_500],
+      [2_147_483_647, 2_147_483_647], [2_147_483_648, 2_147_483_647],
+    ] as const) {
+      const run = await store.createRun({ jobId: row.id, pluginId, companyId, trigger: "manual" });
+      await store.completeRun(run.id, { status, durationMs: input });
+      expect(await store.getRunById(run.id)).toMatchObject({ status, durationMs: stored });
+    }
+  });
+
   it("recovers a stranded running job run from a stopped/fenced controller and dispatches the due tick", async () => {
     const deadBootId = randomUUID();
     const fencedBootId = randomUUID();
