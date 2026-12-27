@@ -10639,7 +10639,7 @@ export function issueService(
     issueId: string,
     expectedCompanyId?: string,
   ): Promise<void> {
-    await db.transaction(async (tx) => {
+    const cleared = await db.transaction(async (tx) => {
       const issue = await tx
         .select({
           id: issues.id,
@@ -10708,7 +10708,7 @@ export function issueService(
         notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId }),
       ]);
       const clearExecutionFields = clearExecution || clearCheckout;
-      await tx
+      const updated = await tx
         .update(issues)
         .set({
           ...(clearCheckout ? { checkoutRunId: null } : {}),
@@ -10731,8 +10731,12 @@ export function issueService(
               ? eq(issues.checkoutRunId, issue.checkoutRunId)
               : isNull(issues.checkoutRunId),
           ),
-        );
+        )
+        .returning({ id: issues.id })
+        .then((rows) => rows[0] ?? null);
+      return updated ? { companyId: issue.companyId, runId: issue.executionRunId ?? issue.checkoutRunId } : null;
     });
+    if (cleared) await notifyExecutionLockCleared(cleared.companyId, issueId, cleared.runId);
   }
 
   async function addStopRelayCommentIfNeeded(

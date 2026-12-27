@@ -519,6 +519,11 @@ export function createPostgresRunDispatchAdapter(
                 }
                 // A malformed issueId names no issue row; locking by it would throw.
                 const lockableIssueId = canonicalUuid(hintedIssueId);
+                if (!lockableIssueId && !lockCheckoutIssue && hintedTaskKey) {
+                  await typedTx.execute(
+                    sql`select pg_advisory_xact_lock(hashtextextended(${`heartbeat-retry:${input.companyId}:${hintedTaskKey}`}, 0))`,
+                  );
+                }
                 const [, runRows] = await Promise.all([
                   lockableIssueId || lockCheckoutIssue
                     ? typedTx

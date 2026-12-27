@@ -908,6 +908,7 @@ export function routineRoutes(
       return;
     }
     await assertBoardCanAssignTasks(req, routine.companyId);
+    await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
     const actor = getActorInfo(req);
     const input = req.actor.type === "agent" ? { ...req.body, source: "manual" as const } : req.body;
     const run = await svc.runRoutine(routine.id, input, {

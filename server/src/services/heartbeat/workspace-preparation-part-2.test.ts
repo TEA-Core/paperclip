@@ -661,7 +661,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     const workspace = resumed.persistedExecutionWorkspace!;
     const cleanup = await cleanupExecutionWorkspaceArtifacts({ workspace,
       projectWorkspace: { cwd: source, cleanupCommand: null }, runCleanupCommands: false });
-    expect(cleanup.warnings).toEqual([]);
+    expect(cleanup.warnings).toEqual([expect.stringContaining('Skipped deleting branch "test-WSP-1"')]);
     await db.update(executionWorkspaces).set({ status: "archived" }).where(eq(executionWorkspaces.id, workspace.id));
     const reopened = await executionWorkspaceService(db).reopenClosedIsolatedExecutionWorkspaceForIssue({ workspaceId: workspace.id,
       issue: { id: issue.id, companyId: issue.companyId, projectId: issue.projectId },

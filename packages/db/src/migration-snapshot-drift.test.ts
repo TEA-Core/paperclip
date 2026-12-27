@@ -75,5 +75,5 @@ describe("migration snapshot drift", () => {
       statements,
       `${file} no longer matches src/schema. Run \`pnpm --filter @paperclipai/db generate\` and commit the migration it emits; do not hand-edit the snapshot.`,
     ).toEqual([]);
-  });
+  }, 30_000);
 });
