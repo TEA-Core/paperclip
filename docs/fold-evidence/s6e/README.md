@@ -4,7 +4,7 @@ Public evidence for the true merge `a641a1ebdc6274b912ec582fbec4ffd4942eeaef` an
 
 | Area | Evidence | Contents |
 |---|---|---|
-| Complete seam accounting | [`seam-ledger.md`](seam-ledger.md) | All 183 historical paths differing from the plain merge—92 conflicted and 91 unmatched-present—plus 27 later repair/carrier paths, with current relation, anchor, reason, and coverage. |
+| Complete seam accounting | [`seam-ledger.md`](seam-ledger.md) | All 183 historical paths differing from the plain merge—92 conflicted and 91 unmatched-present—plus 28 later repair/carrier paths, with current relation, anchor, reason, and coverage. |
 | Integration deviations | [`deviations.md`](deviations.md) | Every first-parent integration commit, forward reverts, previously undeclared production changes, and their final dispositions. |
 | Fork behavior | Focused server tests named by the ledger | Lifecycle badges, canonical retry classification, checkout/task-key locks, identity null preservation, workspace reset/reopen, secret transaction fate, and board-key reset attribution. |
 | Blocker performance | `server/src/__tests__/issue-blocker-attention.test.ts`, `attention-retention-work.test.ts`, and `attention-summary-counts.test.ts` | Reached-candidate finalization, 6,000 unrelated completed tasks, exact buffer bounds, 54 graph cases, and the restored 30-second setup bound. |
