@@ -89,7 +89,14 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     if (broker()) return true;
     if (isManagedSetupDisabled(process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED)) return false;
     const client = preResolvedClient !== undefined ? preResolvedClient : await resolveBroker(companyId);
-    if (!client) return false;
+    if (!client) {
+      if (!(Boolean(getCloudRuntimeIdentity()) || isCloudManagedInstance())) return false;
+      try {
+        const config = paperclipCloudConnectorConfigFromEnv();
+        return Boolean(config && createPaperclipCloudConnector({ config }));
+      }
+      catch { return false; }
+    }
     if ("readCapabilities" in client && typeof client.readCapabilities === "function") {
       try {
         const caps = await client.readCapabilities();

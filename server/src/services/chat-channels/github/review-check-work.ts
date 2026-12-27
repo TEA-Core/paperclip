@@ -62,6 +62,16 @@ export function registerGitHubReviewCheckWork(
     if (!scope && !cursor && actionId) {
       return reviewCheckActionByIdStatement(db).execute({ actionId });
     }
+    if (scope?.issueId && !actionId) {
+      const review = await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews).where(and(
+        eq(chatGitHubReviews.companyId, scope.companyId),
+        eq(chatGitHubReviews.issueId, scope.issueId),
+        scope.endpointId ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
+        scope.repositoryId ? eq(chatGitHubReviews.repositoryId, scope.repositoryId) : undefined,
+        scope.number ? eq(chatGitHubReviews.pullNumber, scope.number) : undefined,
+      )).limit(1);
+      if (review.length === 0) return [];
+    }
     const query = db.select({ action: chatActions, reviewIssueId: reviewIssueIdSql, leaseExpiresAt: leaseExpiresAtSql })
       .from(chatActions).where(and(sql`${chatActions.kind} = 'github_review_check'`,
       sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
