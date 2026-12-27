@@ -78,7 +78,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     await db.delete(executionWorkspaces);
     await db.delete(projects);
     await db.delete(companies);
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await db?.$client.end({ timeout: 1 });
