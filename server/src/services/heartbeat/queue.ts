@@ -2845,7 +2845,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let batch2Ms: number;
     let stalenessMs: number;
     let stalenessResult: PromiseSettledResult<Awaited<ReturnType<typeof runDispatch.cancelStaleQueuedRun>> | null>;
-    let responsibleUserIdResult: PromiseSettledResult<string>;
+    let responsibleUserIdResult: PromiseSettledResult<string | null>;
     const retryTaskKey = runTaskKey(run);
     if (prefetchedIssueGatesClear) {
       const prefetchedIssueContext = prefetchedIssueContextResult.status === "fulfilled"
