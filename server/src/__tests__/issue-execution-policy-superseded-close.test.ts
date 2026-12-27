@@ -3,6 +3,8 @@ import {
   applyIssueExecutionPolicyTransition,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
+  SUPERSEDED_DELIVERY_PROOF_UNVERIFIED_CODE,
+  type SupersededDeliveryProof,
 } from "../services/issue-execution-policy.ts";
 import { ladderIsTerminallyApproved, shouldPublishApprovalStatus } from "../services/merge-arming.ts";
 import { HttpError } from "../errors.js";
@@ -71,6 +73,7 @@ describe("SUP-28073 superseded terminal encoding", () => {
       actor: { agentId: qaAgentId },
       commentBody: "Superseded: payload landed via sibling card; no changes requested.",
       supersededCloseEligible: true,
+      supersededDeliveryProof: { verified: true },
     });
     expect(result.decision).toMatchObject({ stageId: policy.stages[0].id, outcome: "cancelled" });
     expect(result.workflowControlledAssignment).toBeUndefined();
@@ -92,7 +95,75 @@ describe("SUP-28073 superseded terminal encoding", () => {
       actor: { agentId: qaAgentId },
       commentBody: "  ",
       supersededCloseEligible: true,
+      supersededDeliveryProof: { verified: true },
     })).toThrow(HttpError);
+  });
+
+  it.each([
+    ["declaration_missing", undefined],
+    ["card_repository_unresolvable", { verified: false, reason: "card_repository_unresolvable" }],
+    ["other_repository", { verified: false, reason: "other_repository", cardRepository: "acme/web" }],
+    ["not_linked_to_sibling_or_parent", { verified: false, reason: "not_linked_to_sibling_or_parent" }],
+    ["not_merged", { verified: false, reason: "not_merged" }],
+    ["github_unreadable", { verified: false, reason: "github_unreadable" }],
+  ] as const)("refuses an eligible close whose proof is %s instead of coercing to changes_requested", (_label, proof) => {
+    const policy = twoStagePolicy();
+    let thrown: unknown;
+    try {
+      applyIssueExecutionPolicyTransition({
+        issue: pendingIssue(policy),
+        policy,
+        requestedStatus: "cancelled",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Superseded by sibling delivery.",
+        supersededCloseEligible: true,
+        ...(proof ? { supersededDeliveryProof: proof as SupersededDeliveryProof } : {}),
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(HttpError);
+    expect((thrown as HttpError).status).toBe(422);
+    expect((thrown as HttpError).details).toMatchObject({ code: SUPERSEDED_DELIVERY_PROOF_UNVERIFIED_CODE, reason: _label });
+    expect((thrown as HttpError).message).toContain("supersededByPullRequest");
+  });
+
+  it("refuses the missing proof before the missing comment", () => {
+    const policy = twoStagePolicy();
+    let thrown: unknown;
+    try {
+      applyIssueExecutionPolicyTransition({
+        issue: pendingIssue(policy),
+        policy,
+        requestedStatus: "cancelled",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "   ",
+        supersededCloseEligible: true,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect((thrown as HttpError).status).toBe(422);
+    expect((thrown as HttpError).details).toMatchObject({
+      code: SUPERSEDED_DELIVERY_PROOF_UNVERIFIED_CODE,
+      reason: "declaration_missing",
+    });
+  });
+
+  it("names the card's repository when the declaration points at another one", () => {
+    const policy = twoStagePolicy();
+    expect(() => applyIssueExecutionPolicyTransition({
+      issue: pendingIssue(policy),
+      policy,
+      requestedStatus: "cancelled",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "Superseded by sibling delivery.",
+      supersededCloseEligible: true,
+      supersededDeliveryProof: { verified: false, reason: "other_repository", cardRepository: "acme/web" },
+    })).toThrow(/acme\/web/);
   });
 
   it("ineligible card keeps today's changes_requested coercion", () => {
@@ -121,6 +192,7 @@ describe("SUP-28073 superseded terminal encoding", () => {
       actor: { userId: ctoUserId },
       commentBody: "cancel please",
       supersededCloseEligible: true,
+      supersededDeliveryProof: { verified: true },
     });
     expect(result.decision?.outcome).toBe("changes_requested");
     const state = result.patch.executionState as Record<string, unknown>;
@@ -138,6 +210,7 @@ describe("SUP-28073 superseded terminal encoding", () => {
       allowBoardOverride: true,
       commentBody: "board close",
       supersededCloseEligible: true,
+      supersededDeliveryProof: { verified: true },
     });
     expect(result.decision?.outcome).not.toBe("cancelled");
   });
@@ -195,6 +268,7 @@ describe("SUP-28073 superseded terminal encoding", () => {
       actor: { agentId: qaAgentId },
       commentBody: "Superseded: payload landed via sibling card; no changes requested.",
       supersededCloseEligible: true,
+      supersededDeliveryProof: { verified: true },
     });
     expect(result.decision).toEqual({
       stageId: secondStage.id,
@@ -237,6 +311,7 @@ describe("SUP-28073 superseded terminal encoding", () => {
       actor: { agentId: qaAgentId },
       commentBody: "Superseded by sibling delivery.",
       supersededCloseEligible: true,
+      supersededDeliveryProof: { verified: true },
     });
     const state = result.patch.executionState as Record<string, unknown>;
     expect(state.approvalStatus).toBeUndefined();
@@ -254,6 +329,7 @@ describe("SUP-28073 superseded terminal encoding", () => {
       actor: { agentId: qaAgentId },
       commentBody: "   Superseded by sibling delivery.   ",
       supersededCloseEligible: true,
+      supersededDeliveryProof: { verified: true },
     });
     expect(result.decision?.body).toBe("Superseded by sibling delivery.");
   });
@@ -268,6 +344,7 @@ describe("SUP-28073 superseded terminal encoding", () => {
       actor: { agentId: qaAgentId },
       commentBody: "Superseded by sibling delivery.",
       supersededCloseEligible: true,
+      supersededDeliveryProof: { verified: true },
     });
     const state = result.patch.executionState as { completedStageIds?: string[]; lastDecisionOutcome?: string | null };
     // Merge stamp publisher gate.
