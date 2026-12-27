@@ -1,6 +1,6 @@
 # Fold slice 6e deviations
 
-Pinned through final test commit `8a1b745f2bd9e34dc4ddc844198e35fc466d3cf4`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
+Pinned through PR 1493 carrier commit `a29228db685ef1e66ee2576cc910718167f3fc91`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
 
 ## Forward commits
 
@@ -43,6 +43,7 @@ Pinned through final test commit `8a1b745f2bd9e34dc4ddc844198e35fc466d3cf4`. The
 | `234f083d8d17e3c8cde325d7988e46afb027919c` | True, conflict-free carrier merge of PR 1487 fold tip `c341f1a85319a7a01fa48f3c30343622ea93bf53` into `c7b73c0414e72bc2dba044218d2eaa7fc2d57c3c`. Preserve UID-scoped worktree repair/reseed identity across nine paths; add all nine to the ledger. Lock and report-lock hashes are unchanged. |
 | `ab89a4f10a02eaca77ab0859eaa46bd2b3d39b87` | Test only: type into loaded rich editors with real sequential keyboard input rather than synthetic contenteditable replacement. Give both canonical 2,000-row fallback orderings a 60-second loaded-CI allowance; every assertion is unchanged and both pass locally. |
 | `8a1b745f2bd9e34dc4ddc844198e35fc466d3cf4` | Test only: pin context-task-before-run lock order for a running stale check; the exact `or(` to `and(` edit fails with `55P03`, and restored production passes all 52 retry tests. Raise the 6,000-row blocker-attention cleanup hook from 30 to 60 seconds; its case and cleanup pass unchanged. |
+| `a29228db685ef1e66ee2576cc910718167f3fc91` | True, conflict-free carrier merge of PR 1493 fold tip `243a24bf9c0ce867c2c6d68edcb2e091a758416b` into `9e57ca55d631055e940aa5525ab4f7813ef22911`. Preserve dedicated non-Git summary workspaces, shared-group traversal, and heartbeat reuse across six paths; five are new ledger rows. All 104 affected tests pass. Lock, report lock, and generated pins are unchanged. |
 
 ## Previously undeclared production changes
 

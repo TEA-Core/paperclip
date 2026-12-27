@@ -1,8 +1,8 @@
 # Slice 6e seam ledger
 
-Pinned to final test revision `8a1b745f2bd9e34dc4ddc844198e35fc466d3cf4`, which follows carrier-test revision `ab89a4f10a02eaca77ab0859eaa46bd2b3d39b87`, which follows carrier merge `234f083d8d17e3c8cde325d7988e46afb027919c`, which true-merges `c7b73c0414e72bc2dba044218d2eaa7fc2d57c3c` with fold tip `c341f1a85319a7a01fa48f3c30343622ea93bf53`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
+Pinned to PR 1493 carrier revision `a29228db685ef1e66ee2576cc910718167f3fc91`, which true-merges `9e57ca55d631055e940aa5525ab4f7813ef22911` with fold tip `243a24bf9c0ce867c2c6d68edcb2e091a758416b`; it follows final test revision `8a1b745f2bd9e34dc4ddc844198e35fc466d3cf4`, which follows carrier merge `234f083d8d17e3c8cde325d7988e46afb027919c`, which true-merges `c7b73c0414e72bc2dba044218d2eaa7fc2d57c3c` with fold tip `c341f1a85319a7a01fa48f3c30343622ea93bf53`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
 
-The first table is regenerated from the exact 183-path set identified against that plain merge: 92 conflicted paths and 91 unmatched-present paths. Current relations are recalculated against both parents and the plain tree, so later repairs and snapshot pruning are visible rather than inherited from the original review. Generated files, documents, tests, absent files, and production files each have a row. A separate 22-row table records 13 assurance-repair paths plus nine PR 1487 carrier paths outside that historical set.
+The first table is regenerated from the exact 183-path set identified against that plain merge: 92 conflicted paths and 91 unmatched-present paths. Current relations are recalculated against both parents and the plain tree, so later repairs and snapshot pruning are visible rather than inherited from the original review. Generated files, documents, tests, absent files, and production files each have a row. A separate 27-row table records 13 assurance-repair paths, nine PR 1487 carrier paths, and five PR 1493 carrier paths outside that historical set.
 
 Every existing row has a current source anchor and a reason. Coverage identifies a pinning test or **no test**; it is not a claim that every listed file ran in the final focused round. `third` means the current blob differs from both parents and the plain merge. `absent=*` records a deliberate removal, not an omitted row.
 
@@ -194,7 +194,7 @@ Every existing row has a current source anchor and a reason. Coverage identifies
 
 ## Later repair and carrier paths
 
-These 22 current paths differ from the plain merge but were not in the historical 183-row appendix. Thirteen are assurance repairs and nine arrive with the true PR 1487 carrier merge. They are included separately so the historical set-equality check remains unambiguous.
+These 27 current paths differ from the plain merge but were not in the historical 183-row appendix. Thirteen are assurance repairs, nine arrive with the true PR 1487 carrier merge, and five arrive with the true PR 1493 carrier merge. They are included separately so the historical set-equality check remains unambiguous.
 
 | Path | Class | Current anchor | Reason | Coverage |
 |---|---|---|---|---|
@@ -221,6 +221,11 @@ These 22 current paths differ from the plain merge but were not in the historica
 | `server/src/routes/execution-workspaces.ts` | carrier-1487 | `server/src/routes/execution-workspaces.ts:470` | Read repair manifest/config/identity from the UID-resolved state directory and pass explicit `--to-config` when needed. | `server/src/__tests__/execution-workspace-runtime-control-conflict.test.ts` |
 | `server/src/services/managed-workspace-identity.ts` | carrier-1487 | `server/src/services/managed-workspace-identity.ts:57` | Resolve managed instance identity from the active UID-scoped state-directory pointer. | `server/src/__tests__/workspace-readiness.test.ts` |
 | `server/src/services/workspace-instance-cleanup.ts` | carrier-1487 | `server/src/services/workspace-instance-cleanup.ts:41` | Read the instance identity pointer from the selected UID-scoped state directory, failing closed on unsafe input. | `server/src/__tests__/workspace-instance-cleanup.test.ts` |
+| `doc/SPEC-implementation.md` | carrier-1493 | `doc/SPEC-implementation.md:762` | Require a dedicated non-Git project-summary workspace independent of isolation and issue-override policy. | **no test** |
+| `server/src/__tests__/heartbeat-summary-workspace-mode.test.ts` | carrier-1493 | `server/src/__tests__/heartbeat-summary-workspace-mode.test.ts:1` | Cover summary-folder reuse in shared mode across project policy and failed-source recovery combinations. | self |
+| `server/src/__tests__/summary-slots.test.ts` | carrier-1493 | `server/src/__tests__/summary-slots.test.ts:1` | Cover dedicated summary workspace creation, shared-group ownership, and parent traversal permissions. | self |
+| `server/src/services/summary-slot-workspace.ts` | carrier-1493 | `server/src/services/summary-slot-workspace.ts:171` | Always provision dedicated summary storage with shared-group leaf ownership and traverse-only namespace parents. | `server/src/__tests__/summary-slots.test.ts` |
+| `server/src/services/summary-slots.ts` | carrier-1493 | `server/src/services/summary-slots.ts:836` | Bind every project-summary generation card to a dedicated workspace before assignment; remove conditional `agent_default` selection. | `server/src/__tests__/summary-slots.test.ts` |
 
 ## Fresh whole-merge guard audit
 
