@@ -1,6 +1,6 @@
 # Fold slice 6e deviations
 
-Pinned through repair commit `7f3802ebc0b01814989d83e56b91bbdbff21761e`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
+Pinned through repair commit `18310eff39a0cde230386feae7a4e833b260602c`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
 
 ## Forward commits
 
@@ -37,7 +37,8 @@ Pinned through repair commit `7f3802ebc0b01814989d83e56b91bbdbff21761e`. The ori
 | `b9e492fa0624b5fb5c99674de4408478a64fd206` | Skip pending evaluation and the final recursive walk when the candidate walk is capped, preserving canonical fallback. The previously timing-out truncated-tree case, all 54 graph tests, and both retention cases pass. The same CI run's unrelated ACP-stop and restored-title browser failures received no source edit. |
 | `9dc68f109d6b7f570f7c437bac4a230249194fcb` | Start the same retention service quiet before introducing the capped graph instead of starting a second service after its fresh check. All assertions remain; the focused case passes in about 11 seconds locally. |
 | `36b91cba3cf372e3d1513dda8ec671c6449cc043` | Use the existing deliberate-motion token for the onboarding choice reveal after the restored multi-frame assertion failed in CI. The sampler and assertion are unchanged; exact-head browser CI supplies acceptance. Local token-gate failures are pre-existing unrelated files and are not counted as a pass. |
-| `7f3802ebc0b01814989d83e56b91bbdbff21761e` | Local-only, not pushed: restore “Needs you”; pin disjoint 40-by-40 plugin syncs over 25 rounds, adapter arrival with explicit-null identity, unrelated-task lock avoidance, and a task-context worktree cutoff. Add exact five-snapshot retention/chain coverage and redaction predicates on `valuesForIssues`. |
+| `7f3802ebc0b01814989d83e56b91bbdbff21761e` | Restore “Needs you”; pin disjoint 40-by-40 plugin syncs over 25 rounds, adapter arrival with explicit-null identity, unrelated-task lock avoidance, and a task-context worktree cutoff. Add exact five-snapshot retention/chain coverage and redaction predicates on `valuesForIssues`. Each D1–D4 test was also red on the grader's exact edit: sort removal caused deadlock `40P01`; identity fallback prevented adapter arrival; checkout-filter removal waited on the unrelated lock; cutoff omission returned `not_stale`. Production was restored byte-for-byte before the final green run. |
+| `18310eff39a0cde230386feae7a4e833b260602c` | Test only: allow ten seconds for real setup before asserting adapter arrival. The grader's fallback edit remains red, and restored production passes D1–D4 in `d1-d4-restored-green.log`. |
 
 ## Previously undeclared production changes
 
