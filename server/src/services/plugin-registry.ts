@@ -40,8 +40,6 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { TERMINAL_WORKSPACE_PLUGIN_HINT } from "./terminal-workspace-work.js";
 import { announcePluginManifestChange } from "./plugin-manifest-revision.js";
 
-const MAX_PLUGIN_JOB_DURATION_MS = 2_147_483_647;
-
 function sameBundledPluginRegistration(existing: typeof plugins.$inferSelect, packageName: string, manifest: PaperclipPluginManifestV1): boolean {
   return existing.pluginKey === manifest.id && existing.packageName === packageName && existing.version === manifest.version && isDeepStrictEqual(existing.manifestJson, manifest);
 }
@@ -871,9 +869,7 @@ export function pluginRegistryService(db: Db) {
       return writePluginJobChange(db, async db => {
         return db
           .update(pluginJobRuns)
-          .set({ ...input, durationMs: input.durationMs === undefined
-            ? undefined
-            : Math.min(MAX_PLUGIN_JOB_DURATION_MS, Math.max(0, input.durationMs)) })
+          .set(input)
           .where(eq(pluginJobRuns.id, runId))
           .returning()
           .then((rows) => rows[0] ?? null);
