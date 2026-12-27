@@ -116,6 +116,8 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   native_workspace_sync_out_unrecoverable: "platform_error",
   native_workspace_sync_out_retry_exhausted: "platform_error",
   workspace_validation_failed: "platform_error",
+  workspace_disk_headroom_exceeded: "platform_error",
+  spawn_envelope_too_large: "platform_error",
   workspace_restore_failed: "platform_error",
   remote_workspace_restore_failed: "platform_error",
   workspace_busy: "platform_error",

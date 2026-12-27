@@ -1150,6 +1150,7 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
 
 
   describe("nested checkouts as worktrees of a shared base", () => {
+    useGitWorkspaceExpirationHarness();
     const restorePoint = () => ({ storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true });
     const worktrees = (base: string) => git(base, "worktree", "list", "--porcelain").split("\n")
       .filter(line => line.startsWith("worktree ")).map(line => line.slice(9));
