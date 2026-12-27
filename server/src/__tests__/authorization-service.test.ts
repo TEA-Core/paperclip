@@ -893,6 +893,34 @@ describeEmbeddedPostgres("authorization service", () => {
     }
   });
 
+  it("allows an agent to comment on an issue it created", async () => {
+    const company = await createCompany(db, "CreatorComment");
+    const creatorAgent = await createAgent(db, company.id);
+    const ownerAgent = await createAgent(db, company.id);
+    const issue = await createIssue(db, company.id, {
+      assigneeAgentId: ownerAgent.id,
+      createdByAgentId: creatorAgent.id,
+    });
+
+    await expect(authorizationService(db).decide({
+      actor: {
+        type: "agent",
+        agentId: creatorAgent.id,
+        companyId: company.id,
+        source: "agent_jwt",
+      },
+      action: "issue:comment",
+      resource: {
+        type: "issue",
+        companyId: company.id,
+        issueId: issue.id,
+        assigneeAgentId: ownerAgent.id,
+        createdByAgentId: creatorAgent.id,
+        status: issue.status,
+      },
+    })).resolves.toMatchObject({ allowed: true, reason: "allow_creator" });
+  });
+
   it("does not let non-assignee comments mint mention grants", async () => {
     const company = await createCompany(db, "DefaultOpenMentionNonTransitive");
     const ownerAgent = await createAgent(db, company.id);

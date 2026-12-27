@@ -186,6 +186,26 @@ describe("paperclip MCP tools", () => {
     }
   });
 
+  it.each(["paperclipCreateIssue", "paperclipUpdateIssue"])(
+    "%s rejects unknown fields in its advertised input schema",
+    async (toolName) => {
+      const { server } = createPaperclipMcpServer({
+        apiUrl: "http://localhost:3100/api", apiKey: "test-token", companyId: null, agentId: null, runId: null,
+      });
+      const client = new Client({ name: "strict-input-test", version: "1.0.0" });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await server.connect(serverTransport);
+        await client.connect(clientTransport);
+        const { tools } = await client.listTools();
+        expect(tools.find((tool) => tool.name === toolName)?.inputSchema).toMatchObject({ additionalProperties: false });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    },
+  );
+
   it("returns an MCP error instead of activity data after an activity read denial", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(mockJsonResponse({ error: "Forbidden" }, 403)));
     const response = await getTool("paperclipListIssueActivity").execute({ issueId: "PAP-1135" });
