@@ -47,6 +47,7 @@ export type WarmTurnPrepareOverrides = {
   pinnedSkillTest?: { key: string; versionId: string } | null;
   onManagedAiRuntimeAcquired?: Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]["onManagedAiRuntimeAcquired"];
   prefetchedWarm?: WarmPrepareSpeculation | null;
+  useGenericSandboxEnvironment?: boolean;
 };
 
 export async function createWarmTurnPrepareTestHarness(prefix: string) {
@@ -150,8 +151,8 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
         explicitTaskDirectory: false,
       },
       environment: {
-        selectedEnvironmentId: f.environment.id,
-        selectedEnvironmentForConfig: f.environment as never,
+        selectedEnvironmentId: overrides?.useGenericSandboxEnvironment ? f.environment.id : null,
+        selectedEnvironmentForConfig: overrides?.useGenericSandboxEnvironment ? f.environment as never : null,
         existingExecutionWorkspace: overrides?.existingExecutionWorkspace ?? null,
         resolvedInstanceSettings: await instanceSettingsService(db).get(),
         persistedNativeExecutionInput: overrides?.persistedNativeExecutionInput ?? null,

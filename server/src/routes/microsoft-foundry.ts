@@ -205,6 +205,7 @@ export function microsoftFoundryRoutes(
         actorId: actor.actorId,
         agentId: actor.agentId,
         runId: actor.runId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: "microsoft_foundry.preflight_tested",
         entityType: "tool_connection",
         entityId,

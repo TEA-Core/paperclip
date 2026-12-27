@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import { chatActions, chatEndpointLeases, chatGitHubReviews, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
@@ -9,6 +9,12 @@ import { githubReviewCheckState } from "./review-check-state.js";
 
 type Scope = { companyId: string; endpointId?: string; repositoryId?: string; number?: number; issueId?: string };
 type Entry = Scope & { id: string; dueAt: number; stateRead: boolean };
+type PageRow = {
+  action: typeof chatActions.$inferSelect;
+  reviewIssueId: string | null;
+  leaseExpiresAt: string | null;
+  latestReview?: typeof chatGitHubReviews.$inferSelect;
+};
 
 const reviewIssueIdSql = sql<string | null>`(select r.issue_id from ${chatGitHubReviews} r
   where r.endpoint_id = ${chatActions.endpointId}
@@ -52,24 +58,25 @@ export function registerGitHubReviewCheckWork(
   dispatch: (id: string, canContinue: () => boolean) => Promise<unknown>,
   canRun: () => boolean,
 ) {
-  async function page(scope?: Scope, cursor?: string, actionId?: string) {
+  async function page(scope?: Scope, cursor?: string, actionId?: string): Promise<PageRow[]> {
     if (!scope && !cursor && actionId) {
       return reviewCheckActionByIdStatement(db).execute({ actionId });
     }
     let issueReviewEndpoints: string[] | undefined;
     let issueReviewRepos: string[] | undefined;
     let issueReviewShas: string[] | undefined;
+    let latestIssueReviews: Map<string, typeof chatGitHubReviews.$inferSelect> | undefined;
     if (scope?.issueId && !actionId) {
       // Probe chat_github_reviews by (company_id, issue_id) first so
       // run-milestone wakes on non-GitHub issues short-circuit in one index
       // lookup instead of scanning every open github_review_check action and
       // running the correlated reviewIssueIdSql subquery per row.
       const reviews = await db
-        .selectDistinct({
-          endpointId: chatGitHubReviews.endpointId,
-          repositoryId: chatGitHubReviews.repositoryId,
-          headSha: chatGitHubReviews.headSha,
-        })
+        .selectDistinctOn([
+          chatGitHubReviews.endpointId,
+          chatGitHubReviews.repositoryId,
+          chatGitHubReviews.headSha,
+        ])
         .from(chatGitHubReviews)
         .where(
           and(
@@ -79,13 +86,24 @@ export function registerGitHubReviewCheckWork(
             scope.repositoryId ? eq(chatGitHubReviews.repositoryId, scope.repositoryId) : undefined,
             scope.number ? eq(chatGitHubReviews.pullNumber, scope.number) : undefined,
           ),
+        )
+        .orderBy(
+          chatGitHubReviews.endpointId,
+          chatGitHubReviews.repositoryId,
+          chatGitHubReviews.headSha,
+          desc(chatGitHubReviews.createdAt),
         );
       if (reviews.length === 0) return [];
+      latestIssueReviews = new Map();
+      for (const review of reviews) {
+        const key = `${review.endpointId}\0${review.repositoryId}\0${review.headSha}`;
+        if (!latestIssueReviews.has(key)) latestIssueReviews.set(key, review);
+      }
       issueReviewEndpoints = [...new Set(reviews.map((r) => r.endpointId))];
       issueReviewRepos = [...new Set(reviews.map((r) => r.repositoryId))];
       issueReviewShas = [...new Set(reviews.map((r) => r.headSha))];
     }
-    return db.select({ action: chatActions, reviewIssueId: reviewIssueIdSql, leaseExpiresAt: leaseExpiresAtSql })
+    const query = db.select({ action: chatActions, reviewIssueId: reviewIssueIdSql, leaseExpiresAt: leaseExpiresAtSql })
       .from(chatActions).where(and(sql`${chatActions.kind} = 'github_review_check'`,
       sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
       scope ? eq(chatActions.companyId, scope.companyId) : undefined,
@@ -98,16 +116,25 @@ export function registerGitHubReviewCheckWork(
       scope?.issueId ? sql`${reviewIssueIdSql} = ${scope.issueId}` : undefined,
       cursor ? gt(chatActions.id, cursor) : undefined, actionId ? eq(chatActions.id, actionId) : undefined,
     )).orderBy(asc(chatActions.id)).limit(100);
+    const rows = await query;
+    if (!latestIssueReviews) return rows;
+    return rows.map(row => {
+      const event = row.action.payload.event as GitHubReviewEventContext;
+      return {
+        ...row,
+        latestReview: latestIssueReviews.get(`${row.action.endpointId}\0${event.repositoryId}\0${event.headSha}`),
+      };
+    });
   }
   /** `readState` compares the current check status with the published one, so
    * a change is published before the saved poll deadline. */
-  async function entry(row: Awaited<ReturnType<typeof page>>[number], readState = true): Promise<Entry> {
+  async function entry(row: PageRow, readState = true): Promise<Entry> {
     const { action } = row;
     const event = action.payload.event as GitHubReviewEventContext;
     let dueAt = action.result?.retryAt ? Date.parse(String(action.result.retryAt)) : 0;
     if (!Number.isFinite(dueAt)) throw new Error("GitHub review check has an invalid retry deadline");
     if (action.status === "received" && readState) {
-      const current = await githubReviewCheckState(db, action);
+      const current = await githubReviewCheckState(db, action, row.latestReview);
       if (current.disposition !== "publish" || current.state !== action.result?.state) dueAt = 0;
     }
     if (row.leaseExpiresAt) dueAt = Math.max(dueAt, Date.parse(row.leaseExpiresAt));

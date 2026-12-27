@@ -440,7 +440,13 @@ async function agentCheckoutAndPatch(
   expectedStatuses: string[],
   patchData: Record<string, unknown>,
 ) {
-  const runId = await invokeHeartbeat(board, agent.agentId, issueId);
+  const lock = await getIssueRunLockState(board, issueId);
+  const assignedRun = lock.assigneeAgentId === agent.agentId
+    ? await fetchVerifiedRun(board, lock.checkoutRunId ?? lock.executionRunId, agent.agentId, issueId)
+    : null;
+  const runId = assignedRun && ["queued", "running", "succeeded"].includes(assignedRun.status)
+    ? assignedRun.id
+    : await invokeHeartbeat(board, agent.agentId, issueId);
   await waitForFixtureRun(board, agent, issueId, runId);
   const directPatchRes = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
     headers: { "X-Paperclip-Run-Id": runId },

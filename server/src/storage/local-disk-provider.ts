@@ -56,10 +56,8 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
     },
 
     async getObject(input): Promise<GetObjectResult> {
-      input.signal?.throwIfAborted();
       const filePath = resolveWithin(root, input.objectKey);
       const stat = await statOrNull(filePath);
-      input.signal?.throwIfAborted();
       if (!stat || !stat.isFile()) {
         throw notFound("Object not found");
       }

@@ -84,6 +84,8 @@ export interface LogActivityInput {
   entityId: string;
   agentId?: string | null;
   runId?: string | null;
+  /** A run row read and verified against this company in the caller's current operation. */
+  verifiedRun?: { companyId: string; runId: string; responsibleUserId: string | null };
   agentApiKeyId?: string | null;
   boardApiKeyId?: string | null;
   issueId?: string | null;
@@ -129,6 +131,10 @@ function readNonEmptyString(value: unknown) {
 async function lookupActivityRun(db: ActivityDb, input: LogActivityInput) {
   const runId = readNonEmptyString(input.runId);
   if (!runId || !isUuidLike(runId)) return null;
+  const verified = input.verifiedRun;
+  if (verified?.runId === runId && verified.companyId === input.companyId) {
+    return { runId, row: { responsibleUserId: readNonEmptyString(verified.responsibleUserId) } };
+  }
   const row = await db
     .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
     .from(heartbeatRuns)

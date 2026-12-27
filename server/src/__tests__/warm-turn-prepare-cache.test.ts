@@ -814,7 +814,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
     const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
 
-    const turn1 = await runPrepare(f, cache);
+    const turn1 = await runPrepare(f, cache, { useGenericSandboxEnvironment: true });
     expect(turn1.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(githubSpy).toHaveBeenCalledTimes(1);
@@ -826,6 +826,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     } as never;
     const turn2 = await runPrepare(f, cache, {
       persistedNativeExecutionInput: persistedInput,
+      useGenericSandboxEnvironment: true,
     });
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();

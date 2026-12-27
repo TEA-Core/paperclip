@@ -3230,6 +3230,29 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
     }
 
+      [stalenessResult, responsibleUserIdResult] = await Promise.allSettled([
+        issueId
+          ? runDispatch.cancelStaleQueuedRun({
+              runId: run.id,
+              companyId: run.companyId,
+              expectedStatus: "queued",
+              issueId,
+            })
+          : Promise.resolve(null),
+        resolveResponsibleUserIdForRun({
+          run,
+          contextSnapshot: context,
+          issueContext,
+          routineEnvContext: {
+            routineId: null,
+            env: null,
+            responsibleUserId: null,
+          },
+        }),
+      ]);
+      stalenessMs = Date.now() - stalenessStartMs;
+    }
+
     // SUP-17429: before claiming, detect the routine-execution open-slot
     // collision that the lazy execution-lock stamp below would otherwise turn
     // into a fatal unique violation on `issues_open_routine_execution_uq`. Two
@@ -3300,28 +3323,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
     }
 
-      [stalenessResult, responsibleUserIdResult] = await Promise.allSettled([
-        issueId
-          ? runDispatch.cancelStaleQueuedRun({
-              runId: run.id,
-              companyId: run.companyId,
-              expectedStatus: "queued",
-              issueId,
-            })
-          : Promise.resolve(null),
-        resolveResponsibleUserIdForRun({
-          run,
-          contextSnapshot: context,
-          issueContext,
-          routineEnvContext: {
-            routineId: null,
-            env: null,
-            responsibleUserId: null,
-          },
-        }),
-      ]);
-      stalenessMs = Date.now() - stalenessStartMs;
-    }
     if (stalenessResult.status === "rejected") throw stalenessResult.reason;
     const upstreamStaleness = stalenessResult.value;
     if (upstreamStaleness && (upstreamStaleness.outcome === "cancelled" || upstreamStaleness.outcome === "deferred")) {

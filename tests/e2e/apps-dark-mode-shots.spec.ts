@@ -113,10 +113,11 @@ test.describe.serial("dark-mode Apps surfaces", () => {
   test("sidebar says Plugins and links to /apps", async ({ page }) => {
     await forceDark(page);
     await page.goto(`/${seed.prefix}/issues`);
-    await page.getByRole("button", { name: "More workspace pages", exact: true }).click();
-    const connectorsLink = page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Plugins", exact: true });
+    const connectorsLink = page.getByRole("navigation", { name: "Workspace navigation" }).getByRole("link", { name: "Plugins", exact: true });
     await expect(connectorsLink).toBeVisible({ timeout: 30_000 });
     await expect(connectorsLink).toHaveAttribute("href", new RegExp(`/${seed.prefix}/apps$`));
+    await page.getByRole("button", { name: "More workspace pages", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Plugins", exact: true })).toHaveCount(0);
   });
 
   test("plugins list dark mode with an attention marker", async ({ page }) => {
@@ -140,8 +141,9 @@ test.describe.serial("dark-mode Apps surfaces", () => {
     await page.goto(`/${seed.prefix}/apps/advanced`);
     await expect(page.getByRole("heading", { name: "Advanced setup" })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText(/Paste the MCP config snippet/i).first()).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("navigation", { name: "Workspace navigation" }).getByRole("link", { name: "Plugins", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "More workspace pages", exact: true }).click();
-    await expect(page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Plugins", exact: true })).toBeVisible();
+    await expect(page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Plugins", exact: true })).toHaveCount(0);
     await page.keyboard.press("Escape");
     await page.screenshot({ path: `${SCREENSHOT_DIR}/apps-nav-03-advanced-run-dark.png`, fullPage: true });
 
@@ -159,11 +161,12 @@ test.describe.serial("dark-mode Apps surfaces", () => {
     await expect(page.locator('a[href$="/apps/advanced/gateways"]', { hasText: "Gateways" })).toHaveCount(0);
     await expect(page.locator('a[href$="/apps/advanced/profiles"]', { hasText: "Profiles" })).toHaveCount(0);
     await expect(page.locator('a[href$="/apps/advanced/audit"]', { hasText: "Activity" })).toHaveCount(0);
+    // Apps section lives in the same sidebar now.
+    await expect(page.getByRole("navigation", { name: "Workspace navigation" }).getByRole("link", { name: "Plugins", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "More workspace pages", exact: true }).click();
     await expect(page.locator('a[href$="/activity"]', { hasText: "Audit" })).toBeVisible();
     await expect(page.getByRole("link", { name: "Applications", exact: true })).toHaveCount(0);
-    // Apps section lives in the same sidebar now.
-    await expect(page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Plugins", exact: true })).toBeVisible();
+    await expect(page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Plugins", exact: true })).toHaveCount(0);
     await page.screenshot({ path: `${SCREENSHOT_DIR}/apps-nav-05-developer-overview-dark.png`, fullPage: true });
   });
 

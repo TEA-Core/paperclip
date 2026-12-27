@@ -10586,7 +10586,6 @@ export function issueService(
       // Stillborn runs never reach a terminal status, so a terminal-only check would leave the
       // lock in place forever.
       if (!(await isTerminalOrMissingHeartbeatRun(issue.checkoutRunId, tx))) return false;
-      if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.checkoutRunId, issueId })) return false;
 

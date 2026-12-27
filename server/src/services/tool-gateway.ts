@@ -3291,8 +3291,10 @@ export function createToolGatewayService(
       runId: input.runId,
       issueId: input.issueId,
     } satisfies Omit<LogActivityInput, "details">;
+    const verifiedRun = input.session ? sessionAttribution.verifiedRun(input.session, activity) : undefined;
     await logActivity(db, {
       ...activity,
+      ...(verifiedRun ? { verifiedRun } : {}),
       ...(input.session ? { responsibleUserIdOverride: await sessionAttribution.responsibleUserId(input.session, activity) } : {}),
       details: {
         gatewaySessionId: input.session?.id ?? null,
@@ -15562,6 +15564,11 @@ export function createToolGatewayService(
           "action_request_not_found",
         );
       }
+      // Formal-approval authority is the specific denial for destructive actions;
+      // do not let the generic interaction addressee check mask it.
+      if (!input.recoveringApprovedReview && actionRequest.approvalId && actionRequest.status === "pending") {
+        await assertHumanMayResolveFormalApproval({ companyId: input.companyId, actor: input.actor });
+      }
       if (!input.recoveringApprovedReview) await assertHumanMayActOnToolReview(actionRequest, input.actor.userId);
       const [invocation] = await db
         .select()
@@ -15746,12 +15753,13 @@ export function createToolGatewayService(
                   updatedAt: now,
                 })
                 .where(eq(approvals.id, locked.id));
-              await logActivity(
+              await logActivityInTransaction(
                 tx as unknown as Db,
                 {
                   companyId: input.companyId,
                   actorType: "user",
                   actorId: userId,
+                  boardApiKeyId: input.actor.boardApiKeyId ?? null,
                   action: "approval.approved",
                   entityType: "approval",
                   entityId: locked.id,

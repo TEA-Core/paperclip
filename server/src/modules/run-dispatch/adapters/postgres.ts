@@ -1908,13 +1908,9 @@ export function createPostgresRunDispatchAdapter(
           },
           { isolationLevel: "read committed" },
         );
-        if (fastPathOutcome.kind === "missing") {
-          throw new RunDispatchApplicationError(
-            "run_not_found",
-            `run-dispatch: run ${input.runId} disappeared during stale-run validation`,
-          );
+        if (fastPathOutcome.kind === "missing" || fastPathOutcome.kind === "lost_race") {
+          return { outcome: "lost_race" as const };
         }
-        if (fastPathOutcome.kind === "lost_race") return { outcome: "lost_race" as const };
         if (fastPathOutcome.kind === "not_stale") return { outcome: "not_stale" as const };
       }
     }

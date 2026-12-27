@@ -93,7 +93,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: batch action approval
     const approvedFirst = await gateway.approveActionRequest({
       companyId: company.id,
       actionRequestId: requests[0].id,
-      actor: { userId: "reviewer" },
+      actor: { userId: "board-user" },
     });
     expect(approvedFirst.status).toBe("executed");
     expect(wakeup).not.toHaveBeenCalled();
@@ -104,14 +104,14 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: batch action approval
       interactionId: requests[1].interactionId!,
       actionRequestId: requests[1].id,
       reason: "Skip second reply",
-      actor: { userId: "reviewer" },
+      actor: { userId: "board-user" },
     });
     expect(wakeup).not.toHaveBeenCalled();
 
     const approvedThird = await gateway.approveActionRequest({
       companyId: company.id,
       actionRequestId: requests[2].id,
-      actor: { userId: "reviewer" },
+      actor: { userId: "board-user" },
     });
     expect(approvedThird.status).toBe("executed");
     expect(wakeup).toHaveBeenCalledTimes(1);

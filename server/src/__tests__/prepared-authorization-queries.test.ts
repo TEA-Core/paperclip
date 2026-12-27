@@ -399,10 +399,11 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
       .values({
         companyId,
         projectId,
-        title: "Peer Issue",
+        title: "Created Peer Issue",
         status: "todo",
         priority: "medium",
         assigneeAgentId: otherAgent!.id,
+        createdByAgentId: agentId,
       })
       .returning();
     const [privateProject] = await db
@@ -447,8 +448,10 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
           issueId: otherIssue!.id,
           projectId,
           assigneeAgentId: otherAgent!.id,
+          createdByAgentId: agentId,
           status: "todo",
         },
+        scope: { issueDocumentWrite: true },
       }),
     );
     expect(mutateCapture.result.allowed).toBe(true);

@@ -2619,6 +2619,11 @@ describeEmbeddedPostgres(
       expect(seenComment?.body).toBe(LOW_TRUST_QUARANTINED_BODY);
       expectNoCanary(standardCommentsAfter.body, canary);
 
+      const standardWriteSeat = await request(boardApp)
+        .patch(`/api/issues/${quarantinedIssueId}`)
+        .send({ assigneeAgentId: fixture.agents.standard.id });
+      expect(standardWriteSeat.status, JSON.stringify(standardWriteSeat.body)).toBe(200);
+
       const standardCommentWriteAfter = await request(standardApp)
         .post(`/api/issues/${quarantinedIssueId}/comments`)
         .send({ body: "Promoted task is now visible to standard agents." });

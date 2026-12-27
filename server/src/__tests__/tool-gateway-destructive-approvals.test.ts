@@ -30,13 +30,6 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: single-click destruct
 
   it("atomically approves linked formal approval and executes a destructive tool in one click for an authorized human", async () => {
     const { company, agent, run } = await createRunFixture(db);
-    await db.insert(companyMemberships).values({
-      companyId: company.id,
-      principalType: "user",
-      principalId: "owner-user",
-      membershipRole: "owner",
-      status: "active",
-    });
     const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
     await db
       .update(toolCatalogEntries)
@@ -87,7 +80,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: single-click destruct
       issueId: actionRequest.issueId!,
       interactionId: actionRequest.interactionId!,
       actionRequestId: actionRequest.id,
-      actor: { userId: "owner-user" },
+      actor: { userId: "board-user" },
     });
     expect(resolved.status).toBe("executed");
     expect(remoteCalls).toEqual([
@@ -100,7 +93,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: single-click destruct
       .where(eq(approvals.id, actionRequest.approvalId!));
     expect(formalApproval).toMatchObject({
       status: "approved",
-      decidedByUserId: "owner-user",
+      decidedByUserId: "board-user",
       decisionNote: "Approved from tool action review",
     });
     expect(formalApproval.decidedAt).toBeInstanceOf(Date);
@@ -116,7 +109,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: single-click destruct
       ));
     expect(approvalActivity).toMatchObject({
       actorType: "user",
-      actorId: "owner-user",
+      actorId: "board-user",
     });
 
     const [invocation] = await db
@@ -128,13 +121,6 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: single-click destruct
 
   it("rejects the linked formal approval when a destructive tool action is declined in chat", async () => {
     const { company, agent, run } = await createRunFixture(db);
-    await db.insert(companyMemberships).values({
-      companyId: company.id,
-      principalType: "user",
-      principalId: "owner-user",
-      membershipRole: "owner",
-      status: "active",
-    });
     await db.insert(toolPolicies).values({
       companyId: company.id,
       name: "Review destructive tools",
@@ -160,7 +146,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: single-click destruct
       interactionId: actionRequest.interactionId!,
       actionRequestId: actionRequest.id,
       reason: "Do not delete this repo",
-      actor: { userId: "owner-user" },
+      actor: { userId: "board-user" },
     });
     expect(declined.status).toBe("rejected");
 
@@ -170,7 +156,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: single-click destruct
       .where(eq(approvals.id, actionRequest.approvalId!));
     expect(formalApproval).toMatchObject({
       status: "rejected",
-      decidedByUserId: "owner-user",
+      decidedByUserId: "board-user",
       decisionNote: "Do not delete this repo",
     });
     expect(formalApproval.decidedAt).toBeInstanceOf(Date);
@@ -186,7 +172,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: single-click destruct
       ));
     expect(rejectionActivity).toMatchObject({
       actorType: "user",
-      actorId: "owner-user",
+      actorId: "board-user",
     });
   });
 

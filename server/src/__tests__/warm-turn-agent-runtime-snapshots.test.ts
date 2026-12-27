@@ -80,7 +80,7 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
 
-    const run1 = await harness.runPrepare(task1, cache);
+    const run1 = await harness.runPrepare(task1, cache, { useGenericSandboxEnvironment: true });
     expect(run1.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(1);
@@ -114,8 +114,8 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
         requestedExecutionWorkspaceMode: "agent_default" as const,
       },
       environment: {
-        selectedEnvironmentId: null,
-        selectedEnvironmentForConfig: null,
+        selectedEnvironmentId: task2.environment.id,
+        selectedEnvironmentForConfig: task2.environment as never,
         persistedNativeExecutionInput: null,
       },
       warmPrepareCache: cache,
@@ -123,7 +123,10 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
     });
     expect(prefetched).not.toBeNull();
 
-    const run2 = await harness.runPrepare(task2, cache, { prefetchedWarm: prefetched });
+    const run2 = await harness.runPrepare(task2, cache, {
+      prefetchedWarm: prefetched,
+      useGenericSandboxEnvironment: true,
+    });
     expect(run2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
     expect(cache.size).toBe(2);
@@ -132,7 +135,7 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
       expect(lookupSpan?.attributes).toMatchObject({ outcome: "hit", reason: "hit_agent_snapshot" });
     }
 
-    const run2Turn2 = await harness.runPrepare(task2, cache);
+    const run2Turn2 = await harness.runPrepare(task2, cache, { useGenericSandboxEnvironment: true });
     expect(run2Turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
     if (run2Turn2.prepared.prepared) {
@@ -451,13 +454,13 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
     // Cold cache: startEarlyFingerprintPrefetch returns null and issues zero DB queries.
     const coldPrefetch = cache.startEarlyFingerprintPrefetch(harness.db, {
       key: { companyId: task1.companyId, agentId: task1.agentId, issueId: task1.issueId },
-      selectedEnvironmentId: null,
+      selectedEnvironmentId: task1.environment.id,
       wakeCommentIds: [],
     });
     expect(coldPrefetch).toBeNull();
 
     // Populate agent snapshot via task1.
-    const r1 = await harness.runPrepare(task1, cache);
+    const r1 = await harness.runPrepare(task1, cache, { useGenericSandboxEnvironment: true });
     expect(r1.prepared.prepared).toBe(true);
     expect(cache.agentSnapshotSize).toBe(1);
     const [agentRow] = await harness.db.select().from(agents).where(eq(agents.id, task1.agentId));
@@ -472,7 +475,7 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
     // Start early prefetch for brand-new task2 (matching environment & wakeCommentIds).
     const earlyMatch = cache.startEarlyFingerprintPrefetch(harness.db, {
       key: { companyId: task2.companyId, agentId: task2.agentId, issueId: task2.issueId },
-      selectedEnvironmentId: null,
+      selectedEnvironmentId: task2.environment.id,
       wakeCommentIds: [],
     });
     expect(earlyMatch).not.toBeNull();
@@ -498,8 +501,8 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
         aiBinding: undefined,
         policy: sharedPolicy,
         environment: {
-          selectedEnvironmentId: null,
-          selectedEnvironmentForConfig: null,
+          selectedEnvironmentId: task2.environment.id,
+          selectedEnvironmentForConfig: task2.environment as never,
           persistedNativeExecutionInput: null,
         },
         warmPrepareCache: cache,
@@ -536,8 +539,8 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
         aiBinding: undefined,
         policy: sharedPolicy,
         environment: {
-          selectedEnvironmentId: null,
-          selectedEnvironmentForConfig: null,
+          selectedEnvironmentId: task3.environment.id,
+          selectedEnvironmentForConfig: task3.environment as never,
           persistedNativeExecutionInput: null,
         },
         warmPrepareCache: cache,

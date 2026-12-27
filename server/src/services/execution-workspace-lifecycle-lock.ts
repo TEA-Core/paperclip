@@ -51,7 +51,7 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
           throw new Error("workspace_source_scope_changed");
         }
       }
-      return lock.transaction(async tx => work(tx as unknown as Transaction));
+      return work(lock as unknown as Transaction);
     },
   );
   return (projectIds.length || issueIds.length) && source

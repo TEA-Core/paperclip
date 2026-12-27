@@ -3,6 +3,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 import { companyRoutes } from "../routes/companies.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const mockCompanyService = vi.hoisted(() => ({
   list: vi.fn(),
@@ -76,7 +77,7 @@ function createApp(actor: Record<string, unknown>) {
     (req as any).actor = actor;
     next();
   });
-  app.use("/api/companies", companyRoutes({} as any));
+  app.use("/api/companies", companyRoutes(makeRouteDbStub() as unknown as Parameters<typeof companyRoutes>[0]));
   app.use(errorHandler);
   return app;
 }
