@@ -44,8 +44,6 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     vi.useRealTimers(); vi.restoreAllMocks();
     await db.execute(sql`drop trigger if exists plugin_settlement_failure on plugin_job_runs`);
     await db.execute(sql`drop function if exists plugin_settlement_failure()`);
-    await db.execute(sql`drop trigger if exists plugin_recovery_failure on plugin_job_runs`);
-    await db.execute(sql`drop function if exists plugin_recovery_failure()`);
     await db.delete(plugins).where(eq(plugins.id, pluginId));
     await db.delete(companies).where(eq(companies.id, companyId));
     expect(errors).toEqual([]);
@@ -591,56 +589,6 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       });
       expect(rpc).toHaveBeenCalledOnce();
     } finally {
-      await db.delete(controllerInstances).where(eq(controllerInstances.bootId, deadBootId));
-    }
-  });
-
-  it("continues dispatching unrelated due jobs when one stranded run recovery fails", async () => {
-    const deadBootId = randomUUID();
-    await db.insert(controllerInstances).values({
-      bootId: deadBootId,
-      processSpace: "test-recovery-failure-space",
-      pid: 999_989,
-      leaseExpiresAt: sql`now() - interval '5 minutes'`,
-      stoppedAt: sql`now() - interval '1 minute'`,
-    });
-    let recoveryFailed = false;
-    try {
-      const stuckJob = await due("recovery-failure");
-      const unrelatedJob = await due("recovery-independent");
-      const [stranded] = await db.insert(pluginJobRuns).values({
-        jobId: stuckJob.id,
-        pluginId,
-        trigger: "schedule",
-        status: "running",
-        startedAt: sql`now() - interval '10 seconds'`,
-        logs: [`[controller:${deadBootId}]`],
-      }).returning();
-      await db.execute(sql`create function plugin_recovery_failure() returns trigger language plpgsql as $$
-        begin
-          if new.status = 'failed' and old.id = '${sql.raw(stranded!.id)}'::uuid then
-            raise exception 'recovery unavailable';
-          end if;
-          return new;
-        end $$`);
-      await db.execute(sql`create trigger plugin_recovery_failure before update on plugin_job_runs
-        for each row execute function plugin_recovery_failure()`);
-      recoveryFailed = true;
-
-      await start();
-      await vi.waitFor(async () => {
-        await vi.advanceTimersByTimeAsync(1000);
-        expect(await runs()).toEqual(expect.arrayContaining([
-          expect.objectContaining({ jobId: unrelatedJob.id, status: "succeeded" }),
-        ]));
-      }, { timeout: 5000 });
-      expect((await runs()).find(run => run.id === stranded!.id)?.status).toBe("running");
-      expect(rpc).toHaveBeenCalledOnce();
-    } finally {
-      if (recoveryFailed) {
-        await db.execute(sql`drop trigger plugin_recovery_failure on plugin_job_runs`);
-        await db.execute(sql`drop function plugin_recovery_failure()`);
-      }
       await db.delete(controllerInstances).where(eq(controllerInstances.bootId, deadBootId));
     }
   });

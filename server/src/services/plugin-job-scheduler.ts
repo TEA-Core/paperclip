@@ -360,12 +360,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           );
           outcome = "lock_contended";
         } else {
-          log.error(
-            { err, jobId: run.jobId, runId: run.id, ownerBootId },
-            "failed to recover stranded plugin job run",
-          );
-          stillLiveJobIds.add(run.jobId);
-          continue;
+          throw err;
         }
       }
       if (outcome === "local_active") {
