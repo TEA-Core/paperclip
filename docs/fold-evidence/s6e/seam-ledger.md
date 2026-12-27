@@ -1,8 +1,8 @@
 # Slice 6e seam ledger
 
-Pinned to repaired fold revision `7a8cb3e84d86fff1dddc80b4ac1875667135d75a`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
+Pinned to carrier revision `234f083d8d17e3c8cde325d7988e46afb027919c`, which true-merges `c7b73c0414e72bc2dba044218d2eaa7fc2d57c3c` with fold tip `c341f1a85319a7a01fa48f3c30343622ea93bf53`. The original true merge is `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream parent `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. The plain-merge comparison tree is `dede52d0875e8298016347cdba13495a905b93d6`; it has 96 conflicts, four of which name snapshots absent from all three trees.
 
-The first table is regenerated from the exact 183-path set identified against that plain merge: 92 conflicted paths and 91 unmatched-present paths. Current relations are recalculated against both parents and the plain tree, so later repairs and snapshot pruning are visible rather than inherited from the original review. Generated files, documents, tests, absent files, and production files each have a row. A separate 13-row table records repair-only paths outside that historical set.
+The first table is regenerated from the exact 183-path set identified against that plain merge: 92 conflicted paths and 91 unmatched-present paths. Current relations are recalculated against both parents and the plain tree, so later repairs and snapshot pruning are visible rather than inherited from the original review. Generated files, documents, tests, absent files, and production files each have a row. A separate 22-row table records 13 assurance-repair paths plus nine PR 1487 carrier paths outside that historical set.
 
 Every existing row has a current source anchor and a reason. Coverage identifies a pinning test or **no test**; it is not a claim that every listed file ran in the final focused round. `third` means the current blob differs from both parents and the plain merge. `absent=*` records a deliberate removal, not an omitted row.
 
@@ -192,9 +192,9 @@ Every existing row has a current source anchor and a reason. Coverage identifies
 | `ui/src/pages/ProjectDetail.budget-scope.test.tsx` | unmatched-present | third | `ui/src/pages/ProjectDetail.budget-scope.test.tsx:141` | Test/fixture reconciliation for the merged fork and upstream behavior; no upstream test title is removed. | self |
 | `ui/src/pages/ProjectWorkspaceDetail.test.tsx` | unmatched-present | third | `ui/src/pages/ProjectWorkspaceDetail.test.tsx:70` | Test/fixture reconciliation for the merged fork and upstream behavior; no upstream test title is removed. | self |
 
-## Later repair-only paths
+## Later repair and carrier paths
 
-These 13 current paths differ from the plain merge but were not in the historical 183-row appendix. They are included separately so the historical set-equality check remains unambiguous.
+These 22 current paths differ from the plain merge but were not in the historical 183-row appendix. Thirteen are assurance repairs and nine arrive with the true PR 1487 carrier merge. They are included separately so the historical set-equality check remains unambiguous.
 
 | Path | Class | Current anchor | Reason | Coverage |
 |---|---|---|---|---|
@@ -212,6 +212,15 @@ These 13 current paths differ from the plain merge but were not in the historica
 | `server/src/__tests__/secrets-service.test.ts` | later-repair | `server/src/__tests__/secrets-service.test.ts:1402` | Prove a failed secret-read audit rolls back the caller transaction. | self |
 | `server/src/__tests__/trust-preset-resolver.test.ts` | later-repair | `server/src/__tests__/trust-preset-resolver.test.ts:1` | Require the launch resolver to use the canonical non-retryable code-set object. | self |
 | `server/src/services/heartbeat/retries.test.ts` | later-repair | `server/src/services/heartbeat/retries.test.ts:943` | Pin task-key waiting, unrelated-task lock avoidance, canonical malformed hints, and task-context worktree cutoffs. | self |
+| `cli/src/__tests__/worktree.test.ts` | carrier-1487 | `cli/src/__tests__/worktree.test.ts:1` | Cover UID-scoped reseed targets, canonical path refusal, and state-root resolution. | self |
+| `cli/src/commands/worktree.ts` | carrier-1487 | `cli/src/commands/worktree.ts:957` | Preserve UID-scoped state roots and accept only the running user's canonical `--to-config` target. | `cli/src/__tests__/worktree.test.ts` |
+| `doc/worktrees.md` | carrier-1487 | `doc/worktrees.md:15` | Document active UID-scoped state, seed manifests, and the explicit reseed target. | **no test** |
+| `server/src/__tests__/execution-workspace-runtime-control-conflict.test.ts` | carrier-1487 | `server/src/__tests__/execution-workspace-runtime-control-conflict.test.ts:1` | Cover UID-scoped repair source, config, and manifest identity. | self |
+| `server/src/__tests__/workspace-instance-cleanup.test.ts` | carrier-1487 | `server/src/__tests__/workspace-instance-cleanup.test.ts:1` | Cover active-state identity pointer cleanup behavior. | self |
+| `server/src/__tests__/workspace-readiness.test.ts` | carrier-1487 | `server/src/__tests__/workspace-readiness.test.ts:1` | Cover readiness identity from the UID-resolved state directory. | self |
+| `server/src/routes/execution-workspaces.ts` | carrier-1487 | `server/src/routes/execution-workspaces.ts:470` | Read repair manifest/config/identity from the UID-resolved state directory and pass explicit `--to-config` when needed. | `server/src/__tests__/execution-workspace-runtime-control-conflict.test.ts` |
+| `server/src/services/managed-workspace-identity.ts` | carrier-1487 | `server/src/services/managed-workspace-identity.ts:57` | Resolve managed instance identity from the active UID-scoped state-directory pointer. | `server/src/__tests__/workspace-readiness.test.ts` |
+| `server/src/services/workspace-instance-cleanup.ts` | carrier-1487 | `server/src/services/workspace-instance-cleanup.ts:41` | Read the instance identity pointer from the selected UID-scoped state directory, failing closed on unsafe input. | `server/src/__tests__/workspace-instance-cleanup.test.ts` |
 
 ## Fresh whole-merge guard audit
 
