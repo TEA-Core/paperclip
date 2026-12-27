@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { resetAgentSharedGidCacheForTests } from "@paperclipai/adapter-utils/agent-shared-dir";
-import { buildGeminiSkillsDir } from "./execute.js";
+import { buildGeminiSkillsDir } from "./skills.js";
 
 // The gid is injected as the *process's own* gid rather than a real `agents` group.
 // chown(2) to a group you already belong to is permitted unprivileged, so this

@@ -202,12 +202,18 @@ async function readBoardMessageRetrySource(db: Db, input: {
 export async function retireSupersededTaskRetry(db: Db, input: {
   companyId: string; issueId: string; requestId: string; sourceRunId: string;
 }) {
-  const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+  const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
+  // A terminal automatic recovery successor must not cancel the person's new
+  // Retry. Deliberate newer terminal work still supersedes an older request.
+  const latestContext = latest?.contextSnapshot;
+  const latestIsAutomaticRecovery = latestContext && typeof latestContext === "object" && !Array.isArray(latestContext) &&
+    typeof (latestContext as Record<string, unknown>).recoveryActionId === "string";
+  if (latest && latestIsAutomaticRecovery && !["queued", "running", "scheduled_retry"].includes(latest.status)) return false;
   // An automatic scheduled successor in the same chain does not supersede a
   // user's durable Retry intent: the click replaces that chain (admission
   // retires the scheduled run), it is not retired by it.
@@ -476,7 +482,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.chatActionId ? { chatActionId: activeIntent.chatActionId } : {}),
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
-      ...(input.initiatedBy && !active ? { initiatedBy: input.initiatedBy } : {}) };
+      ...(input.initiatedBy && (!active || activeIntent?.initiatedBy) ? { initiatedBy: input.initiatedBy } : {}) };
     // Preserve external chat authority through its existing admission owner.
     // Generic board Retry must never manufacture a chat-inbound request.
     const [chat] = await tx.select({ id: chatConversations.id }).from(chatConversations)

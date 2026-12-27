@@ -774,4 +774,34 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
       resumeMode: "subtree",
     });
   });
+
+  it("finds an active pause through a cyclic ancestor chain without looping", async () => {
+    const companyId = randomUUID();
+    const rootId = randomUUID();
+    const childId = randomUUID();
+    const leafId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Cycle guard",
+      issuePrefix: `C${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(issues).values([
+      { id: rootId, companyId, title: "Root", status: "blocked" },
+      { id: childId, companyId, title: "Child", status: "blocked", parentId: rootId },
+      { id: leafId, companyId, title: "Leaf", status: "blocked", parentId: childId },
+    ]);
+    await db.update(issues).set({ parentId: leafId }).where(eq(issues.id, rootId));
+    await db.insert(issueTreeHolds).values({
+      id: randomUUID(),
+      companyId,
+      rootIssueId: rootId,
+      mode: "pause",
+      status: "active",
+      reason: "Pause the cycle root",
+    });
+
+    const held = await issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, [childId]);
+
+    expect([...held]).toEqual([childId]);
+  });
 });

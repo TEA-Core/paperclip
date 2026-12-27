@@ -76,6 +76,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { runExclusiveWorkspaceRuntimeControl } from "../services/workspace-operations.js";
 import { withExecutionWorkspaceLifecycleLock } from "../services/execution-workspace-lifecycle-lock.js";
 import { resolveManagedWorkspaceInstanceId } from "../services/managed-workspace-identity.js";
+import { resolveWorktreeStateDir } from "../dev-runner-worktree.js";
 import { readLegacySeedManifestObject } from "../worktree-seed-manifest.js";
 import { isVerifiedWorktreeSeedManifest } from "@paperclipai/shared/worktree-initialization-manifest";
 import {
@@ -147,10 +148,29 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     return false;
   }
 
+  async function resolveExecutionWorkspaceReadCondition(req: Request, res: Response, companyId: string) {
+    const [decisionResult, readConditionResult] = await Promise.allSettled([
+      access.decide({
+        actor: req.actor,
+        action: "company_scope:read",
+        resource: { type: "company", companyId },
+      }),
+      executionWorkspaceReadSqlCondition(db, req.actor),
+    ]);
+    if (decisionResult.status === "rejected") throw decisionResult.reason;
+    if (!decisionResult.value.allowed) {
+      res.status(403).json({ error: "Execution workspaces are outside this actor's authorization boundary" });
+      return null;
+    }
+    if (readConditionResult.status === "rejected") throw readConditionResult.reason;
+    return readConditionResult.value;
+  }
+
   router.get("/companies/:companyId/execution-workspaces", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    if (!(await assertExecutionWorkspaceReadAllowed(req, res, companyId))) return;
+    const readCondition = await resolveExecutionWorkspaceReadCondition(req, res, companyId);
+    if (!readCondition) return;
     let ids: string[] | undefined;
     if (req.query.ids !== undefined) {
       const parsedIds = executionWorkspaceSummaryIdsQuerySchema.safeParse(req.query.ids);
@@ -162,7 +182,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     }
     const filters = {
       ids,
-      readCondition: await executionWorkspaceReadSqlCondition(db, req.actor),
+      readCondition,
       projectId: req.query.projectId as string | undefined,
       projectWorkspaceId: req.query.projectWorkspaceId as string | undefined,
       issueId: req.query.issueId as string | undefined,
@@ -188,7 +208,8 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
   router.get("/companies/:companyId/workspace-overview", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    if (!(await assertExecutionWorkspaceReadAllowed(req, res, companyId))) return;
+    const readCondition = await resolveExecutionWorkspaceReadCondition(req, res, companyId);
+    if (!readCondition) return;
 
     const parsed = workspaceOverviewQuerySchema.safeParse(req.query);
     if (!parsed.success) {
@@ -199,7 +220,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       return;
     }
 
-    const overview = await svc.listOverview(companyId, parsed.data, await executionWorkspaceReadSqlCondition(db, req.actor));
+    const overview = await svc.listOverview(companyId, parsed.data, readCondition);
     res.json(overview);
   });
 
@@ -446,8 +467,16 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     let repairSeedSource: CanonicalWorktreeSeedSource | null = null;
     let repairPreviousAttemptId: string | null = null;
     let repairCliArgs: string[] | null = null;
+    let repairStateDir: string | null = null;
+    let repairTargetInstanceId: string | null = null;
+    let repairTargetArgs: string[] | null = null;
     if (action === "repair") {
-      const manifestPath = path.join(workspaceCwd, ".paperclip", "seed-manifest.json");
+      // SUP-14087: the repair targets the state directory the running uid resolves
+      // (`.paperclip/uid-<uid>/` when it holds an `.env`, else `.paperclip/`), the
+      // same rule the runtime provisioner applies. The other layout may belong to
+      // another uid and never supplies this repair's manifest, config or identity.
+      repairStateDir = resolveWorktreeStateDir(workspaceCwd);
+      const manifestPath = path.join(repairStateDir, "seed-manifest.json");
       let manifest: {
         attemptId?: unknown;
         source?: { configPath?: unknown; instanceId?: unknown };
@@ -467,14 +496,14 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         if (!projectWorkspace?.cwd) {
           throw new Error("Workspace repair requires a registered base project workspace.");
         }
-        const expectedTargetInstanceId = resolveManagedWorkspaceInstanceId(workspaceCwd);
+        const expectedTargetInstanceId = resolveManagedWorkspaceInstanceId(workspaceCwd, repairStateDir);
         if (!expectedTargetInstanceId) {
           throw new Error("Workspace repair cannot resolve the registered target instance.");
         }
         const resolvedRepairSeedSource = resolveCanonicalWorktreeSeedSource({
           registeredBaseWorkspaceCwd: projectWorkspace.cwd,
           explicitSourceConfigPath: resolveFallbackSeedSourceConfigPath(projectWorkspace.cwd),
-          targetConfigPath: path.join(workspaceCwd, ".paperclip", "config.json"),
+          targetConfigPath: path.join(repairStateDir, "config.json"),
           expectedTargetInstanceId,
           manifestSource: manifest.source,
           manifestTargetInstanceId: manifest.targetInstanceId,
@@ -484,6 +513,12 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         }
         repairSeedSource = resolvedRepairSeedSource;
         repairPreviousAttemptId = typeof manifest.attemptId === "string" ? manifest.attemptId : null;
+        repairTargetInstanceId = expectedTargetInstanceId;
+        // The `--to <worktree>` selector always resolves `.paperclip/config.json`,
+        // so a uid-scoped target config is named explicitly.
+        repairTargetArgs = repairStateDir === path.join(path.resolve(workspaceCwd), ".paperclip")
+          ? ["--to", workspaceCwd]
+          : ["--to-config", path.join(repairStateDir, "config.json")];
 
         const baseWorkspaceCwd = repairSeedSource.baseWorkspaceCwd;
         if (!baseWorkspaceCwd) {
@@ -775,10 +810,16 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               workspaceCwd,
             });
             await reportRepairPhase("managed_stop", "succeeded");
-            if (!repairSeedSource?.baseWorkspaceCwd || !repairCliArgs) {
+            if (
+              !repairSeedSource?.baseWorkspaceCwd
+              || !repairCliArgs
+              || !repairStateDir
+              || !repairTargetInstanceId
+              || !repairTargetArgs
+            ) {
               throw new Error("Workspace repair source preflight did not complete.");
             }
-            const manifestPath = path.join(workspaceCwd, ".paperclip", "seed-manifest.json");
+            const manifestPath = path.join(repairStateDir, "seed-manifest.json");
             const sourceConfigPath = repairSeedSource.configPath;
             const baseWorkspaceCwd = repairSeedSource.baseWorkspaceCwd;
 
@@ -789,8 +830,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               "reseed",
               "--from-config",
               sourceConfigPath,
-              "--to",
-              workspaceCwd,
+              ...repairTargetArgs,
               "--seed-mode",
               "full",
               "--yes",
@@ -887,7 +927,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             if (!manifest || !isVerifiedWorktreeSeedManifest(manifest)) {
               throw new Error("Workspace reseed returned without a verified terminal manifest.");
             }
-            const expectedInstanceId = resolveManagedWorkspaceInstanceId(workspaceCwd);
+            const expectedInstanceId = repairTargetInstanceId;
             if (manifest.targetInstanceId !== expectedInstanceId) {
               throw repairPreconditionError(
                 422,
@@ -898,7 +938,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             resolveCanonicalWorktreeSeedSource({
               registeredBaseWorkspaceCwd: baseWorkspaceCwd,
               explicitSourceConfigPath: resolveFallbackSeedSourceConfigPath(baseWorkspaceCwd),
-              targetConfigPath: path.join(workspaceCwd, ".paperclip", "config.json"),
+              targetConfigPath: path.join(repairStateDir, "config.json"),
               expectedTargetInstanceId: repairSeedSource.targetInstanceId,
               manifestSource: manifest.source as { configPath?: unknown; instanceId?: unknown } | undefined,
               manifestTargetInstanceId: manifest.targetInstanceId,

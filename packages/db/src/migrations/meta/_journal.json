@@ -4096,6 +4096,55 @@
       "when": 1797586358695,
       "tag": "0586_lovely_morgan_stark",
       "breakpoints": true
+    },
+    {
+      "idx": 585,
+      "version": "7",
+      "when": 1797586359695,
+      "tag": "0587_regular_puck",
+      "breakpoints": true
+    },
+    {
+      "idx": 586,
+      "version": "7",
+      "when": 1797586360695,
+      "tag": "0588_opposite_sabretooth",
+      "breakpoints": true
+    },
+    {
+      "idx": 587,
+      "version": "7",
+      "when": 1797586361695,
+      "tag": "0589_fold_default_project_workspace_into_primary",
+      "breakpoints": true
+    },
+    {
+      "idx": 588,
+      "version": "7",
+      "when": 1797586362695,
+      "tag": "0590_conscious_zaran",
+      "breakpoints": true
+    },
+    {
+      "idx": 589,
+      "version": "7",
+      "when": 1797586363695,
+      "tag": "0591_jazzy_carnage",
+      "breakpoints": true
+    },
+    {
+      "idx": 590,
+      "version": "7",
+      "when": 1797586364695,
+      "tag": "0592_silky_maestro",
+      "breakpoints": true
+    },
+    {
+      "idx": 591,
+      "version": "7",
+      "when": 1797586365695,
+      "tag": "0593_tearful_star_brand",
+      "breakpoints": true
     }
   ]
 }

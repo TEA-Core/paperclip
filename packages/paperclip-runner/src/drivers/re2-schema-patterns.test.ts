@@ -181,7 +181,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   expect(JSON.stringify(humanInput!.inputSchema)).not.toContain('"allOf"');
   expect(JSON.stringify(finish!.inputSchema)).not.toContain('"if"');
 
-  // Full live capability catalog (all 74 tools including request_human_input's full questionSet) must also stay under budget.
+  // Full live capability catalog (all 78 tools including request_human_input's full questionSet) must also stay under budget.
   const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../semantic-tools/catalog.js");
   const liveBridge = await startRunnerToolBridge({
     preserveToolNames: true,

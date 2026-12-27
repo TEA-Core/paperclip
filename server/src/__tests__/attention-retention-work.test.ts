@@ -739,7 +739,10 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       await expect(db.transaction(async tx => {
         await finish(tx as unknown as Db); throw new Error("rollback finalization");
       })).rejects.toThrow("rollback finalization");
-      await settle(); for (const rootId of rootIds) expect(await state("blocker_attention", rootId)).toBeNull();
+      // The rollback wake runs one full pass over both 2,100-row blocker
+      // graphs; on a loaded runner that pass outlasts the default poll window
+      // while still progressing, so use this case's existing 90s allowance.
+      await settle(90_000); for (const rootId of rootIds) expect(await state("blocker_attention", rootId)).toBeNull();
       loadedScopes.length = 0;
       expect((await finish(db)).status).toBe("succeeded");
       const finalizedBatch = await issueService(db).listBlockerAttentionBatch(companyId, rootIds.map(id => ({

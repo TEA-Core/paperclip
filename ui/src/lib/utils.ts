@@ -1,10 +1,20 @@
 import { type ClassValue, clsx } from "clsx";
-import { twMerge } from "tailwind-merge";
+import { uiRefresh } from "./ui-refresh";
+import { extendTailwindMerge, twMerge } from "tailwind-merge";
 import { deriveAgentUrlKey, deriveProjectUrlKey, normalizeProjectUrlKey, hasNonAsciiContent } from "@paperclipai/shared";
 import type { BillingType, FinanceDirection, FinanceEventKind } from "@paperclipai/shared";
 
+const mergeClasses = uiRefresh ? extendTailwindMerge({
+  extend: {
+    theme: {
+      text: ["nano", "micro", "compact", "label", "copy", "section", "onboarding-title"],
+      "font-weight": ["label"],
+    },
+  },
+}) : twMerge;
+
 export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
+  return mergeClasses(clsx(inputs));
 }
 
 /** Keep collapsed sidebar labels in flow so icon rows retain their height. */

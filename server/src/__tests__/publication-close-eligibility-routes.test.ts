@@ -54,12 +54,17 @@ function idleExecutionState(delivery?: unknown) {
   return {
     status: "idle" as const,
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
     returnAssignee: null,
+    deliveryAuthor: null,
+    reviewRequest: null,
+    completedStageIds: [],
     lastDecisionId: null,
     lastDecisionOutcome: null,
+    monitor: null,
     ...(delivery === undefined ? {} : { delivery }),
   };
 }

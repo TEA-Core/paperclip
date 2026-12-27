@@ -698,6 +698,13 @@ describeEmbeddedPostgres("SUP-20121 a self-assigning live run keeps its card", (
       .send({ agentId: writerAgentId, expectedStatuses: ["in_progress"] });
     expect(checkout.status, JSON.stringify(checkout.body)).toBe(200);
 
+    // The folded duplicate guard requires both live runs to name this issue.
+    // Bind the holder after checkout; the scheduler seed deliberately starts
+    // without a card, but it is now this card's checked-out execution run.
+    await db.update(heartbeatRuns).set({
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+    }).where(eq(heartbeatRuns.id, writerRunId));
+
     const duplicateRunId = randomUUID();
     await db.insert(heartbeatRuns).values({
       id: duplicateRunId,

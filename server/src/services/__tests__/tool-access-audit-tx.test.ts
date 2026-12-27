@@ -87,7 +87,14 @@ function makeHandle(options: { isTransaction: boolean }) {
     transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback(db),
     select: () => ({
       from: (table: unknown) => ({
-        where: () => Promise.resolve(table === plugins ? [] : [CONNECTION]),
+        where: () => Object.assign(
+          Promise.resolve(table === plugins ? [] : [CONNECTION]),
+          {
+            for: () => Object.assign(Promise.resolve(table === plugins ? [] : [CONNECTION]), {
+              limit: async () => table === plugins ? [] : [CONNECTION],
+            }),
+          },
+        ),
         innerJoin: () => ({ where: () => Promise.resolve([]) }),
       }),
     }),

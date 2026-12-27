@@ -321,7 +321,10 @@ function fakeDb(state: FakeDbState): Db {
     };
     return chain;
   }
-  return { select } as unknown as Db;
+  return {
+    select,
+    execute: async () => state.rows.get(issueTreeHolds) ?? [],
+  } as unknown as Db;
 }
 
 function collectInput(overrides: Partial<Parameters<typeof collectStrandSkipFacts>[1]> = {}) {

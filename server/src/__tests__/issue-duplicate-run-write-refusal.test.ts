@@ -166,6 +166,11 @@ function registerRouteMocks() {
     ORPHANED_DUPLICATE_RUN_CONFLICT_CODE: "orphaned_duplicate_run",
     TERMINAL_HEARTBEAT_RUN_STATUSES: new Set(["succeeded", "interrupted", "failed", "cancelled", "timed_out"]),
     isTerminalOrMissingHeartbeatRun: mockIsTerminalOrMissingHeartbeatRun,
+    readRunContextIssueId: (contextSnapshot: unknown) => {
+      if (!contextSnapshot || typeof contextSnapshot !== "object" || Array.isArray(contextSnapshot)) return null;
+      const issueId = (contextSnapshot as Record<string, unknown>).issueId;
+      return typeof issueId === "string" && issueId.trim().length > 0 ? issueId.trim() : null;
+    },
   }));
 
   vi.doMock("../services/work-products.js", () => ({
@@ -404,6 +409,7 @@ function holderRunRow(status: string = "running") {
     companyId,
     agentId: holderAgentId,
     status,
+    contextSnapshot: { issueId },
     startedAt: new Date(),
     finishedAt: null,
   };
@@ -415,6 +421,7 @@ function duplicateRunRow(status: string = "running") {
     companyId,
     agentId: holderAgentId,
     status,
+    contextSnapshot: { issueId },
     startedAt: new Date(),
     finishedAt: null,
   };
@@ -578,6 +585,31 @@ describe("SUP-14303 duplicate same-agent run first-write refusal", () => {
       companyId,
       body: "comment",
     });
+  });
+
+  it("allows an ordinary same-agent write when the actor run belongs to another issue", async () => {
+    const otherIssueId = "88888888-8888-4888-8888-888888888888";
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue({ status: "todo", executionRunId: holderRunId }),
+    );
+    mockHeartbeatService.getRun.mockImplementation(async (runId: string) =>
+      runId === holderRunId
+        ? holderRunRow("running")
+        : runId === duplicateRunId
+          ? { ...duplicateRunRow(), contextSnapshot: { issueId: otherIssueId } }
+          : null,
+    );
+
+    const res = await request(await createApp(duplicateActor()))
+      .patch(`/api/issues/${issueId}`)
+      .send({ title: "Ordinary write from a run assigned elsewhere" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.details?.code).not.toBe("orphaned_duplicate_run");
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      issueId,
+      expect.objectContaining({ title: "Ordinary write from a run assigned elsewhere" }),
+    );
   });
 
   it("refuses a duplicate same-agent run's first comment with a 409 orphaned_duplicate_run", async () => {

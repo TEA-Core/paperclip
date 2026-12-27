@@ -13,7 +13,9 @@ export function createPaperclipMcpServer(config: PaperclipMcpConfig = readConfig
   });
 
   const client = new PaperclipApiClient(config);
-  const tools = createToolDefinitions(client);
+  const tools = createToolDefinitions(client, {
+    enableInteractiveDecisionViews: config.enableInteractiveDecisionViews === true,
+  });
   for (const tool of tools) {
     // Issue create/update register the full strict object so the SDK refuses
     // unknown top-level fields (e.g. monitorNextCheckAt) instead of stripping

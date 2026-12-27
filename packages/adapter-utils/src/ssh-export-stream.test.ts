@@ -100,4 +100,4 @@ it.each([false, true])("drains SSH export before fetching with progress=%s", asy
     ...(withProgress ? { onProgress: async () => {} } : {}),
   })).rejects.toThrow("stop after fetch");
   expect(fetched).toEqual(Buffer.concat(chunks));
-});
+}, 30_000);

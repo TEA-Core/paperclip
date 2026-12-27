@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import { activityLog, companies, createDb, issueComments, issues } from "@paperclipai/db";
 import { expect, it } from "vitest";
 import { issueService } from "../services/issues.js";
+import { PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP } from "../services/issue-participation-candidates.js";
 import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -201,7 +202,7 @@ describeEmbeddedPostgres("touchedByUserId unfiltered participation candidates", 
       for (const relation of ["issue_comments", "activity_log"]) {
         const rowsRead = countRowsRead(priorityPlan, relation);
         expect(rowsRead).toBeGreaterThan(0);
-        expect(rowsRead).toBeLessThan(3_000);
+        expect(rowsRead, relation).toBeLessThanOrEqual(PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP);
       }
 
       const updatedDesc = await captureClientQueries(planDb, () =>

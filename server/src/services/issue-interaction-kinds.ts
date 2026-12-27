@@ -17,6 +17,7 @@ export const REQUEST_CONFIRMATION_INTERACTION_KINDS = [
 export const TARGET_BOUND_INTERACTION_KINDS = [
   ...REQUEST_CONFIRMATION_INTERACTION_KINDS,
   "request_item_verdicts",
+  "request_decision_view",
 ] as const;
 
 /**

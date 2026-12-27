@@ -25,6 +25,19 @@ Query parameters:
 
 The response is a JSON array with no total or `hasMore`, so a page of exactly `limit` rows may be truncated. There is no `offset` or `cursor` paging: a request carrying either returns `400` instead of the newest page. To walk a large history, narrow the `from`/`to` window and repeat, overlapping the boundary and de-duplicating by `id` because rows can share a `createdAt`.
 
+## Create Activity
+
+```
+POST /api/companies/{companyId}/activity
+```
+
+Requires board access to the company. Records a custom activity entry for the company and returns `201`.
+
+Reserved plugin lifecycle events cannot be submitted directly through this endpoint and return `403`:
+
+- `entityType` equal to `plugin` (case-insensitive, trimmed)
+- `action` starting with `plugin.` (case-insensitive, trimmed)
+
 ## Activity Record
 
 Each entry includes:
