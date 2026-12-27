@@ -59,6 +59,17 @@ vi.mock("node:child_process", async importOriginal => {
 
 describeEmbeddedPostgres("reconstructable Git expiration (part 2)", () => {
   useGitWorkspaceExpirationHarness();
+  const previousKeyFile = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+  beforeAll(async () => {
+    const keyFile = path.join(root, "secrets", "master.key");
+    await fs.mkdir(path.dirname(keyFile), { recursive: true, mode: 0o700 });
+    await fs.writeFile(keyFile, "31".repeat(32), { mode: 0o600 });
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = keyFile;
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => {
+    if (previousKeyFile === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+    else process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = previousKeyFile;
+  });
 
   it("does not replace a missing restored checkout or admit a changed repository", async () => {
     const f = await nestedFixture();
