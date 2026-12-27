@@ -25376,7 +25376,9 @@ export function issueRoutes(
     const existing = await getAccessibleResource(
       req,
       res,
-      prefersMinimalIssueUpdateResponse(req) ? getBaseIssueById(id) : svc.getById(id),
+      prefersMinimalIssueUpdateResponse(req) && req.body.parentId === undefined
+        ? getBaseIssueById(id)
+        : svc.getById(id),
       "Issue not found",
     );
     if (!existing) return;
@@ -29216,7 +29218,7 @@ export function issueRoutes(
             // re-parent that carves the child out in the very same request.
             const effectiveLabelIds = Array.isArray(updateFields.labelIds)
               ? (updateFields.labelIds as string[])
-              : existing.labelIds;
+              : (existing as IssueDetailParentLinkKind).labelIds;
             const hasCarveOutLabel = await edgeCarriesLadderCarveOutLabel(
               tx as unknown as Db,
               existing.companyId,
@@ -30511,6 +30513,9 @@ export function issueRoutes(
     comment ??= attachmentComment;
     let goalCommentSteered = false;
     let lostReviewPathRef: string | null = null;
+    const hasPatchCommentReferences = Boolean(
+      commentBody && extractIssueReferenceMatches(commentBody).length > 0,
+    );
     const suppressibleDuplicateComment =
       !commentHandledInTransaction &&
       commentBody &&
@@ -30533,7 +30538,6 @@ export function issueRoutes(
           null
         : null;
       if (commentBody && commentHandledInTransaction && comment) {
-        const hasPatchCommentReferences = extractIssueReferenceMatches(commentBody).length > 0;
         const shouldLoadPatchReferenceSummary =
           hasPatchCommentReferences || !minimalIssueUpdateResponse;
         const commentReferenceSummaryBefore =
