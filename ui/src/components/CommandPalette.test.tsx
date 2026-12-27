@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
-import type { KeyboardEventHandler, ReactNode } from "react";
+import { act as reactAct, type KeyboardEventHandler, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "./CommandPalette";
@@ -109,14 +109,17 @@ vi.mock("@/components/ui/command", () => ({
     value,
     onValueChange,
     onKeyDown,
+    "data-slot": dataSlot = "command-input",
   }: {
     value: string;
     onValueChange: (value: string) => void;
     onKeyDown?: KeyboardEventHandler<HTMLInputElement>;
+    "data-slot"?: string;
   }) => (
     <div>
       <input
         aria-label="Command search"
+        data-slot={dataSlot}
         value={value}
         onChange={(event) => onValueChange(event.currentTarget.value)}
         onKeyDown={onKeyDown}
@@ -128,16 +131,18 @@ vi.mock("@/components/ui/command", () => ({
     children,
     onSelect,
     "data-testid": testId,
+    "data-slot": dataSlot = "command-item",
   }: {
     children: ReactNode;
     onSelect?: () => void;
     "data-testid"?: string;
+    "data-slot"?: string;
   }) => (
-    <button data-testid={testId} onClick={onSelect}>
+    <button data-testid={testId} data-slot={dataSlot} onClick={onSelect}>
       {children}
     </button>
   ),
-  CommandList: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  CommandList: ({ children, className, "data-slot": dataSlot = "command-list" }: { children: ReactNode; className?: string; "data-slot"?: string }) => <div className={className} data-slot={dataSlot}>{children}</div>,
   CommandSeparator: () => <hr />,
 }));
 
@@ -538,4 +543,59 @@ describe("CommandPalette", () => {
     });
   });
 
+});
+
+describe("CommandPalette stable modal height", () => {
+  let client: QueryClient;
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await reactAct(async () => root.unmount());
+    container.remove();
+    client.clear();
+  });
+
+  it("keeps a fixed list height so the modal does not shrink or jump when search results are empty", async () => {
+    await reactAct(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette initialOpen />
+        </QueryClientProvider>,
+      );
+    });
+
+    const list = document.body.querySelector('[data-slot="command-list"]');
+    expect(list).not.toBeNull();
+    expect(list?.classList.contains("h-(--sz-300px)")).toBe(true);
+    expect(list?.classList.contains("max-h-(--sz-60vh)")).toBe(true);
+    expect(document.body.querySelector('[data-testid="command-search-all"]')).toBeNull();
+
+    const input = document.body.querySelector<HTMLInputElement>('[data-slot="command-input"]');
+    expect(input).not.toBeNull();
+
+    await reactAct(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, "zzzznonexistentquery");
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    expect(input?.value).toBe("zzzznonexistentquery");
+    const searchAll = document.body.querySelector('[data-testid="command-search-all"]');
+    expect(searchAll).not.toBeNull();
+    expect(searchAll?.textContent).toContain("zzzznonexistentquery");
+    expect(searchAll?.getAttribute("data-slot")).toBe("command-item");
+
+    const listAfterSearch = document.body.querySelector('[data-slot="command-list"]');
+    expect(listAfterSearch).not.toBeNull();
+    expect(listAfterSearch?.classList.contains("h-(--sz-300px)")).toBe(true);
+    expect(listAfterSearch?.classList.contains("max-h-(--sz-60vh)")).toBe(true);
+  });
 });

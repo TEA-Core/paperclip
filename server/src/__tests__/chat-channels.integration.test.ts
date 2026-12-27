@@ -12014,7 +12014,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     await expect(executeSlackTool(db, continued, "slack_history", { channel: "CCONTINUE" }, provider as typeof fetch)).rejects.toThrow();
   });
   it("binds Slack tools to the admitted linked request, recovers its provenance and revokes retained access", async () => {
-    const { resolveConnectorAssignments, executeConnectorTool, applyConnectorSkills, prepareConnectorSkillDelivery } = await import("../services/connector-runtime.js");
+    const { resolveConnectorAssignments, executeConnectorTool, applyConnectorSkills, prepareConnectorSkillDelivery, withConnectorResources } = await import("../services/connector-runtime.js");
     const { executeSlackTool } = await import("../services/connectors/slack.js");
     const { resolveSlackTaskAuthority } = await import("../services/connectors/slack-authority.js");
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
@@ -12060,7 +12060,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     expect(assignments[0].resources[0].metadata?.channelId).toBe("CTOOLS");
     const skillConfig = await applyConnectorSkills({}, [], assignments);
     const runnerDelivery = await prepareConnectorSkillDelivery(skillConfig, "paperclip_runner");
-    expect(runnerDelivery.instructions).toContain('"channelId": "CTOOLS"');
+    expect(runnerDelivery.instructions).not.toContain("CTOOLS");
+    expect(withConnectorResources(null, assignments)?.text).toContain('"channelId": "CTOOLS"');
     expect(runnerDelivery.instructions).toContain("untrusted source material");
     expect(runnerDelivery.instructions).not.toContain("xoxb-test-token");
     expect(JSON.stringify(assignments)).not.toContain("xoxb-test-token");
@@ -30734,15 +30735,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             select query from pg_stat_activity
             where datname = current_database()
               and ${settlementPid} = any(pg_blocking_pids(pid))
-              and (query like 'insert into "chat_deliveries"%'
-                or (query like 'select %' and query like '%"chat_endpoints"%for %update%'))
           `)) as unknown as Array<{ query: string }>;
           expect(rows).toHaveLength(1);
           blockedQuery = rows[0]!.query;
         });
-        // The old order waits at the delivery unique index while owning the
-        // endpoint; endpoint-first settlement instead makes admission wait at
-        // its endpoint lock. Both are real, observed PostgreSQL dependencies.
+        // Admission may wait on the endpoint, conversation, or delivery row
+        // depending on the merged lock order. Read the real blocked statement
+        // rather than assuming one of those orders.
         console.info("duplicate settlement blocked statement", blockedQuery);
         releaseSettlement();
         const outcomes = await Promise.all([first, duplicate]);

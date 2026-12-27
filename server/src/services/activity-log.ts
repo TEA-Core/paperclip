@@ -215,49 +215,83 @@ export function publishActivity(publication: ActivityPublication) {
   } finally { finish(); }
 }
 
+function buildRawActivityDetails(input: LogActivityInput): Record<string, unknown> | null {
+  return input.authorization
+    ? {
+        ...input.details,
+        permissionDecision: input.authorization,
+        ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
+      }
+    : (input.details ?? null);
+}
+
+async function prepareActivityRows(
+  db: ActivityDb,
+  inputs: readonly LogActivityInput[],
+  options?: PersistActivityOptions,
+) {
+  if (inputs.length === 0) return [];
+  const rawDetailsList = inputs.map(buildRawActivityDetails);
+  const needsRedactor = rawDetailsList.some((raw) => raw !== null);
+  const [redactor, runs] = await Promise.all([
+    needsRedactor
+      ? (options?.redactor
+          ? Promise.resolve(options.redactor)
+          : createActivityDetailsRedactor(db))
+      : Promise.resolve<ActivityDetailsRedactor | null>(null),
+    Promise.all(inputs.map((input) => lookupActivityRun(db, input))),
+  ]);
+  const responsibleUserIds = await Promise.all(inputs.map((input, index) => {
+    const run = runs[index]!;
+    // An issue.updated run id is ownership proof, so board users and agent API
+    // keys cannot claim it through the unauthenticated run-id header.
+    const authenticatedRun = run?.row
+      ? (input.action === "issue.updated" && (input.actorType === "user" || input.agentApiKeyId) ? null : run)
+      : null;
+    if (input.responsibleUserIdOverride !== undefined) {
+      return readNonEmptyString(input.responsibleUserIdOverride);
+    }
+    if (input.actorType === "user") return readNonEmptyString(input.actorId);
+    return resolveResponsibleUserIdWithRun(db, input, authenticatedRun);
+  }));
+  return inputs.map((input, index) => {
+    const rawDetails = rawDetailsList[index]!;
+    if (rawDetails !== null && !redactor) {
+      throw new Error("Activity details redactor is required for non-null activity details");
+    }
+    const run = runs[index]!;
+    const authenticatedRun = run?.row
+      ? (input.action === "issue.updated" && (input.actorType === "user" || input.agentApiKeyId) ? null : run)
+      : null;
+    if (run && !run.row) {
+      logger.warn(
+        {
+          companyId: input.companyId,
+          action: input.action,
+          entityType: input.entityType,
+          entityId: input.entityId,
+          runId: run.runId,
+        },
+        "activity log references an unknown run; recording the entry without a run id",
+      );
+    }
+    return {
+      input,
+      redactedDetails: rawDetails === null ? null : redactor!(rawDetails),
+      responsibleUserId: responsibleUserIds[index]!,
+      runId: authenticatedRun?.runId ?? null,
+      boardApiKeyId: isUuidLike(input.boardApiKeyId ?? "") ? input.boardApiKeyId ?? null : null,
+    };
+  });
+}
+
 async function prepareActivityRow(
   db: ActivityDb,
   input: LogActivityInput,
-  redactor?: ActivityDetailsRedactor,
+  options?: PersistActivityOptions,
 ) {
-  const rawDetails = input.authorization
-    ? { ...input.details, permissionDecision: input.authorization, ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}) }
-    : input.details ?? null;
-  const redactedDetails = redactor ? redactor(rawDetails) : await redactActivityDetails(db, rawDetails);
-  const run = await lookupActivityRun(db, input);
-  // An issue.updated run id is ownership proof, so only an authenticated run
-  // claim is stamped there: an agent JWT is minted for one run, and
-  // system/internal callers name runs directly. A board/user actor or an
-  // agent API key can only claim a run through the unauthenticated
-  // x-paperclip-run-id header, so that header is never copied into an
-  // issue.updated activity row. Other actions keep their attribution.
-  const authenticatedRun = run?.row
-    ? (input.action === "issue.updated" && (input.actorType === "user" || input.agentApiKeyId) ? null : run)
-    : null;
-  const responsibleUserId = input.responsibleUserIdOverride !== undefined
-    ? readNonEmptyString(input.responsibleUserIdOverride)
-    : input.actorType === "user"
-      ? readNonEmptyString(input.actorId)
-      : await resolveResponsibleUserIdWithRun(db, input, authenticatedRun);
-  // Only stamp run_id when the run actually exists here; a dangling reference would trip the
-  // `activity_log_run_id_heartbeat_runs_id_fk` foreign key and cost us the whole audit row.
-  const runId = authenticatedRun ? authenticatedRun.runId : null;
-  if (run && !run.row) {
-    logger.warn(
-      {
-        companyId: input.companyId,
-        action: input.action,
-        entityType: input.entityType,
-        entityId: input.entityId,
-        runId: run.runId,
-      },
-      "activity log references an unknown run; recording the entry without a run id",
-    );
-  }
-  // Only stamp board_api_key_id when it is a real key id; a dangling reference would trip the
-  // `activity_log_board_api_key_id_board_api_keys_id_fk` foreign key and cost us the whole audit row.
-  const boardApiKeyId = isUuidLike(input.boardApiKeyId ?? "") ? input.boardApiKeyId ?? null : null;
-  return { input, redactedDetails, responsibleUserId, runId, boardApiKeyId };
+  const [prepared] = await prepareActivityRows(db, [input], options);
+  return prepared!;
 }
 
 async function notifyIssueActivitySideEffects(runner: ActivityDb, input: LogActivityInput) {
@@ -368,11 +402,7 @@ export async function persistActivity(
   receipt?: { id: string },
   options?: PersistActivityOptions,
 ) {
-  const prepared = await prepareActivityRow(
-    db,
-    input,
-    options?.redactor,
-  );
+  const prepared = await prepareActivityRow(db, input, options);
   const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
@@ -526,8 +556,8 @@ export async function logActivitiesBatch(
     return single ? [single] : [];
   }
 
-  const redactor = options?.redactor ?? await createActivityDetailsRedactor(db);
-  const preparedRows = await Promise.all(inputs.map((input) => prepareActivityRow(db, input, redactor)));
+  const preparedRows = await prepareActivityRows(db, inputs, options);
+
   const insertBatch = async (runner: Db) => {
     for (const { input } of preparedRows) await notifyIssueActivitySideEffects(runner, input);
     return runner.insert(activityLog)

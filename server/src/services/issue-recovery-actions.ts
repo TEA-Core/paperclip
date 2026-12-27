@@ -300,7 +300,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
         and(
           eq(issueRecoveryActions.companyId, companyId),
           eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
-          inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+          sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         ),
       )
       .orderBy(desc(issueRecoveryActions.updatedAt))
@@ -586,7 +586,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
         and(
           eq(issueRecoveryActions.companyId, companyId),
           inArray(issueRecoveryActions.sourceIssueId, [...new Set(sourceIssueIds)]),
-          inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+          sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         ),
       )
       .orderBy(desc(issueRecoveryActions.updatedAt));

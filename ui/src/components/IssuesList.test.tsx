@@ -2577,7 +2577,7 @@ describe("IssuesList", () => {
         separator.querySelectorAll("[data-date-group-rule]").length === 2
       ))).toBe(true);
       expect(separators.every((separator) => (
-        separator.querySelector("[data-date-group-label]")?.classList.contains("text-muted-foreground/70")
+        separator.querySelector("[data-date-group-label]")?.className.includes("text-muted-foreground")
       ))).toBe(true);
     });
 

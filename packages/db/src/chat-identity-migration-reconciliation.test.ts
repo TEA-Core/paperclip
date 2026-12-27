@@ -208,12 +208,12 @@ describe("chat and execution identity migration reconciliation", () => {
     expect(chatStart - identityEnd - 1).toBe(9);
     // The original per-chat checkpoints are no longer retained. Check the
     // identity and chat features on the merged checkpoint instead. Its
-    // filename follows the restamped migration tag, not the journal position.
+    // filename follows the journal position, matching migration-snapshot-drift.
     const metaDirectory = new URL("./migrations/meta/", import.meta.url);
     const snapshots = (await readdir(metaDirectory))
       .filter((name) => name.endsWith("_snapshot.json"))
       .sort();
-    const newest = `${entries.at(-1)!.tag.split("_", 1)[0]}_snapshot.json`;
+    const newest = `${String(entries.at(-1)!.idx).padStart(4, "0")}_snapshot.json`;
     expect(snapshots.at(-1)).toBe(newest);
     const current = JSON.parse(
       await readFile(new URL(newest, metaDirectory), "utf8"),

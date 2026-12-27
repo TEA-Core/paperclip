@@ -88,6 +88,38 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
   });
 
+  it("resumes a saved execution wait backed by restored fresh-continuation evidence", async () => {
+    const f = await seed(true);
+    await db.update(agents).set({ adapterType: "process" }).where(eq(agents.id, f.agentId));
+    await db.insert(issueRecoveryActions).values({
+      id: f.originalActionId,
+      companyId: f.companyId,
+      sourceIssueId: f.issueId,
+      kind: "active_run_watchdog",
+      cause: "legacy_execution_requires_reconciliation",
+      fingerprint: `restored:${f.runId}`,
+      status: "resolved",
+      outcome: "restored",
+      ownerType: "board",
+      nextAction: "Continue the saved work.",
+      evidence: { freshContinuation: { sourceRunId: f.runId } },
+    });
+    const { queueId } = await saveMessages(f);
+    const [queued] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queueId));
+    const staleUpdatedAt = new Date(Date.now() - 60_000);
+    await db.update(agentWakeupRequests).set({
+      updatedAt: staleUpdatedAt,
+      payload: { ...queued!.payload as Record<string, unknown>,
+        executionWait: { issueId: f.issueId, recoveryActionId: f.originalActionId } },
+    }).where(eq(agentWakeupRequests.id, queueId));
+
+    await heartbeatService(db).resumeExecutionWaitComments({ companyId: f.companyId, requestId: queueId });
+
+    const [scanned] = await db.select({ updatedAt: agentWakeupRequests.updatedAt })
+      .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queueId));
+    expect(scanned!.updatedAt.getTime()).toBeGreaterThan(staleUpdatedAt.getTime());
+  });
+
   it.each(["pause", "daily_limit", "reassigned", "agent_paused", "company_inactive"])(
     "still honors %s during automatic admission", async gate => {
       const f = await seed(true);

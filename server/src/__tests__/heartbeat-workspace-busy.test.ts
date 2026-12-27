@@ -56,6 +56,17 @@ import { instanceSettingsService } from "../services/instance-settings.ts";
 import { reportRunFailure, waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 
 const captureRunFailure = vi.hoisted(() => vi.fn());
+const prepareExecutionConfigurationSpy = vi.hoisted(() => vi.fn());
+vi.mock("../services/heartbeat/execution-configuration.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat/execution-configuration.js")>();
+  return {
+    ...actual,
+    prepareHeartbeatExecutionConfiguration: (...args: Parameters<typeof actual.prepareHeartbeatExecutionConfiguration>) => {
+      prepareExecutionConfigurationSpy(...args);
+      return actual.prepareHeartbeatExecutionConfiguration(...args);
+    },
+  };
+});
 vi.mock("../sentry.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../sentry.js")>(),
   captureRunFailure,
@@ -704,6 +715,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
 
     it("defers instead of failing while a live run holds the workspace", async () => {
       const fixture = await seedInheritedWorkspace();
+      prepareExecutionConfigurationSpy.mockClear();
 
       const run = await heartbeat.invoke(
         fixture.agentId,
@@ -714,6 +726,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       expect(run).not.toBeNull();
 
       await expectOccupancyDeferral(fixture, run!.id);
+      expect(prepareExecutionConfigurationSpy.mock.calls.filter(([, input]) => input.run.id === run!.id)).toEqual([]);
       await waitForPendingRunFailureReports();
       expect(captureRunFailure.mock.calls.filter(([report]) => report.runId === run!.id)).toHaveLength(0);
       const [issueRow] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, fixture.issueId));

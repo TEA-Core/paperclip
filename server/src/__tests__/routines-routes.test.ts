@@ -107,8 +107,10 @@ const mockRoutineService = vi.hoisted(() => ({
   update: vi.fn(),
   create: vi.fn(),
   listRevisions: vi.fn(),
+  listRevisionsForRoutine: vi.fn(),
   restoreRevision: vi.fn(),
   listRuns: vi.fn(),
+  listRunsForRoutine: vi.fn(),
   createTrigger: vi.fn(),
   getTrigger: vi.fn(),
   updateTrigger: vi.fn(),
@@ -234,6 +236,7 @@ describe("routine routes", () => {
     mockRoutineService.getTrigger.mockResolvedValue(trigger);
     mockRoutineService.update.mockResolvedValue({ ...routine, assigneeAgentId: otherAgentId });
     mockRoutineService.listRevisions.mockResolvedValue([revision]);
+    mockRoutineService.listRevisionsForRoutine.mockResolvedValue([revision]);
     mockRoutineService.restoreRevision.mockResolvedValue({
       routine,
       revision: { ...revision, revisionNumber: 2, restoredFromRevisionId: revision.id },
@@ -370,8 +373,24 @@ describe("routine routes", () => {
     const res = await request(app).get(`/api/routines/${routineId}/revisions`);
 
     expect(res.status).toBe(200);
-    expect(mockRoutineService.listRevisions).toHaveBeenCalledWith(routineId);
+    expect(mockRoutineService.listRevisionsForRoutine).toHaveBeenCalledWith(routine);
     expect(res.body[0]).toMatchObject({ id: revisionId, revisionNumber: 1 });
+  });
+
+  it("forwards routine scope when listing routine runs", async () => {
+    mockRoutineService.listRunsForRoutine.mockResolvedValue([]);
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/routines/${routineId}/runs?limit=15`);
+
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.listRunsForRoutine).toHaveBeenCalledWith(routine, 15);
   });
 
   it("creates, replies to, and resolves routine description annotation threads", async () => {
@@ -466,6 +485,7 @@ describe("routine routes", () => {
     const res = await request(app).get(`/api/routines/${routineId}/revisions`);
 
     expect(res.status).toBe(404);
+    expect(mockRoutineService.listRevisionsForRoutine).not.toHaveBeenCalled();
     expect(mockRoutineService.listRevisions).not.toHaveBeenCalled();
   });
 
@@ -502,6 +522,7 @@ describe("routine routes", () => {
     const res = await request(app).get(`/api/routines/${routineId}/revisions`);
 
     expect(res.status).toBe(403);
+    expect(mockRoutineService.listRevisionsForRoutine).not.toHaveBeenCalled();
     expect(mockRoutineService.listRevisions).not.toHaveBeenCalled();
   });
 

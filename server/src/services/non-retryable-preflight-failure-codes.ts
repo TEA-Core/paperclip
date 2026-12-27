@@ -1,3 +1,4 @@
+import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "./chat-control-recovery-stop.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 
@@ -21,6 +22,13 @@ export const SPAWN_ENVELOPE_TOO_LARGE_FAILURE_CODE = "spawn_envelope_too_large";
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   // Upstream #17509 (d0c8f0b090): a project access denial is a structural refusal too.
   "project_access_denied",
+  "permission_denied",
+  "github_repo_not_accessible",
+  "github_auth_required",
+  "codex_auth_required",
+  "ephemeral_execution_configuration_required",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
@@ -32,6 +40,7 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
   SPAWN_ENVELOPE_TOO_LARGE_FAILURE_CODE,
+  ANTIGRAVITY_SWARM_UNAVAILABLE,
 ]);
 
 export function isNonRetryablePreflightFailureCode(

@@ -3153,7 +3153,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
       .expect(400, { error: "activitySince must be an ISO timestamp" });
     await request(app(board))
       .get(`/api/companies/${companyId}/attention?sort=oldest`)
-      .expect(400, { error: "sort must be 'activity' or 'decide'" });
+      .expect(400, { error: "sort must be 'activity', 'decide', or 'priority'" });
     await request(app(agent)).get(`/api/companies/${companyId}/attention`).expect(403);
   });
 
