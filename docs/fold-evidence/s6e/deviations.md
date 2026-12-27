@@ -1,6 +1,6 @@
 # Fold slice 6e deviations
 
-Pinned through carrier-test commit `ab89a4f10a02eaca77ab0859eaa46bd2b3d39b87`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
+Pinned through final test commit `8a1b745f2bd9e34dc4ddc844198e35fc466d3cf4`. The original true merge remains `a641a1ebdc6274b912ec582fbec4ffd4942eeaef`, with parents `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and `8da8cafe406a1a9482f68dc5a0b43e704477ac29`. No listed integration commit is a squash or rebase.
 
 ## Forward commits
 
@@ -42,6 +42,7 @@ Pinned through carrier-test commit `ab89a4f10a02eaca77ab0859eaa46bd2b3d39b87`. T
 | `7a8cb3e84d86fff1dddc80b4ac1875667135d75a` | After the welcome frame assertion also failed at 520 ms, use a dedicated 960 ms onboarding token for both welcome and choices. Reduced motion remains zero; the original sampler and both `> 1` assertions are unchanged. Exact-head browser CI supplies acceptance. |
 | `234f083d8d17e3c8cde325d7988e46afb027919c` | True, conflict-free carrier merge of PR 1487 fold tip `c341f1a85319a7a01fa48f3c30343622ea93bf53` into `c7b73c0414e72bc2dba044218d2eaa7fc2d57c3c`. Preserve UID-scoped worktree repair/reseed identity across nine paths; add all nine to the ledger. Lock and report-lock hashes are unchanged. |
 | `ab89a4f10a02eaca77ab0859eaa46bd2b3d39b87` | Test only: type into loaded rich editors with real sequential keyboard input rather than synthetic contenteditable replacement. Give both canonical 2,000-row fallback orderings a 60-second loaded-CI allowance; every assertion is unchanged and both pass locally. |
+| `8a1b745f2bd9e34dc4ddc844198e35fc466d3cf4` | Test only: pin context-task-before-run lock order for a running stale check; the exact `or(` to `and(` edit fails with `55P03`, and restored production passes all 52 retry tests. Raise the 6,000-row blocker-attention cleanup hook from 30 to 60 seconds; its case and cleanup pass unchanged. |
 
 ## Previously undeclared production changes
 
