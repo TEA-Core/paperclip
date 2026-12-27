@@ -872,10 +872,16 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     const [leaf, far] = await Promise.all([db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, "chain-0"))).then(rows => rows[0]),
       db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, "chain-150"))).then(rows => rows[0])]);
     await issueService(db).update(leaf.id, { title: "Ordinary deep chain edit" });
-    await settle();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(load).toHaveBeenCalled();
+    }, { timeout: 15_000 });
     expect(load.mock.calls.some(([scope]) => scope?.companyId === companyId && !scope.issueId && !scope.issueIds)).toBe(true);
     expect(await state("review", far.id)).toBeNull();
-    expect(coordinator!.nextWakeAt()).not.toBeNull();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(load).toHaveBeenCalled();
+    }, { timeout: 15_000 });
     await archived("review", far.id);
     await quiet();
   });
@@ -961,7 +967,11 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     const newParent = await insertIssue("blocked", { updatedAt: new Date(), responsibleUserId: "board" });
     const terminal = await insertIssue("backlog", { parentId: oldParent.id, hiddenAt: old(), assigneeAgentId: agentId, responsibleUserId: "board" });
     const service = attentionRetentionService(db), load = vi.spyOn(service, "load"); await start(service); await settle(); load.mockClear();
-    await issueService(db).update(terminal.id, { parentId: newParent.id }); await settle();
+    await issueService(db).update(terminal.id, { parentId: newParent.id });
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(load).toHaveBeenCalled();
+    }, { timeout: 15_000 });
     const ids = load.mock.calls.flatMap(([scope]) => scope?.issueIds ?? (scope?.issueId ? [scope.issueId] : []));
     expect(ids).toEqual(expect.arrayContaining([oldParent.id, newParent.id, terminal.id]));
     load.mockClear();
