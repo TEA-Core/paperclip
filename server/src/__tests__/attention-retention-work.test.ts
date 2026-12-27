@@ -114,7 +114,11 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); }, { timeout });
   }
   async function quiet(timeout = 15_000) {
-    await settle(timeout); expect(coordinator!.nextWakeAt()).toBeNull();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(idleWorkSnapshot().active).toBe(0);
+      expect(coordinator!.nextWakeAt()).toBeNull();
+    }, { timeout });
     const select = vi.spyOn(db, "select"), execute = vi.spyOn(db, "execute"), transaction = vi.spyOn(db, "transaction");
     statements.length = 0;
     await vi.advanceTimersByTimeAsync(300_000);
