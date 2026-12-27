@@ -74,7 +74,7 @@ export function seedActorAuthorizationContext(
 export function readSeededActorAgent(actor: object | null | undefined, db: unknown, agentId: string) {
   if (!actor || authorizationCheckScopeActive()) return undefined;
   const entry = seededActorContexts.get(actor);
-  const agent = entry && entry.db === db ? entry.agent : undefined;
+  const agent = entry && Object.is(entry.db, db) ? entry.agent : undefined;
   if (!agent || Date.now() - agent.readAt > AUTHORIZATION_READ_MAX_AGE_MS) return undefined;
   if (agent.id !== agentId) return undefined;
   const { readAt: _readAt, ...row } = agent;
@@ -90,7 +90,7 @@ function readVerifiedSeededRun(
 ) {
   if (!actor || authorizationCheckScopeActive()) return undefined;
   const entry = seededActorContexts.get(actor);
-  const run = entry && entry.db === db ? entry.runPolicy : undefined;
+  const run = entry && Object.is(entry.db, db) ? entry.runPolicy : undefined;
   if (!run || Date.now() - run.readAt > AUTHORIZATION_READ_MAX_AGE_MS) return undefined;
   if (run.runId !== runId || run.companyId !== companyId || run.agentId !== agentId) return undefined;
   return run;

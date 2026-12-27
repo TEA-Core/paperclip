@@ -571,7 +571,7 @@ export function skillPackageStore(
   // single-file receipt, never an override of the admitted package.
   async function installationFile(version: StoredSkillVersion) {
     const context = readScope.getStore();
-    if (context?.db !== db) return;
+    if (!sameScopeHandle(context, db)) return;
     const candidate = async (item: StoredSkillVersion) => {
       const map = item.packageFileMap;
       if (item.companyId !== version.companyId || item.repositorySnapshotId || !item.packageSnapshotId
@@ -605,7 +605,7 @@ export function skillPackageStore(
 
   async function manifestFor(row: Descriptor, cancellation?: AbortSignal): Promise<SkillPackageManifest> {
     const reader = readScope.getStore();
-    if (reader?.db === db) cancellation ??= reader.cancellation;
+    if (sameScopeHandle(reader, db)) cancellation ??= reader.cancellation;
     cancellation?.throwIfAborted();
     const paths = skillPackagePaths(row.companyId, row.id);
     const key = manifestKey(row, paths);
@@ -769,8 +769,8 @@ export function skillPackageStore(
     const paths = skillPackagePaths(companyId, id);
     const key = `${paths.directory}:${row.storage.archiveSha256}`;
     const context = readScope.getStore();
-    const archives = context?.db === db ? context.archives : undefined;
-    const cancellation = context?.db === db ? context.cancellation : undefined;
+    const archives = sameScopeHandle(context, db) ? context.archives : undefined;
+    const cancellation = sameScopeHandle(context, db) ? context.cancellation : undefined;
     // Keep small installs off disk. At most eight 256 KiB compressed objects
     // per preparation can use this path, regardless of the number of skills.
     if (args.length === 2 && row.storage.archiveBytes <= SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES) {

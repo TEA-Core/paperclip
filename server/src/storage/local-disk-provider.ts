@@ -56,6 +56,7 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
     },
 
     async getObject(input): Promise<GetObjectResult> {
+      input.signal?.throwIfAborted();
       const filePath = resolveWithin(root, input.objectKey);
       const stat = await statOrNull(filePath);
       if (!stat || !stat.isFile()) {
