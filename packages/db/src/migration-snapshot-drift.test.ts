@@ -52,6 +52,17 @@ async function importSchemaModules(): Promise<Record<string, unknown>> {
 }
 
 describe("migration snapshot drift", () => {
+  it("retains exactly five newest snapshots in an unbroken chain", async () => {
+    const files = (await readdir(path.join(migrationsDir, "meta")))
+      .filter(file => /^\d+_snapshot\.json$/.test(file)).sort();
+    expect(files).toHaveLength(5);
+    const snapshots = await Promise.all(files.map(async file =>
+      JSON.parse(await readFile(path.join(migrationsDir, "meta", file), "utf8")) as { id: string; prevId: string }));
+    for (let index = 1; index < snapshots.length; index += 1) {
+      expect(snapshots[index]!.prevId, `${files[index]} must chain to ${files[index - 1]}`).toBe(snapshots[index - 1]!.id);
+    }
+  });
+
   it("keeps the newest snapshot in sync with the drizzle schema", async () => {
     const { file, snapshot } = await readNewestSnapshot();
     const current = generateDrizzleJson(await importSchemaModules(), snapshot.id as string);
