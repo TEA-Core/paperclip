@@ -15,6 +15,9 @@ importers:
         specifier: 0.242.0
         version: 0.242.0
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
