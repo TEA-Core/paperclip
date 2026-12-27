@@ -1,6 +1,6 @@
 # Fold slice 6e evidence
 
-Public evidence for the true merge `a641a1ebdc6274b912ec582fbec4ffd4942eeaef` and forward repairs through `7a8cb3e84d86fff1dddc80b4ac1875667135d75a`, plus the true PR 1487 carrier merge `234f083d8d17e3c8cde325d7988e46afb027919c` and test-only repair `ab89a4f10a02eaca77ab0859eaa46bd2b3d39b87`. The merge retains fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream cutoff `8da8cafe406a1a9482f68dc5a0b43e704477ac29`.
+Public evidence for the true merge `a641a1ebdc6274b912ec582fbec4ffd4942eeaef` and forward repairs through `7a8cb3e84d86fff1dddc80b4ac1875667135d75a`, plus the true PR 1487 carrier merge `234f083d8d17e3c8cde325d7988e46afb027919c` and test-only repairs `ab89a4f10a02eaca77ab0859eaa46bd2b3d39b87` and `8a1b745f2bd9e34dc4ddc844198e35fc466d3cf4`. The merge retains fork parent `1a2ae7d3ad032722d54c5b181b49d37167198cc4` and upstream cutoff `8da8cafe406a1a9482f68dc5a0b43e704477ac29`.
 
 | Area | Evidence | Contents |
 |---|---|---|

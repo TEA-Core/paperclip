@@ -977,6 +977,41 @@ describePostgres("heartbeat retry module database wiring", () => {
     }
   }, 30_000);
 
+  it("takes the context task lock before the run lock when a running run is checked for staleness", async () => {
+    const seeded = await fixture();
+    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, seeded.run.id));
+    await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, seeded.issue.id));
+    const holderDb = createDb(external ?? database.connectionString, { maxConnections: 1 });
+    let release!: () => void;
+    let acquired!: () => void;
+    const releasePromise = new Promise<void>(resolve => { release = resolve; });
+    const acquiredPromise = new Promise<void>(resolve => { acquired = resolve; });
+    const holding = holderDb.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, seeded.issue.id)).for("update");
+      acquired();
+      await releasePromise;
+    });
+    try {
+      await acquiredPromise;
+      const cancellation = createRunDispatch(db).cancelStaleQueuedRun({
+        companyId: seeded.companyId, runId: seeded.run.id, expectedStatus: "running", now,
+      });
+      const first = await Promise.race([
+        cancellation.then(result => result.outcome),
+        new Promise<string>(resolve => { setTimeout(() => resolve("waiting"), 1_500); }),
+      ]);
+      expect(first).toBe("waiting");
+      await expect(db.transaction(tx => tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, seeded.run.id)).for("update", { noWait: true }))).resolves.toHaveLength(1);
+      release();
+      await cancellation;
+    } finally {
+      release();
+      await holding;
+      await holderDb.$client.end({ timeout: 1 });
+    }
+  }, 30_000);
+
   it("canonicalizes malformed issue hints during stale-run validation", async () => {
     const seeded = await fixture();
     await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: { issueId: "not-a-uuid" } })
