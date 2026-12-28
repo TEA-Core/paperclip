@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -20,6 +20,7 @@ const execFileAsync = promisify(execFile);
 const utimesControl = vi.hoisted(() => ({
   mode: "passthrough" as "passthrough" | "delay" | "throw",
   delayMs: 400,
+  lastPath: null as string | null,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -27,6 +28,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return {
     ...actual,
     utimes: async (...args: Parameters<typeof actual.utimes>) => {
+      utimesControl.lastPath = String(args[0]);
       if (utimesControl.mode === "delay") {
         await new Promise<void>((resolve) => setTimeout(resolve, utimesControl.delayMs));
       }
@@ -235,12 +237,21 @@ describe("propose-pull-request index timestamp handling", () => {
     async () => {
       const { dir } = await createRacySameSizeFixture();
       utimesControl.mode = "throw";
+      utimesControl.lastPath = null;
       try {
         await expect(extractLocalWorkspaceGitPatch({ workspaceRoot: dir })).rejects.toThrow(
           /timestamp/,
         );
+        // The failing timestamp write must not leave its temporary index
+        // behind: the extractor's finally removes the whole directory.
+        const tmpIndexPath = utimesControl.lastPath;
+        if (tmpIndexPath === null) {
+          throw new Error("expected the extractor to attempt the timestamp write");
+        }
+        await expect(stat(path.dirname(tmpIndexPath))).rejects.toThrow();
       } finally {
         utimesControl.mode = "passthrough";
+        utimesControl.lastPath = null;
         await rm(dir, { recursive: true, force: true });
       }
     },

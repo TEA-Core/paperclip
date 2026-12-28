@@ -209,21 +209,22 @@ export async function extractLocalWorkspaceGitPatch(input: {
     }
   } catch {
   }
-  if (copiedSecond !== null) {
-    try {
-      const second = Number(copiedSecond);
-      await utimes(tmpIndex, second, second);
-    } catch {
-      // The copy succeeded but its time cannot be set: never stage with
-      // that copy, and do not fall back to an empty index for it. The
-      // missing-or-uncopyable-index fallback above stays as it is.
-      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
-      throw unprocessable(
-        "Could not preserve the git index timestamp for the pull request patch; refusing to stage with an unverified copy.",
-      );
-    }
-  }
   try {
+    if (copiedSecond !== null) {
+      try {
+        const second = Number(copiedSecond);
+        await utimes(tmpIndex, second, second);
+      } catch {
+        // The copy succeeded but its time cannot be set: never stage with
+        // that copy, and do not fall back to an empty index for it. The
+        // outer finally removes the temporary directory, so no manual
+        // cleanup is needed here. The missing-or-uncopyable-index fallback
+        // above stays as it is.
+        throw unprocessable(
+          "Could not preserve the git index timestamp for the pull request patch; refusing to stage with an unverified copy.",
+        );
+      }
+    }
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
     await runReadOnlyGit(repoDir, ["add", "-A"], indexEnv);
     const numstat = await runReadOnlyGit(
