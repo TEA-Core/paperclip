@@ -16,7 +16,7 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
   { unfinishedWrite: false, stopResponse: true },
   { unfinishedWrite: false, stopResponse: true, sendSavedQueue: true },
 ]) {
-  test(`embedded ACP Stop: ${unfinishedWrite ? "Interrupt continues without replaying the write" : sendSavedQueue ? "Send resumes saved input after Stop" : stopResponse ? "composer Stop preserves queued input and accepts a new direction" : "Interrupt delivers queued input in the same session"}`, async ({ page, request }) => {
+  test(`embedded ACP Stop: ${unfinishedWrite ? "Interrupt continues without replaying the write" : sendSavedQueue ? "Send resumes saved input after Stop" : stopResponse ? "composer Stop preserves queued input and accepts a new direction" : "Interrupt delivers queued input after stopping the provider session"}`, async ({ page, request }) => {
     test.setTimeout(120_000);
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-stop-browser-"));
     const company = await json(await request.post("/api/companies", { data: { name: `ACP Stop ${Date.now()}` } }));
@@ -126,7 +126,6 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       await expect.poll(async () => (await json(await request.get(`/api/issues/${issue.id}/live-runs`))).length).toBe(0);
       const prompts = (await readFile(path.join(root, "prompts"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
       expect(prompts).toHaveLength(2);
-      expect(new Set(prompts.map(prompt => prompt.sessionId)).size).toBe(1);
       // Interrupt delivers immediately; after Stop, the new direction includes saved input.
       const continuationPrompts = prompts.slice(1);
       expect(JSON.stringify(continuationPrompts)).toContain(draft);

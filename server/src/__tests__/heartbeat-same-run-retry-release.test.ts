@@ -14,6 +14,7 @@ import { preserveNativeFailedWorkspace } from "../services/native-runtime/native
 import { sameRunResumeClaimEntry } from "../services/native-runtime/scheduled-resume-continuation.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { automaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
+import { automaticRunBrake } from "../services/recovery/automatic-run-brake.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { reconcileRetainedWorkspaces } from "../services/workspace-recovery.js";
 import { hasRequiredWorkspaceRecovery } from "../services/workspace-restore-recovery-state.js";
@@ -232,6 +233,10 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
       begin if new.action = 'issue.workspace_recovery_required' then raise exception 'workspace record rejected'; end if; return new; end $$`));
     await f.db.execute(sql.raw("create trigger reject_workspace_record before insert on activity_log for each row execute function reject_workspace_record()"));
     const allowRecord = () => f.db.execute(sql.raw("drop function if exists reject_workspace_record() cascade"));
+    const reserveStart = vi.spyOn(automaticRunBrake, "reserveStart").mockResolvedValue({
+      held: false,
+      release: async () => undefined,
+    });
     try {
       preparationFault.current = { runId: f.runId, phase, act: async () => {
         if (phase === "run_output") await workspace.prepare();
@@ -259,6 +264,7 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
       await vi.waitFor(() => expect(followUps).toHaveLength(1), { timeout: 5_000, interval: 20 });
       expect(followUps[0]).toEqual({ cwd: workspace.host, saved: true });
     } finally {
+      reserveStart.mockRestore();
       preparationFault.current = null;
       await allowRecord();
       await heartbeat.drainActiveRunExecutions();

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Deterministic ACP process for interruption and same-session continuation tests.
+// Deterministic ACP process for interruption and continuation tests.
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
