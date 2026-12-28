@@ -1975,7 +1975,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const issueId = readNonEmptyString(
       parseObject(run.contextSnapshot).issueId,
     );
-    if (!issueId || run.invocationSource !== "automation") return onClear(db, { inTransaction: false });
+    if (!issueId || run.invocationSource !== "automation") {
+      if (stage === "claim") {
+        return db.transaction((tx) => onClear(tx as unknown as Db, { inTransaction: true }));
+      }
+      return onClear(db, { inTransaction: false });
+    }
     await options.beforeChatControlRecoveryCheck?.({
       runId: run.id,
       issueId,
@@ -4411,7 +4416,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .returning().then((rows) => rows[0] ?? null);
           // Fold s3e: the fork's issue-less direct claim and its issue-row holder deferral,
           // plus upstream's wake-receipt/run locks and external-overlap guard on every claim.
-          return tx.transaction(async (claimTx) => {
+          return (async () => {
+            const claimTx = tx as unknown as Parameters<Parameters<Db["transaction"]>[0]>[0];
             const txDb = claimTx as unknown as Db;
             let lockedIssue: ClaimIssue | null = null;
             if (issueId) {
@@ -4463,7 +4469,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               confirmRunAdmissionStillOpen(claimedRun);
             }
             return claimedRun;
-          }).catch((error) => {
+          })().catch((error) => {
             if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
               logger.error({ runId: run.id, issueId, err: error },
                 "claimQueuedRun: routine-execution open-slot collision; leaving run queued");
