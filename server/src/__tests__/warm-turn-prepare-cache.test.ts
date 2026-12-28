@@ -367,7 +367,10 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     connectorSpy.mockClear();
 
     // Non-empty matching skillVersions hits cache and preserves explicit disabled observability launch.
-    const turn2 = await runPrepare(f, cache, { context: { skillVersions: resolvedSkillVersions } });
+    const turn2 = await runPrepare(f, cache, {
+      context: { skillVersions: resolvedSkillVersions },
+      useGenericSandboxEnvironment: true,
+    });
     expect(connectorSpy).not.toHaveBeenCalled();
     expect(cache.size).toBe(1);
     if (turn1.prepared.prepared && turn2.prepared.prepared) {
@@ -387,7 +390,10 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
 
     // Mismatched valid skillVersions with the exact same inputDigest misses with "skill_versions_changed" and evicts.
     const mismatchedVersions = { [createdSkill.key]: randomUUID() };
-    await expect(runPrepare(f, cache, { context: { skillVersions: mismatchedVersions } })).rejects.toThrow();
+    await expect(runPrepare(f, cache, {
+      context: { skillVersions: mismatchedVersions },
+      useGenericSandboxEnvironment: true,
+    })).rejects.toThrow();
     expect(cache.size).toBe(0);
 
     // Also verify getValidatedDetailed directly with matching digest reports reason "skill_versions_changed".

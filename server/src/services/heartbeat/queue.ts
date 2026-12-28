@@ -2860,6 +2860,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 companyId: run.companyId,
                 expectedStatus: "queued",
                 issueId,
+                skipQueueAgeExpiry: true,
               })
             : Promise.resolve(null),
           resolveResponsibleUserIdForRun({
@@ -3120,6 +3121,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           runId: run.id,
           companyId: run.companyId,
           expectedStatus: "queued",
+          skipQueueAgeExpiry: true,
         });
         if (gated.outcome === "cancelled" || gated.outcome === "deferred") {
           applyRunDispatchPostCommitEffects(gated.postCommitEffects);
@@ -3237,6 +3239,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               companyId: run.companyId,
               expectedStatus: "queued",
               issueId,
+              skipQueueAgeExpiry: true,
             })
           : Promise.resolve(null),
         resolveResponsibleUserIdForRun({
@@ -4057,7 +4060,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     and(
                       eq(issueComments.companyId, run.companyId),
                       eq(issueComments.issueId, issueId),
-                      inArray(issueComments.id, queuedCommentIds),
+                      inArray(issueComments.id, authoritativeIds),
                     ),
                   ),
               ]);
@@ -4443,7 +4446,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
             const claimedRun = await claimRow(txDb);
             if (claimedRun && lockedIssue) await stampClaimedExecution(txDb, lockedIssue, claimedRun);
-            if (claimedRun) confirmRunAdmissionStillOpen(claimedRun);
+            if (claimedRun) {
+              if (claimedRun.wakeupRequestId) {
+                await claimTx.update(agentWakeupRequests).set({
+                  status: "claimed",
+                  claimedAt,
+                  updatedAt: claimedAt,
+                }).where(and(
+                  eq(agentWakeupRequests.id, claimedRun.wakeupRequestId),
+                  eq(agentWakeupRequests.companyId, claimedRun.companyId),
+                  eq(agentWakeupRequests.agentId, claimedRun.agentId),
+                  eq(agentWakeupRequests.status, "queued"),
+                ));
+                wakeupAlreadyClaimedInTx = true;
+              }
+              confirmRunAdmissionStillOpen(claimedRun);
+            }
             return claimedRun;
           }).catch((error) => {
             if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {

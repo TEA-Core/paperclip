@@ -1664,6 +1664,7 @@ export function createPostgresRunDispatchAdapter(
     publications?: ActivityPublication[],
     worktreeExecutionCutoff?: Date | null,
     prefetchedIssue?: StalenessIssueRow | null,
+    skipQueueAgeExpiry = false,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     const rawIssueId = readNonEmptyString(contextSnapshot.issueId);
@@ -1737,7 +1738,7 @@ export function createPostgresRunDispatchAdapter(
         scheduledRetryReason: run.scheduledRetryReason,
         runStatus: run.status,
         scheduledRetryAt: run.scheduledRetryAt,
-        runCreatedAt: run.createdAt,
+        runCreatedAt: skipQueueAgeExpiry ? null : run.createdAt,
         retryOfRunId: run.retryOfRunId,
         worktreeExecutionCutoff,
       },
@@ -1923,6 +1924,8 @@ export function createPostgresRunDispatchAdapter(
         input.now,
         publications,
         input.worktreeExecutionCutoff,
+        undefined,
+        input.skipQueueAgeExpiry,
       );
       if (!decision.stale) {
         if (input.expectedStatus === "queued" && facts?.isInteractionWake) {

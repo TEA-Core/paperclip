@@ -10672,7 +10672,11 @@ export function issueService(
 
       const canClearRun = async (runId: string) => {
         const run = runById.get(runId) ?? null;
-        if (!(await isTerminalOrMissingHeartbeatRun(runId, tx))) return false;
+        if (
+          run &&
+          !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status) &&
+          !(await isTerminalOrMissingHeartbeatRun(runId, tx))
+        ) return false;
         if (
           isExplicitContinuationRetryClaim(issue, run) ||
           await nativeManualAdmissionHoldsExecution(tx as unknown as Db, {

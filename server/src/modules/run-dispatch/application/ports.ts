@@ -42,6 +42,8 @@ export type CancelStaleQueuedRunInput = {
   expectedStatus: "queued" | "running";
   issueId?: string;
   worktreeExecutionCutoff?: Date | null;
+  /** Claim-time validation leaves queue-age expiry to the ordered expiry sweep. */
+  skipQueueAgeExpiry?: boolean;
 };
 
 export type DispatchResolvedInteractionInput<T> = CancelStaleQueuedRunInput & {
