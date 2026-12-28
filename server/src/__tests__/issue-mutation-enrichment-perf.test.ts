@@ -454,11 +454,6 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       const baseExt = await svc.getBaseById(externalIssueId);
       expect((baseExt as Record<string, unknown>)?.externalConversationState).toBeUndefined();
 
-      await request(boardApp)
-        .post(`/api/issues/${internalIssueId}/comments`)
-        .send({ body: "Warmup board comment" })
-        .expect(201);
-
       meter.startLog();
       const extBefore = meter.read();
       const extRes = await request(boardApp)
@@ -492,14 +487,6 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
           taskKey: externalIdentifier,
         });
       });
-
-      meter.startLog();
-      await request(boardApp)
-        .post(`/api/issues/${internalIssueId}/comments`)
-        .send({ body: "Please check internal goal" })
-        .expect(201);
-      const intLog = meter.stopLog();
-      expect(intLog.some((s) => s.sql.includes('left join "agents"'))).toBe(true);
 
       const runsBeforeFault = await freshDb
         .select({ id: heartbeatRuns.id })
@@ -536,6 +523,14 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
         .from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
       expect(runsAfterFault).toHaveLength(runsBeforeFault.length);
+
+      meter.startLog();
+      await request(boardApp)
+        .post(`/api/issues/${internalIssueId}/comments`)
+        .send({ body: "Please check internal goal" })
+        .expect(201);
+      const intLog = meter.stopLog();
+      expect(intLog.some((s) => s.sql.includes('left join "agents"'))).toBe(true);
     } finally {
       meter.uninstall();
       await freshDb.$client.end({ timeout: 1 });

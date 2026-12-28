@@ -189,12 +189,12 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         // No Retry or duplicate message: the existing saved input runs once.
       } else if (action === "message") {
         await page.getByRole("textbox", { name: "editable markdown" }).fill("Please continue the pending follow-up.");
-        const commentPosted = page.waitForResponse(response =>
-          response.request().method() === "POST" &&
-          new URL(response.url()).pathname === `/api/issues/${issue.id}/comments`);
         await page.getByRole("button", { name: "Send", exact: true }).click();
-        const response = await commentPosted;
-        expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
+        await expect.poll(async () => {
+          const comments = await db.select({ body: issueComments.body }).from(issueComments)
+            .where(and(eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "user")));
+          return comments.some(comment => comment.body === "Please continue the pending follow-up.");
+        }, { timeout: 45_000 }).toBe(true);
         await releaseDispatchQuiesce();
       } else if (action === "inbox_retry") {
         // Navigation can cancel the mutation before its request is sent.
@@ -224,6 +224,7 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         // both drive the same server path; only the surface they started from differs.
         // json() asserts the wakeup dispatches (200), so a skipped/withheld admission
         // fails here instead of starving the post-dispatch completion waits.
+        await releaseDispatchQuiesce();
         await json(await request.post(`/api/agents/${agent.id}/wakeup`, {
           data: {
             source: "on_demand",
@@ -232,7 +233,6 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
             failedRunId: sourceRunId,
           },
         }));
-        await releaseDispatchQuiesce();
       }
       // Fork divergence (SUP-12693 done-tier close comment, slice 2c): upstream 9031516a7 posts
       // this reply only when the run finalizes, but the fork fixture closes with a reply-bearing
