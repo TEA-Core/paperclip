@@ -289,11 +289,15 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
     const targetId = randomUUID();
     const subjectId = randomUUID();
     const sourceId = randomUUID();
+    const identifierSeed = parseInt(companyId.replaceAll("-", "").slice(0, 12), 16);
+    const targetIdentifier = `REF-${identifierSeed}`;
+    const subjectIdentifier = `REF-${identifierSeed + 1}`;
+    const sourceIdentifier = `REF-${identifierSeed + 2}`;
     await ctx.db.insert(issues).values([
       {
         id: targetId,
         companyId,
-        identifier: "REF-1",
+        identifier: targetIdentifier,
         title: "Outbound Target",
         status: "todo",
         priority: "medium",
@@ -302,9 +306,9 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: subjectId,
         companyId,
-        identifier: "REF-2",
+        identifier: subjectIdentifier,
         title: "Subject Issue",
-        description: "Depends on REF-1 for setup",
+        description: `Depends on ${targetIdentifier} for setup`,
         status: "todo",
         priority: "medium",
         assigneeUserId: userId,
@@ -313,9 +317,9 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: sourceId,
         companyId,
-        identifier: "REF-3",
+        identifier: sourceIdentifier,
         title: "Inbound Source",
-        description: "Tracks REF-2 progress",
+        description: `Tracks ${subjectIdentifier} progress`,
         status: "todo",
         priority: "medium",
         createdByUserId: userId,
@@ -336,7 +340,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
     expect(patchRes.body.relatedWork.outbound[0].issue.id).toBe(targetId);
     expect(patchRes.body.relatedWork.inbound).toHaveLength(1);
     expect(patchRes.body.relatedWork.inbound[0].issue.id).toBe(sourceId);
-    expect(patchRes.body.referencedIssueIdentifiers).toEqual(["REF-1"]);
+    expect(patchRes.body.referencedIssueIdentifiers).toEqual([targetIdentifier]);
 
     const [commentActivity] = await ctx.db
       .select({ details: activityLog.details })
@@ -351,7 +355,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       .orderBy(desc(activityLog.createdAt))
       .limit(1);
     expect(commentActivity?.details).toMatchObject({
-      currentReferencedIssues: [expect.objectContaining({ id: targetId, identifier: "REF-1" })],
+      currentReferencedIssues: [expect.objectContaining({ id: targetId, identifier: targetIdentifier })],
     });
   });
 
@@ -374,6 +378,9 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
     const endpointId = randomUUID();
     const externalIssueId = randomUUID();
     const internalIssueId = randomUUID();
+    const identifierSeed = parseInt(companyId.replaceAll("-", "").slice(0, 12), 16);
+    const externalIdentifier = `EXT-${identifierSeed}`;
+    const internalIdentifier = `INT-${identifierSeed}`;
     await ctx.db.insert(agents).values({
       id: agentId,
       companyId,
@@ -386,7 +393,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: externalIssueId,
         companyId,
-        identifier: "EXT-1",
+        identifier: externalIdentifier,
         title: "Slack Conversation Issue",
         status: "todo",
         priority: "medium",
@@ -396,7 +403,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: internalIssueId,
         companyId,
-        identifier: "INT-1",
+        identifier: internalIdentifier,
         title: "Internal Issue",
         status: "todo",
         priority: "medium",
@@ -482,7 +489,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
           .limit(1);
         expect(wakeRun?.contextSnapshot).toMatchObject({
           issueId: externalIssueId,
-          taskKey: "EXT-1",
+          taskKey: externalIdentifier,
         });
       });
 
