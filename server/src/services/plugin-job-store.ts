@@ -49,6 +49,9 @@ import { notFound } from "../errors.js";
  * the domain type (`"active" | "paused" | "failed"`).
  */
 type JobDefinitionStatus = PluginJobRecord["status"];
+function clampPluginJobDurationMs(durationMs: number): number {
+  return Math.min(2_147_483_647, Math.max(0, durationMs));
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -429,7 +432,7 @@ export function pluginJobStore(db: PluginJobDatabase) {
           .set({
             status: input.status,
             error: input.error ?? null,
-            durationMs: input.durationMs ?? null,
+            durationMs: input.durationMs == null ? null : clampPluginJobDurationMs(input.durationMs),
             finishedAt: new Date(),
           })
           .where(eq(pluginJobRuns.id, runId));

@@ -556,6 +556,57 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(allRuns[0]!.logs).toContain(`[controller:${currentControllerBootId()}]`);
   });
 
+  it("clamps durations for recovered runs older than the integer column range", async () => {
+    const deadBootId = randomUUID();
+    const durationStartedAt = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    await db.insert(controllerInstances).values({
+      bootId: deadBootId,
+      processSpace: "test-old-dead-space",
+      pid: 999_990,
+      leaseExpiresAt: sql`now() - interval '30 days'`,
+      stoppedAt: sql`now() - interval '29 days'`,
+    });
+    try {
+      const row = await due("old-stranded");
+      const [stranded] = await db.insert(pluginJobRuns).values({
+        jobId: row.id,
+        pluginId,
+        trigger: "schedule",
+        status: "running",
+        createdAt: durationStartedAt,
+        startedAt: durationStartedAt,
+        logs: [`[controller:${deadBootId}]`],
+      }).returning();
+
+      await start();
+      await completed(2);
+
+      const recovered = (await runs()).find(run => run.id === stranded!.id);
+      expect(recovered).toMatchObject({
+        status: "failed",
+        error: "Plugin job owner terminated before completion",
+        durationMs: 2_147_483_647,
+      });
+      expect(rpc).toHaveBeenCalledOnce();
+    } finally {
+      await db.delete(controllerInstances).where(eq(controllerInstances.bootId, deadBootId));
+    }
+  });
+
+  it.each(["succeeded", "failed", "cancelled"] as const)("stores in-range durations unchanged and clamps the rest for %s runs", async (status) => {
+    const row = await job("duration-range");
+    const store = pluginJobStore(db);
+    for (const [input, stored] of [
+      [undefined, null], [null, null],
+      [-3_600_000, 0], [0, 0], [1_500, 1_500],
+      [2_147_483_647, 2_147_483_647], [2_147_483_648, 2_147_483_647],
+    ] as const) {
+      const run = await store.createRun({ jobId: row.id, pluginId, companyId, trigger: "manual" });
+      await store.completeRun(run.id, { status, durationMs: input });
+      expect(await store.getRunById(run.id)).toMatchObject({ status, durationMs: stored });
+    }
+  });
+
   it("recovers a stranded running job run from a stopped/fenced controller and dispatches the due tick", async () => {
     const deadBootId = randomUUID();
     const fencedBootId = randomUUID();
