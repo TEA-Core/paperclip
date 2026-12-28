@@ -264,5 +264,4 @@ describe("propose-pull-request index timestamp handling", () => {
     },
     30_000,
   );
-
 });
