@@ -65,6 +65,7 @@ async function createRacySameSizeFixture() {
   const waitMs = (pinnedSecond + 1) * 1000 + 50 - Date.now();
   if (waitMs > 0) {
     // Executor form: the server tsconfig lib predates Promise.withResolvers.
+    // test-budget:allow-sleep: real filesystem mtimes must pass the pinned index second.
     await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
   }
   return { dir, baseSha };
