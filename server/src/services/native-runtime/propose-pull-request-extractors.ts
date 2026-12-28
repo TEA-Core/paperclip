@@ -217,7 +217,7 @@ export async function extractLocalWorkspaceGitPatch(input: {
       // The copy succeeded but its time cannot be set: never stage with
       // that copy, and do not fall back to an empty index for it. The
       // missing-or-uncopyable-index fallback above stays as it is.
-      await rm(tmpIndex, { force: true }).catch(() => undefined);
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
       throw unprocessable(
         "Could not preserve the git index timestamp for the pull request patch; refusing to stage with an unverified copy.",
       );
