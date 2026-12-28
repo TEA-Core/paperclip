@@ -198,7 +198,6 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         await releaseDispatchQuiesce();
       } else if (action === "inbox_retry") {
         // Navigation can cancel the mutation before its request is sent.
-        await releaseDispatchQuiesce();
         const [response] = await Promise.all([
           page.waitForResponse((response) => {
             const request = response.request();
@@ -209,6 +208,7 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
           page.getByRole("button", { name: "Retry", exact: true }).click(),
         ]);
         expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
+        await releaseDispatchQuiesce();
         await page.goto(taskUrl);
       } else {
         // SUP-17740 (server-path drive, exec-CTO b4441ea3 §2): instead of waiting for and
@@ -224,7 +224,6 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         // both drive the same server path; only the surface they started from differs.
         // json() asserts the wakeup dispatches (200), so a skipped/withheld admission
         // fails here instead of starving the post-dispatch completion waits.
-        await releaseDispatchQuiesce();
         await json(await request.post(`/api/agents/${agent.id}/wakeup`, {
           data: {
             source: "on_demand",
@@ -233,6 +232,7 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
             failedRunId: sourceRunId,
           },
         }));
+        await releaseDispatchQuiesce();
       }
       // Fork divergence (SUP-12693 done-tier close comment, slice 2c): upstream 9031516a7 posts
       // this reply only when the run finalizes, but the fork fixture closes with a reply-bearing
