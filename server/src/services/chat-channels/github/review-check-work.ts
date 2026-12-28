@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gt, or, sql } from "drizzle-orm";
-import { chatActions, chatEndpointLeases, chatGitHubReviews, type Db } from "@paperclipai/db";
+import { chatActions, chatEndpointLeases, chatGitHubReviews, issues, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
@@ -62,15 +62,26 @@ export function registerGitHubReviewCheckWork(
     if (!scope && !cursor && actionId) {
       return reviewCheckActionByIdStatement(db).execute({ actionId });
     }
+    let issueReviews: Map<string, typeof chatGitHubReviews.$inferSelect> | undefined;
     if (scope?.issueId && !actionId) {
-      const review = await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews).where(and(
+      const [issue] = await db.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.companyId, scope.companyId),
+        eq(issues.id, scope.issueId),
+      )).limit(1);
+      if (!issue) return [];
+      const reviews = await db.select().from(chatGitHubReviews).where(and(
         eq(chatGitHubReviews.companyId, scope.companyId),
         eq(chatGitHubReviews.issueId, scope.issueId),
         scope.endpointId ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
         scope.repositoryId ? eq(chatGitHubReviews.repositoryId, scope.repositoryId) : undefined,
         scope.number ? eq(chatGitHubReviews.pullNumber, scope.number) : undefined,
-      )).limit(1);
-      if (review.length === 0) return [];
+      )).orderBy(desc(chatGitHubReviews.createdAt));
+      if (reviews.length === 0) return [];
+      issueReviews = new Map();
+      for (const review of reviews) {
+        const key = `${review.endpointId}\0${review.repositoryId}\0${review.pullNumber}\0${review.headSha}`;
+        if (!issueReviews.has(key)) issueReviews.set(key, review);
+      }
     }
     const query = db.select({ action: chatActions, reviewIssueId: reviewIssueIdSql, leaseExpiresAt: leaseExpiresAtSql })
       .from(chatActions).where(and(sql`${chatActions.kind} = 'github_review_check'`,
@@ -83,6 +94,13 @@ export function registerGitHubReviewCheckWork(
       cursor ? gt(chatActions.id, cursor) : undefined, actionId ? eq(chatActions.id, actionId) : undefined,
     )).orderBy(asc(chatActions.id)).limit(100);
     const rows = await query;
+    if (issueReviews) return rows.map(row => {
+      const event = row.action.payload.event as GitHubReviewEventContext;
+      return {
+        ...row,
+        latestReview: issueReviews.get(`${row.action.endpointId}\0${event.repositoryId}\0${event.pullNumber}\0${event.headSha}`),
+      };
+    });
     if (!scope?.issueId || rows.length === 0) return rows;
     const reviewKeys = new Map(rows.map(row => {
       const event = row.action.payload.event as GitHubReviewEventContext;
