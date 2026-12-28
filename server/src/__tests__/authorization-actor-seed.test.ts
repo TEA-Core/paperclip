@@ -88,6 +88,47 @@ describe("actor authorization seed TTL and response-start cleanup", () => {
     }
   });
 
+  it("does not read a seeded agent through a distinct database handle", () => {
+    const seededDb = {};
+    const distinctDb = {};
+    const actor = { type: "agent", agentId: "agent-4", companyId: "company-1", runId: "run-4" };
+    seedActorAuthorizationContext(actor, {
+      db: seededDb,
+      agent: {
+        id: "agent-4",
+        companyId: "company-1",
+        role: "engineer",
+        status: "running",
+        reportsTo: null,
+        permissions: {},
+      },
+    });
+
+    expect(readSeededActorAgent(actor, seededDb, "agent-4")).toMatchObject({ id: "agent-4" });
+    expect(readSeededActorAgent(actor, distinctDb, "agent-4")).toBeUndefined();
+  });
+
+  it("does not read a seeded run policy through a distinct database handle", () => {
+    const seededDb = {};
+    const distinctDb = {};
+    const actor = { type: "agent", agentId: "agent-5", companyId: "company-1", runId: "run-5" };
+    seedActorAuthorizationContext(actor, {
+      db: seededDb,
+      runPolicy: {
+        runId: "run-5",
+        companyId: "company-1",
+        agentId: "agent-5",
+        executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET },
+      },
+    });
+
+    expect(readSeededActorRunPolicy(actor, seededDb, "run-5", "company-1", "agent-5")).toEqual({
+      companyId: "company-1",
+      executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET },
+    });
+    expect(readSeededActorRunPolicy(actor, distinctDb, "run-5", "company-1", "agent-5")).toBeUndefined();
+  });
+
   it("clears seeded actor context as soon as response starts before close", async () => {
     const fakeDb = {};
     const app = express();

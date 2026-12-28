@@ -95,6 +95,17 @@ describe("InlineEditor restoring a draft after a reload", () => {
     expect(container.textContent).toBe("Their title");
   });
 
+  it("validates a restored draft when the cached title is already fresh", async () => {
+    serverTitle = "Their title";
+    await render("Their title");
+    await settle();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(serverTitle).toBe("Their title");
+    expect(textarea()?.value).toBe("My title");
+    expect(textarea()?.getAttribute("aria-invalid")).toBe("true");
+    expect(localStorage.getItem(STORAGE_KEY)).not.toBeNull();
+  });
+
   it("keeps an offline draft open until it can be saved", async () => {
     serverTitle = "Old title";
     let offline = true;
