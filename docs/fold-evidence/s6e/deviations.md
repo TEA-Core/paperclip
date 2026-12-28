@@ -60,7 +60,7 @@ Pinned through PR 1493 carrier commit `a29228db685ef1e66ee2576cc910718167f3fc91`
 
 ## Resolved upstream follow-up
 
-**Owner: Native Runtime.** The index-copy timestamp fault identified during this fold is fixed in `server/src/services/native-runtime/propose-pull-request-extractors.ts`, with a same-size/same-second regression in `propose-pull-request-extractors.test.ts`. The original 15/15 reproduction and 0/15 timestamp-preserved control remain recorded in the assurance evidence. No remote issue was opened during the earlier local-only no-push gate.
+**Owner: Native Runtime.** The index-copy timestamp fault identified during this fold is fixed in `server/src/services/native-runtime/propose-pull-request-extractors.ts` by stamping the copied index with the constant second 1 (local `utimes`, remote `touch`), so git re-reads every entry instead of trusting copied stat data. The regression in `propose-pull-request-extractors.test.ts` covers racy same-size edits, a second-1 file, a negative fractional mtime, the delayed write, and the refused write with cleanup. File mtime exactly 0 with ctime distrusted stays undetected, as on base. No remote issue was opened during the earlier local-only no-push gate.
 
 ## Generated and protected state
 

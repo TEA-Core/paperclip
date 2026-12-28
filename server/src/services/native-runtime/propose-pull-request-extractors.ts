@@ -193,27 +193,24 @@ export async function extractLocalWorkspaceGitPatch(input: {
 
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-index-"));
   const tmpIndex = path.join(tmpDir, "index");
-  let copiedSecond: bigint | null = null;
+  let copiedIndex = false;
   try {
     const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
     const resolvedIndex = path.isAbsolute(indexPath) ? indexPath : path.resolve(repoDir, indexPath);
-    const indexStat = await stat(resolvedIndex, { bigint: true }).catch(() => null);
+    const indexStat = await stat(resolvedIndex).catch(() => null);
     if (indexStat?.isFile()) {
       await copyFile(resolvedIndex, tmpIndex);
-      // Floor the exact source nanoseconds to a whole second. Node rounds
-      // Stats.mtime to the nearest millisecond, which can push a fractional
-      // second past the entry it must match; the floored copy is never later
-      // than the source and stays in the entry's second, so the edit is
-      // re-hashed instead of missed.
-      copiedSecond = indexStat.mtimeNs / 1_000_000_000n;
+      copiedIndex = true;
     }
   } catch {
   }
   try {
-    if (copiedSecond !== null) {
+    if (copiedIndex) {
       try {
-        const second = Number(copiedSecond);
-        await utimes(tmpIndex, second, second);
+        // Stamp the copy with second 1: git treats every entry as racily
+        // clean and re-reads content. Second 0 disables the check, so a
+        // zero stamp would hide edits instead.
+        await utimes(tmpIndex, 1, 1);
       } catch {
         // The copy succeeded but its time cannot be set: never stage with
         // that copy, and do not fall back to an empty index for it. The
@@ -287,7 +284,7 @@ const REMOTE_EXTRACT_SHELL = [
   'TMPD=$(mktemp -d "${TMPDIR:-/tmp}/paperclip-pr-index-XXXXXX")',
   'trap \'rm -rf "$TMPD"\' EXIT',
   'IDX=$(run_git rev-parse --git-path index 2>/dev/null || true)',
-  'if [ -n "$IDX" ] && [ -f "$IDX" ]; then cp -p "$IDX" "$TMPD/index"; fi',
+  'if [ -n "$IDX" ] && [ -f "$IDX" ]; then cp "$IDX" "$TMPD/index"; TZ=UTC0 touch -t 197001010000.01 "$TMPD/index"; fi',
   'export GIT_INDEX_FILE="$TMPD/index"',
   "run_git add -A",
   'run_git diff --cached --no-ext-diff --no-textconv --numstat -z "$BASE_SHA" | head -c "$LIMIT" > "$TMPD/numstat"',

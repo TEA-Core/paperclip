@@ -54,22 +54,19 @@ function gitEnv(home: string): Record<string, string> {
 }
 
 /**
- * Builds a fixture where same-size worktree edits share their mtime second
- * with the staged index entries, at a fractional second that rounds up at
- * millisecond precision (.9999). Git's racy-clean check only re-hashes such
- * files when the index it reads matches the entry second, so a copy that
- * rounds the timestamp up hides the edit. The index and file atimes are
- * pinned independently newer, so atime can never stand in for mtime. One
- * tracked file is also git-ignored: without the copied index, staging starts
+ * Builds a fixture with same-size worktree edits sharing their mtime second
+ * with the staged index entries. The extractor stamps its index copy with
+ * second 1, so git treats every entry as racily clean and re-reads content.
+ * One tracked file is git-ignored: without the copied index, staging starts
  * from an empty index where the ignored file looks untracked and is skipped,
- * so the patch presents it as deleted. That ignored file and the index
- * itself are mode 0444, so the copy guard must test readability, not
- * writability. The clock is advanced past the pinned second before
- * extraction, and the index ctime is refreshed there too, so the outcome
- * does not depend on winning a timing race. Git also compares ctime, which
- * cannot be pinned; the fixture disables ctime trust so only the mtime/size
- * path under test decides. That matches the production race, where the edit
- * lands in the same second as the index write and ctime agrees.
+ * so the patch presents it as deleted. The ignored file is mode 0444.
+ * Vintage (1.5) and negative (-0.25) mtimes pin stamp-logic rows that no
+ * later stamp may miss. The clock is advanced past the pinned second before
+ * extraction so the outcome does not depend on winning a timing race. Git
+ * also compares ctime, which cannot be pinned; the fixture disables ctime
+ * trust so only the mtime/size path under test decides. That matches the
+ * production race, where the edit lands in the same second as the index
+ * write and ctime agrees.
  */
 async function createRacySameSizeFixture() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-index-race-"));
@@ -78,37 +75,44 @@ async function createRacySameSizeFixture() {
   await git(["config", "core.trustctime", "false"]);
   const answerPath = path.join(dir, "answer.txt");
   const ignoredPath = path.join(dir, "ignored.txt");
-  const indexPath = path.join(dir, ".git", "index");
+  const vintagePath = path.join(dir, "vintage.txt");
+  const negPath = path.join(dir, "neg.txt");
   const before = "export const answer = 41;\n";
   const after = "export const answer = 42;\n";
   const ignoredBefore = "export const ignored = 41;\n";
   const ignoredAfter = "export const ignored = 42;\n";
+  const vintageBefore = "export const vintage = 41;\n";
+  const vintageAfter = "export const vintage = 42;\n";
+  const negBefore = "export const neg = 41;\n";
+  const negAfter = "export const neg = 42;\n";
   expect(before.length).toBe(after.length);
   expect(ignoredBefore.length).toBe(ignoredAfter.length);
+  expect(vintageBefore.length).toBe(vintageAfter.length);
+  expect(negBefore.length).toBe(negAfter.length);
   await writeFile(answerPath, before);
   await writeFile(ignoredPath, ignoredBefore);
+  await writeFile(vintagePath, vintageBefore);
+  await writeFile(negPath, negBefore);
   await writeFile(path.join(dir, ".gitignore"), "ignored.txt\n");
 
   const pinnedSecond = Math.floor(Date.now() / 1000);
-  const frac = pinnedSecond + 0.9999;
-  const later = pinnedSecond + 60;
-  await utimes(answerPath, later, frac);
-  await utimes(ignoredPath, later, frac);
+  await utimes(answerPath, pinnedSecond, pinnedSecond);
+  await utimes(ignoredPath, pinnedSecond, pinnedSecond);
+  await utimes(vintagePath, 1.5, 1.5);
+  await utimes(negPath, -0.25, -0.25);
   await git(["add", "-A"]);
   await git(["add", "-f", "ignored.txt"]);
   await git(["commit", "-m", "initial commit"]);
   const baseSha = (await git(["rev-parse", "HEAD"])).stdout.trim();
-  // Keep the index mtime in the same second as the staged entries,
-  // mirroring an index written alongside the staged files (git records the
-  // index mtime from the index file itself when deciding what is racily
-  // clean).
-  await utimes(indexPath, later, frac);
   await writeFile(answerPath, after);
   await writeFile(ignoredPath, ignoredAfter);
-  await utimes(answerPath, later, frac);
-  await utimes(ignoredPath, later, frac);
+  await writeFile(vintagePath, vintageAfter);
+  await writeFile(negPath, negAfter);
+  await utimes(answerPath, pinnedSecond, pinnedSecond);
+  await utimes(ignoredPath, pinnedSecond, pinnedSecond);
+  await utimes(vintagePath, 1.5, 1.5);
+  await utimes(negPath, -0.25, -0.25);
   await chmod(ignoredPath, 0o444);
-  await chmod(indexPath, 0o444);
   // A fresh index copy must land strictly after the pinned second for the
   // racy entries to look clean. This needs a genuine delay: git compares real
   // filesystem mtimes, so fake timers cannot substitute; the sleep only
@@ -119,9 +123,6 @@ async function createRacySameSizeFixture() {
     // test-budget:allow-sleep: real filesystem mtimes must pass the pinned index second.
     await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
   }
-  // Refresh the index ctime past the pinned second while keeping its mtime,
-  // so a copied mtime taken from ctime is detectably wrong.
-  await utimes(indexPath, later + 60, frac);
   return { dir, baseSha };
 }
 
@@ -177,11 +178,13 @@ function sortedFileRows(result: ExtractedWorkspaceGitPatch) {
 const EXPECTED_ROWS = [
   { path: "answer.txt", additions: 1, deletions: 1, mode: "100644" },
   { path: "ignored.txt", additions: 1, deletions: 1, mode: "100644" },
+  { path: "neg.txt", additions: 1, deletions: 1, mode: "100644" },
+  { path: "vintage.txt", additions: 1, deletions: 1, mode: "100644" },
 ];
 
 describe("propose-pull-request index timestamp handling", () => {
   it(
-    "local extractor detects fractional same-size edits with an independent newer atime",
+    "local extractor detects same-size edits with a stamped index copy",
     async () => {
       const { dir, baseSha } = await createRacySameSizeFixture();
       try {
@@ -190,6 +193,8 @@ describe("propose-pull-request index timestamp handling", () => {
         expect(sortedFileRows(result)).toEqual(EXPECTED_ROWS);
         expect(result.patch).toContain("answer = 42;");
         expect(result.patch).toContain("ignored = 42;");
+        expect(result.patch).toContain("vintage = 42;");
+        expect(result.patch).toContain("neg = 42;");
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -198,7 +203,7 @@ describe("propose-pull-request index timestamp handling", () => {
   );
 
   it(
-    "remote shell extractor detects fractional same-size edits with an independent newer atime",
+    "remote shell extractor detects same-size edits with a stamped index copy",
     async () => {
       const { dir, baseSha } = await createRacySameSizeFixture();
       try {
@@ -208,6 +213,8 @@ describe("propose-pull-request index timestamp handling", () => {
         expect(sortedFileRows(result)).toEqual(EXPECTED_ROWS);
         expect(result.patch).toContain("answer = 42;");
         expect(result.patch).toContain("ignored = 42;");
+        expect(result.patch).toContain("vintage = 42;");
+        expect(result.patch).toContain("neg = 42;");
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -257,4 +264,5 @@ describe("propose-pull-request index timestamp handling", () => {
     },
     30_000,
   );
+
 });
