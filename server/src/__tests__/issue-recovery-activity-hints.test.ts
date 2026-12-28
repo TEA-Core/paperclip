@@ -1,7 +1,7 @@
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { setImmediate as immediate } from "node:timers/promises";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { trimWorkSignalStack, workSignalDebug } from "@paperclipai/db/work-signal-debug";
@@ -127,7 +127,7 @@ describeIssueRecovery("recovery checks while runs are active in a staging-shaped
     events.length = 0;
     const counts = async () => {
       const [runs] = await state.db.select({ finished: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'succeeded')::int`,
-        failed: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'failed')::int`, all: sql<number>`count(*)::int` })
+        all: sql<number>`count(*)::int` })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.runtimeMode, "legacy")));
       const [events] = await state.db.select({ n: sql<number>`count(*)::int` }).from(heartbeatRunEvents)
         .where(eq(heartbeatRunEvents.companyId, f.companyId));
@@ -181,8 +181,11 @@ describeIssueRecovery("recovery checks while runs are active in a staging-shaped
     const after = state.meter.read();
     if (measuring) tally(state.meter.stopLog());
     const workAfter = await counts();
+    const [measuredFailures] = await state.db.select({ n: sql<number>`count(*)::int` }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
+        eq(heartbeatRuns.status, "failed"), gte(heartbeatRuns.createdAt, new Date(startedAt))));
     const work = { started: workAfter.all - workBefore.all, finished: workAfter.finished - workBefore.finished,
-      failed: workAfter.failed - workBefore.failed, events: workAfter.events - workBefore.events,
+      failed: measuredFailures!.n, events: workAfter.events - workBefore.events,
       agentComments: workAfter.agentComments - workBefore.agentComments };
     const summary = { ...summarize(events, seconds), seconds, work,
       statementsPerSecond: Number(((after.statements - before.statements) / seconds).toFixed(1)),
