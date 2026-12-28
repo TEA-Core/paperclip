@@ -189,15 +189,24 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         // No Retry or duplicate message: the existing saved input runs once.
       } else if (action === "message") {
         await page.getByRole("textbox", { name: "editable markdown" }).fill("Please continue the pending follow-up.");
+        await page.route((url) => url.pathname === `/api/issues/${issue.id}/comments`, async route => {
+          if (route.request().method() !== "POST") return route.continue();
+          await releaseDispatchQuiesce();
+          await route.continue();
+        }, { times: 1 });
         const commentPosted = page.waitForResponse(response =>
           response.request().method() === "POST" &&
           new URL(response.url()).pathname === `/api/issues/${issue.id}/comments`);
         await page.getByRole("button", { name: "Send", exact: true }).click();
         const response = await commentPosted;
         expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
-        await releaseDispatchQuiesce();
       } else if (action === "inbox_retry") {
         // Navigation can cancel the mutation before its request is sent.
+        await page.route((url) => url.pathname.endsWith(`/issues/${issue.id}/retry`), async route => {
+          if (route.request().method() !== "POST") return route.continue();
+          await releaseDispatchQuiesce();
+          await route.continue();
+        }, { times: 1 });
         const [response] = await Promise.all([
           page.waitForResponse((response) => {
             const request = response.request();
@@ -208,7 +217,6 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
           page.getByRole("button", { name: "Retry", exact: true }).click(),
         ]);
         expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
-        await releaseDispatchQuiesce();
         await page.goto(taskUrl);
       } else {
         // SUP-17740 (server-path drive, exec-CTO b4441ea3 §2): instead of waiting for and
@@ -224,15 +232,25 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         // both drive the same server path; only the surface they started from differs.
         // json() asserts the wakeup dispatches (200), so a skipped/withheld admission
         // fails here instead of starving the post-dispatch completion waits.
-        await json(await request.post(`/api/agents/${agent.id}/wakeup`, {
-          data: {
-            source: "on_demand",
-            triggerDetail: "manual",
-            reason: "retry_failed_run",
-            failedRunId: sourceRunId,
-          },
-        }));
-        await releaseDispatchQuiesce();
+        await page.route((url) => url.pathname === `/api/agents/${agent.id}/wakeup`, async route => {
+          if (route.request().method() !== "POST") return route.continue();
+          await releaseDispatchQuiesce();
+          await route.continue();
+        }, { times: 1 });
+        const wake = await page.evaluate(async ({ agentId, sourceRunId }) => {
+          const response = await fetch(`/api/agents/${agentId}/wakeup`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              source: "on_demand",
+              triggerDetail: "manual",
+              reason: "retry_failed_run",
+              failedRunId: sourceRunId,
+            }),
+          });
+          return { ok: response.ok, status: response.status, body: await response.text() };
+        }, { agentId: agent.id, sourceRunId });
+        expect(wake.ok, `${wake.status} ${wake.body}`).toBe(true);
       }
       // Fork divergence (SUP-12693 done-tier close comment, slice 2c): upstream 9031516a7 posts
       // this reply only when the run finalizes, but the fork fixture closes with a reply-bearing

@@ -144,7 +144,7 @@ describe.skipIf(!support.supported)("warm agent directory handoff shared-lock se
 
     const realRename = fs.rename.bind(fs);
     vi.spyOn(fs, "rename").mockImplementation(async (oldPath, newPath) => {
-      if (String(oldPath).endsWith(".next")) {
+      if (path.basename(String(newPath)) === "owner.json") {
         handoffInsideTx();
         await handoffRelease;
       }
@@ -175,33 +175,29 @@ describe.skipIf(!support.supported)("warm agent directory handoff shared-lock se
       },
     );
 
-    // Deterministically wait until PostgreSQL reports the canonical writer blocked
-    // on the `agents` tuple/transaction lock held FOR SHARE by the warm handoff.
-    const deadline = Date.now() + 5_000;
-    let writerBlockedInPg = false;
-    while (Date.now() < deadline) {
-      const [row] = await db.execute<{ waiting: number }>(sql`
-        select count(*)::int as waiting
-        from pg_locks l
-        join pg_stat_activity a on a.pid = l.pid
-        where not l.granted
-          and a.datname = current_database()
-          and a.query ilike '%from "agents"%'
-          and (
-            (l.relation = 'agents'::regclass and l.database = (select oid from pg_database where datname = current_database()))
-            or l.locktype = 'transactionid'
-          )
-      `);
-      if (Number(row?.waiting ?? 0) > 0) {
-        writerBlockedInPg = true;
-        break;
+    try {
+      // The writer may first wait in authorization or on the agents row itself;
+      // either way its transaction must be blocked by the paused handoff.
+      const deadline = Date.now() + 5_000;
+      let writerBlockedInPg = false;
+      while (Date.now() < deadline) {
+        const [row] = await db.execute<{ waiting: number }>(sql`
+          select count(*)::int as waiting
+          from pg_stat_activity a
+          where a.datname = current_database()
+            and cardinality(pg_blocking_pids(a.pid)) > 0
+        `);
+        if (Number(row?.waiting ?? 0) > 0) {
+          writerBlockedInPg = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(writerBlockedInPg).toBe(true);
+      expect(writerEntered).toBe(false);
+    } finally {
+      releaseHandoff();
     }
-    expect(writerBlockedInPg).toBe(true);
-    expect(writerEntered).toBe(false);
-
-    releaseHandoff();
     const [successor, writerResult] = await Promise.all([
       handoffPromise,
       writerPromise,

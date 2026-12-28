@@ -279,7 +279,7 @@ describePostgres("session advisory locks on direct Postgres", () => {
     expect(await inspectAdvisoryLockHolder(finalizationKey)).toHaveLength(0);
   });
 
-  it("holds withExecutionWorkspaceLifecycleLock outside any transaction", async () => {
+  it("holds withExecutionWorkspaceLifecycleLock in its owning transaction", async () => {
     const workspaceId = randomUUID();
     const key = `execution_workspace_lifecycle:${workspaceId}`;
     let entered!: () => void;
@@ -297,7 +297,7 @@ describePostgres("session advisory locks on direct Postgres", () => {
     try {
       const holders = await inspectAdvisoryLockHolder(key);
       expect(holders).toHaveLength(1);
-      expect(holders[0]!.state).toBe("idle");
+      expect(holders[0]!.state).toBe("idle in transaction");
       expect(holders[0]!.backend_xid).toBeNull();
       expect(holders[0]!.backend_xmin).toBeNull();
     } finally {

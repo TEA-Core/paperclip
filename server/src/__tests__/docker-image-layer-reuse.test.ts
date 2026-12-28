@@ -153,7 +153,7 @@ it("checks that the managed plugin runtime loader resolves from the production i
   expect(check).toContain("/out/paperclip-runner-build-inputs.json");
   expect(appVerify.indexOf("resolveBundledPluginRuntimeLoader")).toBeGreaterThan(app);
   expect(copiesFrom(stageBody("production"), "production-app-verify")).toEqual([
-    "COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /out/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json",
+    "COPY --link --chown=0:0 --chmod=go-w --from=production-app-verify /out/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json",
   ]);
 });
 
@@ -267,13 +267,13 @@ it("executes the combined production-app-verify shell check and fails closed on 
   expect(badCli.stampWritten).toBe(false);
 });
 
-it("avoids RUN and non-linked COPY after entrypoint setup in production so cached multi-GB layers stay lazy", () => {
+it("avoids RUN and non-linked COPY after provider-pack setup in production so cached multi-GB layers stay lazy", () => {
   const production = stageBody("production");
-  const entrypoint = production.indexOf("RUN chmod +x /usr/local/bin/docker-entrypoint.sh");
-  expect(entrypoint).toBeGreaterThanOrEqual(0);
-  const afterEntrypoint = production.slice(production.indexOf("\n", entrypoint) + 1);
-  expect(instructions(afterEntrypoint, "RUN")).toEqual([]);
-  const postCopies = instructions(afterEntrypoint, "COPY");
+  const providerPack = production.indexOf("--from=runner-provider-pack");
+  expect(providerPack).toBeGreaterThanOrEqual(0);
+  const afterProviderPack = production.slice(production.lastIndexOf("\n", providerPack) + 1);
+  expect(instructions(afterProviderPack, "RUN")).toEqual([]);
+  const postCopies = instructions(afterProviderPack, "COPY");
   expect(postCopies.length).toBeGreaterThan(0);
   for (const copy of postCopies) {
     expect(copy, `post-entrypoint copy must use --link: ${copy}`).toContain("--link");

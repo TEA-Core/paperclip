@@ -9,8 +9,10 @@ import {
   agents,
   companies,
   completionContracts,
+  closeHealthDb,
   createDb,
   heartbeatRuns,
+  healthDb,
   issueRecoveryActions,
   issues,
   nativeRunFinalizations,
@@ -304,6 +306,7 @@ describe("heartbeat_runs and native_run_finalizations scan performance", () => {
   }, 45_000);
 
   afterAll(async () => {
+    await closeHealthDb(db, 0);
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
   });
@@ -574,7 +577,8 @@ describe("heartbeat_runs and native_run_finalizations scan performance", () => {
         }),
       );
 
-      const { queries: healthQueries } = await captureClientQueries(db, async () => {
+      const probeDb = healthDb(db);
+      const { queries: healthQueries } = await captureClientQueries(probeDb, async () => {
         const res = await request(app)
           .get("/health")
           .set("X-Paperclip-Dev-Server-Status-Token", "perf-health-token");
@@ -591,8 +595,8 @@ describe("heartbeat_runs and native_run_finalizations scan performance", () => {
 
       // Repeat /health call must not rebuild a heartbeat_runs select AST
       const selectTables: unknown[] = [];
-      const origSelect = db.select.bind(db);
-      const healthSelectSpy = vi.spyOn(db, "select").mockImplementation((...args: Parameters<typeof db.select>) => {
+      const origSelect = probeDb.select.bind(probeDb);
+      const healthSelectSpy = vi.spyOn(probeDb, "select").mockImplementation((...args: Parameters<typeof probeDb.select>) => {
         const builder = origSelect(...args);
         const origFrom = builder.from.bind(builder);
         builder.from = ((table: unknown) => {
