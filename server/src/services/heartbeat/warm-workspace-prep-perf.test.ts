@@ -176,10 +176,12 @@ const support = await getEmbeddedPostgresTestSupport();
       const lifecycleResult = await withExecutionWorkspaceLifecycleLock(db, first.id, async () => "locked");
       const lifecycleSql = meter!.stopLog().map((entry) => entry.sql);
       expect(lifecycleResult).toBe("locked");
-      expect(lifecycleSql).toHaveLength(2);
+      expect(lifecycleSql).toHaveLength(4);
       expect(lifecycleSql[0]).toContain("pg_advisory_lock");
       expect(lifecycleSql[0]).toContain("idle_session_timeout");
-      expect(lifecycleSql[1]).toContain("pg_advisory_unlock");
+      expect(lifecycleSql[1]).toBe("begin");
+      expect(lifecycleSql[2]).toBe("commit");
+      expect(lifecycleSql[3]).toContain("pg_advisory_unlock");
 
       meter!.startLog();
       const sourceResult = await withWorkspaceSourceLocks(

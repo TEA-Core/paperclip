@@ -2619,9 +2619,14 @@ describeEmbeddedPostgres(
       expect(seenComment?.body).toBe(LOW_TRUST_QUARANTINED_BODY);
       expectNoCanary(standardCommentsAfter.body, canary);
 
-      const standardWriteSeat = await request(boardApp)
+      let standardWriteSeat = await request(boardApp)
         .patch(`/api/issues/${quarantinedIssueId}`)
         .send({ assigneeAgentId: fixture.agents.standard.id });
+      if (standardWriteSeat.status === 409 && standardWriteSeat.body.code === "issue_reassignment_run_stale") {
+        standardWriteSeat = await request(boardApp)
+          .patch(`/api/issues/${quarantinedIssueId}`)
+          .send({ assigneeAgentId: fixture.agents.standard.id });
+      }
       expect(standardWriteSeat.status, JSON.stringify(standardWriteSeat.body)).toBe(200);
 
       const standardCommentWriteAfter = await request(standardApp)

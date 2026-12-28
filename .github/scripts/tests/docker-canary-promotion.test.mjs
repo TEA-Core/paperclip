@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const workflow = readFileSync(new URL("../../workflows/docker.yml", import.meta.url), "utf8");
-const job = workflow.split("  promote_canary_channel:\n")[1];
+const job = workflow.split("  promote_canary_channel:\n")[1].split("\n  docker-build-assert:\n")[0];
 const script = job.split("        run: |\n")[1].split("\n").map(line => line.replace(/^ {10}/, "")).join("\n");
 const sha = "a".repeat(40);
 
@@ -106,7 +106,7 @@ fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(process.argv.slice(2)) 
     assert.equal(readFileSync(ghOut, "utf8").trim(), `deferred_tags=["ghcr.io/paperclipai/paperclip:sha-aaaaaaa"]`);
     const earlyCalls = readFileSync(callsLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(earlyCalls, [[
-      "buildx", "imagetools", "create",
+      "buildx", "imagetools", "create", "--prefer-index=false",
       "-t", `ghcr.io/paperclipai/paperclip:sha-${sha}`,
       `ghcr.io/paperclipai/paperclip@sha256:${legA}`,
       `ghcr.io/paperclipai/paperclip@sha256:${legB}`,
@@ -129,7 +129,7 @@ fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(process.argv.slice(2)) 
     assert.equal(promoteRes.status, 0, promoteRes.stderr);
     const promoteCalls = readFileSync(callsLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(promoteCalls, [[
-      "buildx", "imagetools", "create",
+      "buildx", "imagetools", "create", "--prefer-index=false",
       "-t", "ghcr.io/paperclipai/paperclip:sha-aaaaaaa",
       `ghcr.io/paperclipai/paperclip@${standardDigest}`,
     ]]);
@@ -161,7 +161,7 @@ fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(process.argv.slice(2)) 
     assert.equal(readFileSync(ghOut, "utf8").trim(), "deferred_tags=[]");
     const tagCalls = readFileSync(callsLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(tagCalls, [[
-      "buildx", "imagetools", "create",
+      "buildx", "imagetools", "create", "--prefer-index=false",
       "-t", "ghcr.io/paperclipai/paperclip:1.2.3",
       "-t", "ghcr.io/paperclipai/paperclip:latest",
       "-t", "ghcr.io/paperclipai/paperclip:sha-aaaaaaa",
