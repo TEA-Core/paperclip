@@ -193,21 +193,37 @@ export async function extractLocalWorkspaceGitPatch(input: {
 
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-index-"));
   const tmpIndex = path.join(tmpDir, "index");
+  let copiedSecond: bigint | null = null;
   try {
-    try {
-      const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
-      const resolvedIndex = path.isAbsolute(indexPath) ? indexPath : path.resolve(repoDir, indexPath);
-      const indexStat = await stat(resolvedIndex).catch(() => null);
-      if (indexStat?.isFile()) {
-        await copyFile(resolvedIndex, tmpIndex);
-        // Keep the source index mtime so a same-size edit staged in the same
-        // second still looks racily clean and is re-hashed instead of missed.
-        // Sub-second truncation only rounds earlier, which stays on the safe
-        // side of the comparison.
-        await utimes(tmpIndex, indexStat.atime, indexStat.mtime);
-      }
-    } catch {
+    const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
+    const resolvedIndex = path.isAbsolute(indexPath) ? indexPath : path.resolve(repoDir, indexPath);
+    const indexStat = await stat(resolvedIndex, { bigint: true }).catch(() => null);
+    if (indexStat?.isFile()) {
+      await copyFile(resolvedIndex, tmpIndex);
+      // Floor the exact source nanoseconds to a whole second. Node rounds
+      // Stats.mtime to the nearest millisecond, which can push a fractional
+      // second past the entry it must match; the floored copy is never later
+      // than the source and stays in the entry's second, so the edit is
+      // re-hashed instead of missed.
+      copiedSecond = indexStat.mtimeNs / 1_000_000_000n;
     }
+  } catch {
+  }
+  if (copiedSecond !== null) {
+    try {
+      const second = Number(copiedSecond);
+      await utimes(tmpIndex, second, second);
+    } catch {
+      // The copy succeeded but its time cannot be set: never stage with
+      // that copy, and do not fall back to an empty index for it. The
+      // missing-or-uncopyable-index fallback above stays as it is.
+      await rm(tmpIndex, { force: true }).catch(() => undefined);
+      throw unprocessable(
+        "Could not preserve the git index timestamp for the pull request patch; refusing to stage with an unverified copy.",
+      );
+    }
+  }
+  try {
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
     await runReadOnlyGit(repoDir, ["add", "-A"], indexEnv);
     const numstat = await runReadOnlyGit(
