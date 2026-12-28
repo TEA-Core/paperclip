@@ -189,8 +189,13 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         // No Retry or duplicate message: the existing saved input runs once.
       } else if (action === "message") {
         await page.getByRole("textbox", { name: "editable markdown" }).fill("Please continue the pending follow-up.");
-        await releaseDispatchQuiesce();
+        const commentPosted = page.waitForResponse(response =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === `/api/issues/${issue.id}/comments`);
         await page.getByRole("button", { name: "Send", exact: true }).click();
+        const response = await commentPosted;
+        expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
+        await releaseDispatchQuiesce();
       } else if (action === "inbox_retry") {
         // Navigation can cancel the mutation before its request is sent.
         await releaseDispatchQuiesce();

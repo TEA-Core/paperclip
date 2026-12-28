@@ -4469,15 +4469,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               confirmRunAdmissionStillOpen(claimedRun);
             }
             return claimedRun;
-          })().catch((error) => {
-            if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
-              logger.error({ runId: run.id, issueId, err: error },
-                "claimQueuedRun: routine-execution open-slot collision; leaving run queued");
-              return null;
-            }
-            throw error;
-          });
+          })();
         }, false, { deferClaimProfilePatch: true }).catch((error: unknown) => {
+          if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
+            logger.error({ runId: run.id, issueId, err: error },
+              "claimQueuedRun: routine-execution open-slot collision; leaving run queued");
+            return null;
+          }
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull) {
             if (slots) slots.full = true;
