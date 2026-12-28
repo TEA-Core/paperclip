@@ -87,6 +87,7 @@ describe("InlineEditor restoring a draft after a reload", () => {
     expect(onSave).not.toHaveBeenCalled();
     expect(serverTitle).toBe("Their title");
     expect(textarea()?.value).toBe("My title");
+    expect(textarea()?.getAttribute("aria-invalid")).toBe("true");
     expect(localStorage.getItem(STORAGE_KEY)).not.toBeNull();
     await act(async () => {
       textarea()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
