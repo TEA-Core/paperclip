@@ -3260,6 +3260,17 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     });
   });
 
+  it("accepts the recorded finalDelivery head when the branch repository is recorded in upper case and the record is in lower case", async () => {
+    await db.update(executionWorkspaces)
+      .set({ repoUrl: `https://github.com/${OWNER}/${REPO.toUpperCase()}` })
+      .where(eq(executionWorkspaces.id, workspaceId!));
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+    });
+  });
+
   it("keeps the live branch head and makes no PR read when the delivery branch is still present", async () => {
     serveGitHub({ branchStatus: 200, branchSha: OTHER_HEAD, prMerged: true, prHeadSha: APPROVED_HEAD });
 
