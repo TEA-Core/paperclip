@@ -7,6 +7,8 @@ import {
   executionWorkspaces,
   externalObjectMentions,
   externalObjects,
+  issueDeliveryReceipts,
+  issueWorkProducts,
   issues,
   projectWorkspaces,
   projects,
@@ -3133,6 +3135,9 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
     mockResolveSecretValue.mockResolvedValue(GITHUB_TOKEN);
     mockGhFetch.mockResolvedValue(createMockResponse({}));
+    await db.delete(issueDeliveryReceipts);
+    await db.delete(issueWorkProducts);
+    await db.delete(activityLog);
     await db.delete(executionWorkspaces);
     await db.delete(issues);
     await db.delete(projectWorkspaces);
@@ -3165,6 +3170,9 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
   });
 
   afterEach(async () => {
+    await db.delete(issueDeliveryReceipts);
+    await db.delete(issueWorkProducts);
+    await db.delete(activityLog);
     await db.delete(executionWorkspaces);
     await db.delete(issues);
     await db.delete(projectWorkspaces);
@@ -3363,6 +3371,29 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
 
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
       ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("keeps the recorded merge head when the branch is deleted and the finalDelivery record does not prove a head", async () => {
+    await setFinalDelivery(null);
+    const [product] = await db.insert(issueWorkProducts).values({
+      companyId, issueId, type: "pull_request", provider: "github", title: "Delivery PR", status: "merged",
+      metadata: { repository: `${OWNER}/${REPO}`.toLowerCase(), prNumber: PR_NUMBER },
+    }).returning();
+    await db.insert(activityLog).values({
+      companyId, actorType: "system", actorId: "pr-delivery", action: "issue.work_product_updated",
+      entityType: "issue", entityId: issueId, details: { workProductId: product!.id, status: "merged" },
+    });
+    await db.insert(issueDeliveryReceipts).values({
+      companyId, sourceIssueId: issueId, provider: "github", owner: OWNER, repo: REPO,
+      pullRequestNumber: PR_NUMBER, headSha: OTHER_HEAD, branchName: BRANCH,
+      recoveryReason: "recorded merge fallthrough", authorizedByActorType: "user",
+      authorizedByActorId: "cloud-user-1", idempotencyKey: "closing-head-recorded-merge", state: "consumed",
+    });
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "recorded_merge", headSha: OTHER_HEAD,
     });
   });
 
