@@ -5022,7 +5022,12 @@ async function readRecordedBranchHead(
 /** SUP-24233 (captain decision, option C): the head the card's merged delivery records in the database. */
 export type CardRecordedMergeHead = { ok: true; source: "recorded_merge"; headSha: string };
 /** SUP-28587: the head GitHub proves merged for the card's recorded approved pull request. */
-export type CardFinalDeliveryHead = { ok: true; source: "final_delivery"; headSha: string };
+export type CardFinalDeliveryHead = CardDeliveryBranch & {
+  ok: true;
+  source: "final_delivery";
+  headSha: string;
+  pullRequestNumber: number;
+};
 /** The head a `done` on recorded approvals closes: the live recorded-branch head, else a recorded merged head. */
 export type CardClosingHead = CardDeliveryHead | CardRecordedMergeHead | CardFinalDeliveryHead;
 export type CardClosingHeadRefusalReason =
@@ -5115,7 +5120,7 @@ async function readCardFinalDeliveryMergedHead(
   db: Db,
   issue: { id: string; companyId: string },
   branch: CardDeliveryBranch,
-): Promise<string | null> {
+): Promise<CardFinalDeliveryHead | null> {
   const [row] = await db
     .select({ executionState: issues.executionState })
     .from(issues)
@@ -5128,9 +5133,15 @@ async function readCardFinalDeliveryMergedHead(
     delivery.repo.toLowerCase() !== branch.repo.toLowerCase()
   ) return null;
   const read = await readWorkProductPullRequest(db, issue.companyId, delivery.owner, delivery.repo, delivery.number);
-  if (!read.ok || !read.live.merged) return null;
-  const recordedHead = readFullSha(delivery.headSha);
-  return recordedHead && readFullSha(read.live.headSha) === recordedHead ? recordedHead : null;
+  if (
+    !read.ok ||
+    !read.live.merged ||
+    read.live.headRef !== branch.branch ||
+    read.live.headRepoFullName?.toLowerCase() !== `${branch.owner}/${branch.repo}`.toLowerCase()
+  ) return null;
+  const headSha = readFullSha(delivery.headSha);
+  if (!headSha || readFullSha(read.live.headSha) !== headSha) return null;
+  return { ok: true, source: "final_delivery", ...branch, headSha, pullRequestNumber: delivery.number };
 }
 
 /**
@@ -5151,13 +5162,13 @@ export async function readCardClosingHead(
   const read = await readRecordedBranchHead(db, issue);
   if (read.branch && read.headSha) return { ok: true, headSha: read.headSha, ...read.branch };
   if (read.branch && !read.branchMissing) return { ok: false, reason: "delivery_head_unreadable" };
-  if (read.branch && read.branchMissing) {
-    const finalDeliveryHead = await readCardFinalDeliveryMergedHead(db, issue, read.branch);
-    if (finalDeliveryHead) return { ok: true, source: "final_delivery", headSha: finalDeliveryHead };
-  }
   const heads = await readCardRecordedMergeHeads(db, issue);
   if (heads.length === 1) return { ok: true, source: "recorded_merge", headSha: heads[0]! };
   if (heads.length > 1) return { ok: false, reason: "recorded_merge_heads_conflict" };
+  if (read.branch) {
+    const finalDeliveryHead = await readCardFinalDeliveryMergedHead(db, issue, read.branch);
+    if (finalDeliveryHead) return finalDeliveryHead;
+  }
   return { ok: false, reason: read.branch ? "delivery_head_unreadable" : "no_recorded_delivery_branch" };
 }
 

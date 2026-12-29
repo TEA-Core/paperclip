@@ -3201,6 +3201,8 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     prMerged?: boolean;
     prState?: string;
     prHeadSha?: string;
+    prHeadRef?: string;
+    prHeadRepo?: string;
     prThrows?: boolean;
     /** When set, only this PR number is served merged; any other number 404s. */
     prServedNumber?: number;
@@ -3227,7 +3229,11 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
           state: plan.prState ?? (merged ? "closed" : "open"),
           draft: false,
           merged,
-          head: { sha: plan.prHeadSha ?? APPROVED_HEAD, ref: BRANCH, repo: { full_name: `${OWNER}/${REPO}` } },
+          head: {
+            sha: plan.prHeadSha ?? APPROVED_HEAD,
+            ref: plan.prHeadRef ?? BRANCH,
+            repo: { full_name: plan.prHeadRepo ?? `${OWNER}/${REPO}` },
+          },
           merge_commit_sha: "c".repeat(40),
           base: { ref: "main" },
         }, true, 200);
@@ -3244,6 +3250,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
 
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
       ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
     });
     expect(mockGhFetch.mock.calls.some(([url]) => String(url).endsWith(`/repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}`))).toBe(true);
     // Every credential read for the proof is scoped to the card's own company.
@@ -3257,6 +3264,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
 
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
       ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
     });
   });
 
@@ -3268,6 +3276,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
 
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
       ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO.toUpperCase(), branch: BRANCH, pullRequestNumber: PR_NUMBER,
     });
   });
 
@@ -3287,6 +3296,17 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
       ok: false, reason: "delivery_head_unreadable",
     });
     expect(pullRequestReads()).toBe(0);
+  });
+
+  it.each([
+    ["a different head branch", { prHeadRef: BRANCH.toLowerCase() }],
+    ["a different head repository", { prHeadRepo: `fork/${REPO}` }],
+  ] as const)("refuses when the merged PR has %s", async (_label, plan) => {
+    serveGitHub(plan);
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
   });
 
   it("refuses when GitHub reports the recorded PR merged at another head", async () => {
@@ -3409,8 +3429,10 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     });
   });
 
-  it("keeps the recorded merge head when the branch is deleted and the finalDelivery record does not prove a head", async () => {
-    await setFinalDelivery(null);
+  it.each([
+    { heads: [OTHER_HEAD], expected: { ok: true, source: "recorded_merge", headSha: OTHER_HEAD } },
+    { heads: [OTHER_HEAD, APPROVED_HEAD], expected: { ok: false, reason: "recorded_merge_heads_conflict" } },
+  ])("preserves the recorded merge result with $heads and a valid certificate", async ({ heads, expected }) => {
     const [product] = await db.insert(issueWorkProducts).values({
       companyId, issueId, type: "pull_request", provider: "github", title: "Delivery PR", status: "merged",
       metadata: { repository: `${OWNER}/${REPO}`.toLowerCase(), prNumber: PR_NUMBER },
@@ -3419,17 +3441,15 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
       companyId, actorType: "system", actorId: "pr-delivery", action: "issue.work_product_updated",
       entityType: "issue", entityId: issueId, details: { workProductId: product!.id, status: "merged" },
     });
-    await db.insert(issueDeliveryReceipts).values({
+    await db.insert(issueDeliveryReceipts).values(heads.map((headSha) => ({
       companyId, sourceIssueId: issueId, provider: "github", owner: OWNER, repo: REPO,
-      pullRequestNumber: PR_NUMBER, headSha: OTHER_HEAD, branchName: BRANCH,
-      recoveryReason: "recorded merge fallthrough", authorizedByActorType: "user",
-      authorizedByActorId: "cloud-user-1", idempotencyKey: "closing-head-recorded-merge", state: "consumed",
-    });
+      pullRequestNumber: PR_NUMBER, headSha, branchName: BRANCH,
+      recoveryReason: "recorded merge precedence", authorizedByActorType: "user",
+      authorizedByActorId: "cloud-user-1", idempotencyKey: `closing-head-${headSha}`, state: "consumed",
+    })));
     serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
 
-    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
-      ok: true, source: "recorded_merge", headSha: OTHER_HEAD,
-    });
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual(expected);
   });
 
   it("refuses with no_recorded_delivery_branch when the card records no delivery branch, even with a merged recorded PR", async () => {
