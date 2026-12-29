@@ -3280,6 +3280,29 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     });
   });
 
+  it("refuses when the branch 404 and merged PR were read with different credentials", async () => {
+    mockGetByName.mockImplementation(async (_companyId: string, name: string) =>
+      name === "GITHUB_TOKEN" || name === "GH_TOKEN" ? { id: name, name } : null,
+    );
+    mockResolveSecretValue.mockImplementation(async (_companyId: string, secretId: string) =>
+      secretId === "GITHUB_TOKEN" ? "stale-token" : GITHUB_TOKEN,
+    );
+    serveGitHub({ prMerged: true });
+    const serveRead = mockGhFetch.getMockImplementation()!;
+    mockGhFetch.mockImplementation(async (url: string, options: { headers: Record<string, string> }) => {
+      const isBranchRead = url.includes("/git/ref/heads/");
+      if (options.headers.authorization === "Bearer stale-token") {
+        return createMockResponse({}, false, isBranchRead ? 404 : 403);
+      }
+      if (isBranchRead) return createMockResponse({ object: { sha: OTHER_HEAD } }, true, 200);
+      return serveRead(url, options);
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
   it("keeps the live branch head and makes no PR read when the delivery branch is still present", async () => {
     serveGitHub({ branchStatus: 200, branchSha: OTHER_HEAD, prMerged: true, prHeadSha: APPROVED_HEAD });
 
@@ -3404,15 +3427,6 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     ["another repo under the same owner", { owner: OWNER, repo: "elsewhere" }],
   ])("refuses when the finalDelivery record names %s, even though GitHub would report its PR merged at the head", async (_label, fields) => {
     await setFinalDelivery({ ...fields, number: PR_NUMBER, headSha: APPROVED_HEAD, decisionId: DECISION_ID });
-    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
-
-    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
-      ok: false, reason: "delivery_head_unreadable",
-    });
-  });
-
-  it("refuses when the finalDelivery record names another repository, even though GitHub would report its PR merged at the head", async () => {
-    await setFinalDelivery({ owner: "Other", repo: "elsewhere", number: PR_NUMBER, headSha: APPROVED_HEAD, decisionId: DECISION_ID });
     serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
 
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
