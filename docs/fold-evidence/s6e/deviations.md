@@ -58,9 +58,9 @@ Pinned through PR 1493 carrier commit `a29228db685ef1e66ee2576cc910718167f3fc91`
 | Coordinator inbox label | The upstream “Needs attention” replacement was an undeclared fork-behavior loss. The local assurance repair restores “Needs you” and updates the toolbar expectations; the existing test-drive guide remains accurate. |
 | Attention statement counts | Final warm measurements are 47 list statements and 32 summary statements. Restoring reached-only blocker SQL does not change those values: the current blocker function before the set-based optimization was equivalent to recovered `3f2b6b49e7`, so the earlier claim that the CTE revert would restore 52/37 was incorrect. The 30-second retention setup bound is restored and passes. |
 
-## Owned upstream follow-up
+## Resolved upstream follow-up
 
-**Owner: Native Runtime.** `server/src/services/native-runtime/propose-pull-request-extractors.ts:202` copies the Git index without preserving its timestamp. A same-size edit in the index-write timing window can be omitted from a proposed pull request without an error; this is identical to upstream and is not a fold blocker. Preserve the index timestamp when copying it and add a same-size/same-second regression test. The 15/15 reproduction and 0/15 timestamp-preserved control are recorded in the assurance evidence. No remote issue was opened during the local-only no-push gate.
+**Owner: Native Runtime.** The index-copy timestamp fault identified during this fold is fixed in `server/src/services/native-runtime/propose-pull-request-extractors.ts` by stamping the copied index with the constant second 1 (local `utimes`, remote `touch`), so git re-reads every entry instead of trusting copied stat data. The regression in `propose-pull-request-extractors.test.ts` covers racy same-size edits, a second-1 file, a real negative fractional mtime (set with `touch`, asserted negative), a read-only index, the delayed write, and the refused write with cleanup. Any file time inside second 0 (0 and 0.5 alike) with ctime distrusted stays undetected, as on base. No remote issue was opened during the earlier local-only no-push gate.
 
 ## Generated and protected state
 
