@@ -3,16 +3,12 @@ title: Rotation Blast Radius
 summary: What rotating the agent JWT secret, or editing a pinned company skill, really invalidates
 ---
 
-Two routine-looking operator actions have a far wider blast radius than their names
-suggest. Both were documented from the fold slice 2c follow-ups and re-verified against
-the fork at `8a42563ea2`:
+Two operator actions can affect active runs or stored task sessions:
 
 - Rotating the "runtime-tools signing secret" — **there is no such isolated secret.** The
   key is derived from a shared secret that also signs every agent run token, and often the
   board's login sessions.
-- Editing or re-pinning a cache-eligible company skill — changes the runtime cache path,
-  which changes every agent's session fingerprint, which resets every stored task session
-  in the company.
+- Editing or re-pinning an installed skill can reset [sessions that select it](#runbook-skill-edits-and-re-pins).
 
 Read the whole page before either action. Neither is a hot-swap.
 
@@ -134,41 +130,19 @@ the only way to invalidate one early.**
    suppresses dispatch entirely, so the benign dispatch runs after you clear it; it holds
    normal traffic back, it does not let you dispatch while suppressed.
 
-## Runbook: skill edits and re-pins rotate every agent session
+## Runbook: skill edits and re-pins
 
-Since the runtime skill cache (upstream #13042), cache-eligible company skills are
-materialized into a content-addressed directory. The fingerprint
-(`server/src/services/runtime-skill-cache.ts`) covers `companyId`, `skillId`, `sourceType`,
-`sourceLocator`, `sourceRef`, the source metadata (owner/repo/hostname/ref/repoSkillDir),
-the digest of the stored `SKILL.md` markdown, and the file inventory. The cache entry
-directory **is** the fingerprint.
-
-That entry directory is what lands in `runtimeSkills` for the run, and `runtimeSkills` is
-one of the session-category config values. A changed skill therefore changes the session
-fingerprint, and a stale session fingerprint resets the stored task session.
-
-Eligibility and blast radius, precisely:
-
-- **Cache-eligible** means `sourceType` is `github` or `skills_sh` **and** `sourceRef` is a
-  full 40-hex commit SHA. A branch or tag pin is *not* cache-eligible, and `local_path`
-  skills are excluded outright.
-- **The blast radius is the whole company.** The runtime skill entries are listed per
-  company, not per agent, so every agent's session fingerprint moves together. One edited
-  skill resets every stored task session in the company.
-
-Treat these as session-resetting edits: editing the stored `SKILL.md` markdown, re-pinning
-the commit SHA, changing the source locator/URL, or adding/removing a file from the stored
-inventory. Model swaps are **not** in this class — a configured-model change no longer
-resets the task session (SUP-13734), because the transcript is model-portable.
+When an agent next runs, a change to its selected immutable skill version can
+reset its stored task session. Agents that keep the same version pin retain
+the same skill identity. A configured model change alone preserves the stored
+session (SUP-13734). See the [skill package storage reference](../../doc/skill-package-storage.md#execution-and-cache-behavior)
+for session fingerprint inputs.
 
 ### What to do
 
-1. **Batch skill edits into a deploy window.** Session loss is the same class of loss as a
-   restart, and the same drain rules apply: quiesce, drain, then edit.
-2. **Say so in the change.** The 2c deploy reset every stored task session once for exactly
-   this reason; the reset was operator-accepted.
-3. **Pin to a commit SHA on purpose** for skills whose content must be stable. A branch pin
-   is re-resolved rather than content-addressed, so its content can move under you without
-   a cache-path change.
-4. **Do not schedule an edit against a company that is mid-run** on tasks whose continuity
-   depends on their stored session context. Check for active runs first.
+1. **Batch skill edits into a deploy window** when affected tasks depend on
+   stored session context. Quiesce and drain before editing.
+2. **Call out the potential session reset** in the change.
+3. **Pin to a saved version** when a task needs stable skill content.
+4. **Check for active runs** on tasks that depend on session continuity before
+   changing their selected skills.

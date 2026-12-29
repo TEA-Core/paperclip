@@ -237,6 +237,9 @@ Separate processes still coordinate publication and cleanup on disk.
   SHA-256 values. PostgreSQL stores keys, hashes, sizes and ownership metadata.
 - Preparation uses metadata-only version/package queries. Multiple selected versions
   are batched, and a shared repository descriptor is read once per preparation.
+- Stored task session fingerprints use the skill key, runtime name and selected
+  immutable version ID. Rebuilding or moving a cached copy leaves that identity
+  intact. Unversioned skills retain their source path in the fingerprint.
 - Selection reads current permissions and installed versions. It never scans
   linked folders or refreshes source inventories. The final read restricts public
   rows to `access_source_id IS NULL` so concurrent scope changes fail closed.
