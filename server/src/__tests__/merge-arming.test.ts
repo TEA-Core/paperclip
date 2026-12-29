@@ -17,7 +17,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { armMergeOnApproval as armMergeOnApprovalReal, enableAutoMerge, isGitHubTokenResolution, publishApprovalStatus, resolveLinkedPullRequests, shouldPublishApprovalStatus, type MergeArmingDecision } from "../services/merge-arming.js";
+import { armMergeOnApproval as armMergeOnApprovalReal, enableAutoMerge, isGitHubTokenResolution, publishApprovalStatus, readCardClosingHead, resolveLinkedPullRequests, shouldPublishApprovalStatus, type MergeArmingDecision } from "../services/merge-arming.js";
 import { disarmTiming, retryPendingAutoMergeDisarms } from "../services/auto-merge-disarm.js";
 // The arm gate names the head it is written to. These cases do not model a head read, so an arm that names none is given one;
 // the case about an unbound arm passes `{}` itself and models the read.
@@ -3093,6 +3093,285 @@ describeEmbeddedPostgres("armMergeOnApproval own-branch PR without a textual own
     expect(result).toEqual({
       kind: "skipped",
       message: "skipped:unowned-branch: PR title and headRefName do not name a SUP-\\d+ owner",
+    });
+    expect(mockGhFetch).not.toHaveBeenCalled();
+  });
+});
+
+// SUP-28587: an approved stamp card is delivered through the review-approval
+// flow, so it has no pr-delivery work product or consumed receipt for
+// readCardRecordedMergeHeads. When GitHub deleted its delivery branch at
+// merge, readCardClosingHead may instead accept the card's recorded
+// approvalStatus.finalDelivery when GitHub reports that exact pull request
+// merged at the recorded head. Every other shape keeps refusing.
+describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
+  const OWNER = "TEA-Core";
+  const REPO = "paperclip";
+  const BRANCH = "SUP-28587-delivery";
+  const PR_NUMBER = 404;
+  const APPROVED_HEAD = "a".repeat(40);
+  const OTHER_HEAD = "b".repeat(40);
+  const DECISION_ID = "decision-28587";
+
+  let db: Db;
+  let companyId: string;
+  let issueId: string;
+  let workspaceId: string | null;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-closing-head-");
+    db = createDb(tempDb.connectionString);
+  }, 20_000);
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  beforeEach(async () => {
+    vi.resetAllMocks();
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue(GITHUB_TOKEN);
+    mockGhFetch.mockResolvedValue(createMockResponse({}));
+    await db.delete(executionWorkspaces);
+    await db.delete(issues);
+    await db.delete(projectWorkspaces);
+    await db.delete(projects);
+    await db.delete(companies);
+
+    const [company] = await db.insert(companies)
+      .values({ name: "Closing Head Company", issuePrefix: "SUP", mergeArmingEnabled: true }).returning();
+    companyId = company!.id;
+    const [project] = await db.insert(projects)
+      .values({ id: randomUUID(), companyId, name: `${OWNER}/${REPO}`, status: "in_progress" }).returning();
+    await db.insert(projectWorkspaces).values({
+      id: randomUUID(), companyId, projectId: project!.id, name: REPO,
+      repoUrl: `https://github.com/${OWNER}/${REPO}`, isPrimary: true,
+    });
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      id: randomUUID(), companyId, projectId: project!.id, mode: "isolated_workspace", strategyType: "git_worktree",
+      name: "stamp-workspace", status: "active", branchName: BRANCH, repoUrl: `https://github.com/${OWNER}/${REPO}`,
+    }).returning();
+    workspaceId = workspace!.id;
+    issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, projectId: project!.id, title: "Stamp card", status: "in_progress",
+      identifier: "SUP-28587", executionWorkspaceId: workspaceId,
+      executionState: {
+        lastDecisionId: DECISION_ID,
+        approvalStatus: { finalDelivery: { owner: OWNER, repo: REPO, number: PR_NUMBER, headSha: APPROVED_HEAD, decisionId: DECISION_ID } },
+      },
+    });
+  });
+
+  afterEach(async () => {
+    await db.delete(executionWorkspaces);
+    await db.delete(issues);
+    await db.delete(projectWorkspaces);
+    await db.delete(projects);
+    await db.delete(companies);
+  });
+
+  const issueArg = () => ({
+    id: issueId,
+    companyId,
+    projectId: null,
+    projectWorkspaceId: null,
+    executionWorkspaceId: workspaceId,
+  });
+
+  async function setFinalDelivery(finalDelivery: Record<string, unknown> | null) {
+    await db.update(issues).set({
+      executionState: finalDelivery === null ? {} : { lastDecisionId: DECISION_ID, approvalStatus: { finalDelivery } },
+    }).where(eq(issues.id, issueId));
+  }
+
+  type GhPlan = {
+    branchStatus?: number;
+    branchSha?: string;
+    prStatus?: number;
+    prMerged?: boolean;
+    prState?: string;
+    prHeadSha?: string;
+    prThrows?: boolean;
+    /** When set, only this PR number is served merged; any other number 404s. */
+    prServedNumber?: number;
+  };
+
+  function serveGitHub(plan: GhPlan) {
+    mockGhFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/git/ref/heads/")) {
+        const status = plan.branchStatus ?? 404;
+        if (status !== 200) return createMockResponse({ message: "branch read failed" }, false, status);
+        return createMockResponse({ object: { sha: plan.branchSha ?? OTHER_HEAD } }, true, 200);
+      }
+      const prMatch = /\/pulls\/([^/]+)$/.test(url);
+      if (prMatch) {
+        if (plan.prThrows) throw new Error("socket hang up");
+        const status = plan.prStatus ?? 200;
+        if (status !== 200) return createMockResponse({ message: "pull request read failed" }, false, status);
+        const requested = Number(/\/pulls\/([^/]+)$/.exec(url)![1]);
+        if (plan.prServedNumber !== undefined && requested !== plan.prServedNumber) {
+          return createMockResponse({ message: "Not Found" }, false, 404);
+        }
+        const merged = plan.prMerged ?? true;
+        return createMockResponse({
+          state: plan.prState ?? (merged ? "closed" : "open"),
+          draft: false,
+          merged,
+          head: { sha: plan.prHeadSha ?? APPROVED_HEAD, ref: BRANCH, repo: { full_name: `${OWNER}/${REPO}` } },
+          merge_commit_sha: "c".repeat(40),
+          base: { ref: "main" },
+        }, true, 200);
+      }
+      throw new Error(`unmodelled GitHub read: ${url}`);
+    });
+  }
+
+  const pullRequestReads = () =>
+    mockGhFetch.mock.calls.filter(([url]) => /\/pulls\//.test(String(url))).length;
+
+  it("accepts the recorded finalDelivery head when the branch is deleted and GitHub reports that PR merged at that head", async () => {
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+    });
+    expect(mockGhFetch.mock.calls.some(([url]) => String(url).endsWith(`/repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}`))).toBe(true);
+  });
+
+  it("keeps the live branch head and makes no PR read when the delivery branch is still present", async () => {
+    serveGitHub({ branchStatus: 200, branchSha: OTHER_HEAD, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, headSha: OTHER_HEAD, owner: OWNER, repo: REPO, branch: BRANCH,
+    });
+    expect(pullRequestReads()).toBe(0);
+  });
+
+  it.each([403, 503])("refuses without a PR read when the branch head is unreadable with HTTP %s (not deleted)", async (branchStatus) => {
+    serveGitHub({ branchStatus, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+    expect(pullRequestReads()).toBe(0);
+  });
+
+  it("refuses when GitHub reports the recorded PR merged at another head", async () => {
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: OTHER_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it.each([
+    ["open and unmerged", { prMerged: false, prState: "open" }],
+    ["closed and unmerged", { prMerged: false, prState: "closed" }],
+  ])("refuses when the recorded PR is %s at the recorded head", async (_label, plan) => {
+    serveGitHub({ branchStatus: 404, prHeadSha: APPROVED_HEAD, ...plan });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses when the recorded PR cannot be found on GitHub", async () => {
+    serveGitHub({ branchStatus: 404, prStatus: 404 });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses when the GitHub PR read fails with a server error", async () => {
+    serveGitHub({ branchStatus: 404, prStatus: 500 });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses when the GitHub PR read fails with a network error", async () => {
+    serveGitHub({ branchStatus: 404, prThrows: true });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it.each([
+    ["no approvalStatus at all", null],
+    ["an empty finalDelivery record", {}],
+  ])("refuses when the card holds %s, even though GitHub would report a merged PR at the head", async (_label, finalDelivery) => {
+    await setFinalDelivery(finalDelivery as Record<string, unknown> | null);
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it.each([
+    ["owner", "owner"],
+    ["repo", "repo"],
+    ["number", "number"],
+    ["headSha", "headSha"],
+    ["decisionId", "decisionId"],
+  ])("refuses when the finalDelivery record is missing its %s field, even though GitHub would report a merged PR at the head", async (_label, field) => {
+    const record: Record<string, unknown> = { owner: OWNER, repo: REPO, number: PR_NUMBER, headSha: APPROVED_HEAD, decisionId: DECISION_ID };
+    delete record[field];
+    await setFinalDelivery(record);
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses when the finalDelivery record belongs to an earlier decision, even though GitHub would report a merged PR at the head", async () => {
+    await setFinalDelivery({ owner: OWNER, repo: REPO, number: PR_NUMBER, headSha: APPROVED_HEAD, decisionId: "decision-earlier" });
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses when the finalDelivery number is not a number, even though GitHub would report a merged PR at the head", async () => {
+    await setFinalDelivery({ owner: OWNER, repo: REPO, number: String(PR_NUMBER), headSha: APPROVED_HEAD, decisionId: DECISION_ID });
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses when the finalDelivery record names another repository, even though GitHub would report its PR merged at the head", async () => {
+    await setFinalDelivery({ owner: "Other", repo: "elsewhere", number: PR_NUMBER, headSha: APPROVED_HEAD, decisionId: DECISION_ID });
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses when the finalDelivery record names another pull request number than the merged approved one", async () => {
+    await setFinalDelivery({ owner: OWNER, repo: REPO, number: PR_NUMBER + 1, headSha: APPROVED_HEAD, decisionId: DECISION_ID });
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD, prServedNumber: PR_NUMBER });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses with no_recorded_delivery_branch when the card records no delivery branch, even with a merged recorded PR", async () => {
+    workspaceId = null;
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "no_recorded_delivery_branch",
     });
     expect(mockGhFetch).not.toHaveBeenCalled();
   });

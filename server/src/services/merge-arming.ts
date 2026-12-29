@@ -5021,8 +5021,10 @@ async function readRecordedBranchHead(
 
 /** SUP-24233 (captain decision, option C): the head the card's merged delivery records in the database. */
 export type CardRecordedMergeHead = { ok: true; source: "recorded_merge"; headSha: string };
-/** The head a `done` on recorded approvals closes: the live recorded-branch head, else the recorded merge head. */
-export type CardClosingHead = CardDeliveryHead | CardRecordedMergeHead;
+/** SUP-28587: the head GitHub proves merged for the card's recorded approved pull request. */
+export type CardFinalDeliveryHead = { ok: true; source: "final_delivery"; headSha: string };
+/** The head a `done` on recorded approvals closes: the live recorded-branch head, else a recorded merged head. */
+export type CardClosingHead = CardDeliveryHead | CardRecordedMergeHead | CardFinalDeliveryHead;
 export type CardClosingHeadRefusalReason =
   | "no_recorded_delivery_branch"
   | "delivery_head_unreadable"
@@ -5097,11 +5099,48 @@ async function readCardRecordedMergeHeads(db: Db, issue: { id: string; companyId
 }
 
 /**
+ * SUP-28587: the head the card's recorded approved pull request proves, or
+ * null. A stamp card is delivered through the review-approval flow, so it has
+ * no pr-delivery work product or consumed receipt for
+ * `readCardRecordedMergeHeads`; when GitHub deleted its delivery branch at
+ * merge, the card's certified final delivery (`readCertifiedFinalDelivery`:
+ * the current decision's record, with owner, repo, number and head) stands in
+ * for it — but only when the record names a pull request in the delivery
+ * branch's own repository and GitHub reports that exact pull request merged
+ * at the recorded head. No record, a record missing a field, an unreadable
+ * pull request, a GitHub error, an unmerged pull request, or a merged head
+ * other than the recorded one proves nothing.
+ */
+async function readCardFinalDeliveryMergedHead(
+  db: Db,
+  issue: { id: string; companyId: string },
+  branch: CardDeliveryBranch,
+): Promise<string | null> {
+  const [row] = await db
+    .select({ executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)))
+    .limit(1);
+  const delivery = readCertifiedFinalDelivery(row?.executionState as Record<string, unknown> | null | undefined);
+  if (!delivery) return null;
+  if (
+    delivery.owner.toLowerCase() !== branch.owner.toLowerCase() ||
+    delivery.repo.toLowerCase() !== branch.repo.toLowerCase()
+  ) return null;
+  const read = await readWorkProductPullRequest(db, issue.companyId, delivery.owner, delivery.repo, delivery.number);
+  if (!read.ok || !read.live.merged) return null;
+  const recordedHead = readFullSha(delivery.headSha);
+  return recordedHead && readFullSha(read.live.headSha) === recordedHead ? recordedHead : null;
+}
+
+/**
  * SUP-24233 (captain decision, option C): the delivered head a `done` on
  * recorded approvals closes. The live full head of the card's recorded
  * delivery branch when it can be read. When the card records no delivery
  * branch, or GitHub answers 404 for it (deleted after the merge), the one head
- * the card's merged delivery records (`readCardRecordedMergeHeads`). Any other
+ * the card's merged delivery records (`readCardRecordedMergeHeads`), or, for a
+ * stamp card with no such record, the head its recorded approved pull request
+ * proves merged on GitHub (`readCardFinalDeliveryMergedHead`). Any other
  * read failure, no recorded merge head, or two different recorded heads proves
  * no head, and the caller refuses the close.
  */
@@ -5112,6 +5151,10 @@ export async function readCardClosingHead(
   const read = await readRecordedBranchHead(db, issue);
   if (read.branch && read.headSha) return { ok: true, headSha: read.headSha, ...read.branch };
   if (read.branch && !read.branchMissing) return { ok: false, reason: "delivery_head_unreadable" };
+  if (read.branch && read.branchMissing) {
+    const finalDeliveryHead = await readCardFinalDeliveryMergedHead(db, issue, read.branch);
+    if (finalDeliveryHead) return { ok: true, source: "final_delivery", headSha: finalDeliveryHead };
+  }
   const heads = await readCardRecordedMergeHeads(db, issue);
   if (heads.length === 1) return { ok: true, source: "recorded_merge", headSha: heads[0]! };
   if (heads.length > 1) return { ok: false, reason: "recorded_merge_heads_conflict" };
