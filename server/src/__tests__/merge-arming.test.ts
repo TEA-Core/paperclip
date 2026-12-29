@@ -3246,6 +3246,18 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
       ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
     });
     expect(mockGhFetch.mock.calls.some(([url]) => String(url).endsWith(`/repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}`))).toBe(true);
+    // Every credential read for the proof is scoped to the card's own company.
+    expect(mockGetByName.mock.calls.length).toBeGreaterThan(0);
+    expect(mockGetByName.mock.calls.every(([company]) => company === companyId)).toBe(true);
+  });
+
+  it("accepts the recorded finalDelivery head when the recorded repository differs from the branch repository only by letter case", async () => {
+    await setFinalDelivery({ owner: OWNER.toLowerCase(), repo: REPO.toUpperCase(), number: PR_NUMBER, headSha: APPROVED_HEAD, decisionId: DECISION_ID });
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+    });
   });
 
   it("keeps the live branch head and makes no PR read when the delivery branch is still present", async () => {
@@ -3349,6 +3361,18 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
 
   it("refuses when the finalDelivery number is not a number, even though GitHub would report a merged PR at the head", async () => {
     await setFinalDelivery({ owner: OWNER, repo: REPO, number: String(PR_NUMBER), headSha: APPROVED_HEAD, decisionId: DECISION_ID });
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it.each([
+    ["another owner with the same repo name", { owner: "Other", repo: REPO }],
+    ["another repo under the same owner", { owner: OWNER, repo: "elsewhere" }],
+  ])("refuses when the finalDelivery record names %s, even though GitHub would report its PR merged at the head", async (_label, fields) => {
+    await setFinalDelivery({ ...fields, number: PR_NUMBER, headSha: APPROVED_HEAD, decisionId: DECISION_ID });
     serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
 
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
