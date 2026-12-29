@@ -3468,7 +3468,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
       companyId, actorType: "system", actorId: "pr-delivery", action: "issue.work_product_updated",
       entityType: "issue", entityId: issueId, details: { workProductId: product!.id, status: "merged" },
     });
-    await db.insert(issueDeliveryReceipts).values(heads.map((headSha) => ({
+    await db.insert(issueDeliveryReceipts).values(heads.map<typeof issueDeliveryReceipts.$inferInsert>((headSha) => ({
       companyId, sourceIssueId: issueId, provider: "github", owner: OWNER, repo: REPO,
       pullRequestNumber: PR_NUMBER, headSha, branchName: BRANCH,
       recoveryReason: "recorded merge precedence", authorizedByActorType: "user",
