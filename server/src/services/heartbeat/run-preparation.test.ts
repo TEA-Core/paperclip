@@ -53,6 +53,21 @@ function deferred<T>() {
 const emptyRoutineContext = { routineId: null, env: null, responsibleUserId: null };
 
 describe("heartbeat run preparation module", () => {
+  it("resolves responsible users through the caller's transaction", async () => {
+    const pool = { select: vi.fn(() => { throw new Error("pool read during transaction"); }) };
+    const executor = databaseWithResults([{ defaultResponsibleUserId: "responsible-user" }]);
+    const preparation = createHeartbeatRunPreparation(pool as unknown as Db);
+
+    await expect(preparation.resolveResponsibleUserIdForRunSeed({
+      companyId: "company",
+      contextSnapshot: {},
+      issueContext: null,
+      routineEnvContext: emptyRoutineContext,
+      executor: executor.db,
+    })).resolves.toBe("responsible-user");
+    expect(pool.select).not.toHaveBeenCalled();
+    expect(executor.select).toHaveBeenCalledOnce();
+  });
   it("preserves the legacy error class and public preparation functions", () => {
     expect(LegacyConfigurationIncompleteFailure).toBe(ConfigurationIncompleteFailure);
     expect(legacyResolveAdapterConfig).toBe(resolveExecutionRunAdapterConfig);

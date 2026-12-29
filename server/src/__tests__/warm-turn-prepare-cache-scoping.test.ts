@@ -807,8 +807,8 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
         requestedExecutionWorkspaceMode: "agent_default" as const,
       },
       environment: {
-        selectedEnvironmentId: f.environment.id,
-        selectedEnvironmentForConfig: f.environment as never,
+        selectedEnvironmentId: null,
+        selectedEnvironmentForConfig: null,
         persistedNativeExecutionInput: null,
       },
       warmPrepareCache: cache,
@@ -858,8 +858,8 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
         requestedExecutionWorkspaceMode: "agent_default" as const,
       },
       environment: {
-        selectedEnvironmentId: f.environment.id,
-        selectedEnvironmentForConfig: f.environment as never,
+        selectedEnvironmentId: null,
+        selectedEnvironmentForConfig: null,
         persistedNativeExecutionInput: null,
       },
       warmPrepareCache: cache,

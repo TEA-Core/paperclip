@@ -263,6 +263,8 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
     const companyId = object(data)?.companyId;
     return typeof companyId === "string" && companyIds.includes(companyId) ? companyId : undefined;
   }
+  if (root === "recent-tasks" && typeof second === "string" && companyIds.includes(second)
+    && third === userId && key.length === 3) return second;
   if (typeof second !== "string" || !companyIds.includes(second)) return undefined;
   if (root === "link-preview" && typeof key[3] === "string"
     && hashKey(key) === hashKey(queryKeys.linkPreview(second, userId, key[3]))) return second;
@@ -281,6 +283,7 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
       : undefined;
   }
   if (root === "primary-agent" && third === userId && key.length === 3) return second;
+  if (root === "issues" && third === "summaries" && key.length === 5 && key[3] === userId && Array.isArray(key[4])) return second;
   if (root === "issues" && third === "mine-context" && key.length === 4 && key[3] === userId && object(data)?.userId === userId) return second;
   if (root === "inbox" && third === "mine-reveal-sources" && key.length === 4 && key[3] === userId
     && object(data)?.userId === userId && object(data)?.companyId === second) return second;

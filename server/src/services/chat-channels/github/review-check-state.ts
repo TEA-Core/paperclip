@@ -201,7 +201,11 @@ export async function publishedGitHubAssessmentForHead(
   return null;
 }
 
-export async function githubReviewCheckState(db: Db, action: typeof chatActions.$inferSelect) {
+export async function githubReviewCheckState(
+  db: Db,
+  action: typeof chatActions.$inferSelect,
+  latestReview?: typeof chatGitHubReviews.$inferSelect | null,
+) {
   const event = action.payload.event as GitHubReviewEventContext;
   const [source] = await reviewCheckSourceStatement(db).execute({
     endpointId: action.endpointId,
@@ -221,12 +225,14 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   ) {
     return { disposition: "connection_changed" as const };
   }
-  const [review] = await latestReviewStatement(db).execute({
-    endpointId: action.endpointId,
-    repositoryId: event.repositoryId,
-    pullNumber: event.pullNumber,
-    headSha: event.headSha,
-  });
+  const review = latestReview === undefined
+    ? (await latestReviewStatement(db).execute({
+      endpointId: action.endpointId,
+      repositoryId: event.repositoryId,
+      pullNumber: event.pullNumber,
+      headSha: event.headSha,
+    }))[0]
+    : latestReview;
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
   const isDiscussionCorrection =
     review && (review.event.event === "mention" || review.event.event === "comment");

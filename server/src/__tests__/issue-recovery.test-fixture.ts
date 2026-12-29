@@ -3,7 +3,7 @@ import { idleWorkSnapshot } from "../services/task-admission.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, closeFileStorageDb, closeLivenessDb, closeRegisteredClients, createDb, heartbeatRuns } from "@paperclipai/db";
+import { accountingDb, agents, authUsers, checkpointDb, companies, companyMemberships, closeFileStorageDb, closeLivenessDb, closeRegisteredClients, controllerInstanceLeaseDb, controllerLeaseDb, createDb, fileStorageDb, healthDb, heartbeatRuns, livenessDb, PRIVATE_POOL_MAX_CONNECTIONS, runEventsDb } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -42,6 +42,18 @@ export function issueRecoveryFixture(options: { meter?: boolean } = {}) {
     db = createDb(external ?? database!.connectionString, { maxConnections: 6, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
     if (options.meter) meter = meterDatabaseStatements(db, external ?? database!.connectionString);
     await Promise.all(Array.from({ length: 6 }, () => db.execute(sql`select pg_sleep(0.01)`)));
+    for (const [poolDb, size] of [
+      [livenessDb(db), PRIVATE_POOL_MAX_CONNECTIONS.liveness],
+      [controllerLeaseDb(db), PRIVATE_POOL_MAX_CONNECTIONS.legacyControllerLease],
+      [controllerInstanceLeaseDb(db), PRIVATE_POOL_MAX_CONNECTIONS.controllerInstanceLease],
+      [checkpointDb(db), PRIVATE_POOL_MAX_CONNECTIONS.checkpoint],
+      [fileStorageDb(db), PRIVATE_POOL_MAX_CONNECTIONS.fileStorage],
+      [healthDb(db), PRIVATE_POOL_MAX_CONNECTIONS.health],
+      [runEventsDb(db), PRIVATE_POOL_MAX_CONNECTIONS.runEvents],
+      [accountingDb(db), PRIVATE_POOL_MAX_CONNECTIONS.accounting],
+    ] as const) {
+      await Promise.all(Array.from({ length: size }, () => poolDb.execute(sql`select pg_sleep(0.01)`)));
+    }
   }, 90_000);
   beforeEach(async () => {
     await db.execute(sql`TRUNCATE companies CASCADE`);

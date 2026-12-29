@@ -189,11 +189,15 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         // No Retry or duplicate message: the existing saved input runs once.
       } else if (action === "message") {
         await page.getByRole("textbox", { name: "editable markdown" }).fill("Please continue the pending follow-up.");
-        await releaseDispatchQuiesce();
         await page.getByRole("button", { name: "Send", exact: true }).click();
+        await expect.poll(async () => {
+          const comments = await db.select({ body: issueComments.body }).from(issueComments)
+            .where(and(eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "user")));
+          return comments.some(comment => comment.body === "Please continue the pending follow-up.");
+        }, { timeout: 45_000 }).toBe(true);
+        await releaseDispatchQuiesce();
       } else if (action === "inbox_retry") {
         // Navigation can cancel the mutation before its request is sent.
-        await releaseDispatchQuiesce();
         const [response] = await Promise.all([
           page.waitForResponse((response) => {
             const request = response.request();
@@ -204,6 +208,7 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
           page.getByRole("button", { name: "Retry", exact: true }).click(),
         ]);
         expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
+        await releaseDispatchQuiesce();
         await page.goto(taskUrl);
       } else {
         // SUP-17740 (server-path drive, exec-CTO b4441ea3 §2): instead of waiting for and

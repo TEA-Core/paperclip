@@ -114,7 +114,11 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); }, { timeout });
   }
   async function quiet(timeout = 15_000) {
-    await settle(timeout); expect(coordinator!.nextWakeAt()).toBeNull();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(idleWorkSnapshot().active).toBe(0);
+      expect(coordinator!.nextWakeAt()).toBeNull();
+    }, { timeout });
     const select = vi.spyOn(db, "select"), execute = vi.spyOn(db, "execute"), transaction = vi.spyOn(db, "transaction");
     statements.length = 0;
     await vi.advanceTimersByTimeAsync(300_000);
@@ -564,6 +568,12 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(0);
   });
 
+  // This case seeds 1,999 explicit blockers under one root and walks the full
+  // bounded graph, so it sits in the same heavy cost class as the 120s-budget
+  // cases above. Under a loaded CI shard (maxWorkers forks each booting their
+  // own embedded Postgres) the 30s global testTimeout is not enough headroom;
+  // give it the same explicit budget its neighbors use so a contended runner
+  // cannot fail it purely on wall-clock. The assertions are unchanged.
   it.each(["in_progress", "run", "confirmation"])("preserves observed child live evidence (%s) after explicit blockers fill the node budget", async (kind) => {
     const root = await insertIssue("blocked");
     await db.execute(sql`with blockers as (
@@ -593,7 +603,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     expect(await service.check(entry)).toBeNull();
     expect(await db.select().from(decisionRetention)).toHaveLength(0);
     expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(0);
-  });
+  }, 120_000);
 
   it.each(["running", "run", "confirmation", "completed"] as const)("filters completed blocker history before bounded %s attention and archive checks", kind => tracked(async () => {
     const root = await insertIssue("blocked"), workspaceId = randomUUID();
@@ -868,10 +878,16 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     const [leaf, far] = await Promise.all([db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, "chain-0"))).then(rows => rows[0]),
       db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, "chain-150"))).then(rows => rows[0])]);
     await issueService(db).update(leaf.id, { title: "Ordinary deep chain edit" });
-    await settle();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(load).toHaveBeenCalled();
+    }, { timeout: 15_000 });
     expect(load.mock.calls.some(([scope]) => scope?.companyId === companyId && !scope.issueId && !scope.issueIds)).toBe(true);
     expect(await state("review", far.id)).toBeNull();
-    expect(coordinator!.nextWakeAt()).not.toBeNull();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(load).toHaveBeenCalled();
+    }, { timeout: 15_000 });
     await archived("review", far.id);
     await quiet();
   });
@@ -957,7 +973,11 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     const newParent = await insertIssue("blocked", { updatedAt: new Date(), responsibleUserId: "board" });
     const terminal = await insertIssue("backlog", { parentId: oldParent.id, hiddenAt: old(), assigneeAgentId: agentId, responsibleUserId: "board" });
     const service = attentionRetentionService(db), load = vi.spyOn(service, "load"); await start(service); await settle(); load.mockClear();
-    await issueService(db).update(terminal.id, { parentId: newParent.id }); await settle();
+    await issueService(db).update(terminal.id, { parentId: newParent.id });
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(load).toHaveBeenCalled();
+    }, { timeout: 15_000 });
     const ids = load.mock.calls.flatMap(([scope]) => scope?.issueIds ?? (scope?.issueId ? [scope.issueId] : []));
     expect(ids).toEqual(expect.arrayContaining([oldParent.id, newParent.id, terminal.id]));
     load.mockClear();

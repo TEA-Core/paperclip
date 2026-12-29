@@ -66,10 +66,18 @@ test("chat first open is read-only; concurrent first sends and retries share one
     ).toHaveLength(0);
     const other = await context.newPage();
     await other.goto(f.route);
-    await Promise.all([send(page, "Same first message"), send(other, "Same first message")]);
+    const message = "Same first message";
+    const tabs = [page, other];
+    await Promise.all(tabs.map(async (tab) => {
+      const editor = tab.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
+      await editor.fill(message);
+      await expect(editor).toHaveText(message);
+      await expect(tab.getByTestId("task-chat-composer-send")).toBeEnabled();
+    }));
+    await Promise.all(tabs.map((tab) => tab.getByTestId("task-chat-composer-send").click()));
     const issue = await idle(request, f.chatPath, 2);
     const initialComments = await json(await request.get(`/api/issues/${issue.id}/comments`));
-    expect(initialComments.filter((comment: any) => !comment.authorAgentId && comment.body === "Same first message")).toHaveLength(2);
+    expect(initialComments.filter((comment: any) => !comment.authorAgentId && comment.body === message)).toHaveLength(2);
     const resolved = await Promise.all(
       Array.from({ length: 4 }, () =>
         request.post(f.chatPath, { data: {} }).then(json),
@@ -410,15 +418,15 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
     await json(await request.post(`/api/agents/${f.agents[1].id}/terminate`));
     await page.goto(`/${f.company.issuePrefix}/chats`);
-    const betaRow = nav.locator(".agent-contact-row").filter({
-      has: page.getByRole("link", { name: "Open chat with Beta", exact: true }),
-    });
-    await expect(betaRow).toContainText("Terminated");
-    await betaLink.click();
+    await expect(alphaLink).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
+    await page.goto(`/${f.company.issuePrefix}/chats/${f.agents[1].id}`);
     await expect(page).toHaveURL(new RegExp(`/chats/${f.agents[1].id}$`));
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
     await page.reload();
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
   } finally {
     await json(await request.put(workspacePath, { data: { coordinatorWorkspaceEnabled: originalWorkspace.coordinatorWorkspaceEnabled } }));
     await f.restore();

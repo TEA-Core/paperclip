@@ -50,6 +50,7 @@
     "postpack": "if [ -f package.dev.json ]; then mv package.dev.json package.json; fi"
   },
   "devDependencies": {
+    "@paperclipai/plugin-sdk": "link:../../sdk",
     "@types/node": "^24.0.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

@@ -11,7 +11,7 @@ import {
 } from "@paperclipai/db";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import { issueRoutes } from "../routes/issues.js";
-import { listIssueNavigationState } from "../services/issue-summaries.js";
+import { listIssueNavigationState, listIssueSummaries } from "../services/issue-summaries.js";
 import * as issueServices from "../services/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
@@ -960,5 +960,22 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     expect(byId.get(activeWakeBlocked!.id)?.blockerAttention).toMatchObject({ state: "covered", reason: null });
     expect(byId.get(staleWakeBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
     expect(byId.get(doneRelationBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
+  });
+
+  it("keeps creator identity in prepared and fallback summary projections", async () => {
+    const f = await fixture();
+    const [creator] = await ctx.db.insert(agents).values({
+      id: randomUUID(), companyId: f.companyId, name: "Summary creator", adapterType: "process", status: "idle",
+    }).returning();
+    const [issue] = await ctx.db.insert(issues).values({
+      companyId: f.companyId, title: "Creator projection", createdByAgentId: creator.id,
+    }).returning();
+    const fallback = await listIssueSummaries(ctx.db, f.companyId, [issue.id], sql`true`);
+    expect(fallback[0]).toMatchObject({ createdByAgentId: creator.id });
+    const prepared = await listIssueSummaries(ctx.db, f.companyId, [issue.id], sql`true`, {
+      boardShape: "board:user",
+      userId: f.actor.userId!,
+    });
+    expect(prepared[0]).toMatchObject({ createdByAgentId: creator.id });
   });
 });

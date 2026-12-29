@@ -29,6 +29,7 @@ export class PaperclipApiError extends Error {
 export interface JsonRequestOptions {
   body?: unknown;
   includeRunId?: boolean;
+  signal?: AbortSignal;
 }
 
 function isWriteMethod(method: string): boolean {
@@ -100,6 +101,7 @@ export class PaperclipApiClient {
       method,
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: options.signal,
     });
     const parsedBody = await parseResponseBody(response);
 

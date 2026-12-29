@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import {
   activityLog,
   agentApiKeys,
+  agentWakeupRequests,
   agents,
   authUsers,
   boardEvents,
@@ -113,6 +114,7 @@ describeEmbeddedPostgres(
       await db.delete(issueCreateIdempotencyKeys);
       await db.delete(heartbeatRunEvents);
       await db.delete(heartbeatRuns);
+      await db.delete(agentWakeupRequests);
       await db.delete(issues);
       await db.delete(channelAccessMembers);
       await db.delete(channels);

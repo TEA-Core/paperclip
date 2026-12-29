@@ -56,6 +56,7 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
     },
 
     async getObject(input): Promise<GetObjectResult> {
+      input.signal?.throwIfAborted();
       const filePath = resolveWithin(root, input.objectKey);
       const stat = await statOrNull(filePath);
       if (!stat || !stat.isFile()) {
@@ -68,10 +69,17 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
         ? input.range.end - input.range.start + 1
         : stat.size;
       const stream = createReadStream(filePath, { ...streamOptions, signal: input.signal });
-      // An already-aborted signal can reject before the caller has attached its
-      // stream pipeline. Keep that handoff race from becoming an uncaught error;
-      // downstream consumers still receive the same error event.
-      stream.on("error", () => undefined);
+      const internalErrorListeners = new Set(stream.rawListeners("error"));
+      const onStreamError = (error: Error) => {
+        const hasConsumerErrorListener = stream
+          .rawListeners("error")
+          .some((listener) => listener !== onStreamError && !internalErrorListeners.has(listener));
+        if (hasConsumerErrorListener) return;
+        if (!input.signal?.aborted) {
+          console.warn(`[storage] unobserved local-disk read error for ${input.objectKey}`, error);
+        }
+      };
+      stream.on("error", onStreamError);
       return {
         stream,
         contentLength,

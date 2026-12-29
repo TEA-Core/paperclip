@@ -24,7 +24,7 @@ export function createGatewaySessionAttribution<Session extends object>(
   const authenticated = new WeakMap<Session, {
     readAt: number;
     rows: VerifiedGatewaySessionRows;
-    run?: { id: string; responsibleUserId: string };
+    run?: { id: string; companyId: string; responsibleUserId: string | null };
   }>();
   const responsibleUsers = new WeakMap<Session, Map<string, { at: number; value: Promise<string | null> }>>();
   const fresh = (at: number) => now() - at < GATEWAY_SESSION_ATTRIBUTION_TTL_MS;
@@ -32,17 +32,27 @@ export function createGatewaySessionAttribution<Session extends object>(
   return {
     /** Records rows the session's authentication verified for one run. */
     recordAuthentication(session: Session, rows: VerifiedGatewaySessionRows, runResponsibleUserId: string | null) {
-      const responsibleUserId = runResponsibleUserId?.trim();
+      const responsibleUserId = runResponsibleUserId?.trim() || null;
       authenticated.set(session, {
         readAt: now(),
         rows,
-        ...(rows.run && responsibleUserId ? { run: { id: rows.run.id, responsibleUserId } } : {}),
+        ...(rows.run ? { run: { id: rows.run.id, companyId: rows.run.companyId, responsibleUserId } } : {}),
       });
     },
 
     verifiedRows(session: Session): VerifiedGatewaySessionRows | undefined {
       const entry = authenticated.get(session);
       return entry && fresh(entry.readAt) ? entry.rows : undefined;
+    },
+
+    /** The exact authenticated run an activity can reuse without another read. */
+    verifiedRun(session: Session, activity: Pick<ActivityAttribution, "companyId" | "runId">) {
+      const auth = authenticated.get(session);
+      const run = auth?.run;
+      return auth && run && fresh(auth.readAt)
+        && activity.runId === run.id && activity.companyId === run.companyId
+        ? { companyId: run.companyId, runId: run.id, responsibleUserId: run.responsibleUserId }
+        : undefined;
     },
 
     /**
@@ -64,11 +74,12 @@ export function createGatewaySessionAttribution<Session extends object>(
       if (cached && fresh(cached.at)) return cached.value;
       const auth = authenticated.get(session);
       const verifiedRun = auth?.run && fresh(auth.readAt) ? auth.run : undefined;
+      const runResponsibleUserId = verifiedRun?.responsibleUserId;
       const entry = {
         at: now(),
         value: activity.actorType !== "user" && activity.responsibleUserIdOverride === undefined
-          && verifiedRun && activity.runId === verifiedRun.id
-          ? Promise.resolve(verifiedRun.responsibleUserId)
+          && runResponsibleUserId && activity.runId === verifiedRun?.id
+          ? Promise.resolve(runResponsibleUserId)
           : resolveResponsibleUserIdForActivity(db, activity),
       };
       const entries = resolved;

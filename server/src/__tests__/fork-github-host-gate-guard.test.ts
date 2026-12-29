@@ -155,9 +155,9 @@ describe("fold decision D1 call-site guard", () => {
       filterResolvedGitHubConnectionsForRun: {
         "services/heartbeat/run-preparation.ts": 2,
         "services/native-runtime/runtime-context.ts": 1,
-        // TOOL-PLANE: this filters consented connections for a gateway listing;
-        // it does not project credentials into the run environment.
-        "services/tool-gateway.ts": 1,
+        // TOOL-PLANE: both server-side call sites filter consented connections
+        // for a gateway listing; neither projects credentials into the run environment.
+        "services/tool-gateway.ts": 2,
       },
       // D3: executeRun reaches the probe only through prepareGitExecutionEnvironmentWithHostFallback,
       // which receives the binding by reference (see git-context-probe-fallback.test.ts).

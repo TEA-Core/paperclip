@@ -312,7 +312,7 @@ Grouped by area; one line each.
 | `PluginManager.tsx` / `PluginSettings.tsx` | Plugin management + per-plugin settings |
 | `AdapterManager.tsx` | Adapter (agent runtime) management |
 | `CloudUpstream.tsx` / `CloudUpstreamUxLab.tsx` | Cloud-upstream connection page + its UxLab showcase twin |
-| `InviteLanding.tsx` / `InviteUxLab.tsx` | Invite acceptance landing page + UxLab showcase twin |
+| `InviteLanding.tsx` | Invite acceptance landing page. The showcase runs in [Storybook](../../ui/storybook/stories/developer-labs/ux-labs.stories.tsx). |
 | `BootstrapSetupUxLab.tsx` | Bootstrap-setup flow showcase |
 | `ResponsibleUserDenialUxLab.tsx` | Denial-flow showcase |
 | `SystemNoticeUxLab.tsx` | System-notice showcase |

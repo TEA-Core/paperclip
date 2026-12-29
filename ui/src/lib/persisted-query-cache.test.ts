@@ -555,6 +555,13 @@ describe("persisted read cache", () => {
     expect(details.length).toBeGreaterThan(20);
   });
 
+  it("scopes recent task lists to the authenticated user and accessible company", () => {
+    const key = queryKeys.recentTasks.list("company-one", "alice");
+    expect(persistedQueryScope(key, [], "alice", ["company-one"])).toBe("company-one");
+    expect(persistedQueryScope(key, [], "bob", ["company-one"])).toBeUndefined();
+    expect(persistedQueryScope(key, [], "alice", ["company-two"])).toBeUndefined();
+  });
+
   it("allows account-bound writes only after a fresh matching session", async () => {
     const first = setup(); seed(first.client); first.handle.flush();
     const restored = setup(first.storage);

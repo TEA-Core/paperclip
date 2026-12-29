@@ -161,12 +161,8 @@ for this workload; everything else from
   on. The Runner then records closed OpenCode phase timings through a local,
   authenticated sink. No operator OTLP endpoint or ingestion credential is
   passed to OpenCode.
-- **Browser page-load tracing** on hosted instances needs
-  `PAPERCLIP_BROWSER_TRACES_ENDPOINT`. See
-  [browser performance tracing](browser-performance-tracing.md).
-- **Browser product analytics** (PostHog) on Paperclip Cloud needs
-  `PAPERCLIP_POSTHOG_PROJECT_TOKEN` and `PAPERCLIP_POSTHOG_BROWSER_ENABLED=1`.
-  See [Cloud browser product analytics](cloud-browser-analytics.md).
+- Hosted deployments provide [browser page-load tracing](browser-performance-tracing.md)
+  and [browser product analytics](cloud-browser-analytics.md) through deployment-managed plugins.
 - **Slow native tool calls.** A native tool call that takes at least
   `PAPERCLIP_SLOW_TOOL_MS` (default `1000`; `0` turns it off) writes a
   `slow native tool call` server warning. It never includes tool arguments,

@@ -4,7 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { PaperclipApiClient } from "./client.js";
 import { readConfigFromEnv } from "./config.js";
-import { createPaperclipMcpServer } from "./index.js";
+import { createPaperclipMcpServer, resolveEnableInteractiveDecisionViews } from "./index.js";
 import { createToolDefinitions } from "./tools.js";
 
 function makeClient() {
@@ -185,6 +185,26 @@ describe("paperclip MCP tools", () => {
       await server.close();
     }
   });
+
+  it.each(["paperclipCreateIssue", "paperclipUpdateIssue"])(
+    "%s rejects unknown fields in its advertised input schema",
+    async (toolName) => {
+      const { server } = createPaperclipMcpServer({
+        apiUrl: "http://localhost:3100/api", apiKey: "test-token", companyId: null, agentId: null, runId: null,
+      });
+      const client = new Client({ name: "strict-input-test", version: "1.0.0" });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await server.connect(serverTransport);
+        await client.connect(clientTransport);
+        const { tools } = await client.listTools();
+        expect(tools.find((tool) => tool.name === toolName)?.inputSchema).toMatchObject({ additionalProperties: false });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    },
+  );
 
   it("returns an MCP error instead of activity data after an activity read denial", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(mockJsonResponse({ error: "Forbidden" }, 403)));
@@ -817,30 +837,61 @@ describe("paperclip MCP tools", () => {
     expect(String(prefixedUrl)).toBe("http://localhost:3100/api/health");
   });
 
-  it("omits paperclipRequestDecisionView unless enableInteractiveDecisionViews is enabled", async () => {
+  it("omits paperclipRequestDecisionView unless enableInteractiveDecisionViews is enabled via instance health", async () => {
     const defaultTools = createToolDefinitions(makeClient());
     expect(defaultTools.some((tool) => tool.name === "paperclipRequestDecisionView")).toBe(false);
 
-    const envDisabledConfig = readConfigFromEnv({
-      PAPERCLIP_API_URL: "http://localhost:3100/api",
-      PAPERCLIP_API_KEY: "token-123",
-    });
-    expect(envDisabledConfig.enableInteractiveDecisionViews).toBe(false);
-    expect(
-      createPaperclipMcpServer(envDisabledConfig).tools.some(
-        (tool) => tool.name === "paperclipRequestDecisionView",
-      ),
-    ).toBe(false);
-
-    const envEnabledConfig = readConfigFromEnv({
+    // No env var override: readConfigFromEnv ignores any decision-view env var.
+    const config = readConfigFromEnv({
       PAPERCLIP_API_URL: "http://localhost:3100/api",
       PAPERCLIP_API_KEY: "token-123",
       PAPERCLIP_ENABLE_INTERACTIVE_DECISION_VIEWS: "1",
     });
-    expect(envEnabledConfig.enableInteractiveDecisionViews).toBe(true);
-    const enabledTools = createPaperclipMcpServer(envEnabledConfig).tools;
+    expect(config).not.toHaveProperty("enableInteractiveDecisionViews");
+    expect(
+      createPaperclipMcpServer(config).tools.some(
+        (tool) => tool.name === "paperclipRequestDecisionView",
+      ),
+    ).toBe(false);
+
+    // Fails closed when /health omits the flag or is unreachable.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(mockJsonResponse({ status: "ok", features: { companyDeletionEnabled: true } })),
+    );
+    expect(await resolveEnableInteractiveDecisionViews(makeClient())).toBe(false);
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")));
+    expect(await resolveEnableInteractiveDecisionViews(makeClient())).toBe(false);
+
+    // Aborts and fails closed if /health stalls past the deadline.
+    let aborted = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: unknown, init?: RequestInit) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      })),
+    );
+    expect(await resolveEnableInteractiveDecisionViews(makeClient(), { timeoutMs: 25 })).toBe(false);
+    expect(aborted).toBe(true);
+
+    // Enables the tool when /health reports interactiveDecisionViewsEnabled: true.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        mockJsonResponse({ status: "ok", features: { interactiveDecisionViewsEnabled: true } }),
+      ),
+    );
+    const enabled = await resolveEnableInteractiveDecisionViews(makeClient());
+    expect(enabled).toBe(true);
+
+    const enabledTools = createPaperclipMcpServer(config, { enableInteractiveDecisionViews: enabled }).tools;
     const decisionTool = enabledTools.find((tool) => tool.name === "paperclipRequestDecisionView");
     expect(decisionTool).toBeDefined();
+    expect(decisionTool!.description.length).toBeLessThanOrEqual(450);
 
     const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ id: "dv-1", kind: "request_decision_view" }, 201));
     vi.stubGlobal("fetch", fetchMock);

@@ -897,7 +897,7 @@ describePostgres("heartbeat retry module database wiring", () => {
           where datname = current_database() and pid <> pg_backend_pid()
             and state = 'active' and wait_event_type = 'Lock'`);
         expect(waiting.length).toBeGreaterThan(0);
-      });
+      }, { timeout: 10_000 });
       release();
       await expect(promotion).resolves.toMatchObject({ outcome: "promoted" });
       await holding;

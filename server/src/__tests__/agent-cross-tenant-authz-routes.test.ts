@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 
 vi.unmock("http");
@@ -244,6 +244,10 @@ async function loadRouteModules() {
   })();
   return routeModules;
 }
+
+beforeAll(async () => {
+  await loadRouteModules();
+}, 240_000);
 
 async function createApp(actor: Record<string, unknown>) {
   const [{ errorHandler }, { agentRoutes }] = await loadRouteModules();

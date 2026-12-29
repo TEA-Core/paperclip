@@ -55,6 +55,19 @@ describe("privacy ancestry query work", () => {
     expect(decision).toMatchObject({ allowed: false });
   });
 
+  it("allows an agent to read an issue it created", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Creator guard", issuePrefix: `C${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Creator", adapterType: "process", status: "idle" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Created by agent", createdByAgentId: agentId });
+    const [decision] = await authorizationService(db).decideReads(
+      { type: "agent", companyId, agentId },
+      [{ type: "issue", companyId, issueId }],
+      { requireExistingIssues: true },
+    );
+    expect(decision).toMatchObject({ allowed: true });
+  });
+
   it("retains grant direction, private-only traversal, cycles and tenant boundaries", async () => {
     const companyId = randomUUID(), otherCompany = randomUUID(), userId = randomUUID();
     await db.insert(companies).values([companyId, otherCompany].map(id => ({ id, name: "Privacy graph", issuePrefix: `P${id.slice(0,7)}` })));

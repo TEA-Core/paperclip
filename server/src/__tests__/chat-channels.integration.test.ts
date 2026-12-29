@@ -8143,6 +8143,26 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       } finally { await coordinator.stop(); vi.useRealTimers(); }
     });
 
+    it("retries a failed GitHub review check from only its issue worker hint after the saved deadline", async () => {
+      const f = await reviewCheckWorkerFixture();
+      f.setUnavailable(true); await f.enqueue(); await f.checks.processPending();
+      const failed = await f.action();
+      expect(failed).toMatchObject({ status: "failed", result: { attempts: 1, retryable: true } });
+      const future = new Date(Date.now() + 60_000).toISOString();
+      await db.update(chatActions).set({ result: { ...failed.result, retryAt: future } }).where(eq(chatActions.id, failed.id));
+      f.setUnavailable(false);
+      let task!: { run(signal: AbortSignal): Promise<unknown>; onSettled?(hints?: ReadonlySet<string>): void };
+      f.checks.registerCheckWork({ register: (_queue: unknown, registered: typeof task) => {
+        task = registered; return { wake() {}, stop: async () => {} };
+      } } as never, () => true);
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse(future));
+      onTestFinished(() => now.mockRestore());
+      task.onSettled?.(new Set([JSON.stringify({ companyId: f.companyId, issueId: f.review.issueId })]));
+      await task.run(new AbortController().signal);
+      expect(f.writes).toEqual([expect.objectContaining({ status: "completed" })]);
+      expect(await f.action()).toMatchObject({ id: failed.id, status: "processed" });
+    });
+
     it("waits for and wakes from the actual GitHub review check publication lease", async () => {
       const f = await reviewCheckWorkerFixture();
       const errors: unknown[] = [];
@@ -10637,7 +10657,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       it("keeps configured Cloud drafts managed when the broker profile disappears", async () => {
         const f = await managedFixture();
         f.broker.getSlackManagerAppId.mockResolvedValue(null);
-        expect(f.grants.defaultMethod()).toBe("managed");
+        expect(await f.grants.defaultMethod(f.companyId)).toBe("managed");
         expect(await f.grants.choices(f.companyId, actor)).toEqual({ managedAvailable: false, defaultMethod: "managed", workspaces: [] });
         const next = await f.service.create(f.companyId, { provider: "slack", assignedAgentId: f.assignedAgentId }, actor.userId);
         expect(next.setup.slackSetupMethod).toBe("managed");

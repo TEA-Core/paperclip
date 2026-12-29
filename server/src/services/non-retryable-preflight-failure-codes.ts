@@ -1,5 +1,6 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "./chat-control-recovery-stop.js";
+import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "./execution-workspace-policy.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 
 // FORK-DIVERGENCE(e2big-wake-env): launch refused because the spawn envelope
@@ -39,6 +40,7 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   ...TRUST_PRESET_DENY_REASONS,
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
   SPAWN_ENVELOPE_TOO_LARGE_FAILURE_CODE,
   ANTIGRAVITY_SWARM_UNAVAILABLE,
 ]);

@@ -1496,6 +1496,10 @@ describe("iMessage Photon channel control plane", () => {
           version: 1, binding: recovered.binding, sequence, previousSequence, acceptedAt, rawFrame } } };
     };
     const wakeups = t.wakeup.mock.calls.length;
+    const deliverOneWakeup = () => vi.waitFor(async () => {
+      await t.service.processPendingDeliveries();
+      expect(t.wakeup).toHaveBeenCalledTimes(wakeups + 1);
+    }, { timeout: 10_000, interval: 250 });
     const previous = queuedReconnect === "lost-enroll-reply" ? recovered.initialSequence : recovered.acceptedSequence;
     if (!handoffCommitReplyLost && !queuedReconnect) {
       const oldInput = packet((previous ?? 0) + 1, previous, cutoff - 1);
@@ -1563,8 +1567,7 @@ describe("iMessage Photon channel control plane", () => {
       expect(drained, "queued current-authority messages must enter useful admission and ordinary ACK before reconnect retires App ownership")
         .toMatchObject({ leased: 1, processed: 1, failed: 0 });
       expect(usefulEntered).toBe(true);
-      await t.service.processPendingDeliveries();
-      expect(t.wakeup).toHaveBeenCalledTimes(wakeups + 1);
+      await deliverOneWakeup();
       expect(acknowledgments).toBe(1);
       expect(queued).toBe(false);
       expect(readPhotonExternalState(await state.read(PHOTON_EXTERNAL_STATE)))
@@ -1608,8 +1611,7 @@ describe("iMessage Photon channel control plane", () => {
       }
     } finally { release(); }
     expect((await observed).error).toBeNull();
-    await t.service.processPendingDeliveries();
-    expect(t.wakeup).toHaveBeenCalledTimes(wakeups + 1);
+    await deliverOneWakeup();
     expect(await receiverLeases()).toEqual([]);
     await photonExternalRuntime.dispatchPhotonCloudEvent(db, freshInput);
     expect(t.wakeup).toHaveBeenCalledTimes(wakeups + 1);

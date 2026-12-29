@@ -496,7 +496,9 @@ async function seedBranchContainmentRun(
       wakeReason: "issue_assigned",
     },
     responsibleUserId: "responsible-user",
-    createdAt: now,
+    // This run is admitted now; the historical workspace/issue timestamps must
+    // not make the 24-hour queued-run age guard cancel it before validation.
+    createdAt: new Date(),
     updatedAt: now,
   });
 

@@ -85,7 +85,7 @@ describe("local disk storage provider", () => {
     expect(fetched.contentLength).toBe(4);
   });
 
-  it("contains an abort emitted before the caller attaches its stream pipeline", async () => {
+  it("rejects an abort emitted before the caller requests its stream", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-storage-"));
     tempRoots.push(root);
     const provider = createLocalDiskStorageProvider(root);
@@ -93,9 +93,8 @@ describe("local disk storage provider", () => {
     const controller = new AbortController();
     controller.abort();
 
-    const fetched = await provider.getObject({ objectKey: "object", signal: controller.signal });
-    await new Promise((resolve) => setImmediate(resolve));
-    await expect(readStreamToBuffer(fetched.stream)).rejects.toMatchObject({ name: "AbortError" });
+    await expect(provider.getObject({ objectKey: "object", signal: controller.signal }))
+      .rejects.toMatchObject({ name: "AbortError" });
   });
 
   it("blocks cross-company object access", async () => {

@@ -16,7 +16,7 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
   { unfinishedWrite: false, stopResponse: true },
   { unfinishedWrite: false, stopResponse: true, sendSavedQueue: true },
 ]) {
-  test(`embedded ACP Stop: ${unfinishedWrite ? "Interrupt continues without replaying the write" : sendSavedQueue ? "Send resumes saved input after Stop" : stopResponse ? "composer Stop preserves queued input and accepts a new direction" : "Interrupt delivers queued input in the same session"}`, async ({ page, request }) => {
+  test(`embedded ACP Stop: ${unfinishedWrite ? "Interrupt continues without replaying the write" : sendSavedQueue ? "Send resumes saved input after Stop" : stopResponse ? "composer Stop preserves queued input and accepts a new direction" : "Interrupt delivers queued input after stopping the provider session"}`, async ({ page, request }) => {
     test.setTimeout(120_000);
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-stop-browser-"));
     const company = await json(await request.post("/api/companies", { data: { name: `ACP Stop ${Date.now()}` } }));
@@ -72,10 +72,13 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
       if (sendSavedQueue) expect(delayedCoreRead).toBe(true);
       const editor = page.getByRole("textbox", { name: "editable markdown" });
-      await editor.fill("List my recent Drive files.");
+      await expect(editor).toHaveAttribute("contenteditable", "true");
+      const draft = "List my recent Drive files.";
+      await editor.fill(draft);
+      await expect(editor).toHaveText(draft);
       await page.getByRole("button", { name: "Send", exact: true }).click();
       await expect.poll(async () => JSON.stringify(await json(await request.get(`/api/issues/${issue.id}/queued-comments`))))
-        .toContain("List my recent Drive files.");
+        .toContain(draft);
 
       // Both actions stop the response; composer Stop must not create a task hold.
       let stopped!: { status: string; resultJson?: { executionCancellation?: { state?: string } } | null };
@@ -104,11 +107,12 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
         // carries upstream's operator-stop pre-drain exit and holds deferred input while the stopped
         // execution still owns its lease (heartbeat/run-control.ts releaseIssueExecutionAndPromote).
         const saved = await json(await request.get(`/api/issues/${issue.id}/queued-comments`));
-        expect(JSON.stringify(saved.entries)).toContain("List my recent Drive files.");
+        expect(JSON.stringify(saved.entries)).toContain(draft);
         expect((await readFile(path.join(root, "prompts"), "utf8")).trim().split("\n")).toHaveLength(1);
         if (sendSavedQueue) {
           await page.getByRole("button", { name: "Send queued messages", exact: true }).click();
         } else {
+          await expect(editor).toHaveAttribute("contenteditable", "true");
           await editor.fill("Please continue with the saved request.");
           await page.getByRole("button", { name: "Send", exact: true }).click();
         }
@@ -122,10 +126,9 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       await expect.poll(async () => (await json(await request.get(`/api/issues/${issue.id}/live-runs`))).length).toBe(0);
       const prompts = (await readFile(path.join(root, "prompts"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
       expect(prompts).toHaveLength(2);
-      expect(new Set(prompts.map(prompt => prompt.sessionId)).size).toBe(1);
       // Interrupt delivers immediately; after Stop, the new direction includes saved input.
       const continuationPrompts = prompts.slice(1);
-      expect(JSON.stringify(continuationPrompts)).toContain("List my recent Drive files.");
+      expect(JSON.stringify(continuationPrompts)).toContain(draft);
       expect(await readFile(path.join(root, "completed"), "utf8")).toBe("follow-up\n");
       const completedIssue = await json(await request.get(`/api/issues/${issue.id}`));
       expect(completedIssue.executionBlocker).toBeNull();

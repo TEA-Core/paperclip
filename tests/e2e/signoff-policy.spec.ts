@@ -371,8 +371,6 @@ async function retryAgentPatchWithCurrentLockOnConflict(
 }
 
 /**
- * PATCH an issue as an agent, using a freshly invoked heartbeat run.
- *
  * Invoking a heartbeat starts a background run that races this PATCH for the
  * issue's run-lock: the background run may check the issue out (flipping it to
  * `in_progress` under its own run id) a moment before — or after — this PATCH
@@ -400,7 +398,13 @@ async function agentPatch(
     maxBackoffMs = 500,
   }: { maxAttempts?: number; backoffMs?: number; maxBackoffMs?: number } = {},
 ) {
-  const runId = await invokeHeartbeat(board, agent.agentId, issueId);
+  const lock = await getIssueRunLockState(board, issueId);
+  const assignedRun = lock.assigneeAgentId === agent.agentId
+    ? await fetchVerifiedRun(board, lock.checkoutRunId ?? lock.executionRunId, agent.agentId, issueId)
+    : null;
+  const runId = assignedRun && ["queued", "running", "succeeded"].includes(assignedRun.status)
+    ? assignedRun.id
+    : await invokeHeartbeat(board, agent.agentId, issueId);
   // The fixture process only prints "done". Let its startup and cleanup settle
   // before a simulated decision reassigns the issue and cancels that process.
   await waitForFixtureRun(board, agent, issueId, runId);
@@ -436,8 +440,27 @@ async function agentCheckoutAndPatch(
   expectedStatuses: string[],
   patchData: Record<string, unknown>,
 ) {
-  const runId = await invokeHeartbeat(board, agent.agentId, issueId);
+  const lock = await getIssueRunLockState(board, issueId);
+  const assignedRun = lock.assigneeAgentId === agent.agentId
+    ? await fetchVerifiedRun(board, lock.checkoutRunId ?? lock.executionRunId, agent.agentId, issueId)
+    : null;
+  const runId = assignedRun && ["queued", "running", "succeeded"].includes(assignedRun.status)
+    ? assignedRun.id
+    : await invokeHeartbeat(board, agent.agentId, issueId);
   await waitForFixtureRun(board, agent, issueId, runId);
+  const patchBoardWithReassignmentRetry = async () => {
+    let res = await board.patch(`${BASE_URL}/api/issues/${issueId}`, { data: patchData });
+    for (let attempt = 1; attempt < 8 && res.status() === 409; attempt++) {
+      if ((await res.json())?.details?.code !== "issue_reassignment_run_stale") break;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, Math.min(500, 50 * 2 ** (attempt - 1)));
+      await promise;
+      const issueRunLock = await getIssueRunLockState(board, issueId);
+      if (issueRunLock.assigneeAgentId !== agent.agentId) break;
+      res = await board.patch(`${BASE_URL}/api/issues/${issueId}`, { data: patchData });
+    }
+    return res;
+  };
   const directPatchRes = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
     headers: { "X-Paperclip-Run-Id": runId },
     data: patchData,
@@ -472,10 +495,7 @@ async function agentCheckoutAndPatch(
       throw new Error(`Board checkout failed: ${await boardCheckout.text()}`);
     }
     // Board PATCH (executor mark-done triggers signoff regardless of actor)
-    const res = await board.patch(`${BASE_URL}/api/issues/${issueId}`, {
-      data: patchData,
-    });
-    return res;
+    return patchBoardWithReassignmentRetry();
   }
   // PATCH with agent identity
   const res = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
@@ -498,7 +518,7 @@ async function agentCheckoutAndPatch(
   // the post-checkout PATCH exhausts its bounded lock retries.
   const issueRunLock = await getIssueRunLockState(board, issueId);
   if (issueRunLock.assigneeAgentId !== agent.agentId) return retried;
-  return board.patch(`${BASE_URL}/api/issues/${issueId}`, { data: patchData });
+  return patchBoardWithReassignmentRetry();
 }
 
 async function setupCompany(boardRequest: APIRequestContext): Promise<TestContext> {
@@ -708,6 +728,12 @@ test.describe("Signoff execution policy", () => {
     expect(issue.executionPolicy.stages[0].type).toBe("review");
     expect(issue.executionPolicy.stages[1].type).toBe("approval");
 
+    await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
+      userId: "local-board", coordinatorWorkspaceEnabled: false, updatedAt: null,
+    } }));
+    await page.goto(`/${ctx.companyPrefix}/issues/${issue.identifier}`);
+    await expect(page.getByRole("heading", { name: issue.title, exact: true })).toBeVisible();
+
     // Step 1: Executor marks done → should route to reviewer
     const step1Res = await agentCheckoutAndPatch(
       ctx.boardRequest, ctx.executor, issueId, ["in_progress"],
@@ -726,11 +752,6 @@ test.describe("Signoff execution policy", () => {
       agentId: ctx.executor.agentId,
     });
 
-    // Step 2: Navigate to issue in UI and verify execution label
-    await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
-      userId: "local-board", coordinatorWorkspaceEnabled: false, updatedAt: null,
-    } }));
-    await page.goto(`/${ctx.companyPrefix}/issues/${issue.identifier}`);
     await expect(page.locator("text=Review pending")).toBeVisible({ timeout: 10_000 });
 
     // Step 3: Reviewer approves → should route to approver
@@ -748,7 +769,6 @@ test.describe("Signoff execution policy", () => {
     expect(step3Issue.executionState.completedStageIds).toHaveLength(1);
 
     // Step 4: Verify UI shows approval pending
-    await page.reload();
     await expect(page.locator("text=Approval pending")).toBeVisible({ timeout: 10_000 });
 
     // Step 5: the approver's final approval completes the ladder on the

@@ -36,7 +36,11 @@ const mockIssueService = vi.hoisted(() => ({
   getRelationSummaries: vi.fn(),
   listComments: vi.fn(async () => []),
   checkout: vi.fn(),
-  addComment: vi.fn(async () => ({})),
+  addComment: vi.fn(async (_issueId: string, body: string) => ({
+    id: "comment-1",
+    body,
+    sourceTrust: null,
+  })),
   update: vi.fn(),
   getDependencyReadiness: vi.fn(),
   // SUP-23854: the route resolves wired blocker sets through the service

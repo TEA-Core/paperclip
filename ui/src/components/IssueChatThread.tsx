@@ -561,6 +561,7 @@ interface IssueChatComposerProps {
   assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   suggestedAssigneeValue?: string;
   mentions?: MentionOption[];
+  currentIssueId?: string | null;
   agentMap?: Map<string, Agent>;
   /** Whether an agent run is currently in flight, so the composer can preview an interrupt. */
   hasActiveRun?: boolean;
@@ -4705,6 +4706,7 @@ const IssueChatComposer = forwardRef<
     companyId,
     assigneeAdapterOverrides,
     suggestedAssigneeValue,
+    currentIssueId,
     mentions = [],
     agentMap,
     hasActiveRun = false,
@@ -5568,6 +5570,8 @@ const IssueChatComposer = forwardRef<
         onChange={changeBody}
         placeholder="Reply"
         mentions={mentions}
+        taskMentionCompanyId={companyId}
+        currentIssueId={currentIssueId}
         onSubmit={handleSubmit}
         submitKey={submitKey}
         imageUploadHandler={
@@ -6895,6 +6899,7 @@ export function IssueChatThread({
               className="sticky bottom-(--sz-calc-8) z-20 space-y-2 bg-gradient-to-t from-background via-background/95 to-background/0 pt-6"
             >
               <IssueChatComposer
+                currentIssueId={issueId}
                 ref={composerRef}
                 onSend={sendComposerComment}
                 onImageUpload={imageUploadHandler}
