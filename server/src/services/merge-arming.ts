@@ -4915,15 +4915,15 @@ async function readBranchHeadAcrossCandidates(
   owner: string,
   repo: string,
   branch: string,
-): Promise<{ ok: true; headSha: string } | { ok: false; status: number; token: string | null }> {
+): Promise<{ ok: true; headSha: string } | { ok: false; status: number }> {
   const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
   for (let i = 0; i < candidates.length; i++) {
     const result = await fetchBranchHeadSha(candidates[i]!.token, owner, repo, branch);
     if (result.ok) return result;
     if ((result.status === 401 || result.status === 403) && i < candidates.length - 1) continue;
-    return { ok: false, status: result.status, token: candidates[i]!.token };
+    return { ok: false, status: result.status };
   }
-  return { ok: false, status: 0, token: null };
+  return { ok: false, status: 0 };
 }
 
 /** SUP-24233: the card's recorded delivery branch on its github.com project repository. */
@@ -5011,12 +5011,12 @@ export async function readCardDeliveryHead(
 async function readRecordedBranchHead(
   db: Db,
   issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
-): Promise<{ branch: CardDeliveryBranch | null; headSha: string | null; branchMissingToken: string | null }> {
+): Promise<{ branch: CardDeliveryBranch | null; headSha: string | null; branchMissing: boolean }> {
   const branch = await readCardDeliveryBranch(db, issue);
-  if (!branch) return { branch: null, headSha: null, branchMissingToken: null };
+  if (!branch) return { branch: null, headSha: null, branchMissing: false };
   const read = await readBranchHeadAcrossCandidates(db, issue.companyId, branch.owner, branch.repo, branch.branch)
-    .catch(() => ({ ok: false as const, status: 0, token: null }));
-  return { branch, headSha: read.ok ? readFullSha(read.headSha) : null, branchMissingToken: !read.ok && read.status === 404 ? read.token : null };
+    .catch(() => ({ ok: false as const, status: 0 }));
+  return { branch, headSha: read.ok ? readFullSha(read.headSha) : null, branchMissing: !read.ok && read.status === 404 };
 }
 
 /** SUP-24233 (captain decision, option C): the head the card's merged delivery records in the database. */
@@ -5120,7 +5120,6 @@ async function readCardFinalDeliveryMergedHead(
   db: Db,
   issue: { id: string; companyId: string },
   branch: CardDeliveryBranch,
-  branchMissingToken: string,
 ): Promise<CardFinalDeliveryHead | null> {
   const [row] = await db
     .select({ executionState: issues.executionState })
@@ -5136,13 +5135,14 @@ async function readCardFinalDeliveryMergedHead(
   const read = await readWorkProductPullRequest(db, issue.companyId, delivery.owner, delivery.repo, delivery.number);
   if (
     !read.ok ||
-    read.token !== branchMissingToken ||
     !read.live.merged ||
     read.live.headRef !== branch.branch ||
     read.live.headRepoFullName?.toLowerCase() !== `${branch.owner}/${branch.repo}`.toLowerCase()
   ) return null;
   const headSha = readFullSha(delivery.headSha);
   if (!headSha || readFullSha(read.live.headSha) !== headSha) return null;
+  const ref = await fetchBranchHeadShaOnce(read.token, branch.owner, branch.repo, branch.branch);
+  if (ref.ok || ref.status !== 404) return null;
   return { ok: true, source: "final_delivery", ...branch, headSha, pullRequestNumber: delivery.number };
 }
 
@@ -5163,12 +5163,12 @@ export async function readCardClosingHead(
 ): Promise<CardClosingHead | { ok: false; reason: CardClosingHeadRefusalReason }> {
   const read = await readRecordedBranchHead(db, issue);
   if (read.branch && read.headSha) return { ok: true, headSha: read.headSha, ...read.branch };
-  if (read.branch && read.branchMissingToken === null) return { ok: false, reason: "delivery_head_unreadable" };
+  if (read.branch && !read.branchMissing) return { ok: false, reason: "delivery_head_unreadable" };
   const heads = await readCardRecordedMergeHeads(db, issue);
   if (heads.length === 1) return { ok: true, source: "recorded_merge", headSha: heads[0]! };
   if (heads.length > 1) return { ok: false, reason: "recorded_merge_heads_conflict" };
-  if (read.branch && read.branchMissingToken !== null) {
-    const finalDeliveryHead = await readCardFinalDeliveryMergedHead(db, issue, read.branch, read.branchMissingToken);
+  if (read.branch) {
+    const finalDeliveryHead = await readCardFinalDeliveryMergedHead(db, issue, read.branch);
     if (finalDeliveryHead) return finalDeliveryHead;
   }
   return { ok: false, reason: read.branch ? "delivery_head_unreadable" : "no_recorded_delivery_branch" };

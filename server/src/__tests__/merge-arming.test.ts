@@ -3260,12 +3260,25 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
 
   it("accepts the recorded finalDelivery head when the recorded repository differs from the branch repository only by letter case", async () => {
     await setFinalDelivery({ owner: OWNER.toLowerCase(), repo: REPO.toUpperCase(), number: PR_NUMBER, headSha: APPROVED_HEAD, decisionId: DECISION_ID });
+    mockGetByName.mockImplementation(async (_companyId: string, name: string) =>
+      name === "GITHUB_TOKEN" ? { id: name, name } : null,
+    );
+    mockResolveSecretValue.mockResolvedValueOnce("branch-spelling-token");
     serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
 
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
       ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
       owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
     });
+
+    expect(mockGhFetch.mock.calls.map(([url, options]) => [
+      new URL(url).pathname,
+      options.headers.authorization,
+    ])).toEqual([
+      [`/repos/${OWNER}/${REPO}/git/ref/heads/${BRANCH}`, "Bearer branch-spelling-token"],
+      [`/repos/${OWNER.toLowerCase()}/${REPO.toUpperCase()}/pulls/${PR_NUMBER}`, `Bearer ${GITHUB_TOKEN}`],
+      [`/repos/${OWNER}/${REPO}/git/ref/heads/${BRANCH}`, `Bearer ${GITHUB_TOKEN}`],
+    ]);
   });
 
   it("accepts the recorded finalDelivery head when the branch repository is recorded in upper case and the record is in lower case", async () => {
@@ -3280,7 +3293,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     });
   });
 
-  it("refuses when the branch 404 and merged PR were read with different credentials", async () => {
+  it("refuses when the credential that reads the merged PR can see the delivery branch", async () => {
     mockGetByName.mockImplementation(async (_companyId: string, name: string) =>
       name === "GITHUB_TOKEN" || name === "GH_TOKEN" ? { id: name, name } : null,
     );
