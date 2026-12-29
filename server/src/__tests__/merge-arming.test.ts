@@ -3196,6 +3196,10 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
 
   type GhPlan = {
     branchStatus?: number;
+    /** Status for branch reads after the first one (the deletion confirmation read). Defaults to branchStatus. */
+    confirmationStatus?: number;
+    /** When true, branch reads after the first one fail with a network error. */
+    confirmationThrows?: boolean;
     branchSha?: string;
     prStatus?: number;
     prMerged?: boolean;
@@ -3209,9 +3213,14 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
   };
 
   function serveGitHub(plan: GhPlan) {
+    let branchReads = 0;
     mockGhFetch.mockImplementation(async (url: string) => {
       if (url.includes("/git/ref/heads/")) {
-        const status = plan.branchStatus ?? 404;
+        branchReads += 1;
+        if (branchReads > 1 && plan.confirmationThrows) throw new Error("socket hang up");
+        const status = branchReads > 1 && plan.confirmationStatus !== undefined
+          ? plan.confirmationStatus
+          : plan.branchStatus ?? 404;
         if (status !== 200) return createMockResponse({ message: "branch read failed" }, false, status);
         return createMockResponse({ object: { sha: plan.branchSha ?? OTHER_HEAD } }, true, 200);
       }
@@ -3477,6 +3486,63 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
 
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual(expected);
+  });
+
+  it.each([403, 503])("refuses when the first branch read is 404 and the PR merged at the certified head, but the confirmation read answers HTTP %s", async (confirmationStatus) => {
+    serveGitHub({ branchStatus: 404, confirmationStatus, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses when the first branch read is 404 and the PR merged at the certified head, but the confirmation read fails with a network error", async () => {
+    serveGitHub({ branchStatus: 404, confirmationThrows: true, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  async function insertCompanyCard(executionState: Record<string, unknown>, identifier: string) {
+    const id = randomUUID();
+    await db.insert(issues).values({
+      id, companyId, title: `Company card ${identifier}`, status: "in_progress",
+      identifier, executionWorkspaceId: workspaceId, executionState,
+    });
+    return id;
+  }
+
+  const certifiedState = (headSha: string, decisionId: string): Record<string, unknown> => ({
+    lastDecisionId: decisionId,
+    approvalStatus: { finalDelivery: { owner: OWNER, repo: REPO, number: PR_NUMBER, headSha, decisionId } },
+  });
+
+  it("reads the certificate of the card being closed when other cards in the company hold none", async () => {
+    await setFinalDelivery(null);
+    for (let i = 0; i < 12; i += 1) {
+      await insertCompanyCard({}, `SUP-90${10 + i}`);
+    }
+    const targetHead = "d".repeat(40);
+    const targetId = await insertCompanyCard(certifiedState(targetHead, "decision-other-card"), "SUP-9099");
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: targetHead });
+
+    await expect(readCardClosingHead(db, { ...issueArg(), id: targetId })).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: targetHead,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
+    });
+  });
+
+  it("refuses an uncertified card when other cards in the company hold certificates", async () => {
+    for (let i = 0; i < 12; i += 1) {
+      await insertCompanyCard(certifiedState(APPROVED_HEAD, DECISION_ID), `SUP-91${10 + i}`);
+    }
+    const targetId = await insertCompanyCard({}, "SUP-9199");
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD });
+
+    await expect(readCardClosingHead(db, { ...issueArg(), id: targetId })).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
   });
 
   it("refuses with no_recorded_delivery_branch when the card records no delivery branch, even with a merged recorded PR", async () => {
