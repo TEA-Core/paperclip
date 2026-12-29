@@ -5028,7 +5028,6 @@ export type CardFinalDeliveryHead = CardDeliveryBranch & {
   headSha: string;
   pullRequestNumber: number;
 };
-/** The head a `done` on recorded approvals closes: the live recorded-branch head, else a recorded merged head. */
 export type CardClosingHead = CardDeliveryHead | CardRecordedMergeHead | CardFinalDeliveryHead;
 export type CardClosingHeadRefusalReason =
   | "no_recorded_delivery_branch"
