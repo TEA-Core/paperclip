@@ -32,6 +32,7 @@ import { registerEnvironmentCleanupWork } from "../services/environment-cleanup-
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { inspectRemoteWorkspacePersistence } from "../services/remote-workspace-lifecycle.js";
 import {
+  REMOTE_WORKSPACE_SNAPSHOT_GLOBAL_ORPHAN_SWEEP_MS,
   registerRemoteWorkspaceSnapshotRetentionWork,
   remoteWorkspaceSnapshotRetentionService,
 } from "../services/remote-workspace-snapshot-retention.js";
@@ -201,7 +202,7 @@ describeDb("upstream run & control-plane amplification fixes", () => {
   });
 
   it("scopes remote workspace snapshot retention to hinted workspaceIds instead of scanning all committed snapshots", async () => {
-    const now = new Date("2026-12-22T15:00:00.000Z");
+    let now = new Date("2026-12-22T15:00:00.000Z");
     const targetWsId = randomUUID();
     const otherWsIds: string[] = [];
 
@@ -282,28 +283,37 @@ describeDb("upstream run & control-plane amplification fixes", () => {
     } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
     registerRemoteWorkspaceSnapshotRetentionWork(fakeCoordinator, svc, () => undefined);
 
-    // First run is the initial full boot pass.
-    await registeredRun!(new AbortController().signal);
-    expect(tickSpy).toHaveBeenLastCalledWith(expect.any(AbortSignal));
-
-    // A workspace:<uuid> hint must dispatch a scoped tick instead of a full scan.
-    registeredOnSettled!(new Set([`workspace:${targetWsId}`]));
-    await registeredRun!(new AbortController().signal);
-    expect(tickSpy).toHaveBeenLastCalledWith(expect.any(AbortSignal), { workspaceIds: [targetWsId] });
-
-    // A workspace:<uuid> hint arriving during a truncated multi-page full scan
-    // must request a cursor reset before being cleared on the next full page.
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now.getTime());
     const resetSpy = vi.spyOn(svc, "resetCursor");
-    tickSpy.mockResolvedValueOnce({ checked: 50, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: true });
-    registeredOnSettled!(undefined);
-    await registeredRun!(new AbortController().signal);
-    resetSpy.mockClear();
-    registeredOnSettled!(new Set([`workspace:${targetWsId}`]));
-    tickSpy.mockResolvedValueOnce({ checked: 1, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false });
-    await registeredRun!(new AbortController().signal);
-    expect(resetSpy).toHaveBeenCalledTimes(1);
-    tickSpy.mockRestore();
-    resetSpy.mockRestore();
+    try {
+      // First run is the initial full boot pass.
+      await registeredRun!(new AbortController().signal);
+      expect(tickSpy).toHaveBeenLastCalledWith(expect.any(AbortSignal));
+
+      // A workspace:<uuid> hint must dispatch a scoped tick instead of a full scan.
+      registeredOnSettled!(new Set([`workspace:${targetWsId}`]));
+      await registeredRun!(new AbortController().signal);
+      expect(tickSpy).toHaveBeenLastCalledWith(expect.any(AbortSignal), { workspaceIds: [targetWsId] });
+
+      // A workspace:<uuid> hint arriving during a truncated multi-page full scan
+      // must request a cursor reset before being cleared on the next full page.
+      // Start a full orphan sweep after the cooldown while deletion is still in the future.
+      now = new Date(now.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GLOBAL_ORPHAN_SWEEP_MS);
+      tickSpy.mockResolvedValueOnce({ checked: 50, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: true });
+      registeredOnSettled!(undefined);
+      await registeredRun!(new AbortController().signal);
+      expect(tickSpy).toHaveBeenLastCalledWith(expect.any(AbortSignal));
+      resetSpy.mockClear();
+      registeredOnSettled!(new Set([`workspace:${targetWsId}`]));
+      tickSpy.mockResolvedValueOnce({ checked: 1, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false });
+      await registeredRun!(new AbortController().signal);
+      expect(tickSpy).toHaveBeenLastCalledWith(expect.any(AbortSignal));
+      expect(resetSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+      tickSpy.mockRestore();
+      resetSpy.mockRestore();
+    }
   });
 
   it("rate-limits nextEnvironmentCleanupAt DB statements inside the spacing window for both empty and future-deadline states", async () => {
