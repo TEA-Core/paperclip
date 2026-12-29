@@ -5104,17 +5104,9 @@ async function readCardRecordedMergeHeads(db: Db, issue: { id: string; companyId
 }
 
 /**
- * SUP-28587: the head the card's recorded approved pull request proves, or
- * null. A stamp card is delivered through the review-approval flow, so it has
- * no pr-delivery work product or consumed receipt for
- * `readCardRecordedMergeHeads`; when GitHub deleted its delivery branch at
- * merge, the card's certified final delivery (`readCertifiedFinalDelivery`:
- * the current decision's record, with owner, repo, number and head) stands in
- * for it — but only when the record names a pull request in the delivery
- * branch's own repository and GitHub reports that exact pull request merged
- * at the recorded head. No record, a record missing a field, an unreadable
- * pull request, a GitHub error, an unmerged pull request, or a merged head
- * other than the recorded one proves nothing.
+ * Stamp cards can lack consumed delivery receipts because review approval
+ * handles their delivery. Confirm branch absence with the credential that
+ * read the certified PR so an access-masked 404 cannot prove deletion.
  */
 async function readCardFinalDeliveryMergedHead(
   db: Db,
@@ -5147,15 +5139,9 @@ async function readCardFinalDeliveryMergedHead(
 }
 
 /**
- * SUP-24233 (captain decision, option C): the delivered head a `done` on
- * recorded approvals closes. The live full head of the card's recorded
- * delivery branch when it can be read. When the card records no delivery
- * branch, or GitHub answers 404 for it (deleted after the merge), the one head
- * the card's merged delivery records (`readCardRecordedMergeHeads`), or, for a
- * stamp card with no such record, the head its recorded approved pull request
- * proves merged on GitHub (`readCardFinalDeliveryMergedHead`). Any other
- * read failure, no recorded merge head, or two different recorded heads proves
- * no head, and the caller refuses the close.
+ * Resolves the proof for the durable approval close rule in
+ * docs/guides/execution-policy.md. Preserve recorded merge evidence before
+ * consulting the certified PR, including refusals for conflicting heads.
  */
 export async function readCardClosingHead(
   db: Db,
