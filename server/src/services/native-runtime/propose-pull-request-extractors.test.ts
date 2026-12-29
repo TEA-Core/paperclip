@@ -99,7 +99,10 @@ async function createRacySameSizeFixture() {
   await utimes(answerPath, pinnedSecond, pinnedSecond);
   await utimes(ignoredPath, pinnedSecond, pinnedSecond);
   await utimes(vintagePath, 1.5, 1.5);
-  await utimes(negPath, -0.25, -0.25);
+  // Node rounds a negative utimes to now, so set the negative mtime with
+  // touch and assert the stored value is really negative.
+  await execFileAsync("touch", ["-d", "@-0.25", negPath]);
+  expect((await stat(negPath)).mtimeMs).toBeLessThan(0);
   await git(["add", "-A"]);
   await git(["add", "-f", "ignored.txt"]);
   await git(["commit", "-m", "initial commit"]);
@@ -111,8 +114,10 @@ async function createRacySameSizeFixture() {
   await utimes(answerPath, pinnedSecond, pinnedSecond);
   await utimes(ignoredPath, pinnedSecond, pinnedSecond);
   await utimes(vintagePath, 1.5, 1.5);
-  await utimes(negPath, -0.25, -0.25);
+  await execFileAsync("touch", ["-d", "@-0.25", negPath]);
+  expect((await stat(negPath)).mtimeMs).toBeLessThan(0);
   await chmod(ignoredPath, 0o444);
+  await chmod(path.join(dir, ".git", "index"), 0o444);
   // A fresh index copy must land strictly after the pinned second for the
   // racy entries to look clean. This needs a genuine delay: git compares real
   // filesystem mtimes, so fake timers cannot substitute; the sleep only
