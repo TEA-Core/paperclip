@@ -568,6 +568,12 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(0);
   });
 
+  // This case seeds 1,999 explicit blockers under one root and walks the full
+  // bounded graph, so it sits in the same heavy cost class as the 120s-budget
+  // cases above. Under a loaded CI shard (maxWorkers forks each booting their
+  // own embedded Postgres) the 30s global testTimeout is not enough headroom;
+  // give it the same explicit budget its neighbors use so a contended runner
+  // cannot fail it purely on wall-clock. The assertions are unchanged.
   it.each(["in_progress", "run", "confirmation"])("preserves observed child live evidence (%s) after explicit blockers fill the node budget", async (kind) => {
     const root = await insertIssue("blocked");
     await db.execute(sql`with blockers as (
@@ -597,7 +603,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     expect(await service.check(entry)).toBeNull();
     expect(await db.select().from(decisionRetention)).toHaveLength(0);
     expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(0);
-  });
+  }, 120_000);
 
   it.each(["running", "run", "confirmation", "completed"] as const)("filters completed blocker history before bounded %s attention and archive checks", kind => tracked(async () => {
     const root = await insertIssue("blocked"), workspaceId = randomUUID();
