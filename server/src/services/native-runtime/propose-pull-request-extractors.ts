@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { copyFile, mkdtemp, realpath, rm, stat, utimes } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -193,15 +193,34 @@ export async function extractLocalWorkspaceGitPatch(input: {
 
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-index-"));
   const tmpIndex = path.join(tmpDir, "index");
+  let copiedIndex = false;
   try {
-    try {
-      const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
-      const resolvedIndex = path.isAbsolute(indexPath) ? indexPath : path.resolve(repoDir, indexPath);
-      const indexStat = await stat(resolvedIndex).catch(() => null);
-      if (indexStat?.isFile()) {
-        await copyFile(resolvedIndex, tmpIndex);
+    const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
+    const resolvedIndex = path.isAbsolute(indexPath) ? indexPath : path.resolve(repoDir, indexPath);
+    const indexStat = await stat(resolvedIndex).catch(() => null);
+    if (indexStat?.isFile()) {
+      await copyFile(resolvedIndex, tmpIndex);
+      copiedIndex = true;
+    }
+  } catch {
+  }
+  try {
+    if (copiedIndex) {
+      try {
+        // Stamp the copy with second 1: git treats every entry as racily
+        // clean and re-reads content. Second 0 disables the check, so a
+        // zero stamp would hide edits instead.
+        await utimes(tmpIndex, 1, 1);
+      } catch {
+        // The copy succeeded but its time cannot be set: never stage with
+        // that copy, and do not fall back to an empty index for it. The
+        // outer finally removes the temporary directory, so no manual
+        // cleanup is needed here. The missing-or-uncopyable-index fallback
+        // above stays as it is.
+        throw unprocessable(
+          "Could not preserve the git index timestamp for the pull request patch; refusing to stage with an unverified copy.",
+        );
       }
-    } catch {
     }
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
     await runReadOnlyGit(repoDir, ["add", "-A"], indexEnv);
@@ -265,7 +284,7 @@ const REMOTE_EXTRACT_SHELL = [
   'TMPD=$(mktemp -d "${TMPDIR:-/tmp}/paperclip-pr-index-XXXXXX")',
   'trap \'rm -rf "$TMPD"\' EXIT',
   'IDX=$(run_git rev-parse --git-path index 2>/dev/null || true)',
-  'if [ -n "$IDX" ] && [ -f "$IDX" ]; then cp "$IDX" "$TMPD/index"; fi',
+  'if [ -n "$IDX" ] && [ -f "$IDX" ]; then cp "$IDX" "$TMPD/index"; TZ=UTC0 touch -t 197001010000.01 "$TMPD/index"; fi',
   'export GIT_INDEX_FILE="$TMPD/index"',
   "run_git add -A",
   'run_git diff --cached --no-ext-diff --no-textconv --numstat -z "$BASE_SHA" | head -c "$LIMIT" > "$TMPD/numstat"',
