@@ -2770,7 +2770,7 @@ resolves, the route instead hands the card to that Maintainer
 write goes through the guard unchanged. If the canonical Maintainer is
 ambiguous or unresolved, the route does not reassign the card and the guard
 still refuses the decision with 422 `wiki_handoff_unassigned`.
-The board self-approval refusal runs first and is unchanged.
+The board self-approval refusal runs before this hand-back.
 
 When a review participant approves the final stage of a Wiki handoff with
 `PATCH {status: "done"}` and sends no assignee, the close would keep the reviewer as assignee, which

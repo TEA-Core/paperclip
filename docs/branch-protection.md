@@ -438,28 +438,26 @@ the PR's own base branch. An open PR on a dead carrier stays refused
 binding is never a release target (`resolveReleaseDeliveryTarget`) and never
 feeds release-assurance.
 
-### Guard B actor-resolution order (ADR-092 D3, SUP-14826)
+### Delivery self-approval and Guard B
 
-Guard B forbids a completed stage's decision from being cast by the card's
-delivery principal (the "return assignee"). The principal is resolved in
-strict priority order:
+A seated participant cannot record an approving verdict if they are a delivery
+principal. A status PATCH that attempts self-approval returns 422 with
+`self_approval`. The participant can still request changes or block the card.
 
-1. `executionPolicy.returnAssigneeAgentId` — explicitly declared at card
-   creation or delivery.
-2. `executionState.returnAssignee` — recorded in the execution state at stage
-   completion.
-3. `executionState.deliveryAuthor` — the ADR-091 D1 delivery identity, recorded
-   at delivery by `issue-execution-policy`.
-4. `issues.createdByAgentId` — the card's creator, a stable, non-rewritten
-   proxy for the deliverer.
+Delivery principals include the policy's explicit return agent, the recorded
+return assignee, the delivery author, and agents retained in the card's
+recorded delivery history. The history is card-wide, so a later delivery or a
+re-push of an earlier head does not make its earlier deliverer eligible.
+The creating agent is a fallback when none of these identities is recorded.
+The current assignee can be the seated reviewer, so assignment alone is not
+evidence of delivery.
 
-If none of the four tiers resolves an actor, the card is refused under the
-distinct reason `guard-b:return-assignee-unresolved` — "unprovable" is
-legible as itself and never conflated with a proven integrity violation
-(`guard-b:decision-by-return-assignee`). The current `assigneeAgentId` /
-`assigneeUserId` is **never** consulted: under ADR-072 a review stage
-transfers assignment to the reviewer and never hands it back, so at check
-time the assignee is the last decider, not the deliverer.
+Guard B checks completed stage decisions against these principals before
+publishing the approval stamp. It reports
+`guard-b:return-assignee-unresolved` when delivery attribution is missing and
+`guard-b:decision-by-return-assignee` when a decision is attributed to a
+delivery principal. Board approval can record a fresh verdict in place of a
+historical self-approval.
 
 ### Waiving a cardless PR
 

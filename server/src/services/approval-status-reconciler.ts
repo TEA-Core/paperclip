@@ -1183,20 +1183,9 @@ export function resolveGatedPrincipal(
 }
 
 /**
- * SUP-15964: the board self-approval gate is deliberately STRICTER than Guard B.
- * Where {@link resolveGatedPrincipal} resolves to the FIRST non-empty principal
- * in the cascade (return assignee, else delivery author, else creator), this
- * returns the UNION of the two principals the board gate exists to separate —
- * `policy.returnAssigneeAgentId`/`state.returnAssignee` and
- * `state.deliveryAuthor` — with no cascade short-circuit. The short-circuit is
- * exactly the hole this closes: when `returnAssignee` resolves to an agent, the
- * cascade stops and never consults a `deliveryAuthor` user, leaving a board user
- * who is that delivery author free to approve their own delivery. The union also
- * carries `createdByAgentId` (the creator is a stake too) and takes the same
- * `(policy, state, createdByAgentId)` argument shape as {@link resolveGatedPrincipal}
- * so the board guard is a drop-in. `resolveGatedPrincipal` is left
- * byte-for-byte unchanged so Guard B and mechanism D keep their behavior; this
- * union lives in the same module so the two stay co-located and reviewable.
+ * Collect all declared return assignees and the delivery author together.
+ * A return assignee and delivery author can be different actors, so both
+ * must be considered even when return attribution is already available.
  */
 export function resolveSelfApprovalPrincipals(
   policy: Record<string, unknown>,
@@ -1308,10 +1297,8 @@ export function resolveDeliverySelfApprovalPrincipals(
  * ADR-073 / ADR-092 stage-integrity audit of the recorded approval. Returns a
  * skip verdict when the "approved" record is not backed by a real, non-self
  * decision: an auto-skipped review stage writes no decision row and lands in
- * skippedStageIds, so it must never be treated as an approval. The gated
- * principal is the resolved return assignee (ADR-092 D3):
- * policy.returnAssigneeAgentId ?? state.returnAssignee ?? state.deliveryAuthor ??
- * createdByAgentId ?? (unresolvable — refused under guard-b:return-assignee-unresolved).
+ * skippedStageIds, so it must never be treated as an approval. Use
+ * {@link resolveDeliverySelfApprovalPrincipals} for attribution.
  */
 export async function evaluateStageIntegrity(
   db: Db,
