@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, authUsers, companyMemberships, issueExecutionDecisions } from "@paperclipai/db";
 import {
   evaluateStageIntegrity,
+  latestDecisionPerStage,
   resolveDeliverySelfApprovalPrincipals,
   type CandidateRow,
 } from "./approval-status-reconciler.js";
@@ -71,12 +72,11 @@ export async function evaluateCertificateProvenance(
   const problem = await decisionProblem(conn, row, authors, decision);
   if (problem) return `the certified delivery's decision: ${problem}`;
   const completed = new Set(Array.isArray(state.completedStageIds) ? state.completedStageIds : []);
+  const latestByStage = latestDecisionPerStage(decisions);
   for (const stageId of completed) {
     if (stageId === decision.stageId) continue;
-    const stageDecisions = decisions.filter((candidate) => candidate.stageId === stageId);
-    const newest = Math.max(...stageDecisions.map((candidate) => candidate.createdAt.getTime()));
-    if (stageDecisions.some((candidate) => candidate.createdAt.getTime() === newest &&
-      candidate.outcome === "approved" && isWorkAuthor(authors, candidate))) {
+    const latest = latestByStage.get(stageId);
+    if (latest?.outcome === "approved" && isWorkAuthor(authors, latest)) {
       return `the latest decision of stage ${stageId}: made by someone who authored the work`;
     }
   }
