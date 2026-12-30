@@ -445,6 +445,9 @@ import { readPublicationCloseEligibility } from "../services/publication-close-e
 import { evaluateApprovingLadder, evaluateCertificateProvenance } from "../services/release-ladder.js";
 import {
   approvalActorRecordBlock,
+  deliveryAuthorAgentIdsForHead,
+  recordedDeliveryHeadSha,
+  resolveDeliverySelfApprovalPrincipals,
   evaluateStageIntegrity,
   resolveSelfApprovalPrincipals,
   latestDecisionPerStage,
@@ -16771,7 +16774,6 @@ export function issueRoutes(
         | "not_in_review"
         | "no_undecided_stage"
         | "self_approval"
-        | "release_assurance_no_go"
         | "displacement_reason_required",
       message: string,
     ) {
@@ -16953,7 +16955,12 @@ export function issueRoutes(
         // never be reconciled as the board's approval; the board approval is
         // recorded afresh instead, so no paperclip/approved can rest on the
         // self verdict.
-        const selfPrincipalsForReuse = resolveSelfApprovalPrincipals(
+        const deliveryState = lockedIssue.executionState as Record<string, unknown> | null;
+        const deliveryHead = recordedDeliveryHeadSha(deliveryState);
+        const deliveryAgents = deliveryHead && decidedStageIds.length > 0
+          ? await deliveryAuthorAgentIdsForHead(tx as unknown as Db, lockedIssue.companyId, id, deliveryState, deliveryHead)
+          : new Set<string>();
+        const selfPrincipalsForReuse = resolveDeliverySelfApprovalPrincipals(
           lockedPolicy as unknown as Record<string, unknown>,
           (previousState ?? {}) as Record<string, unknown>,
           lockedIssue.createdByAgentId ?? null,
@@ -16961,29 +16968,13 @@ export function issueRoutes(
         for (const stageId of decidedStageIds) {
           const row = latestDecisionByStage.get(stageId)!;
           const rowIsSelfApproval =
-            (row.actorAgentId !== null && selfPrincipalsForReuse.agentIds.has(row.actorAgentId)) ||
+            (row.actorAgentId !== null && (
+              selfPrincipalsForReuse.agentIds.has(row.actorAgentId) ||
+              (deliveryHead === row.deliveredHeadSha?.toLowerCase() && deliveryAgents.has(row.actorAgentId))
+            )) ||
             (row.actorUserId !== null && selfPrincipalsForReuse.userIds.has(row.actorUserId));
           if (!rowIsSelfApproval && executionDecisionBindingMatches(row, stateBinding, certifiedHeadSha)) {
             durableApprovalIds.set(stageId, row.id);
-          }
-        }
-
-        // SUP-28683: a release-assurance NO-GO (or the delivery record's own
-        // author) for the current head blocks a board approval of that head
-        // at record time, before any decision row is written.
-        if (decision === "approved") {
-          const recordBlock = await approvalActorRecordBlock(tx as unknown as Db, {
-            companyId: lockedIssue.companyId,
-            issueId: id,
-            state: (lockedIssue.executionState ?? {}) as Record<string, unknown>,
-            actorAgentId: null,
-            actorUserId: boardUserId,
-          });
-          if (recordBlock) {
-            throw new BoardDecisionRejection(
-              recordBlock.reason === "self_approval" ? "self_approval" : "release_assurance_no_go",
-              recordBlock.detail,
-            );
           }
         }
 
@@ -19820,7 +19811,6 @@ export function issueRoutes(
                   issueId: lockedIssue.id,
                   state: (lockedIssue.executionState ?? {}) as Record<string, unknown>,
                   actorAgentId: actor.agentId ?? null,
-                  actorUserId: actor.actorType === "user" ? actor.actorId : null,
                 });
                 if (recordBlock) throw unprocessable(recordBlock.detail, { code: recordBlock.reason });
               }
@@ -27322,6 +27312,15 @@ export function issueRoutes(
       // just the patch) so a patch that omits executionState cannot drop stored
       // fields — same pattern as the execution-state patch paths.
       const currentExecState = (updateFields.executionState ?? existing.executionState ?? {}) as Record<string, unknown>;
+      const previousDeliveryState = existing.executionState as Record<string, unknown> | null;
+      const previousDelivery = previousDeliveryState?.delivery as {
+        firstRecordedByRunId?: string | null;
+        recordedByRunId?: string | null;
+      } | undefined;
+      const firstRecordedByRunId =
+        recordedDeliveryHeadSha(previousDeliveryState) === requestedDeliveryIdentity.headSha.toLowerCase()
+          ? previousDelivery?.firstRecordedByRunId ?? previousDelivery?.recordedByRunId
+          : null;
       // SUP-23026 (AS-05 bind-existing-pr): when the client binds a PR (both
       // prNumber and prUrl), `branch` is the PR HEAD branch, which on an
       // isolated-workspace card is never the card's own worktree branch — so the
@@ -27513,6 +27512,7 @@ export function issueRoutes(
               cardBranch: branchOwnership.branch,
               sourceIssueId: existing.id,
               recordedByRunId: actor.runId,
+              ...(firstRecordedByRunId ? { firstRecordedByRunId } : {}),
               recordedAt: new Date().toISOString(),
             },
             ...(nextExecutionPolicy?.stallEscalation
@@ -27564,6 +27564,7 @@ export function issueRoutes(
           delivery: {
             ...requestedDeliveryIdentity,
             recordedByRunId: actor.runId,
+            ...(firstRecordedByRunId ? { firstRecordedByRunId } : {}),
             recordedAt: new Date().toISOString(),
           },
           // R20: the structured head of this review round, compared by the
@@ -29655,7 +29656,6 @@ export function issueRoutes(
                 issueId: updated.id,
                 state: (existing.executionState ?? {}) as Record<string, unknown>,
                 actorAgentId: actor.agentId ?? null,
-                actorUserId: actor.actorType === "user" ? actor.actorId : null,
               });
               if (recordBlock) throw unprocessable(recordBlock.detail, { code: recordBlock.reason });
             }
@@ -35532,9 +35532,8 @@ export function issueRoutes(
               const recordBlock = await approvalActorRecordBlock(tx as unknown as Db, {
                 companyId: updated.companyId,
                 issueId: updated.id,
-                state: (currentExecutionState ?? {}) as unknown as Record<string, unknown>,
+                state: (lockedIssue ?? currentIssue).executionState as Record<string, unknown> | null,
                 actorAgentId: actor.agentId ?? null,
-                actorUserId: actor.actorType === "user" ? actor.actorId : null,
               });
               if (recordBlock) throw unprocessable(recordBlock.detail, { code: recordBlock.reason });
             }

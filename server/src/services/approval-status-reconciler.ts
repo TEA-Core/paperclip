@@ -8,7 +8,6 @@ import {
   issueDeliveryReceipts,
   issueExecutionDecisions,
   issues,
-  releaseAssuranceEvents,
 } from "@paperclipai/db";
 import { and, desc, eq, ilike, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { logger } from "../middleware/logger.js";
@@ -1324,10 +1323,12 @@ export async function deliveryAuthorAgentIdsForHead(
   state: Record<string, unknown> | null | undefined,
   headSha: string,
 ): Promise<Set<string>> {
-  const delivery = (state?.delivery ?? null) as { recordedByRunId?: unknown } | null;
+  const delivery = state?.delivery as { recordedByRunId?: unknown; firstRecordedByRunId?: unknown } | undefined;
   const runIds = new Set<string>();
-  if (typeof delivery?.recordedByRunId === "string" && delivery.recordedByRunId) {
-    runIds.add(delivery.recordedByRunId);
+  if (recordedDeliveryHeadSha(state) === headSha) {
+    for (const runId of [delivery?.recordedByRunId, delivery?.firstRecordedByRunId]) {
+      if (typeof runId === "string" && runId) runIds.add(runId);
+    }
   }
   const receipts = await db
     .select({ sourceRunId: issueDeliveryReceipts.sourceRunId })
@@ -1350,35 +1351,6 @@ export async function deliveryAuthorAgentIdsForHead(
   return new Set(runs.map((run) => run.agentId));
 }
 
-/**
- * SUP-28683: the head among `heads` that release assurance has recorded a
- * NO-GO for on this card, or null. The ledger is append-only and board
- * owner/admin recorded, so a NO-GO there is a trusted refusal for its head.
- */
-export async function releaseAssuranceRefusedHead(
-  db: Db,
-  companyId: string,
-  issueId: string,
-  heads: ReadonlySet<string>,
-): Promise<string | null> {
-  if (heads.size === 0) return null;
-  const events = await db
-    .select({ kind: releaseAssuranceEvents.kind, headSha: releaseAssuranceEvents.headSha })
-    .from(releaseAssuranceEvents)
-    .where(and(eq(releaseAssuranceEvents.companyId, companyId), eq(releaseAssuranceEvents.issueId, issueId)));
-  const refused = events.find(
-    (event) => event.kind === "no_go" && event.headSha && heads.has(event.headSha.toLowerCase()),
-  );
-  return refused?.headSha ?? null;
-}
-
-/**
- * SUP-28683: record-time block for an approving verdict about to be recorded.
- * Returns the refusal when the actor is the agent that recorded the delivery
- * of the current head (a re-pushed earlier delivery counts), or when release
- * assurance recorded a NO-GO for that head. The engine-level union check
- * covers the stored `deliveryAuthor`; this covers the delivery record itself.
- */
 export async function approvalActorRecordBlock(
   db: Db,
   input: {
@@ -1386,40 +1358,17 @@ export async function approvalActorRecordBlock(
     issueId: string;
     state: Record<string, unknown> | null | undefined;
     actorAgentId: string | null;
-    actorUserId: string | null;
   },
 ): Promise<{ reason: string; detail: string } | null> {
   const headSha = recordedDeliveryHeadSha(input.state);
-  if (!headSha) return null;
-  if (input.actorAgentId) {
-    const deliveryAgentIds = await deliveryAuthorAgentIdsForHead(
-      db,
-      input.companyId,
-      input.issueId,
-      input.state,
-      headSha,
-    );
-    if (deliveryAgentIds.has(input.actorAgentId)) {
-      return {
-        reason: "self_approval",
-        detail:
-          "You cannot approve your own delivery on this issue: the agent that recorded this delivery cannot record the approving verdict. Ask another reviewer to approve it.",
-      };
-    }
-  }
-  const refusedHead = await releaseAssuranceRefusedHead(
-    db,
-    input.companyId,
-    input.issueId,
-    new Set([headSha]),
-  );
-  if (refusedHead) {
-    return {
-      reason: "release_assurance_no_go",
-      detail: `Release assurance recorded a NO-GO for head ${refusedHead}; this delivery cannot be approved. Ask another reviewer to re-deliver a corrected change and obtain a new release-assurance verdict.`,
-    };
-  }
-  return null;
+  if (!input.actorAgentId || !headSha) return null;
+  const deliveryAgentIds = await deliveryAuthorAgentIdsForHead(db, input.companyId, input.issueId, input.state, headSha);
+  if (!deliveryAgentIds.has(input.actorAgentId)) return null;
+  return {
+    reason: "self_approval",
+    detail:
+      "You cannot approve your own delivery on this issue: the agent that recorded this delivery cannot record the approving verdict. Ask another reviewer to approve it.",
+  };
 }
 
 /**
@@ -1610,27 +1559,6 @@ export async function evaluateStageIntegrity(
         }
       }
     }
-  }
-
-  // SUP-28683: a recorded release-assurance NO-GO for the same head blocks
-  // publication. The ledger (`release_assurance_events`, board owner/admin
-  // recorded, append-only) is the trusted source; a NO-GO is sticky for its
-  // head. Heads in scope are the current delivery head and the heads the
-  // completed stages' latest approvals were recorded on.
-  const approvalHeads = new Set<string>();
-  if (deliveryHeadSha) approvalHeads.add(deliveryHeadSha);
-  for (const stageId of completedStageIds) {
-    const latest = latestByStage.get(stageId);
-    if (latest?.outcome === "approved" && latest.deliveredHeadSha) {
-      approvalHeads.add(latest.deliveredHeadSha.toLowerCase());
-    }
-  }
-  const refusedHead = await releaseAssuranceRefusedHead(db, row.companyId, row.id, approvalHeads);
-  if (refusedHead) {
-    return {
-      reason: "guard-b:release-assurance-no-go",
-      detail: `release assurance recorded a NO-GO for head ${refusedHead}; this approval cannot publish paperclip/approved for that head`,
-    };
   }
 
   // SUP-15212: the INVERSE of the forward `stage-without-decision` check above.

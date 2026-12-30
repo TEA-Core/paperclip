@@ -5946,8 +5946,15 @@ describeEmbeddedPostgres("PATCH /issues/:id delivery identity (ADR-091 D1 SUP-14
     expect((row!.executionState ?? {})?.delivery).toBeUndefined();
   });
 
-  it("allows the board to refresh deliveryIdentity on a card already in_review", async () => {
+  it.each([true, false])("refreshes deliveryIdentity in review (same head: %s)", async (sameHead) => {
     const { companyId, issueId } = await seedIssue({ status: "in_review" });
+    const originalRunId = randomUUID();
+    await db.update(issues).set({
+      executionState: { delivery: {
+        headSha: sameHead ? OTHER_HEAD_SHA.toUpperCase() : HEAD_SHA,
+        recordedByRunId: originalRunId,
+      } },
+    }).where(eq(issues.id, issueId));
     currentActor = boardActor(companyId);
 
     const res = await request(app)
@@ -5973,6 +5980,9 @@ describeEmbeddedPostgres("PATCH /issues/:id delivery identity (ADR-091 D1 SUP-14
     expect(delivery!.branch).toBe("SUP-14824-branch");
     expect(delivery!.headSha).toBe(OTHER_HEAD_SHA);
     expect(delivery!.prNumber).toBe(PR_NUMBER);
+    expect(delivery!.recordedByRunId).not.toBe(originalRunId);
+    if (sameHead) expect(delivery!.firstRecordedByRunId).toBe(originalRunId);
+    else expect(delivery).not.toHaveProperty("firstRecordedByRunId");
   });
 
   it("still rejects an agent refreshing deliveryIdentity on a card already in_review", async () => {

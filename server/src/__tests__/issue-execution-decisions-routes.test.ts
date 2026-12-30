@@ -3567,6 +3567,37 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       .send({ actionId: action!.id, outcome: "restored", sourceIssueStatus: "done", resolutionNote: "Final review approved." });
   }
 
+  it.each(["recovery", "escalation"] as const)("refuses self-approval through %s without changing the workflow", async (door) => {
+    const fixture = await pendingDelivery();
+    const before = await fixture.read();
+    await db.update(issues).set({
+      executionState: {
+        ...before.executionState,
+        deliveryAuthor: { type: "user", userId: "board-user" },
+      },
+    }).where(eq(issues.id, fixture.issue.id));
+    const pending = await fixture.read();
+    const interaction = door === "escalation" ? await seedEscalation(fixture) : null;
+    const response = interaction
+      ? await request(createApp(db, boardActor(fixture.company)))
+          .post(`/api/issues/${fixture.issue.id}/interactions/${interaction.id}/accept`).send({})
+      : await recoverFinalReview(fixture);
+
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.details).toMatchObject({ code: "self_approval" });
+    expect(await fixture.read()).toEqual(pending);
+    expect(await db.select().from(issueExecutionDecisions)).toEqual([]);
+    if (interaction) {
+      expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interaction.id)))
+        .toEqual([interaction]);
+    } else {
+      expect(await db.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, fixture.issue.id))).toEqual([{ status: "active" }]);
+    }
+    expect(fixture.writes).toEqual([]);
+    expect(fixture.armCalls).toEqual([]);
+  });
+
   it.each([{ draft: true }, { missing: true }])("refuses a recovery-resolution approval on a refused final delivery: %j", async (options) => {
     const fixture = await pendingDelivery(options);
     const response = await recoverFinalReview(fixture);

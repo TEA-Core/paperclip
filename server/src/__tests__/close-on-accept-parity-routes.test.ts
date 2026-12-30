@@ -396,6 +396,24 @@ describeEmbeddedPostgres("close-on-accept parity on a canonical todo card with a
     expect(await readDecisions(seeded)).toEqual([]);
   });
 
+  it("accepts an ordinary confirmation when closing would approve the reviewer's own delivery", async () => {
+    const seeded = await seedCanonicalTodoCard();
+    const issue = await readIssue(seeded);
+    await db.update(issues).set({
+      executionState: {
+        ...issue.executionState,
+        deliveryAuthor: { type: "user", userId: seeded.reviewerUserId },
+      },
+    }).where(eq(issues.id, seeded.issueId));
+    const confirmation = await seedConfirmation(seeded, PUBLICATION_TARGET, true);
+
+    const response = await acceptAsReviewer(seeded, confirmation.id);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(await readInteractionStatus(confirmation.id)).toBe("accepted");
+    expect((await readIssue(seeded)).status).toBe(issue.status);
+    expect(await readDecisions(seeded)).toEqual([]);
+  });
+
   it("close-on-accept by the addressed reviewer closes the card as the reviewer's PATCH done does", async () => {
     const seeded = await seedCanonicalTodoCard();
     const confirmation = await seedConfirmation(seeded, PUBLICATION_TARGET, true);

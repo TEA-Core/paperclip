@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import {
   activityLog,
   agentWakeupRequests,
@@ -15,7 +15,6 @@ import {
   issueDeliveryReceipts,
   issueExecutionDecisions,
   issues,
-  releaseAssuranceEvents,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
@@ -74,9 +73,6 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
   }, 20_000);
 
   afterEach(async () => {
-    await db.execute(sql.raw("alter table release_assurance_events disable trigger release_assurance_events_append_only"));
-    await db.delete(releaseAssuranceEvents);
-    await db.execute(sql.raw("alter table release_assurance_events enable trigger release_assurance_events_append_only"));
     await db.delete(activityLog);
     await db.delete(issueComments);
     await db.delete(issueExecutionDecisions);
@@ -90,11 +86,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
 
   afterAll(async () => { await tempDb?.cleanup(); });
 
-  async function seedPending(opts: {
-    deliveryAuthorAgentId: string | null;
-    recordedByAgentId?: string | null;
-    deliveryHead?: string;
-  }) {
+  async function seedPending() {
     const [company] = await db.insert(companies).values({
       name: `Guard ${randomUUID().slice(0, 8)}`, issuePrefix: `G${randomUUID().slice(0, 6).toUpperCase()}`,
       defaultResponsibleUserId: "board-user",
@@ -112,7 +104,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
       companyId: company!.id, agentId, status: "running", contextSnapshot: {},
     }).returning())[0]!;
     const reviewerRun = await mkRun(reviewer.id);
-    const recordedByRun = opts.recordedByAgentId === reviewer.id ? reviewerRun : await mkRun(opts.recordedByAgentId ?? coder.id);
+    const recordedByRun = await mkRun(coder.id);
     const stageId = randomUUID();
     const [issue] = await db.insert(issues).values({
       companyId: company!.id, title: "Guarded delivery", status: "in_review", priority: "medium",
@@ -126,11 +118,9 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
         status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review",
         currentParticipant: { type: "agent", agentId: reviewer.id, userId: null },
         returnAssignee: { type: "agent", agentId: coder.id, userId: null },
-        deliveryAuthor: opts.deliveryAuthorAgentId
-          ? { type: "agent", agentId: opts.deliveryAuthorAgentId, userId: null }
-          : null,
+        deliveryAuthor: null,
         delivery: {
-          branch: "G-1-delivery", headSha: opts.deliveryHead ?? HEAD,
+          branch: "G-1-delivery", headSha: HEAD,
           recordedByRunId: recordedByRun.id, recordedAt: new Date().toISOString(),
         },
         completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
@@ -143,8 +133,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
 
   it("PATCH route: reviewer who is the delivery author is refused and records nothing", async () => {
-    const company0 = await seedPending({ deliveryAuthorAgentId: null });
-    // Re-seed with reviewer as author by updating the state (seedPending uses ids internally).
+    const company0 = await seedPending();
     await db.update(issues).set({
       executionState: {
         ...(company0.issue.executionState as Record<string, unknown>),
@@ -162,7 +151,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
   });
 
   it("PATCH route: the same reviewer approves another agent's delivery (control)", async () => {
-    const f = await seedPending({ deliveryAuthorAgentId: null });
+    const f = await seedPending();
     await db.update(issues).set({
       executionState: {
         ...(f.issue.executionState as Record<string, unknown>),
@@ -177,17 +166,19 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     expect(rows.map((r) => r.outcome)).toEqual(["approved"]);
   });
 
-  it("PATCH route: a re-pushed earlier delivery counts — recordedByRunId author is refused even when deliveryAuthor names another agent", async () => {
-    const g = await seedPending({ deliveryAuthorAgentId: null });
-    // delivery record was recorded by the reviewer's run; deliveryAuthor points at the coder.
+  it.each([false, true])("PATCH route: the original recorder cannot approve (refreshed: %s)", async (refreshed) => {
+    const g = await seedPending();
     const state = g.issue.executionState as Record<string, unknown>;
+    const delivery = state.delivery as Record<string, unknown>;
     await db.update(issues).set({
       executionState: {
         ...state,
         deliveryAuthor: { type: "agent", agentId: g.coder.id, userId: null },
         delivery: {
-          branch: "G-1-delivery", headSha: HEAD, recordedByRunId: g.reviewerRun.id,
-          recordedAt: new Date().toISOString(),
+          ...delivery,
+          ...(refreshed
+            ? { firstRecordedByRunId: g.reviewerRun.id }
+            : { recordedByRunId: g.reviewerRun.id }),
         },
       },
     }).where(eq(issues.id, g.issue.id));
@@ -198,51 +189,8 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     expect(await decisions(g.issue.id)).toEqual([]);
   });
 
-  it("PATCH route: a release-assurance NO-GO for the same head blocks another reviewer's approval", async () => {
-    const f = await seedPending({ deliveryAuthorAgentId: null });
-    await db.update(issues).set({
-      executionState: {
-        ...(f.issue.executionState as Record<string, unknown>),
-        deliveryAuthor: { type: "agent", agentId: f.coder.id, userId: null },
-      },
-    }).where(eq(issues.id, f.issue.id));
-    await db.insert(releaseAssuranceEvents).values({
-      companyId: f.company.id, issueId: f.issue.id, eventId: randomUUID(), kind: "no_go",
-      owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 42, headSha: HEAD,
-      reason: "admin access refused", payloadDigest: "x".repeat(8),
-      recordedByActorType: "user", recordedByActorId: "board-user",
-    });
-    const res = await request(createApp(db, agentActor(f.company.id, f.reviewer.id, f.reviewerRun.id)))
-      .patch(`/api/issues/${f.issue.id}`)
-      .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
-    expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(JSON.stringify(res.body)).toMatch(/NO-GO|release assurance/i);
-    expect(await decisions(f.issue.id)).toEqual([]);
-  });
-
-  it("PATCH route: a release-assurance NO-GO for a different head does not block (control)", async () => {
-    const f = await seedPending({ deliveryAuthorAgentId: null });
-    await db.update(issues).set({
-      executionState: {
-        ...(f.issue.executionState as Record<string, unknown>),
-        deliveryAuthor: { type: "agent", agentId: f.coder.id, userId: null },
-      },
-    }).where(eq(issues.id, f.issue.id));
-    await db.insert(releaseAssuranceEvents).values({
-      companyId: f.company.id, issueId: f.issue.id, eventId: randomUUID(), kind: "no_go",
-      owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 42, headSha: OTHER_HEAD,
-      reason: "other head refused", payloadDigest: "x".repeat(8),
-      recordedByActorType: "user", recordedByActorId: "board-user",
-    });
-    const res = await request(createApp(db, agentActor(f.company.id, f.reviewer.id, f.reviewerRun.id)))
-      .patch(`/api/issues/${f.issue.id}`)
-      .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect((await decisions(f.issue.id)).map((r) => r.outcome)).toEqual(["approved"]);
-  });
-
   it("PATCH route: an uppercase recorded delivery head still identifies the delivery author via its receipt (mutant M12)", async () => {
-    const g = await seedPending({ deliveryAuthorAgentId: null });
+    const g = await seedPending();
     const state = g.issue.executionState as Record<string, unknown>;
     const delivery = state.delivery as Record<string, unknown>;
     // The delivery was recorded by the coder's run; only the board receipt
@@ -269,7 +217,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
   });
 
   it("PATCH route: with no recorded delivery head, the record guard does not block the recording run's approval (mutant M22)", async () => {
-    const f = await seedPending({ deliveryAuthorAgentId: null });
+    const f = await seedPending();
     const state = { ...(f.issue.executionState as Record<string, unknown>) };
     await db.update(issues).set({
       executionState: {
@@ -288,17 +236,20 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     expect((await decisions(f.issue.id)).map((r) => r.outcome)).toEqual(["approved"]);
   });
 
-  it("board-decision route: a durable self verdict is not reused; the board approval is recorded afresh (mutant M36)", async () => {
+  it.each(["author", "first recorder"] as const)("board-decision route: a verdict by the delivery %s is replaced with a board approval", async (principal) => {
     const prev = process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE;
     process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE = "true";
     try {
-      const f = await seedPending({ deliveryAuthorAgentId: null });
+      const f = await seedPending();
       const roundStartedAt = new Date();
+      const state = f.issue.executionState as Record<string, unknown>;
       await db.update(issues).set({
         executionState: {
-          ...(f.issue.executionState as Record<string, unknown>),
+          ...state,
           pendingSince: roundStartedAt.toISOString(),
-          deliveryAuthor: { type: "agent", agentId: f.reviewer.id, userId: null },
+          ...(principal === "author"
+            ? { deliveryAuthor: { type: "agent", agentId: f.reviewer.id, userId: null } }
+            : { delivery: { ...(state.delivery as Record<string, unknown>), firstRecordedByRunId: f.reviewerRun.id } }),
         },
       }).where(eq(issues.id, f.issue.id));
       await db.insert(issueExecutionDecisions).values({
@@ -320,7 +271,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
   });
 
   it("comment route: an approval comment by the delivery author records no verdict", async () => {
-    const f = await seedPending({ deliveryAuthorAgentId: null });
+    const f = await seedPending();
     await db.update(issues).set({
       executionState: {
         ...(f.issue.executionState as Record<string, unknown>),
@@ -336,37 +287,8 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     expect(stored!.status).not.toBe("done");
   });
 
-  it("board-decision route: a release-assurance NO-GO for the current head blocks a board approval", async () => {
-    const prev = process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE;
-    process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE = "true";
-    try {
-      const f = await seedPending({ deliveryAuthorAgentId: null });
-      await db.update(issues).set({
-        executionState: {
-          ...(f.issue.executionState as Record<string, unknown>),
-          deliveryAuthor: { type: "agent", agentId: f.coder.id, userId: null },
-        },
-      }).where(eq(issues.id, f.issue.id));
-      await db.insert(releaseAssuranceEvents).values({
-        companyId: f.company.id, issueId: f.issue.id, eventId: randomUUID(), kind: "no_go",
-        owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 42, headSha: HEAD,
-        reason: "admin access refused", payloadDigest: "x".repeat(8),
-        recordedByActorType: "user", recordedByActorId: "board-user",
-      });
-      const res = await request(createApp(db, boardActor(f.company.id)))
-        .post(`/api/issues/${f.issue.id}/execution-stage/board-decision`)
-        .send({ decision: "approved", comment: "Board approves.", displacementReason: "reviewer unavailable" });
-      expect(res.status, JSON.stringify(res.body)).toBe(409);
-      expect(res.body.reason).toBe("release_assurance_no_go");
-      expect(await decisions(f.issue.id)).toEqual([]);
-    } finally {
-      if (prev === undefined) delete process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE;
-      else process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE = prev;
-    }
-  });
-
   async function seedDoneSelfApproved() {
-    const f = await seedPending({ deliveryAuthorAgentId: null });
+    const f = await seedPending();
     const state = f.issue.executionState as Record<string, unknown>;
     await db.update(issues).set({
       status: "done",
@@ -408,26 +330,4 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     expect(res.status, JSON.stringify(res.body)).toBe(409);
   });
 
-  it("republish route: a release-assurance NO-GO for the approved head blocks publication", async () => {
-    const f = await seedDoneSelfApproved();
-    // Make the recorded verdict non-self (coder's delivery, reviewer approved), then add NO-GO.
-    await db.update(issueExecutionDecisions).set({ actorAgentId: f.reviewer.id }).where(eq(issueExecutionDecisions.issueId, f.issue.id));
-    await db.update(issues).set({
-      executionState: {
-        ...((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]!.executionState as Record<string, unknown>),
-        deliveryAuthor: { type: "agent", agentId: f.coder.id, userId: null },
-      },
-    }).where(eq(issues.id, f.issue.id));
-    await db.insert(releaseAssuranceEvents).values({
-      companyId: f.company.id, issueId: f.issue.id, eventId: randomUUID(), kind: "no_go",
-      owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 42, headSha: HEAD,
-      reason: "admin access refused", payloadDigest: "x".repeat(8),
-      recordedByActorType: "user", recordedByActorId: "board-user",
-    });
-    const res = await request(createApp(db, boardActor(f.company.id)))
-      .post(`/api/issues/${f.issue.id}/merge-arming/republish`)
-      .send({});
-    expect(res.status, JSON.stringify(res.body)).toBe(409);
-    expect(JSON.stringify(res.body)).toMatch(/NO-GO|release assurance/i);
-  });
 });

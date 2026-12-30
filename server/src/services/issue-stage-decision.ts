@@ -136,7 +136,6 @@ export async function applyReviewEscalationDecision(args: {
       issueId: issue.id,
       state: (issue.executionState ?? {}) as Record<string, unknown>,
       actorAgentId: actor.agentId ?? null,
-      actorUserId: actor.userId ?? null,
     });
     if (block) throw unprocessable(block.detail, { code: block.reason });
   }
