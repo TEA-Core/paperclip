@@ -4745,7 +4745,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
             currentStageIndex: null,
             currentStageType: null,
             currentParticipant: null,
-            returnAssignee: null,
+            returnAssignee: { type: "agent", agentId: seeded.agentId, userId: null },
             completedStageIds: [],
             skippedStageIds: [],
             lastDecisionId: null,
@@ -4755,6 +4755,26 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         executionPolicy: policy as unknown as Record<string, unknown>,
         executionState,
       }).where(eq(issues.id, seeded.issueId));
+      if (stateKind === "live ladder") {
+        await db.insert(issueExecutionDecisions).values({
+          companyId: seeded.companyId,
+          issueId: seeded.issueId,
+          stageId: requiredStage.id,
+          stageType: requiredStage.type,
+          actorAgentId: reviewerId,
+          actorUserId: null,
+          outcome: "approved",
+          body: "Approved the previous delivery head.",
+          deliveredHeadSha: "a".repeat(40),
+        });
+        mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+        mockResolveSecretValue.mockResolvedValue("test-token");
+        let headReads = 0;
+        mockGhFetch.mockImplementation(async (url: string) =>
+          url.includes("/git/ref/heads/")
+            ? new Response(JSON.stringify({ object: { sha: (++headReads === 1 ? "b" : "c").repeat(40) } }), { status: 200 })
+            : new Response(JSON.stringify({}), { status: 404 }));
+      }
       currentActor = agentActor(seeded.companyId, seeded.agentId, seeded.runId);
 
       const res = await request(app)
@@ -4769,8 +4789,12 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         });
 
       expect(res.status, JSON.stringify(res.body)).toBe(409);
-      expect(res.body.code).toBe("done_transition_missing_delivery");
-      expect(res.body.details.mechanism).toBe("C");
+      if (stateKind === "live ladder") {
+        expect(res.body.code).toBe("durable_approval_close_conflict");
+      } else {
+        expect(res.body.code).toBe("done_transition_missing_delivery");
+        expect(res.body.details.mechanism).toBe("C");
+      }
       const [stored] = await db
         .select({ status: issues.status, executionState: issues.executionState })
         .from(issues)
