@@ -444,6 +444,7 @@ import {
 import { readPublicationCloseEligibility } from "../services/publication-close-eligibility.js";
 import { evaluateApprovingLadder, evaluateCertificateProvenance } from "../services/release-ladder.js";
 import {
+  approvalActorRecordBlock,
   evaluateStageIntegrity,
   resolveSelfApprovalPrincipals,
   latestDecisionPerStage,
@@ -16770,6 +16771,7 @@ export function issueRoutes(
         | "not_in_review"
         | "no_undecided_stage"
         | "self_approval"
+        | "release_assurance_no_go"
         | "displacement_reason_required",
       message: string,
     ) {
@@ -16921,6 +16923,8 @@ export function issueRoutes(
             id: issueExecutionDecisions.id,
             stageId: issueExecutionDecisions.stageId,
             outcome: issueExecutionDecisions.outcome,
+            actorAgentId: issueExecutionDecisions.actorAgentId,
+            actorUserId: issueExecutionDecisions.actorUserId,
             createdAt: issueExecutionDecisions.createdAt,
             deliveredHeadSha: issueExecutionDecisions.deliveredHeadSha,
             reviewRoundStartedAt: issueExecutionDecisions.reviewRoundStartedAt,
@@ -16945,10 +16949,41 @@ export function issueRoutes(
             ? finalDeliveryPrefetch.resolution.verdict.headSha
             : null;
         const durableApprovalIds = new Map<string, string>();
+        // SUP-28683: a durable row recorded by a self-approval principal must
+        // never be reconciled as the board's approval; the board approval is
+        // recorded afresh instead, so no paperclip/approved can rest on the
+        // self verdict.
+        const selfPrincipalsForReuse = resolveSelfApprovalPrincipals(
+          lockedPolicy as unknown as Record<string, unknown>,
+          (previousState ?? {}) as Record<string, unknown>,
+          lockedIssue.createdByAgentId ?? null,
+        );
         for (const stageId of decidedStageIds) {
           const row = latestDecisionByStage.get(stageId)!;
-          if (executionDecisionBindingMatches(row, stateBinding, certifiedHeadSha)) {
+          const rowIsSelfApproval =
+            (row.actorAgentId !== null && selfPrincipalsForReuse.agentIds.has(row.actorAgentId)) ||
+            (row.actorUserId !== null && selfPrincipalsForReuse.userIds.has(row.actorUserId));
+          if (!rowIsSelfApproval && executionDecisionBindingMatches(row, stateBinding, certifiedHeadSha)) {
             durableApprovalIds.set(stageId, row.id);
+          }
+        }
+
+        // SUP-28683: a release-assurance NO-GO (or the delivery record's own
+        // author) for the current head blocks a board approval of that head
+        // at record time, before any decision row is written.
+        if (decision === "approved") {
+          const recordBlock = await approvalActorRecordBlock(tx as unknown as Db, {
+            companyId: lockedIssue.companyId,
+            issueId: id,
+            state: (lockedIssue.executionState ?? {}) as Record<string, unknown>,
+            actorAgentId: null,
+            actorUserId: boardUserId,
+          });
+          if (recordBlock) {
+            throw new BoardDecisionRejection(
+              recordBlock.reason === "self_approval" ? "self_approval" : "release_assurance_no_go",
+              recordBlock.detail,
+            );
           }
         }
 
@@ -19779,6 +19814,16 @@ export function issueRoutes(
                 outcome: transition.decision.outcome,
                 body: transition.decision.body,
               };
+              if (transition.decision.outcome === "approved") {
+                const recordBlock = await approvalActorRecordBlock(tx as unknown as Db, {
+                  companyId: lockedIssue.companyId,
+                  issueId: lockedIssue.id,
+                  state: (lockedIssue.executionState ?? {}) as Record<string, unknown>,
+                  actorAgentId: actor.agentId ?? null,
+                  actorUserId: actor.actorType === "user" ? actor.actorId : null,
+                });
+                if (recordBlock) throw unprocessable(recordBlock.detail, { code: recordBlock.reason });
+              }
               await tx.insert(issueExecutionDecisions).values({
                 id: decisionId,
                 companyId: lockedIssue.companyId,
@@ -29604,6 +29649,16 @@ export function issueRoutes(
             }
           }
           if (decision && decisionId) {
+            if (decision.outcome === "approved") {
+              const recordBlock = await approvalActorRecordBlock(tx as unknown as Db, {
+                companyId: updated.companyId,
+                issueId: updated.id,
+                state: (existing.executionState ?? {}) as Record<string, unknown>,
+                actorAgentId: actor.agentId ?? null,
+                actorUserId: actor.actorType === "user" ? actor.actorId : null,
+              });
+              if (recordBlock) throw unprocessable(recordBlock.detail, { code: recordBlock.reason });
+            }
             await tx.insert(issueExecutionDecisions).values({
               id: decisionId,
               companyId: updated.companyId,
@@ -35473,6 +35528,16 @@ export function issueRoutes(
           }
 
           if (transition.decision && decisionId) {
+            if (transition.decision.outcome === "approved") {
+              const recordBlock = await approvalActorRecordBlock(tx as unknown as Db, {
+                companyId: updated.companyId,
+                issueId: updated.id,
+                state: (currentExecutionState ?? {}) as unknown as Record<string, unknown>,
+                actorAgentId: actor.agentId ?? null,
+                actorUserId: actor.actorType === "user" ? actor.actorId : null,
+              });
+              if (recordBlock) throw unprocessable(recordBlock.detail, { code: recordBlock.reason });
+            }
             await tx.insert(issueExecutionDecisions).values({
               id: decisionId,
               companyId: updated.companyId,

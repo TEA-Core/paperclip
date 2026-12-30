@@ -15,7 +15,7 @@ import type {
 } from "@paperclipai/shared";
 import { gitCommitShaSchema, issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
 import { conflict, unprocessable, type HttpError } from "../errors.js";
-import { latestDecisionPerStage, resolveSelfApprovalPrincipals } from "./approval-status-reconciler.js";
+import { latestDecisionPerStage, resolveDeliverySelfApprovalPrincipals, resolveSelfApprovalPrincipals } from "./approval-status-reconciler.js";
 import { resolveCallerSeat, seatAuthorityNextAction } from "./seat-authority-refusal.js";
 
 type AssigneeLike = {
@@ -2418,6 +2418,30 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       }
 
       if (requestedStatus === "done") {
+        // SUP-28683: the participant verdict path must apply the same
+        // self-approval union the board routes apply. The actor here IS the
+        // current participant, so without this an agent seated as reviewer
+        // that built and delivered the change (deliveryAuthor is that agent)
+        // could approve its own delivery and arm a merge. Refuse before any
+        // decision is recorded; changes_requested and blocked stay available
+        // to the same actor, so the card is not stranded by this refusal.
+        const selfPrincipals = resolveDeliverySelfApprovalPrincipals(
+          input.policy as unknown as Record<string, unknown>,
+          (existingState ?? {}) as Record<string, unknown>,
+          input.issue.createdByAgentId ?? null,
+        );
+        const actorIsSelfApprovalPrincipal =
+          actor?.type === "agent"
+            ? Boolean(actor.agentId) && selfPrincipals.agentIds.has(actor.agentId!)
+            : actor?.type === "user"
+              ? Boolean(actor.userId) && selfPrincipals.userIds.has(actor.userId!)
+              : false;
+        if (actorIsSelfApprovalPrincipal) {
+          throw unprocessable(
+            "You cannot approve your own delivery on this issue: the delivery author cannot record the approving verdict. Ask another reviewer to approve it, or request changes / park the card blocked naming the blocker instead.",
+            { code: "self_approval", stageId: activeStage.id, stageType: activeStage.type },
+          );
+        }
         if (!input.commentBody?.trim()) {
           throw unprocessable(`Approving a review or approval stage requires a comment. ${STAGE_DECISION_COMMENT_HINT}`);
         }

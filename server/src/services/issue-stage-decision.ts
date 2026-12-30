@@ -9,6 +9,8 @@ import {
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
 } from "./issue-execution-policy.js";
+import { approvalActorRecordBlock } from "./approval-status-reconciler.js";
+import { unprocessable } from "../errors.js";
 import { resolveSummaryGenerationReturnAssignee } from "./summary-slots.js";
 import { issueService } from "./index.js";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -128,6 +130,16 @@ export async function applyReviewEscalationDecision(args: {
   });
   const decision = transition.decision;
   if (!decision) return null;
+  if (decision.outcome === "approved") {
+    const block = await approvalActorRecordBlock(db, {
+      companyId: issue.companyId,
+      issueId: issue.id,
+      state: (issue.executionState ?? {}) as Record<string, unknown>,
+      actorAgentId: actor.agentId ?? null,
+      actorUserId: actor.userId ?? null,
+    });
+    if (block) throw unprocessable(block.detail, { code: block.reason });
+  }
   const decisionId = randomUUID();
   const nextExecutionState = transition.patch.executionState;
   if (!nextExecutionState || typeof nextExecutionState !== "object") {
