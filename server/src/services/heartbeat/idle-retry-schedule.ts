@@ -2,7 +2,7 @@ import { legacySourceProcessSettled } from "./legacy-process-settlement.js";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { agents, agentWakeupRequests, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, eq, sql, type SQLWrapper } from "drizzle-orm";
-import { issueExecutionPolicySchema } from "@paperclipai/shared";
+import { isEmptyExecutionState, issueExecutionPolicySchema } from "@paperclipai/shared";
 import { alias } from "drizzle-orm/pg-core";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "./queue.js";
 import { finishedIdleRun } from "../idle-work-proof.js";
@@ -133,7 +133,7 @@ export async function readIdleRetrySchedule(tx: Pick<Db, "select">, now: number,
       || !issue || issue.companyId !== run.companyId || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId
       || !["todo", "in_progress"].includes(issue.status) || issue.hiddenAt
       || issue.conversationAgentId || issue.monitorNextCheckAt || issue.monitorWakeRequestedAt || issue.executionPolicy?.monitor
-      || (issue.executionState !== null && (!execution || execution.status !== "idle"))
+      || (!isEmptyExecutionState(issue.executionState) && (!execution || execution.status !== "idle"))
       || (issue.executionRunId !== null && issue.executionRunId !== run.id)
       || (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id)) return blocked();
     deadlines.push(at); runIds.push(run.id); wakeIds.push(wake.id);

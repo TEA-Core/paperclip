@@ -11,6 +11,7 @@ import {
   issues,
   routines,
 } from "@paperclipai/db";
+import { isEmptyExecutionState } from "@paperclipai/shared";
 import { isExternalPullAgent } from "../agent-work-delivery.js";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
@@ -35,8 +36,9 @@ import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js"
 export interface StrandSkipFacts {
   /**
    * A live execution-policy path owns the next action — for the completed-run
-   * sweep, any non-null `issue.executionState` (mirrors the handoff's
-   * `if (issue.executionState)`); for the host-restart sweep, a live review/
+   * sweep, any non-empty `issue.executionState` (mirrors the handoff's
+   * empty-state test; a reset row holding only `deliveredByAgentIds` is
+   * empty); for the host-restart sweep, a live review/
    * approval stage (see `hasActiveReviewStageExecutionState`), because that
    * sweep consumes the monitor dimension of `executionState` itself and a
    * monitor-only state must not suppress an exhausted-monitor escalation.
@@ -323,7 +325,7 @@ export async function collectStrandSkipFacts(
   );
 
   return {
-    hasExecutionState: Boolean(executionState),
+    hasExecutionState: !isEmptyExecutionState(executionState),
     pluginManagedLifecycle: Boolean(originKind?.startsWith("plugin:")),
     hasOpenRecoveryAction,
     hasActiveRoutineContinuation: hasActiveRoutine,

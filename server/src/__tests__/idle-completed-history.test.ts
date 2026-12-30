@@ -11,6 +11,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { completedHistoryChecks, readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { readIdleIssueSchedule } from "../services/idle-issue-schedule.js";
+import { passiveBoardRecovery } from "../services/idle-work-proof.js";
 import { companyTransferRunService } from "../services/company-transfer-runs.js";
 import { inspectIdleSpool } from "../services/idle-local-work.js";
 
@@ -1763,6 +1764,48 @@ const DELETE_METHOD = "DELETE" as never;
     await db.update(tables.heartbeatRuns).set({ costAccountingPending: true }).where(eq(tables.heartbeatRuns.id, runId));
     expect(await read()).toEqual({ version: 1, backgroundWork: "present" });
   }, 60_000);
+
+  it("does not let a reset row holding only the delivery history block the idle schedule", async () => {
+    const f = await seed();
+    await db.update(tables.issues).set({
+      status: "backlog",
+      executionState: { deliveredByAgentIds: [f.agentId] },
+    }).where(eq(tables.issues.id, f.issueId));
+    expect((await readIdleIssueSchedule(db, ownerId, Date.now())).blocked).toBe(false);
+    // A live execution state still blocks.
+    await db.update(tables.issues).set({
+      executionState: { status: "pending", deliveredByAgentIds: [f.agentId] },
+    }).where(eq(tables.issues.id, f.issueId));
+    expect((await readIdleIssueSchedule(db, ownerId, Date.now())).blocked).toBe(true);
+  });
+
+  it("treats a reset row as passive in the conversation and board-recovery idle proofs", async () => {
+    const { issueService } = await import("../services/issues.js");
+    const { instanceSettingsService } = await import("../services/instance-settings.js");
+    await instanceSettingsService(db).updateExperimental({ enableAgentChat: true });
+    const f = await seed();
+    const service = issueService(db);
+    const conversation = await service.create(f.companyId, { title: "Reset chat", assigneeAgentId: f.agentId,
+      conversationAgentId: f.agentId, conversationUserId: "local-board", conversationState: "waiting", status: "in_review" });
+    await db.update(tables.issues).set({
+      status: "backlog", executionState: { deliveredByAgentIds: [f.agentId] },
+    }).where(eq(tables.issues.id, f.issueId));
+    await db.update(tables.issues).set({
+      executionState: { deliveredByAgentIds: [f.agentId] },
+    }).where(eq(tables.issues.id, conversation.id));
+    expect((await readIdleIssueSchedule(db, ownerId, Date.now())).blocked).toBe(false);
+
+    await db.update(tables.issues).set({ status: "blocked" }).where(eq(tables.issues.id, f.issueId));
+    await db.insert(tables.issueRecoveryActions).values({
+      companyId: f.companyId, sourceIssueId: f.issueId, kind: "stranded_assigned_issue",
+      status: "active", ownerType: "board", cause: "stranded_assigned_issue",
+      fingerprint: "reset-row-proof", nextAction: "Board review",
+      wakePolicy: { type: "board_escalation" },
+    });
+    const [proof] = await db.execute<{ passive: boolean }>(
+      sql`SELECT (${sql.raw(passiveBoardRecovery("a"))}) AS passive FROM issue_recovery_actions a`);
+    expect(proof!.passive).toBe(true);
+  });
 
   it("uses actual secret and binding approval receipts, including ciphertext scrubbing", async () => {
     const { createSecretProposalsService } = await import("../services/secret-proposals.js");

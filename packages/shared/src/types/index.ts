@@ -931,6 +931,7 @@ export type {
   IssueWatchdogStatus,
   IssueWatchdogSummary,
 } from "./issue.js";
+export { isEmptyExecutionState } from "./issue.js";
 export type {
   IssueTreeControlPreview,
   RecoveryCarrierParkBinding,

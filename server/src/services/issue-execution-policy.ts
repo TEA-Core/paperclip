@@ -14,7 +14,7 @@ import type {
   IssueExecutionState,
   IssueMonitorScheduledBy,
 } from "@paperclipai/shared";
-import { gitCommitShaSchema, issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
+import { gitCommitShaSchema, isEmptyExecutionState, issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
 import { conflict, unprocessable, type HttpError } from "../errors.js";
 import { latestDecisionPerStage, resolveDeliverySelfApprovalPrincipals, resolveSelfApprovalPrincipals } from "./approval-status-reconciler.js";
 import { resolveCallerSeat, seatAuthorityNextAction } from "./seat-authority-refusal.js";
@@ -1720,6 +1720,13 @@ export function executionStateWithSameRequestSkips(
   const skipped = skippedStageIdsFromExecutionState(patchState);
   if (skipped.length === 0) return storedState;
   if (storedState == null || typeof storedState !== "object" || Array.isArray(storedState)) {
+    return patchState;
+  }
+  // A stored state with no live execution state (a reset row holding only the
+  // delivery history, or any shape without a `status`) cannot supply the
+  // ladder the guard reads; the patch state is the state of this request.
+  const storedStatus = "status" in storedState ? storedState.status : undefined;
+  if (isEmptyExecutionState(storedState) || typeof storedStatus !== "string") {
     return patchState;
   }
   return {

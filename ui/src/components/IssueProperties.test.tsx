@@ -2936,6 +2936,23 @@ describe("IssueProperties", () => {
     act(() => root.unmount());
   });
 
+  it("shows the run review action when the stored state is a reset row holding only the delivery history", async () => {
+    const root = renderProperties(container, {
+      issue: createIssue({
+        status: "in_progress",
+        executionPolicy: createExecutionPolicy(reviewPolicyStages()),
+        executionState: { deliveredByAgentIds: ["agent-1"] } as unknown as IssueExecutionState,
+      }),
+      childIssues: [],
+      onUpdate: vi.fn(),
+    });
+    await flush();
+
+    expect(container.textContent).toContain("Run review now");
+
+    act(() => root.unmount());
+  });
+
   it("hides the run action while an execution stage is already pending", async () => {
     const root = renderProperties(container, {
       issue: createIssue({

@@ -259,6 +259,7 @@ export {
   DECISION_HISTORY_SCOPES,
 } from "./types/attention.js";
 export { onboardingWelcomeQuestionPayload, questionSetToAskUserQuestionsPayload } from "./question-set.js";
+export { isEmptyExecutionState } from "./types/issue.js";
 export type {
   DecisionQueue,
   DecisionQueueItem,

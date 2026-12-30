@@ -2,7 +2,7 @@ import type { IdleIssueWait } from "./idle-deadline-types.js";
 import { createHash, randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { AGENT_STATUSES, issueExecutionPolicySchema, issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
+import { AGENT_STATUSES, isEmptyExecutionState, issueExecutionPolicySchema, issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import type { ScheduledWake } from "./idle-scheduled-work.js";
 import { awaitingFirstUserInputSql } from "./recovery/onboarding-first-task-wait.js";
 import { completedAgentUnblockRequest, responseDrivenIssueWait } from "./idle-work-proof.js";
@@ -89,7 +89,7 @@ export async function readIdleIssueSchedule(tx: Pick<Db, "execute">, ownerId: st
       || (row.checkout_run_id && row.checkout_run_id !== retry?.runId)
       || (row.execution_run_id && row.execution_run_id !== retry?.runId)
       || (row.conversation_agent_id && row.passive_conversation !== true) || row.monitor_wake_requested_at
-      || (row.execution_state !== null && state?.status !== "idle"
+      || (!isEmptyExecutionState(row.execution_state) && state?.status !== "idle"
         && !currentReviewRetry && !(quota?.reviewer && row.status === "in_review" && state?.status === "pending"))
       || (row.execution_policy !== null && !policy)) return { blocked: true };
     if (row.status === "blocked" && row.dependency_ready) return { blocked: true };

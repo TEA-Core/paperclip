@@ -15,7 +15,10 @@ export function passiveIdleConversation(i: "i"): string {
     AND ${i}.monitor_next_check_at IS NULL AND ${i}.monitor_wake_requested_at IS NULL
     AND (${i}.execution_policy IS NULL OR (jsonb_typeof(${i}.execution_policy) = 'object'
       AND COALESCE(${i}.execution_policy->'monitor', 'null'::jsonb) = 'null'::jsonb))
-    AND (${i}.execution_state IS NULL OR (jsonb_typeof(${i}.execution_state) = 'object'
+    AND (${i}.execution_state IS NULL
+      OR (jsonb_typeof(${i}.execution_state) = 'object'
+        AND ${i}.execution_state - 'deliveredByAgentIds' = '{}'::jsonb)
+      OR (jsonb_typeof(${i}.execution_state) = 'object'
       AND ${i}.execution_state->>'status' = 'idle'
       AND COALESCE(${i}.execution_state->'monitor', 'null'::jsonb) = 'null'::jsonb
       AND COALESCE(${i}.execution_state->'currentParticipant', 'null'::jsonb) = 'null'::jsonb

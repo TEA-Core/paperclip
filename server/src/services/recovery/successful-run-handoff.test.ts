@@ -267,6 +267,19 @@ describe("successful run handoff decision", () => {
     });
   });
 
+  it("queues when the stored state is a reset row holding only the delivery history", () => {
+    const decision = decide({
+      issue: { ...issue, executionState: { deliveredByAgentIds: ["agent-1"] } } as any,
+    });
+    expect(decision.kind).toBe("enqueue");
+  });
+
+  it("does not queue when the stored state carries a live execution stage", () => {
+    expect(decide({
+      issue: { ...issue, executionState: { status: "pending", deliveredByAgentIds: ["agent-1"] } } as any,
+    })).toEqual({ kind: "skip", reason: "issue has execution policy state" });
+  });
+
   it("does not queue when a plugin owns the issue's lifecycle", () => {
     expect(decide({ issue: { ...issue, originKind: "plugin:paperclip.workflow-engine" } as any })).toEqual({
       kind: "skip",

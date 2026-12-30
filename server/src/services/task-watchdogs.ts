@@ -21,7 +21,7 @@ import {
   issueWatchdogs,
   issueWorkProducts,
 } from "@paperclipai/db";
-import type { IssueWatchdog, IssueWatchdogSummary } from "@paperclipai/shared";
+import { isEmptyExecutionState, type IssueWatchdog, type IssueWatchdogSummary } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
 import { logActivity } from "./activity-log.js";
@@ -959,13 +959,13 @@ function isTerminalIssueStatus(status: string) {
   );
 }
 
-function isWatchdogReviewDisposition(issue: Pick<
+export function isWatchdogReviewDisposition(issue: Pick<
   IssueRow,
   "status" | "assigneeUserId" | "executionState" | "monitorNextCheckAt"
 >, hasPendingReviewPath: boolean) {
   if (issue.status === "done" || issue.status === "blocked") return true;
   if (issue.status !== "in_review") return false;
-  return Boolean(issue.assigneeUserId || issue.executionState || issue.monitorNextCheckAt || hasPendingReviewPath);
+  return Boolean(issue.assigneeUserId || !isEmptyExecutionState(issue.executionState) || issue.monitorNextCheckAt || hasPendingReviewPath);
 }
 
 function isUniqueConstraintConflict(error: unknown, constraintName: string) {

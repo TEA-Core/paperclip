@@ -182,6 +182,20 @@ describe("run liveness continuations", () => {
     expect(decision.kind).toBe("enqueue");
   });
 
+  it("enqueues when the stored state is a reset row holding only the delivery history", () => {
+    const decision = decideRunLivenessContinuation({
+      run: run(),
+      issue: issue({ executionState: { deliveredByAgentIds: [agentId] } }),
+      agent: agent(),
+      livenessState: "plan_only",
+      livenessReason: "Planned without acting",
+      nextAction: "Take the first concrete action now.",
+      budgetBlocked: false,
+      idempotentWakeExists: false,
+    });
+    expect(decision.kind).toBe("enqueue");
+  });
+
   it("skips non-actionable and guarded issues", () => {
     const guardedCases = [
       { livenessState: "advanced" as const },

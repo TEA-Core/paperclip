@@ -339,6 +339,15 @@ function collectInput(overrides: Partial<Parameters<typeof collectStrandSkipFact
 }
 
 describe("collectStrandSkipFacts", () => {
+  it("treats a reset row holding only the delivery history as no execution state", async () => {
+    const state: FakeDbState = { rows: new Map() };
+    const facts = await collectStrandSkipFacts(fakeDb(state), collectInput({
+      executionState: { deliveredByAgentIds: ["agent-1"] },
+    }));
+    expect(facts.hasExecutionState).toBe(false);
+    expect(evaluateStrandSkipFacts(facts)).toEqual({ skip: false });
+  });
+
   it("reads an open recovery action on the source issue (SUP-16504)", async () => {
     const state: FakeDbState = { rows: new Map([[issueRecoveryActions, [{ id: "ra-1" }]]]) };
     const facts = await collectStrandSkipFacts(fakeDb(state), collectInput());
