@@ -3368,9 +3368,9 @@ export function listCurrentPolicyApprovedStageIds(input: {
   const stagesById = new Map(input.policy.stages.map((stage) => [stage.id, stage]));
   if (input.decisions.some((decision) => !stagesById.has(decision.stageId))) return [];
 
-  const selfPrincipals = resolveSelfApprovalPrincipals(
+  const selfPrincipals = resolveDeliverySelfApprovalPrincipals(
     input.policy as unknown as Record<string, unknown>,
-    (parseIssueExecutionState(input.issue.executionState) ?? {}) as Record<string, unknown>,
+    (input.issue.executionState ?? {}) as Record<string, unknown>,
     input.issue.createdByAgentId ?? null,
   );
   for (const principal of [assigneePrincipal(input.issue), input.closer]) {
@@ -3686,7 +3686,7 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     parseIssueExecutionState(input.issue.executionState),
     input.policy.stages.map((stage) => stage.id),
   ).state;
-  const selfApprovedStageIds = input.selfApprovedStageIds;
+  const selfApprovedStageIds = input.decision === "approved" ? input.selfApprovedStageIds : undefined;
   const replacementStage = input.decision === "approved"
     ? input.policy.stages.find((stage) => selfApprovedStageIds?.has(stage.id))
     : undefined;
@@ -3716,8 +3716,9 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     currentAssignee,
   });
   const displacedParticipant =
-    previous?.currentParticipant ??
-    selectStageParticipant(targetStage, { exclude: returnAssignee });
+    replacementStage && previous?.currentStageId !== targetStage.id
+      ? null
+      : previous?.currentParticipant ?? selectStageParticipant(targetStage, { exclude: returnAssignee });
   const body = input.commentBody.trim();
 
   if (input.decision === "approved") {
@@ -3743,7 +3744,14 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     const completedState = buildCompletedState(previous, targetStage, input.decidedStageIds);
     const nextStage = nextPendingStageAfter(input.policy, targetStage, completedState);
     const patch: Record<string, unknown> = {};
-    if (nextStage) {
+    if (replacementStage && previous?.status === PENDING_STATUS &&
+      previous.currentStageId !== targetStage.id && nextStage) {
+      patch.executionState = {
+        ...previous,
+        completedStageIds: completedState.completedStageIds,
+        completedStageRounds: completedState.completedStageRounds,
+      };
+    } else if (nextStage) {
       const participant = selectStageParticipant(nextStage, { exclude: returnAssignee });
       if (!participant) {
         throw unprocessable(

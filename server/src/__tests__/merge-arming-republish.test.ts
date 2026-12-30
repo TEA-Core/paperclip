@@ -5946,7 +5946,7 @@ describeEmbeddedPostgres("PATCH /issues/:id delivery identity (ADR-091 D1 SUP-14
     expect((row!.executionState ?? {})?.delivery).toBeUndefined();
   });
 
-  it("preserves agent delivery history when a board refresh changes and restores the head", async () => {
+  it("refuses the original delivery agent after a board refresh changes and restores the head", async () => {
     const runId = randomUUID();
     const { companyId, issueId, agentId } = await seedIssue({ executionRunId: runId });
     const deliveryIdentity = {
@@ -5981,6 +5981,34 @@ describeEmbeddedPostgres("PATCH /issues/:id delivery identity (ADR-091 D1 SUP-14
     expect(delivery!.headSha).toBe(HEAD_SHA);
     expect(row!.executionState?.deliveredByAgentIds).toEqual([agentId]);
     expect(delivery!.prNumber).toBe(PR_NUMBER);
+    const stageId = randomUUID();
+    await db.update(issues).set({
+      assigneeAgentId: agentId,
+      assigneeUserId: null,
+      deliveryRequirement: "record_only",
+      executionPolicy: { mode: "normal", stages: [{ id: stageId, type: "review", participants: [{ type: "agent", agentId }] }] },
+      executionState: {
+        ...row!.executionState,
+        status: "pending",
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId },
+        returnAssignee: { type: "user", userId: USER_ID },
+        deliveryAuthor: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    }).where(eq(issues.id, issueId));
+    currentActor = agentActor(companyId, agentId, runId);
+    const refused = await request(app).patch(`/api/issues/${issueId}`)
+      .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.details).toMatchObject({ code: "self_approval" });
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toEqual([]);
+    const [after] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(after?.status).toBe("in_review");
   });
 
   it("still rejects an agent refreshing deliveryIdentity on a card already in_review", async () => {

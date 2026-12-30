@@ -458,13 +458,12 @@ describeEmbeddedPostgres("review-escalation accept closes the final stage done",
 
   it("refuses an escalation approval by the agent that recorded the delivery (SUP-28683, mutant M34)", async () => {
     const { seeded, issue, run, key } = await seedAgentSeatedFinalReview();
-    const headSha = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
     await db.update(issues).set({
       executionState: {
         ...(issue.executionState as Record<string, unknown>),
         currentParticipant: { type: "agent", agentId: seeded.reviewerAgentId },
         deliveryAuthor: { type: "agent", agentId: seeded.returnAgentId },
-        delivery: { branch: "RECAG-1-delivery", headSha, recordedByRunId: run.id, recordedAt: new Date().toISOString() },
+        deliveredByAgentIds: [seeded.reviewerAgentId],
       },
     }).where(eq(issues.id, issue.id));
     const [seededIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));

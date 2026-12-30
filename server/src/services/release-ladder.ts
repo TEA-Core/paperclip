@@ -64,10 +64,23 @@ export async function evaluateCertificateProvenance(
 ): Promise<string | null> {
   const policy = (row.executionPolicy && typeof row.executionPolicy === "object" ? row.executionPolicy : {}) as Record<string, unknown>;
   const state = (row.executionState && typeof row.executionState === "object" ? row.executionState : {}) as Record<string, unknown>;
-  const decision = (await loadDecisions(conn, row)).find((d) => d.id === decisionId);
+  const decisions = await loadDecisions(conn, row);
+  const decision = decisions.find((d) => d.id === decisionId);
   if (!decision) return "the certified delivery's decision does not exist on this card";
-  const problem = await decisionProblem(conn, row, workAuthors(row, policy, state), decision);
-  return problem ? `the certified delivery's decision: ${problem}` : null;
+  const authors = workAuthors(row, policy, state);
+  const problem = await decisionProblem(conn, row, authors, decision);
+  if (problem) return `the certified delivery's decision: ${problem}`;
+  const completed = new Set(Array.isArray(state.completedStageIds) ? state.completedStageIds : []);
+  for (const stageId of completed) {
+    if (stageId === decision.stageId) continue;
+    const stageDecisions = decisions.filter((candidate) => candidate.stageId === stageId);
+    const newest = Math.max(...stageDecisions.map((candidate) => candidate.createdAt.getTime()));
+    if (stageDecisions.some((candidate) => candidate.createdAt.getTime() === newest &&
+      candidate.outcome === "approved" && isWorkAuthor(authors, candidate))) {
+      return `the latest decision of stage ${stageId}: made by someone who authored the work`;
+    }
+  }
+  return null;
 }
 
 function loadDecisions(conn: Db, row: CandidateRow) {
@@ -93,6 +106,13 @@ function workAuthors(row: CandidateRow, policy: Record<string, unknown>, state: 
 
 type LoadedDecision = Awaited<ReturnType<typeof loadDecisions>>[number];
 
+function isWorkAuthor(authors: ReturnType<typeof workAuthors>, decision: LoadedDecision) {
+  return Boolean(
+    (decision.actorAgentId && authors.agentIds.has(decision.actorAgentId)) ||
+    (decision.actorUserId && authors.userIds.has(decision.actorUserId)),
+  );
+}
+
 /** Why one decision is not an eligible approval of this card, or null when it is. */
 async function decisionProblem(
   conn: Db,
@@ -102,12 +122,7 @@ async function decisionProblem(
 ): Promise<string | null> {
   if (decision.outcome !== "approved") return `${decision.outcome}, not approved`;
   if (!decision.actorAgentId && !decision.actorUserId) return "not attributed to anyone";
-  if (
-    (decision.actorAgentId && authors.agentIds.has(decision.actorAgentId)) ||
-    (decision.actorUserId && authors.userIds.has(decision.actorUserId))
-  ) {
-    return "made by someone who authored the work";
-  }
+  if (isWorkAuthor(authors, decision)) return "made by someone who authored the work";
   // The decider must still be eligible in this card's company: an agent of the company that is not
   // terminated or awaiting approval, or a user who still exists and has an active membership in it.
   if (decision.actorAgentId) {

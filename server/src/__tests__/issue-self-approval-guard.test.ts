@@ -165,21 +165,6 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     expect(rows.map((r) => r.outcome)).toEqual(["approved"]);
   });
 
-  it("refuses an earlier delivery author after returning to an earlier head", async () => {
-    const f = await seedPending();
-    const state = f.issue.executionState as Record<string, unknown>;
-    await db.update(issues).set({ executionState: {
-      ...state,
-      deliveredByAgentIds: [f.reviewer.id, f.coder.id],
-    } }).where(eq(issues.id, f.issue.id));
-    const response = await request(createApp(db, agentActor(f.company.id, f.reviewer.id, f.reviewerRun.id)))
-      .patch(`/api/issues/${f.issue.id}`)
-      .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
-    expect(response.status, JSON.stringify(response.body)).toBe(422);
-    expect(response.body.details).toMatchObject({ code: "self_approval" });
-    expect(await decisions(f.issue.id)).toEqual([]);
-  });
-
   it.each(["author", "earlier author"] as const)("board-decision route: a verdict by the delivery %s is replaced with a board approval", async (principal) => {
     const prev = process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE;
     process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE = "true";

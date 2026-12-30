@@ -16964,7 +16964,7 @@ export function issueRoutes(
           const rowIsSelfApproval =
             (row.actorAgentId !== null && selfPrincipalsForReuse.agentIds.has(row.actorAgentId)) ||
             (row.actorUserId !== null && selfPrincipalsForReuse.userIds.has(row.actorUserId));
-          if (rowIsSelfApproval) selfApprovedStageIds.add(stageId);
+          if (decision === "approved" && rowIsSelfApproval) selfApprovedStageIds.add(stageId);
           if (!rowIsSelfApproval && executionDecisionBindingMatches(row, stateBinding, certifiedHeadSha)) {
             durableApprovalIds.set(stageId, row.id);
           }
@@ -17109,6 +17109,9 @@ export function issueRoutes(
             body: result.decision.body,
             createdByRunId: actor.runId ?? null,
             ...certifiedExecutionDecisionBinding(previousState, nextExecutionState, decisionId),
+            ...(previousState?.currentStageId !== result.targetStage.id && selfApprovedStageIds.has(result.targetStage.id)
+              ? { reviewRoundStartedAt: latestDecisionByStage.get(result.targetStage.id)?.reviewRoundStartedAt ?? null }
+              : {}),
           });
         }
 
@@ -27469,7 +27472,6 @@ export function issueRoutes(
         if (carrierClass === "one") {
           updateFields.executionState = {
             ...currentExecState,
-            ...deliveryHistory,
             childCarrierClaim: {
               prNumber: requestedDeliveryIdentity.prNumber,
               prUrl: requestedDeliveryIdentity.prUrl,
