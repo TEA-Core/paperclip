@@ -7223,16 +7223,6 @@ describe("same-request skip merge", () => {
     expect(executionStateWithSameRequestSkips(stored, patch)).toBe(patch);
   });
 
-  it("falls back to the patch state when the stored row has no status", () => {
-    const stored = { monitor: { status: "scheduled" }, skippedStageIds: [] as string[] };
-    const patch = {
-      status: "pending",
-      currentParticipant: null,
-      skippedStageIds: [stageId],
-    };
-    expect(executionStateWithSameRequestSkips(stored, patch)).toBe(patch);
-  });
-
   it("does not borrow skipped ids from the stored row when the patch has none (M3)", () => {
     const stored = {
       status: "pending",

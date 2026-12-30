@@ -28121,6 +28121,23 @@ export function issueRoutes(
       ) {
         throw unresolvableLadderConflict();
       }
+      const patchState = transition.patch.executionState;
+      const guardedPatch = requestRewritesPolicy
+        && patchState != null
+        && typeof patchState === "object"
+        && !Array.isArray(patchState)
+        ? {
+            ...patchState,
+            skippedStageIds: trustedSameRequestSkippedIds,
+            ...("completedStageIds" in patchState && Array.isArray(patchState.completedStageIds)
+              ? {
+                  completedStageIds: patchState.completedStageIds.filter(
+                    (id) => !transitionSkips.includes(id) || trustedSameRequestSkippedIds.includes(id),
+                  ),
+                }
+              : {}),
+          }
+        : patchState;
       // SUP-24233: a close on a card with review stages rests on approvals
       // already recorded: all of them when it records no decision of its own,
       // the other stages' when it is a final-stage approval. On a card with
@@ -28131,7 +28148,7 @@ export function issueRoutes(
       if (nextExecutionPolicy?.stages.length || previousExecutionPolicy?.stages.length) {
         recordedApprovalClose = {
           policy: nextExecutionPolicy,
-          states: [existing.executionState, transition.patch.executionState],
+          states: [existing.executionState, guardedPatch],
           skippedStageIds: trustedSameRequestSkippedIds,
           coversPolicy: durableApprovalClose,
           decidedStageId: transition.decision?.stageId ?? null,
@@ -28145,13 +28162,6 @@ export function issueRoutes(
           );
         }
       }
-      const patchState = transition.patch.executionState;
-      const guardedPatch = requestRewritesPolicy
-        && patchState != null
-        && typeof patchState === "object"
-        && !Array.isArray(patchState)
-        ? { ...patchState, skippedStageIds: trustedSameRequestSkippedIds }
-        : patchState;
       const guardDeliveryIssue = {
         ...finalDeliveryIssue,
         executionState: executionStateWithSameRequestSkips(
@@ -28357,7 +28367,7 @@ export function issueRoutes(
         await assertRecordedApprovalCloseStillBound(
           tx as unknown as Db,
           locked,
-          { ...recordedApprovalClose, states: [locked.executionState, transition.patch.executionState] },
+          { ...recordedApprovalClose, states: [locked.executionState, ...recordedApprovalClose.states.slice(1)] },
           recordedApprovalCloseBinding,
         );
       }

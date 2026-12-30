@@ -732,7 +732,7 @@
     "packages/shared/src/types/inbox-agent-policy.ts": "cb9d41d9681e80b834889268ad96015a39df92f6",
     "packages/shared/src/types/inbox-dismissal.ts": "58fb7013847396ac9971eb5799dd0bf0486e0371",
     "packages/shared/src/types/inbox-mine.ts": "990588299c5c493cb6ab85d878949472c26bb4f4",
-    "packages/shared/src/types/index.ts": "9e31d31b0648a761b3fe4f6b055bcca005e7f78b",
+    "packages/shared/src/types/index.ts": "a64ece110bf1449adc9a9a70d0b6cca514596347",
     "packages/shared/src/types/instance.ts": "af172e1d1eaa77d8af3cb308143102e388ce37ab",
     "packages/shared/src/types/issue-tree-control.ts": "f69a44b4b4694a6d1e65b96bcaa10858f1f02a70",
     "packages/shared/src/types/issue.ts": "602af3d48f7a17bc6f55f9be8fe9e34715415328",

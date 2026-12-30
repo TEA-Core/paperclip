@@ -1719,14 +1719,7 @@ export function executionStateWithSameRequestSkips(
 ): unknown {
   const skipped = skippedStageIdsFromExecutionState(patchState);
   if (skipped.length === 0) return storedState;
-  if (storedState == null || typeof storedState !== "object" || Array.isArray(storedState)) {
-    return patchState;
-  }
-  // A stored state with no live execution state (a reset row holding only the
-  // delivery history, or any shape without a `status`) cannot supply the
-  // ladder the guard reads; the patch state is the state of this request.
-  const storedStatus = "status" in storedState ? storedState.status : undefined;
-  if (isEmptyExecutionState(storedState) || typeof storedStatus !== "string") {
+  if (isEmptyExecutionState(storedState) || typeof storedState !== "object" || Array.isArray(storedState)) {
     return patchState;
   }
   return {
