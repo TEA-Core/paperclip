@@ -169,8 +169,10 @@ describeEmbeddedPostgres(
      *  - `withManager` seeds a third agent the assignee reports to, so a
      *    DIFFERENT managing agent can be the actor (the AC3' shape).
      */
+    let seedCount = 0;
+
     async function seedLiveShape(
-      issuePrefix: string,
+      prefix: string,
       opts: {
         withRecoveryAction: boolean;
         conflictingRunOwner?: "assignee" | "other";
@@ -186,6 +188,7 @@ describeEmbeddedPostgres(
       const projectId = randomUUID();
       const projectWorkspaceId = randomUUID();
       const stageId = randomUUID();
+      const issuePrefix = `${prefix}${++seedCount}`;
       const identifier = `${issuePrefix}-1`;
       const branchName = `${identifier}-test-branch`;
       const repoUrl = "https://github.com/TEA-Core/paperclip";
@@ -311,7 +314,7 @@ describeEmbeddedPostgres(
               participants: [{ type: "agent", agentId: actorAgentId, userId: null }],
             },
           ],
-          returnAssigneeAgentId: actorAgentId,
+          returnAssigneeAgentId: otherAgentId,
         },
         executionState: {
           status: "pending",
@@ -319,7 +322,7 @@ describeEmbeddedPostgres(
           currentStageIndex: 0,
           currentStageType: "review",
           currentParticipant: { type: "agent", agentId: actorAgentId, userId: null },
-          returnAssignee: { type: "agent", agentId: actorAgentId, userId: null },
+          returnAssignee: { type: "agent", agentId: otherAgentId, userId: null },
           reviewRequest: null,
           completedStageIds: [],
           lastDecisionId: null,

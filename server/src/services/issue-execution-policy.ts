@@ -1,3 +1,4 @@
+import { deliveryAgentHistory } from "./delivery-agent-history.js";
 import { randomUUID } from "node:crypto";
 import type {
   IssueExecutionDecision,
@@ -15,7 +16,7 @@ import type {
 } from "@paperclipai/shared";
 import { gitCommitShaSchema, issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
 import { conflict, unprocessable, type HttpError } from "../errors.js";
-import { latestDecisionPerStage, resolveSelfApprovalPrincipals } from "./approval-status-reconciler.js";
+import { latestDecisionPerStage, resolveDeliverySelfApprovalPrincipals, resolveSelfApprovalPrincipals } from "./approval-status-reconciler.js";
 import { resolveCallerSeat, seatAuthorityNextAction } from "./seat-authority-refusal.js";
 
 type AssigneeLike = {
@@ -1737,10 +1738,11 @@ export function executionStateWithSameRequestSkips(
 function carriedStallFields(
   previous: IssueExecutionState | null,
   stageId: string | null,
-): Pick<IssueExecutionState, "deliveredHeadSha" | "bouncedHeadSha" | "stallHandoff"> {
+): Pick<IssueExecutionState, "deliveredHeadSha" | "bouncedHeadSha" | "stallHandoff" | "deliveredByAgentIds"> {
   if (!previous) return {};
   const sameStage = stageId !== null && previous.currentStageId === stageId;
   return {
+    ...(previous.deliveredByAgentIds ? { deliveredByAgentIds: previous.deliveredByAgentIds } : {}),
     ...(previous.deliveredHeadSha ? { deliveredHeadSha: previous.deliveredHeadSha } : {}),
     ...(sameStage && previous.bouncedHeadSha ? { bouncedHeadSha: previous.bouncedHeadSha } : {}),
     ...(sameStage && previous.stallHandoff ? { stallHandoff: previous.stallHandoff } : {}),
@@ -2418,6 +2420,30 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       }
 
       if (requestedStatus === "done") {
+        // SUP-28683: the participant verdict path must apply the same
+        // self-approval union the board routes apply. The actor here IS the
+        // current participant, so without this an agent seated as reviewer
+        // that built and delivered the change (deliveryAuthor is that agent)
+        // could approve its own delivery and arm a merge. Refuse before any
+        // decision is recorded; changes_requested and blocked stay available
+        // to the same actor, so the card is not stranded by this refusal.
+        const selfPrincipals = resolveDeliverySelfApprovalPrincipals(
+          input.policy as unknown as Record<string, unknown>,
+          (input.rawExecutionState ?? existingState ?? {}) as Record<string, unknown>,
+          input.issue.createdByAgentId ?? null,
+        );
+        const actorIsSelfApprovalPrincipal =
+          actor?.type === "agent"
+            ? Boolean(actor.agentId) && selfPrincipals.agentIds.has(actor.agentId!)
+            : actor?.type === "user"
+              ? Boolean(actor.userId) && selfPrincipals.userIds.has(actor.userId!)
+              : false;
+        if (actorIsSelfApprovalPrincipal) {
+          throw unprocessable(
+            "You cannot approve your own delivery on this issue: the delivery author cannot record the approving verdict. Ask another reviewer to approve it, or request changes / park the card blocked naming the blocker instead.",
+            { code: "self_approval", stageId: activeStage.id, stageType: activeStage.type },
+          );
+        }
         if (!input.commentBody?.trim()) {
           throw unprocessable(`Approving a review or approval stage requires a comment. ${STAGE_DECISION_COMMENT_HINT}`);
         }
@@ -3173,6 +3199,18 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
       }
     }
   }
+  if (stageResult.patch.executionState) {
+    const deliveredByAgentIds = [...new Set([
+      ...deliveryAgentHistory(input.issue.executionState),
+      ...deliveryAgentHistory(stageResult.patch.executionState),
+    ])];
+    if (deliveredByAgentIds.length) {
+      stageResult.patch.executionState = {
+        ...(stageResult.patch.executionState as Record<string, unknown>),
+        deliveredByAgentIds,
+      };
+    }
+  }
   return stageResult;
 }
 
@@ -3330,9 +3368,9 @@ export function listCurrentPolicyApprovedStageIds(input: {
   const stagesById = new Map(input.policy.stages.map((stage) => [stage.id, stage]));
   if (input.decisions.some((decision) => !stagesById.has(decision.stageId))) return [];
 
-  const selfPrincipals = resolveSelfApprovalPrincipals(
+  const selfPrincipals = resolveDeliverySelfApprovalPrincipals(
     input.policy as unknown as Record<string, unknown>,
-    (parseIssueExecutionState(input.issue.executionState) ?? {}) as Record<string, unknown>,
+    (input.issue.executionState ?? {}) as Record<string, unknown>,
     input.issue.createdByAgentId ?? null,
   );
   for (const principal of [assigneePrincipal(input.issue), input.closer]) {
@@ -3394,6 +3432,7 @@ export interface BoardStageDecisionInput {
    * stale) is decided afresh by the board approval.
    */
   durableApprovalIds?: ReadonlyMap<string, string>;
+  selfApprovedStageIds?: ReadonlySet<string>;
 }
 
 export interface BoardStageDecisionResult {
@@ -3647,6 +3686,14 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     parseIssueExecutionState(input.issue.executionState),
     input.policy.stages.map((stage) => stage.id),
   ).state;
+  const selfApprovedStageIds = input.decision === "approved" ? input.selfApprovedStageIds : undefined;
+  const replacementStage = input.decision === "approved"
+    ? input.policy.stages.find((stage) => selfApprovedStageIds?.has(stage.id))
+    : undefined;
+  if (previous && selfApprovedStageIds?.size) {
+    previous.completedStageIds = previous.completedStageIds.filter((id) => !selfApprovedStageIds.has(id));
+    previous.skippedStageIds = previous.skippedStageIds?.filter((id) => !selfApprovedStageIds.has(id));
+  }
   const currentAssignee = assigneePrincipal(input.issue);
   // SUP-25518: an approval on a current stage still pending on a durable
   // approval acts on that stage before any later stage is targeted, so a later
@@ -3659,8 +3706,8 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
       ? resolveDurablyApprovedPendingStage(input.policy, previous, input.decidedStageIds, input.durableApprovalIds)
       : null;
   const targetStage =
-    durablyApproved?.stage ?? resolveBoardTargetStage(input.policy, previous, input.decidedStageIds);
-  const reconciledDecisionId = durablyApproved?.decisionId ?? null;
+    replacementStage ?? durablyApproved?.stage ?? resolveBoardTargetStage(input.policy, previous, input.decidedStageIds);
+  const reconciledDecisionId = replacementStage ? null : durablyApproved?.decisionId ?? null;
   if (!targetStage) throw new BoardStageNoUndecidedStageError();
 
   const returnAssignee = resolveReturnAssignee({
@@ -3669,8 +3716,9 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     currentAssignee,
   });
   const displacedParticipant =
-    previous?.currentParticipant ??
-    selectStageParticipant(targetStage, { exclude: returnAssignee });
+    replacementStage && previous?.currentStageId !== targetStage.id
+      ? null
+      : previous?.currentParticipant ?? selectStageParticipant(targetStage, { exclude: returnAssignee });
   const body = input.commentBody.trim();
 
   if (input.decision === "approved") {
@@ -3696,7 +3744,14 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     const completedState = buildCompletedState(previous, targetStage, input.decidedStageIds);
     const nextStage = nextPendingStageAfter(input.policy, targetStage, completedState);
     const patch: Record<string, unknown> = {};
-    if (nextStage) {
+    if (replacementStage && previous?.status === PENDING_STATUS &&
+      previous.currentStageId !== targetStage.id && nextStage) {
+      patch.executionState = {
+        ...previous,
+        completedStageIds: completedState.completedStageIds,
+        completedStageRounds: completedState.completedStageRounds,
+      };
+    } else if (nextStage) {
       const participant = selectStageParticipant(nextStage, { exclude: returnAssignee });
       if (!participant) {
         throw unprocessable(

@@ -860,6 +860,31 @@ async function seedTier2RepoContext(companyId: string, issueId: string) {
     });
   });
 
+  it("refuses a stalled reviewer's self-approval without changing the workflow", async () => {
+    const seeded = await seedCompany("SELF");
+    const { issueId } = await seedPolicyStage({
+      companyId: seeded.companyId,
+      identifier: "SELF-1",
+      participantUserId: seeded.memberUserId,
+      returnAssigneeAgentId: seeded.peerAgentId,
+    });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const [pending] = await db.update(issues).set({
+      executionState: {
+        ...issue!.executionState,
+        deliveryAuthor: { type: "user", userId: seeded.memberUserId },
+      },
+    }).where(eq(issues.id, issueId)).returning();
+
+    const response = await request(app(boardActor(seeded.companyId, seeded.memberUserId)))
+      .post(`/api/issues/${issueId}/stalled-review-decision`)
+      .send({ action: "approve", note: "Ship it." });
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.details).toMatchObject({ code: "self_approval" });
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toEqual([pending]);
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toEqual([]);
+  });
+
   it("records a decision row when the board approves a live pending stage", async () => {
     const seeded = await seedCompany("STG");
     const { issueId, stageId } = await seedPolicyStage({

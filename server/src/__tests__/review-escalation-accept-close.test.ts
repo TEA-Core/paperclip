@@ -456,6 +456,29 @@ describeEmbeddedPostgres("review-escalation accept closes the final stage done",
     return { seeded, issue: issue!, run: run!, key: key!, nextCheckAt };
   }
 
+  it("refuses an escalation approval by the agent that recorded the delivery (SUP-28683, mutant M34)", async () => {
+    const { seeded, issue, run, key } = await seedAgentSeatedFinalReview();
+    await db.update(issues).set({
+      executionState: {
+        ...(issue.executionState as Record<string, unknown>),
+        currentParticipant: { type: "agent", agentId: seeded.reviewerAgentId },
+        deliveryAuthor: { type: "agent", agentId: seeded.returnAgentId },
+        deliveredByAgentIds: [seeded.reviewerAgentId],
+      },
+    }).where(eq(issues.id, issue.id));
+    const [seededIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    await expect(applyReviewEscalationDecision({
+      db,
+      issue: seededIssue!,
+      requestedStatus: "done",
+      decisionBody: "Approved.",
+      finalStageDisposition: "done",
+      actor: { agentId: seeded.reviewerAgentId, userId: null, runId: run.id, agentApiKeyId: key.id },
+    })).rejects.toThrow(/own delivery|another reviewer/i);
+    const rows = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issue.id));
+    expect(rows.filter((r) => r.outcome === "approved")).toEqual([]);
+  });
+
   it("records the seated agent, its run and its key on a future verification lost by the decision close", async () => {
     const { seeded, issue, run, key, nextCheckAt } = await seedAgentSeatedFinalReview();
     const resolution = await applyReviewEscalationDecision({

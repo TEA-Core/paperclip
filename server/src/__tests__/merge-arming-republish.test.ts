@@ -5946,23 +5946,30 @@ describeEmbeddedPostgres("PATCH /issues/:id delivery identity (ADR-091 D1 SUP-14
     expect((row!.executionState ?? {})?.delivery).toBeUndefined();
   });
 
-  it("allows the board to refresh deliveryIdentity on a card already in_review", async () => {
-    const { companyId, issueId } = await seedIssue({ status: "in_review" });
+  it("refuses the original delivery agent after a board refresh changes and restores the head", async () => {
+    const runId = randomUUID();
+    const { companyId, issueId, agentId } = await seedIssue({ executionRunId: runId });
+    const deliveryIdentity = {
+      repo: { owner: OWNER, repo: REPO },
+      branch: "SUP-14824-branch",
+      headSha: HEAD_SHA,
+    };
+    currentActor = agentActor(companyId, agentId, runId);
+    const delivered = await request(app).patch(`/api/issues/${issueId}`)
+      .send({ status: "in_review", deliveryIdentity });
+    expect(delivered.status, JSON.stringify(delivered.body)).toBe(200);
     currentActor = boardActor(companyId);
-
-    const res = await request(app)
-      .patch(`/api/issues/${issueId}`)
-      .send({
+    for (const headSha of [OTHER_HEAD_SHA, HEAD_SHA]) {
+      const refreshed = await request(app).patch(`/api/issues/${issueId}`).send({
         deliveryIdentity: {
-          repo: { owner: OWNER, repo: REPO },
-          branch: "SUP-14824-branch",
-          headSha: OTHER_HEAD_SHA,
+          ...deliveryIdentity,
+          headSha,
           prNumber: PR_NUMBER,
           prUrl: `https://github.com/${OWNER}/${REPO}/pull/${PR_NUMBER}`,
         },
       });
-
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(refreshed.status, JSON.stringify(refreshed.body)).toBe(200);
+    }
     const [row] = await db
       .select({ executionState: issues.executionState, status: issues.status })
       .from(issues)
@@ -5971,8 +5978,37 @@ describeEmbeddedPostgres("PATCH /issues/:id delivery identity (ADR-091 D1 SUP-14
     const delivery = (row!.executionState ?? {})?.delivery as Record<string, unknown> | undefined;
     expect(delivery).toBeDefined();
     expect(delivery!.branch).toBe("SUP-14824-branch");
-    expect(delivery!.headSha).toBe(OTHER_HEAD_SHA);
+    expect(delivery!.headSha).toBe(HEAD_SHA);
+    expect(row!.executionState?.deliveredByAgentIds).toEqual([agentId]);
     expect(delivery!.prNumber).toBe(PR_NUMBER);
+    const stageId = randomUUID();
+    await db.update(issues).set({
+      assigneeAgentId: agentId,
+      assigneeUserId: null,
+      deliveryRequirement: "record_only",
+      executionPolicy: { mode: "normal", stages: [{ id: stageId, type: "review", participants: [{ type: "agent", agentId }] }] },
+      executionState: {
+        ...row!.executionState,
+        status: "pending",
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId },
+        returnAssignee: { type: "user", userId: USER_ID },
+        deliveryAuthor: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    }).where(eq(issues.id, issueId));
+    currentActor = agentActor(companyId, agentId, runId);
+    const refused = await request(app).patch(`/api/issues/${issueId}`)
+      .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.details).toMatchObject({ code: "self_approval" });
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toEqual([]);
+    const [after] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(after?.status).toBe("in_review");
   });
 
   it("still rejects an agent refreshing deliveryIdentity on a card already in_review", async () => {

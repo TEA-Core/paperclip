@@ -1,3 +1,4 @@
+import { deliveryAgentHistory } from "./delivery-agent-history.js";
 import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import {
@@ -1182,20 +1183,9 @@ export function resolveGatedPrincipal(
 }
 
 /**
- * SUP-15964: the board self-approval gate is deliberately STRICTER than Guard B.
- * Where {@link resolveGatedPrincipal} resolves to the FIRST non-empty principal
- * in the cascade (return assignee, else delivery author, else creator), this
- * returns the UNION of the two principals the board gate exists to separate —
- * `policy.returnAssigneeAgentId`/`state.returnAssignee` and
- * `state.deliveryAuthor` — with no cascade short-circuit. The short-circuit is
- * exactly the hole this closes: when `returnAssignee` resolves to an agent, the
- * cascade stops and never consults a `deliveryAuthor` user, leaving a board user
- * who is that delivery author free to approve their own delivery. The union also
- * carries `createdByAgentId` (the creator is a stake too) and takes the same
- * `(policy, state, createdByAgentId)` argument shape as {@link resolveGatedPrincipal}
- * so the board guard is a drop-in. `resolveGatedPrincipal` is left
- * byte-for-byte unchanged so Guard B and mechanism D keep their behavior; this
- * union lives in the same module so the two stay co-located and reviewable.
+ * Collect all declared return assignees and the delivery author together.
+ * A return assignee and delivery author can be different actors, so both
+ * must be considered even when return attribution is already available.
  */
 export function resolveSelfApprovalPrincipals(
   policy: Record<string, unknown>,
@@ -1282,13 +1272,33 @@ export function listDurablyApprovedStageIds<
 }
 
 /**
+ * SUP-28683: the principals who cannot approve a delivery: the return
+ * assignee and the delivery author, always both (no first-match cascade),
+ * plus the creator only as the fallback when neither is recorded. The
+ * creator is not a delivery principal when a return assignee or delivery
+ * author is recorded (ADR-092 D7: a creator who did not deliver may approve
+ * another's delivery), but with no other stake recorded a decision by the
+ * creator is unattributable to anyone else (ADR-092 D3 fallback).
+ */
+export function resolveDeliverySelfApprovalPrincipals(
+  policy: Record<string, unknown>,
+  state: Record<string, unknown>,
+  createdByAgentId: string | null,
+): GatedPrincipal {
+  const principals = resolveSelfApprovalPrincipals(policy, state, null);
+  for (const id of deliveryAgentHistory(state)) principals.agentIds.add(id);
+  if (principals.agentIds.size === 0 && principals.userIds.size === 0 && createdByAgentId) {
+    principals.agentIds.add(createdByAgentId);
+  }
+  return principals;
+}
+
+/**
  * ADR-073 / ADR-092 stage-integrity audit of the recorded approval. Returns a
  * skip verdict when the "approved" record is not backed by a real, non-self
  * decision: an auto-skipped review stage writes no decision row and lands in
- * skippedStageIds, so it must never be treated as an approval. The gated
- * principal is the resolved return assignee (ADR-092 D3):
- * policy.returnAssigneeAgentId ?? state.returnAssignee ?? state.deliveryAuthor ??
- * createdByAgentId ?? (unresolvable — refused under guard-b:return-assignee-unresolved).
+ * skippedStageIds, so it must never be treated as an approval. Use
+ * {@link resolveDeliverySelfApprovalPrincipals} for attribution.
  */
 export async function evaluateStageIntegrity(
   db: Db,
@@ -1403,11 +1413,13 @@ export async function evaluateStageIntegrity(
     }
   }
 
-  // SUP-15650: the gated principal is resolved through the shared ADR-092 D3
-  // helper (one resolution order, one code path) so Guard B and mechanism D
-  // cannot drift apart on who the principal is. The unresolved-cascade step
-  // below is Guard-B-specific and stays here.
-  const { agentIds: forbiddenAgents, userIds: forbiddenUsers } = resolveGatedPrincipal(
+  // SUP-28683: the publisher must apply the SAME self-approval union as the
+  // board routes, not the first-match cascade. `resolveGatedPrincipal` stops
+  // at the return assignee, so a delivery author who decided a
+  // stage through the agent verdict path was not treated as a self-approver
+  // here and the stamp was published from its own verdict. Mechanism D keeps
+  // using the cascade through its own call site; this guard uses the union.
+  const { agentIds: forbiddenAgents, userIds: forbiddenUsers } = resolveDeliverySelfApprovalPrincipals(
     policy,
     state,
     row.createdByAgentId,
@@ -1433,7 +1445,7 @@ export async function evaluateStageIntegrity(
         (latest.actorUserId && forbiddenUsers.has(latest.actorUserId))) {
       return {
         reason: "guard-b:decision-by-return-assignee",
-        detail: `stage ${stageId} decided by the resolved return assignee`,
+        detail: `stage ${stageId} decided by a self-approval principal (return assignee, delivery author, or creator)`,
       };
     }
   }

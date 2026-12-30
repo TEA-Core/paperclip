@@ -2316,25 +2316,24 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
           await expectUntouched(fixture, before);
         });
 
-        it("records no certification when the seated participant is the author: the stage-integrity guard refuses to stamp the author's own verdict", async () => {
+        it("records nothing when the seated participant is the author: the self-approval guard refuses the verdict itself (SUP-28683)", async () => {
           const fixture = await pendingDelivery({ missing: true });
           // The card's author (its creator and return assignee) is seated as the reviewer of its own delivery.
           const author = (await fixture.read()).createdByAgentId!;
           const review = await mergedFirstReview(fixture, single(), { ...unrecorded, reviewerAgentId: author });
 
-          const { approval, decision } = await expectRecorded(fixture, review, await review.approve(MERGE_SHA), {
-            // The stage-integrity guard (ADR-092 D5) refuses to certify a stage decided by the resolved
-            // return assignee. The agent path never refuses the close itself (ADR-073 D3), so the verdict
-            // is recorded, the skip names the guard, and nothing is stamped.
-            skippedReason: expect.stringMatching(
-              /^status:skipped:stage_integrity:guard-b:decision-by-return-assignee: stage .* decided by the resolved return assignee$/,
-            ),
-          });
-
-          expect(decision.actorAgentId).toBe(author);
+          // SUP-28683 supersedes the record-but-do-not-stamp posture for a
+          // self verdict: the delivery author cannot record the approving
+          // verdict at all, so no decision row exists for any publisher to
+          // stamp from. Another reviewer must record the approval instead.
+          const response = await review.approve(MERGE_SHA);
+          expect(response.status, JSON.stringify(response.body)).toBe(422);
+          expect(JSON.stringify(response.body)).toMatch(/own delivery|another reviewer/i);
+          expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, fixture.issue.id))).toEqual([]);
+          const stored = await fixture.read();
+          expect(stored.status).not.toBe("done");
+          const approval = (stored.executionState?.approvalStatus ?? {}) as Record<string, unknown>;
           expect(approval.approvedHeadSha).toBeUndefined();
-          expect(approval.approvedAt).toBeUndefined();
-          expect(approval.finalDelivery).toBeUndefined();
           expect(approval.publishedHeadSha).toBeUndefined();
         });
       });
@@ -3257,25 +3256,28 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
 
   async function staleRunFinalReview(fixture: Awaited<ReturnType<typeof pendingDelivery>>) {
     const authorId = (await fixture.read()).createdByAgentId!;
-    const [author] = await db.select().from(agents).where(eq(agents.id, authorId));
     const other = await seedAgent(db, fixture.company.id);
+    // SUP-28683: the seated reviewer is a separate agent from the delivery
+    // author (the card's creator and return assignee); the author may no
+    // longer record the approving verdict on its own delivery.
+    const reviewer = other;
     const [actorRun, staleCheckout, staleExecution] = await db.insert(heartbeatRuns).values([
-      { companyId: fixture.company.id, agentId: authorId, status: "running", contextSnapshot: { issueId: fixture.issue.id } },
-      { companyId: fixture.company.id, agentId: other.id, status: "succeeded", contextSnapshot: { issueId: fixture.issue.id }, startedAt: new Date(), finishedAt: new Date() },
-      { companyId: fixture.company.id, agentId: other.id, status: "succeeded", contextSnapshot: { issueId: fixture.issue.id }, startedAt: new Date(), finishedAt: new Date() },
+      { companyId: fixture.company.id, agentId: reviewer.id, status: "running", contextSnapshot: { issueId: fixture.issue.id } },
+      { companyId: fixture.company.id, agentId: authorId, status: "succeeded", contextSnapshot: { issueId: fixture.issue.id }, startedAt: new Date(), finishedAt: new Date() },
+      { companyId: fixture.company.id, agentId: authorId, status: "succeeded", contextSnapshot: { issueId: fixture.issue.id }, startedAt: new Date(), finishedAt: new Date() },
     ]).returning();
     const initial = await fixture.read();
     await db.update(issues).set({
-      status: "in_progress", assigneeAgentId: authorId, assigneeUserId: null,
+      status: "in_progress", assigneeAgentId: reviewer.id, assigneeUserId: null,
       checkoutRunId: staleCheckout!.id, executionRunId: staleExecution!.id,
       executionPolicy: {
         mode: "normal", commentRequired: true, returnAssigneeAgentId: authorId,
         stages: [{ id: fixture.stageId, type: "review", approvalsNeeded: 1,
-          participants: [{ type: "agent", agentId: authorId, userId: null }] }],
+          participants: [{ type: "agent", agentId: reviewer.id, userId: null }] }],
       },
       executionState: {
         ...initial.executionState,
-        currentParticipant: { type: "agent", agentId: authorId, userId: null },
+        currentParticipant: { type: "agent", agentId: reviewer.id, userId: null },
         returnAssignee: { type: "agent", agentId: authorId, userId: null },
       },
     }).where(eq(issues.id, fixture.issue.id));
@@ -3288,7 +3290,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
     });
     return {
-      app: createApp(db, agentActor(fixture.company, author!, actorRun!.id)),
+      app: createApp(db, agentActor(fixture.company, reviewer, actorRun!.id)),
       actorRun: actorRun!,
       comment: "Looks good.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: the stage participant re-ran the close against the armed card and the delivery ref is unchanged.",
     };
@@ -3564,6 +3566,37 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       .post(`/api/issues/${fixture.issue.id}/recovery-actions/resolve`)
       .send({ actionId: action!.id, outcome: "restored", sourceIssueStatus: "done", resolutionNote: "Final review approved." });
   }
+
+  it.each(["recovery", "escalation"] as const)("refuses self-approval through %s without changing the workflow", async (door) => {
+    const fixture = await pendingDelivery();
+    const before = await fixture.read();
+    await db.update(issues).set({
+      executionState: {
+        ...before.executionState,
+        deliveryAuthor: { type: "user", userId: "board-user" },
+      },
+    }).where(eq(issues.id, fixture.issue.id));
+    const pending = await fixture.read();
+    const interaction = door === "escalation" ? await seedEscalation(fixture) : null;
+    const response = interaction
+      ? await request(createApp(db, boardActor(fixture.company)))
+          .post(`/api/issues/${fixture.issue.id}/interactions/${interaction.id}/accept`).send({})
+      : await recoverFinalReview(fixture);
+
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.details).toMatchObject({ code: "self_approval" });
+    expect(await fixture.read()).toEqual(pending);
+    expect(await db.select().from(issueExecutionDecisions)).toEqual([]);
+    if (interaction) {
+      expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interaction.id)))
+        .toEqual([interaction]);
+    } else {
+      expect(await db.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, fixture.issue.id))).toEqual([{ status: "active" }]);
+    }
+    expect(fixture.writes).toEqual([]);
+    expect(fixture.armCalls).toEqual([]);
+  });
 
   it.each([{ draft: true }, { missing: true }])("refuses a recovery-resolution approval on a refused final delivery: %j", async (options) => {
     const fixture = await pendingDelivery(options);

@@ -3194,8 +3194,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           .then((rows) => Boolean(rows[0]?.resolvedAt && rows[0].resolvedAt.getTime() <= settled.completedAt!.getTime()))
           .catch(() => false);
         if (owed) {
-          await db.update(issues).set({ status: "in_progress", executionState: null, updatedAt: new Date() })
-            .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+          await issuesSvc.updateForCompany(issueId, run.companyId, { status: "in_progress", executionState: null });
         }
       }
     }

@@ -296,6 +296,7 @@ describe("SUP-28073 superseded terminal encoding", () => {
       delivery: { branch: "SUP-28055-sibling", headSha: "d".repeat(40) },
       childCarrierClaim: { carrierIssueId: "66666666-6666-4666-8666-666666666666" },
       deliveredHeadSha: "d".repeat(40),
+      deliveredByAgentIds: [coderAgentId],
     });
     expect(result.workflowControlledAssignment).toBeUndefined();
   });

@@ -1,3 +1,4 @@
+import { deliveryAgentHistory } from "../services/delivery-agent-history.js";
 import type { IssueDetailParentLinkKind } from "../services/issues.js";
 import { decideQueuedCommentQueueSteering } from "../services/issue-queued-comment-queue.js";
 import { runIsIssueAuthor } from "../services/issue-execution-lease.js";
@@ -444,6 +445,7 @@ import {
 import { readPublicationCloseEligibility } from "../services/publication-close-eligibility.js";
 import { evaluateApprovingLadder, evaluateCertificateProvenance } from "../services/release-ladder.js";
 import {
+  resolveDeliverySelfApprovalPrincipals,
   evaluateStageIntegrity,
   resolveSelfApprovalPrincipals,
   latestDecisionPerStage,
@@ -16921,6 +16923,8 @@ export function issueRoutes(
             id: issueExecutionDecisions.id,
             stageId: issueExecutionDecisions.stageId,
             outcome: issueExecutionDecisions.outcome,
+            actorAgentId: issueExecutionDecisions.actorAgentId,
+            actorUserId: issueExecutionDecisions.actorUserId,
             createdAt: issueExecutionDecisions.createdAt,
             deliveredHeadSha: issueExecutionDecisions.deliveredHeadSha,
             reviewRoundStartedAt: issueExecutionDecisions.reviewRoundStartedAt,
@@ -16945,9 +16949,23 @@ export function issueRoutes(
             ? finalDeliveryPrefetch.resolution.verdict.headSha
             : null;
         const durableApprovalIds = new Map<string, string>();
+        // SUP-28683: a durable row recorded by a self-approval principal must
+        // never be reconciled as the board's approval; the board approval is
+        // recorded afresh instead, so no paperclip/approved can rest on the
+        // self verdict.
+        const selfApprovedStageIds = new Set<string>();
+        const selfPrincipalsForReuse = resolveDeliverySelfApprovalPrincipals(
+          lockedPolicy as unknown as Record<string, unknown>,
+          (previousState ?? {}) as Record<string, unknown>,
+          lockedIssue.createdByAgentId ?? null,
+        );
         for (const stageId of decidedStageIds) {
           const row = latestDecisionByStage.get(stageId)!;
-          if (executionDecisionBindingMatches(row, stateBinding, certifiedHeadSha)) {
+          const rowIsSelfApproval =
+            (row.actorAgentId !== null && selfPrincipalsForReuse.agentIds.has(row.actorAgentId)) ||
+            (row.actorUserId !== null && selfPrincipalsForReuse.userIds.has(row.actorUserId));
+          if (decision === "approved" && rowIsSelfApproval) selfApprovedStageIds.add(stageId);
+          if (!rowIsSelfApproval && executionDecisionBindingMatches(row, stateBinding, certifiedHeadSha)) {
             durableApprovalIds.set(stageId, row.id);
           }
         }
@@ -16959,7 +16977,8 @@ export function issueRoutes(
             policy: lockedPolicy,
             decision,
             commentBody: comment,
-            decidedStageIds,
+            decidedStageIds: decidedStageIds.filter((stageId) => !selfApprovedStageIds.has(stageId)),
+            selfApprovedStageIds,
             durableApprovalIds,
             actorUserId: boardUserId,
           });
@@ -17090,6 +17109,9 @@ export function issueRoutes(
             body: result.decision.body,
             createdByRunId: actor.runId ?? null,
             ...certifiedExecutionDecisionBinding(previousState, nextExecutionState, decisionId),
+            ...(previousState?.currentStageId !== result.targetStage.id && selfApprovedStageIds.has(result.targetStage.id)
+              ? { reviewRoundStartedAt: latestDecisionByStage.get(result.targetStage.id)?.reviewRoundStartedAt ?? null }
+              : {}),
           });
         }
 
@@ -27277,6 +27299,10 @@ export function issueRoutes(
       // just the patch) so a patch that omits executionState cannot drop stored
       // fields — same pattern as the execution-state patch paths.
       const currentExecState = (updateFields.executionState ?? existing.executionState ?? {}) as Record<string, unknown>;
+      const deliveryAgentId = req.actor.type === "agent" ? req.actor.agentId : null;
+      const deliveryHistory = deliveryAgentId
+        ? { deliveredByAgentIds: [...new Set([...deliveryAgentHistory(existing.executionState), deliveryAgentId])] }
+        : {};
       // SUP-23026 (AS-05 bind-existing-pr): when the client binds a PR (both
       // prNumber and prUrl), `branch` is the PR HEAD branch, which on an
       // isolated-workspace card is never the card's own worktree branch — so the
@@ -27462,6 +27488,7 @@ export function issueRoutes(
           delete withoutClaim.childCarrierClaim;
           updateFields.executionState = {
             ...withoutClaim,
+            ...deliveryHistory,
             delivery: {
               ...requestedDeliveryIdentity,
               kind: "as05_bound_pr",
@@ -27516,6 +27543,7 @@ export function issueRoutes(
         delete withoutClaim.childCarrierClaim;
         updateFields.executionState = {
           ...withoutClaim,
+          ...deliveryHistory,
           delivery: {
             ...requestedDeliveryIdentity,
             recordedByRunId: actor.runId,

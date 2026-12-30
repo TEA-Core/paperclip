@@ -486,7 +486,7 @@ describeDb("POST /api/issues/:id/restore-participant", () => {
   );
 
   it.each(["creator", "return assignee", "delivery author"])(
-    "leaves an attributed %s approval on a preexisting self-owned review seat unchanged",
+    "checks whether a reviewer attributed as %s may approve from a preexisting seat",
     async (origin) => {
       const reviewer = { type: "agent", agentId: PARTICIPANT, userId: null };
       await db.update(issues).set({
@@ -513,6 +513,14 @@ describeDb("POST /api/issues/:id/restore-participant", () => {
           status: "done",
           comment: "Approved.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: verified the isolated fixture.",
         });
+      if (origin !== "creator") {
+        expect(decision.status, JSON.stringify(decision.body)).toBe(422);
+        expect(decision.body.code).toBe("self_approval");
+        expect((await snapshot()).status).toBe("in_review");
+        const decisions = await db.select().from(issueExecutionDecisions);
+        expect(decisions.map((row) => row.outcome)).toEqual(["changes_requested"]);
+        return;
+      }
       expect(decision.status, JSON.stringify(decision.body)).toBe(200);
       expect((await snapshot()).status).toBe("done");
       const decisions = await db.select().from(issueExecutionDecisions);

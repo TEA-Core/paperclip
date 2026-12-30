@@ -171,7 +171,7 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { logger } from "../middleware/logger.js";
-import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { unpaidLandingDebt, type LandingDebtCloseRow } from "./done-transition-guard.js";
 import { assertInteractionAddresseeUserAvailable, assertConfirmationRecipientReachable, recordInteractionCreationRefusal } from "./interaction-addressability.js";
@@ -1530,14 +1530,23 @@ async function evaluateCloseOnAcceptStage(
   // The decision body names its origin so an audit or the stamp ladder can tell
   // it from a review-comment approval.
   const decisionBody = `${CLOSE_ON_ACCEPT_DECISION_BODY} Interaction ${interaction.id}.`;
-  const transition = applyIssueExecutionPolicyTransition({
-    issue,
-    policy,
-    requestedStatus: "done",
-    requestedAssigneePatch: {},
-    actor: { agentId: null, userId },
-    commentBody: decisionBody,
-  });
+  let transition: ReturnType<typeof applyIssueExecutionPolicyTransition>;
+  try {
+    transition = applyIssueExecutionPolicyTransition({
+      issue,
+      policy,
+      requestedStatus: "done",
+      requestedAssigneePatch: {},
+      actor: { agentId: null, userId },
+      commentBody: decisionBody,
+    });
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 422 &&
+      (err.details as { code?: string } | undefined)?.code === "self_approval") {
+      return { reason: "self_approval" as const, transition: null, executionState };
+    }
+    throw err;
+  }
   const result = (reason: CloseOnAcceptStageIneligibleReason | null) => ({ reason, transition, executionState });
   if (!transition.decision) {
     const redirects =
