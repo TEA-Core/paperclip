@@ -7777,10 +7777,7 @@ export function issueRoutes(
    * close of a completed one, or a final-stage approval that completes the
    * ladder on other stages' recorded approvals. On a card with review history
    * that records a delivery (`closeNeedsHeadProof`) it is admitted only when
-   * the delivered head is proven from what the card records
-   * (`readCardClosingHead`: the live head
-   * of its recorded delivery branch, else, when it records none or the branch
-   * is gone, the one head its merged delivery records in the database) and the
+   * `readCardClosingHead` proves the delivered head and the
    * latest decision row of every stage the close rests on records exactly that
    * full 40-hex head. Anything unknown refuses with 409:
    * `durable_approval_head_unproven` (no recorded delivery branch and no

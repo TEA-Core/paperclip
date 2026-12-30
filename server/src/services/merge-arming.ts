@@ -5021,8 +5021,14 @@ async function readRecordedBranchHead(
 
 /** SUP-24233 (captain decision, option C): the head the card's merged delivery records in the database. */
 export type CardRecordedMergeHead = { ok: true; source: "recorded_merge"; headSha: string };
-/** The head a `done` on recorded approvals closes: the live recorded-branch head, else the recorded merge head. */
-export type CardClosingHead = CardDeliveryHead | CardRecordedMergeHead;
+/** SUP-28587: the head GitHub proves merged for the card's recorded approved pull request. */
+export type CardFinalDeliveryHead = CardDeliveryBranch & {
+  ok: true;
+  source: "final_delivery";
+  headSha: string;
+  pullRequestNumber: number;
+};
+export type CardClosingHead = CardDeliveryHead | CardRecordedMergeHead | CardFinalDeliveryHead;
 export type CardClosingHeadRefusalReason =
   | "no_recorded_delivery_branch"
   | "delivery_head_unreadable"
@@ -5097,13 +5103,44 @@ async function readCardRecordedMergeHeads(db: Db, issue: { id: string; companyId
 }
 
 /**
- * SUP-24233 (captain decision, option C): the delivered head a `done` on
- * recorded approvals closes. The live full head of the card's recorded
- * delivery branch when it can be read. When the card records no delivery
- * branch, or GitHub answers 404 for it (deleted after the merge), the one head
- * the card's merged delivery records (`readCardRecordedMergeHeads`). Any other
- * read failure, no recorded merge head, or two different recorded heads proves
- * no head, and the caller refuses the close.
+ * Stamp cards can lack consumed delivery receipts because review approval
+ * handles their delivery. Confirm branch absence with the credential that
+ * read the certified PR so an access-masked 404 cannot prove deletion.
+ */
+async function readCardFinalDeliveryMergedHead(
+  db: Db,
+  issue: { id: string; companyId: string },
+  branch: CardDeliveryBranch,
+): Promise<CardFinalDeliveryHead | null> {
+  const [row] = await db
+    .select({ executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)))
+    .limit(1);
+  const delivery = readCertifiedFinalDelivery(row?.executionState as Record<string, unknown> | null | undefined);
+  if (!delivery) return null;
+  if (
+    delivery.owner.toLowerCase() !== branch.owner.toLowerCase() ||
+    delivery.repo.toLowerCase() !== branch.repo.toLowerCase()
+  ) return null;
+  const read = await readWorkProductPullRequest(db, issue.companyId, delivery.owner, delivery.repo, delivery.number);
+  if (
+    !read.ok ||
+    !read.live.merged ||
+    read.live.headRef !== branch.branch ||
+    read.live.headRepoFullName?.toLowerCase() !== `${branch.owner}/${branch.repo}`.toLowerCase()
+  ) return null;
+  const headSha = readFullSha(delivery.headSha);
+  if (!headSha || readFullSha(read.live.headSha) !== headSha) return null;
+  const ref = await fetchBranchHeadShaOnce(read.token, branch.owner, branch.repo, branch.branch);
+  if (ref.ok || ref.status !== 404) return null;
+  return { ok: true, source: "final_delivery", ...branch, headSha, pullRequestNumber: delivery.number };
+}
+
+/**
+ * Resolves the proof for the durable approval close rule in
+ * docs/guides/execution-policy.md. Preserve recorded merge evidence before
+ * consulting the certified PR, including refusals for conflicting heads.
  */
 export async function readCardClosingHead(
   db: Db,
@@ -5115,6 +5152,10 @@ export async function readCardClosingHead(
   const heads = await readCardRecordedMergeHeads(db, issue);
   if (heads.length === 1) return { ok: true, source: "recorded_merge", headSha: heads[0]! };
   if (heads.length > 1) return { ok: false, reason: "recorded_merge_heads_conflict" };
+  if (read.branch) {
+    const finalDeliveryHead = await readCardFinalDeliveryMergedHead(db, issue, read.branch);
+    if (finalDeliveryHead) return finalDeliveryHead;
+  }
   return { ok: false, reason: read.branch ? "delivery_head_unreadable" : "no_recorded_delivery_branch" };
 }
 
