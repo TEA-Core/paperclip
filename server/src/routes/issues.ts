@@ -36,7 +36,7 @@ import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.j
 import { readInboxMine } from "../services/inbox-mine-read.js";
 import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
 import { subscribeAllCompanyLiveEvents, subscribeCompanyLiveEvents } from "../services/live-events.js";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
+import { INBOX_MINE_ISSUE_STATUS_FILTER, isEmptyExecutionState, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
@@ -28150,7 +28150,20 @@ export function issueRoutes(
         && patchState != null
         && typeof patchState === "object"
         && !Array.isArray(patchState)
-        ? { ...patchState, skippedStageIds: trustedSameRequestSkippedIds }
+        ? {
+            ...patchState,
+            skippedStageIds: trustedSameRequestSkippedIds,
+            ...(finalDeliveryIssue.executionState != null
+              && isEmptyExecutionState(finalDeliveryIssue.executionState)
+              && "completedStageIds" in patchState
+              && Array.isArray(patchState.completedStageIds)
+              ? {
+                  completedStageIds: patchState.completedStageIds.filter(
+                    (id) => !transitionSkips.includes(id) || trustedSameRequestSkippedIds.includes(id),
+                  ),
+                }
+              : {}),
+          }
         : patchState;
       const guardDeliveryIssue = {
         ...finalDeliveryIssue,

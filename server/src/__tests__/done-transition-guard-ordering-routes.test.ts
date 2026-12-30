@@ -4723,6 +4723,61 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(JSON.stringify(stored?.executionPolicy)).toContain(reviewerId);
     });
 
+    it.each(["delivery-only reset", "live ladder"])("refuses a record-only close that rewrites a required review on a %s", async (stateKind) => {
+      const seeded = await seedReopenedSelfReviewCard("PARTSKIP");
+      const reviewerId = await insertAgent(seeded.companyId, "RequiredReviewer");
+      const trustedStage = {
+        id: seeded.stageId,
+        type: "review" as const,
+        participants: [{ type: "agent" as const, agentId: seeded.agentId }],
+      };
+      const requiredStage = {
+        id: randomUUID(),
+        type: "review" as const,
+        participants: [{ type: "agent" as const, agentId: reviewerId }],
+      };
+      const policy = normalizeIssueExecutionPolicy({ stages: [trustedStage, requiredStage] });
+      const executionState = stateKind === "delivery-only reset"
+        ? { deliveredByAgentIds: [seeded.agentId] }
+        : {
+            status: "idle",
+            currentStageId: null,
+            currentStageIndex: null,
+            currentStageType: null,
+            currentParticipant: null,
+            returnAssignee: null,
+            completedStageIds: [],
+            skippedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          };
+      await db.update(issues).set({
+        executionPolicy: policy as unknown as Record<string, unknown>,
+        executionState,
+      }).where(eq(issues.id, seeded.issueId));
+      currentActor = agentActor(seeded.companyId, seeded.agentId, seeded.runId);
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          executionPolicy: {
+            stages: [trustedStage, { ...requiredStage, participants: trustedStage.participants }],
+          },
+          comment: "Record-only close after reset.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("done_transition_missing_delivery");
+      expect(res.body.details.mechanism).toBe("C");
+      const [stored] = await db
+        .select({ status: issues.status, executionState: issues.executionState })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored).toEqual({ status: "in_progress", executionState });
+    });
+
     it("refuses a done close that rewrites an approval stage to a self-review", async () => {
       const seeded = await seedIssue("RTYP");
       const approverId = await insertAgent(seeded.companyId, "Approver");
