@@ -251,7 +251,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
         currentStageIndex: 0,
         currentStageType: "review",
         currentParticipant: policy.stages[0]!.participants[0],
-        returnAssignee: { type: "agent", agentId: coderAgentId },
+        returnAssignee: { type: "user", userId: "responsible-user" },
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
@@ -1474,7 +1474,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       await seedStageHandoff(() => ({ wakeReason: "timer" }));
     await db.update(issues).set({ originRunId: holderRunId }).where(eq(issues.id, issueId));
     const response = await request(client).patch(`/api/issues/${issueId}`).send({
-      status: "done", comment: "Review passed; handing off my own card.",
+      status: "done", comment: "Review passed; handing off the card I opened.",
     });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body).toMatchObject({

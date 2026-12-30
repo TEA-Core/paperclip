@@ -1008,6 +1008,8 @@ export interface IssueExecutionState {
    * that records no head reads as unknown rather than as the same head.
    */
   deliveredHeadSha?: string | null;
+  /** Agents recorded as deliverers over the lifetime of the issue. */
+  deliveredByAgentIds?: string[];
   /** The delivered head the most recent changes-requested decision bounced. */
   bouncedHeadSha?: string | null;
   /**

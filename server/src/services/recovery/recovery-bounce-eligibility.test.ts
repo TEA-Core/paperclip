@@ -953,7 +953,10 @@ const postgresSupport = await getEmbeddedPostgresTestSupport();
     const [issue] = await db.select().from(issues)
       .where(eq(issues.id, issueId));
     expect(issue).toMatchObject({
-      companyId, status: "todo", assigneeAgentId: managerId, executionState: null,
+      companyId, status: "todo", assigneeAgentId: managerId,
+    });
+    expect(issue.executionState).toEqual({
+      deliveredByAgentIds: [authorId],
     });
   });
 

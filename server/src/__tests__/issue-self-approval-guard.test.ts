@@ -2,22 +2,20 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
-  activityLog,
-  agentWakeupRequests,
   agents,
   companies,
   companyMemberships,
   createDb,
   heartbeatRuns,
-  issueComments,
   issueExecutionDecisions,
   issues,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
 
 vi.mock("../services/github-fetch.js", async (original) => ({
   ...await original(),
@@ -72,15 +70,8 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
   }, 20_000);
 
   afterEach(async () => {
-    await db.delete(activityLog);
-    await db.delete(issueComments);
-    await db.delete(issueExecutionDecisions);
-    await db.delete(issues);
-    await db.delete(heartbeatRuns);
-    await db.delete(agentWakeupRequests);
-    await db.delete(companyMemberships);
-    await db.delete(agents);
-    await db.delete(companies);
+    await heartbeatService(db).drainActiveRunExecutions();
+    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
   });
 
   afterAll(async () => { await tempDb?.cleanup(); });

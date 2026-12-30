@@ -1110,8 +1110,8 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
       expect(reattach.body.code).toBe("landing_proof_not_applicable");
       await actAsReviewer({ ...card, reviewerId: card.agentId });
       const refused = await approve(card.issueId);
-      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
-      expect(refused.body.code).toBe("done_transition_missing_delivery");
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.code).toBe("self_approval");
       expect(await statusOf(card.issueId)).toBe("in_review");
       expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
     });
