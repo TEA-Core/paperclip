@@ -4726,6 +4726,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
     it.each(["delivery-only reset", "live ladder"])("checks a record-only close that rewrites a required review on a %s", async (stateKind) => {
       const seeded = await seedReopenedSelfReviewCard("PARTSKIP");
       const reviewerId = await insertAgent(seeded.companyId, "RequiredReviewer");
+      const reassignedAgentId = await insertAgent(seeded.companyId, "ReassignedWorker");
       const trustedStage = {
         id: seeded.stageId,
         type: "review" as const,
@@ -4780,6 +4781,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         .patch(`/api/issues/${seeded.identifier}`)
         .send({
           status: "done",
+          assigneeAgentId: reassignedAgentId,
           executionPolicy: {
             stages: [trustedStage, { ...requiredStage, participants: trustedStage.participants }],
           },
