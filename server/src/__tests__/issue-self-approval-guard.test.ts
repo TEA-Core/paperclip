@@ -5,12 +5,14 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { eq, sql } from "drizzle-orm";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   companyMemberships,
   createDb,
   heartbeatRuns,
   issueComments,
+  issueDeliveryReceipts,
   issueExecutionDecisions,
   issues,
   releaseAssuranceEvents,
@@ -80,6 +82,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     await db.delete(issueExecutionDecisions);
     await db.delete(issues);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
@@ -236,6 +239,84 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
       .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect((await decisions(f.issue.id)).map((r) => r.outcome)).toEqual(["approved"]);
+  });
+
+  it("PATCH route: an uppercase recorded delivery head still identifies the delivery author via its receipt (mutant M12)", async () => {
+    const g = await seedPending({ deliveryAuthorAgentId: null });
+    const state = g.issue.executionState as Record<string, unknown>;
+    const delivery = state.delivery as Record<string, unknown>;
+    // The delivery was recorded by the coder's run; only the board receipt
+    // (stored with the lowercase head) names the reviewer's run as its source.
+    await db.update(issues).set({
+      executionState: {
+        ...state,
+        deliveryAuthor: { type: "agent", agentId: g.coder.id, userId: null },
+        delivery: { ...delivery, headSha: HEAD.toUpperCase() },
+      },
+    }).where(eq(issues.id, g.issue.id));
+    await db.insert(issueDeliveryReceipts).values({
+      companyId: g.company.id, sourceIssueId: g.issue.id, provider: "github",
+      owner: "tea-core", repo: "paperclip", pullRequestNumber: 7,
+      headSha: HEAD, branchName: "G-1-delivery", sourceRunId: g.reviewerRun.id,
+      recoveryReason: "authorized test publication", authorizedByActorType: "user",
+      authorizedByActorId: "board-user", idempotencyKey: `guard-${g.issue.id}`, state: "ready",
+    });
+    const res = await request(createApp(db, agentActor(g.company.id, g.reviewer.id, g.reviewerRun.id)))
+      .patch(`/api/issues/${g.issue.id}`)
+      .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(await decisions(g.issue.id)).toEqual([]);
+  });
+
+  it("PATCH route: with no recorded delivery head, the record guard does not block the recording run's approval (mutant M22)", async () => {
+    const f = await seedPending({ deliveryAuthorAgentId: null });
+    const state = { ...(f.issue.executionState as Record<string, unknown>) };
+    await db.update(issues).set({
+      executionState: {
+        ...state,
+        deliveryAuthor: { type: "agent", agentId: f.coder.id, userId: null },
+        delivery: {
+          branch: "G-1-delivery", recordedByRunId: f.reviewerRun.id,
+          recordedAt: new Date().toISOString(),
+        },
+      },
+    }).where(eq(issues.id, f.issue.id));
+    const res = await request(createApp(db, agentActor(f.company.id, f.reviewer.id, f.reviewerRun.id)))
+      .patch(`/api/issues/${f.issue.id}`)
+      .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect((await decisions(f.issue.id)).map((r) => r.outcome)).toEqual(["approved"]);
+  });
+
+  it("board-decision route: a durable self verdict is not reused; the board approval is recorded afresh (mutant M36)", async () => {
+    const prev = process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE;
+    process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE = "true";
+    try {
+      const f = await seedPending({ deliveryAuthorAgentId: null });
+      const roundStartedAt = new Date();
+      await db.update(issues).set({
+        executionState: {
+          ...(f.issue.executionState as Record<string, unknown>),
+          pendingSince: roundStartedAt.toISOString(),
+          deliveryAuthor: { type: "agent", agentId: f.reviewer.id, userId: null },
+        },
+      }).where(eq(issues.id, f.issue.id));
+      await db.insert(issueExecutionDecisions).values({
+        companyId: f.company.id, issueId: f.issue.id, stageId: f.stageId, stageType: "review",
+        actorAgentId: f.reviewer.id, actorUserId: null, outcome: "approved", body: "Self approved.",
+        deliveredHeadSha: HEAD, reviewRoundStartedAt: roundStartedAt,
+      });
+      const res = await request(createApp(db, boardActor(f.company.id)))
+        .post(`/api/issues/${f.issue.id}/execution-stage/board-decision`)
+        .send({ decision: "approved", comment: "Board approves.", displacementReason: "reviewer unavailable" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const rows = await decisions(f.issue.id);
+      expect(rows).toHaveLength(2);
+      expect(rows.some((r) => r.actorUserId === "board-user" && r.outcome === "approved")).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE;
+      else process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE = prev;
+    }
   });
 
   it("comment route: an approval comment by the delivery author records no verdict", async () => {

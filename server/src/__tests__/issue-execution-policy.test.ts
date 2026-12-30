@@ -7420,7 +7420,8 @@ describe("self-approval guard on the participant verdict path (SUP-28683)", () =
     // re-seat it as the delivery author (the reviewer built and delivered).
     const policyWithQaAuthor = makePolicy([{ type: "review", participants: [{ type: "agent", agentId: qaAgentId }] }]);
     void policy;
-    expect(() =>
+    let error: unknown = null;
+    try {
       applyIssueExecutionPolicyTransition({
         issue: incidentIssue(policyWithQaAuthor, qaAgentId),
         policy: policyWithQaAuthor,
@@ -7428,8 +7429,80 @@ describe("self-approval guard on the participant verdict path (SUP-28683)", () =
         requestedAssigneePatch: {},
         actor: { agentId: qaAgentId },
         commentBody: "kind: review\ndecision: approved\nLooks good.",
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(HttpError);
+    expect(error).toMatchObject({ status: 422 });
+    expect((error as HttpError).message).toMatch(/own delivery/);
+    expect((error as HttpError).message).toMatch(/another reviewer/);
+    expect((error as HttpError).details).toMatchObject({ code: "self_approval" });
+  });
+
+  it("does not treat the creator as a delivery principal when a user delivery author is recorded (mutant M9)", () => {
+    const policy = makePolicy([{ type: "review", participants: [{ type: "agent", agentId: coderAgentId }] }]);
+    const stageId = policy.stages[0]!.id;
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: coderAgentId,
+        assigneeUserId: null,
+        createdByAgentId: coderAgentId,
+        executionPolicy: policy,
+        executionState: {
+          status: "pending",
+          currentStageId: stageId,
+          currentStageIndex: 0,
+          currentStageType: "review" as const,
+          currentParticipant: { type: "agent" as const, agentId: coderAgentId, userId: null },
+          returnAssignee: { type: "user" as const, agentId: null, userId: ctoUserId },
+          deliveryAuthor: { type: "user" as const, agentId: null, userId: ctoUserId },
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      },
+      policy,
+      requestedStatus: "done",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+      commentBody: "kind: review\ndecision: approved\nLooks good.",
+    });
+    expect(result.decision?.outcome).toBe("approved");
+  });
+
+  it("refuses the creator when neither return assignee nor delivery author is recorded (mutant M11)", () => {
+    const policy = makePolicy([{ type: "review", participants: [{ type: "agent", agentId: coderAgentId }] }]);
+    const stageId = policy.stages[0]!.id;
+    expect(() =>
+      applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          createdByAgentId: coderAgentId,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: stageId,
+            currentStageIndex: 0,
+            currentStageType: "review" as const,
+            currentParticipant: { type: "agent" as const, agentId: coderAgentId, userId: null },
+            returnAssignee: null,
+            deliveryAuthor: null,
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          },
+        },
+        policy,
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        commentBody: "kind: review\ndecision: approved\nLooks good.",
       }),
-    ).toThrow(/own delivery|self-approval|another reviewer/i);
+    ).toThrow(/own delivery|another reviewer/i);
   });
 
   it("still allows the same reviewer to approve another agent's delivery", () => {
