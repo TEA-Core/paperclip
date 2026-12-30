@@ -17,6 +17,7 @@ export function passiveIdleConversation(i: "i"): string {
       AND COALESCE(${i}.execution_policy->'monitor', 'null'::jsonb) = 'null'::jsonb))
     AND (${i}.execution_state IS NULL
       OR (jsonb_typeof(${i}.execution_state) = 'object'
+        AND ${i}.execution_state ? 'deliveredByAgentIds'
         AND ${i}.execution_state - 'deliveredByAgentIds' = '{}'::jsonb)
       OR (jsonb_typeof(${i}.execution_state) = 'object'
       AND ${i}.execution_state->>'status' = 'idle'

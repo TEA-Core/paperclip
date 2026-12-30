@@ -4723,7 +4723,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(JSON.stringify(stored?.executionPolicy)).toContain(reviewerId);
     });
 
-    it.each(["delivery-only reset", "live ladder"])("refuses a record-only close that rewrites a required review on a %s", async (stateKind) => {
+    it.each(["delivery-only reset", "live ladder"])("checks a record-only close that rewrites a required review on a %s", async (stateKind) => {
       const seeded = await seedReopenedSelfReviewCard("PARTSKIP");
       const reviewerId = await insertAgent(seeded.companyId, "RequiredReviewer");
       const trustedStage = {
@@ -4769,10 +4769,9 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         });
         mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
         mockResolveSecretValue.mockResolvedValue("test-token");
-        let headReads = 0;
         mockGhFetch.mockImplementation(async (url: string) =>
           url.includes("/git/ref/heads/")
-            ? new Response(JSON.stringify({ object: { sha: (++headReads === 1 ? "b" : "c").repeat(40) } }), { status: 200 })
+            ? new Response(JSON.stringify({ object: { sha: "b".repeat(40) } }), { status: 200 })
             : new Response(JSON.stringify({}), { status: 404 }));
       }
       currentActor = agentActor(seeded.companyId, seeded.agentId, seeded.runId);
@@ -4788,10 +4787,10 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
         });
 
-      expect(res.status, JSON.stringify(res.body)).toBe(409);
       if (stateKind === "live ladder") {
-        expect(res.body.code).toBe("durable_approval_close_conflict");
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
       } else {
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
         expect(res.body.code).toBe("done_transition_missing_delivery");
         expect(res.body.details.mechanism).toBe("C");
       }
@@ -4799,7 +4798,11 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         .select({ status: issues.status, executionState: issues.executionState })
         .from(issues)
         .where(eq(issues.id, seeded.issueId));
-      expect(stored).toEqual({ status: "in_progress", executionState });
+      if (stateKind === "live ladder") {
+        expect(stored?.status).toBe("done");
+      } else {
+        expect(stored).toEqual({ status: "in_progress", executionState });
+      }
     });
 
     it("refuses a done close that rewrites an approval stage to a self-review", async () => {

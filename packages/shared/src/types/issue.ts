@@ -1046,7 +1046,8 @@ export interface IssueExecutionState {
 export function isEmptyExecutionState(state: unknown): boolean {
   if (state == null) return true;
   if (typeof state !== "object" || Array.isArray(state)) return false;
-  return Object.keys(state).every((key) => key === "deliveredByAgentIds");
+  const keys = Object.keys(state);
+  return keys.length === 1 && keys[0] === "deliveredByAgentIds";
 }
 
 export interface IssueExecutionDecision {

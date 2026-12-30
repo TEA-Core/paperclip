@@ -12,7 +12,7 @@ describe("isEmptyExecutionState", () => {
   it("treats a reset row holding only the delivery history as empty", () => {
     expect(isEmptyExecutionState({ deliveredByAgentIds: [AGENT_ID] })).toBe(true);
     expect(isEmptyExecutionState({ deliveredByAgentIds: [] })).toBe(true);
-    expect(isEmptyExecutionState({})).toBe(true);
+    expect(isEmptyExecutionState({})).toBe(false);
   });
 
   it("treats any state with live execution fields as non-empty", () => {
