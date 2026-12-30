@@ -3194,7 +3194,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           .then((rows) => Boolean(rows[0]?.resolvedAt && rows[0].resolvedAt.getTime() <= settled.completedAt!.getTime()))
           .catch(() => false);
         if (owed) {
-          await db.update(issues).set({ status: "in_progress", executionState: null, updatedAt: new Date() })
+          await db.update(issues).set({
+            status: "in_progress",
+            executionState: sql`case
+              when ${issues.executionState} ? 'deliveredByAgentIds'
+                then jsonb_build_object('deliveredByAgentIds', ${issues.executionState}->'deliveredByAgentIds')
+              else null
+            end`,
+            updatedAt: new Date(),
+          })
             .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
         }
       }

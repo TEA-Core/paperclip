@@ -3,7 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, authUsers, companyMemberships, issueExecutionDecisions } from "@paperclipai/db";
 import {
   evaluateStageIntegrity,
-  resolveSelfApprovalPrincipals,
+  resolveDeliverySelfApprovalPrincipals,
   type CandidateRow,
 } from "./approval-status-reconciler.js";
 
@@ -85,7 +85,7 @@ function loadDecisions(conn: Db, row: CandidateRow) {
 }
 
 function workAuthors(row: CandidateRow, policy: Record<string, unknown>, state: Record<string, unknown>) {
-  const authors = resolveSelfApprovalPrincipals(policy, state, row.createdByAgentId ?? null);
+  const authors = resolveDeliverySelfApprovalPrincipals(policy, state, row.createdByAgentId ?? null);
   // The card's creator is an author too, whether an agent or a user.
   if (row.createdByUserId) authors.userIds.add(row.createdByUserId);
   return authors;

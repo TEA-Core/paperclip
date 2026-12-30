@@ -777,6 +777,7 @@ export const issueExecutionStateSchema = z.object({
    * ladder intact.
    */
   delivery: z.unknown().optional(),
+  deliveredByAgentIds: z.array(z.string().guid()).optional(),
   // Preserve the untrusted claim, without admitting other unknown state keys.
   childCarrierClaim: z.unknown().optional(),
 });

@@ -1,15 +1,14 @@
+import { deliveryAgentHistory } from "./delivery-agent-history.js";
 import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import {
   companies,
   externalObjectMentions,
   externalObjects,
-  heartbeatRuns,
-  issueDeliveryReceipts,
   issueExecutionDecisions,
   issues,
 } from "@paperclipai/db";
-import { and, desc, eq, ilike, inArray, ne, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, ilike, ne, sql, type SQL } from "drizzle-orm";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { retryPendingAutoMergeDisarms, type DisarmSweepSummary } from "./auto-merge-disarm.js";
@@ -1298,77 +1297,11 @@ export function resolveDeliverySelfApprovalPrincipals(
   createdByAgentId: string | null,
 ): GatedPrincipal {
   const principals = resolveSelfApprovalPrincipals(policy, state, null);
+  for (const id of deliveryAgentHistory(state)) principals.agentIds.add(id);
   if (principals.agentIds.size === 0 && principals.userIds.size === 0 && createdByAgentId) {
     principals.agentIds.add(createdByAgentId);
   }
   return principals;
-}
-
-/** The head a delivery record names, lowercased, or null when it records none. */
-export function recordedDeliveryHeadSha(state: Record<string, unknown> | null | undefined): string | null {
-  const delivery = (state?.delivery ?? null) as { headSha?: unknown } | null;
-  return typeof delivery?.headSha === "string" && delivery.headSha ? delivery.headSha.toLowerCase() : null;
-}
-
-/**
- * SUP-28683: the agent ids that recorded the delivery of `headSha` on this
- * card, from the delivery records themselves (never git authorship): the
- * delivery record's `recordedByRunId` and any board delivery receipt for the
- * same head (`sourceRunId`), each resolved to its run's agent.
- */
-export async function deliveryAuthorAgentIdsForHead(
-  db: Db,
-  companyId: string,
-  issueId: string,
-  state: Record<string, unknown> | null | undefined,
-  headSha: string,
-): Promise<Set<string>> {
-  const delivery = state?.delivery as { recordedByRunId?: unknown; firstRecordedByRunId?: unknown } | undefined;
-  const runIds = new Set<string>();
-  if (recordedDeliveryHeadSha(state) === headSha) {
-    for (const runId of [delivery?.recordedByRunId, delivery?.firstRecordedByRunId]) {
-      if (typeof runId === "string" && runId) runIds.add(runId);
-    }
-  }
-  const receipts = await db
-    .select({ sourceRunId: issueDeliveryReceipts.sourceRunId })
-    .from(issueDeliveryReceipts)
-    .where(
-      and(
-        eq(issueDeliveryReceipts.companyId, companyId),
-        eq(issueDeliveryReceipts.sourceIssueId, issueId),
-        eq(issueDeliveryReceipts.headSha, headSha),
-      ),
-    );
-  for (const receipt of receipts) {
-    if (receipt.sourceRunId) runIds.add(receipt.sourceRunId);
-  }
-  if (runIds.size === 0) return new Set();
-  const runs = await db
-    .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-    .from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, [...runIds])));
-  return new Set(runs.map((run) => run.agentId));
-}
-
-export async function approvalActorRecordBlock(
-  db: Db,
-  input: {
-    companyId: string;
-    issueId: string;
-    state: Record<string, unknown> | null | undefined;
-    actorAgentId: string | null;
-  },
-): Promise<{ reason: string; detail: string } | null> {
-  const headSha = recordedDeliveryHeadSha(input.state);
-  if (!input.actorAgentId || !headSha) return null;
-  const deliveryAgentIds = await deliveryAuthorAgentIdsForHead(db, input.companyId, input.issueId, input.state, headSha);
-  if (!deliveryAgentIds.has(input.actorAgentId)) return null;
-  return {
-    reason: "self_approval",
-    detail:
-      "You cannot approve your own delivery on this issue: the agent that recorded this delivery cannot record the approving verdict. Ask another reviewer to approve it.",
-  };
 }
 
 /**
@@ -1469,7 +1402,6 @@ export async function evaluateStageIntegrity(
       outcome: issueExecutionDecisions.outcome,
       actorAgentId: issueExecutionDecisions.actorAgentId,
       actorUserId: issueExecutionDecisions.actorUserId,
-      deliveredHeadSha: issueExecutionDecisions.deliveredHeadSha,
       createdAt: issueExecutionDecisions.createdAt,
     })
     .from(issueExecutionDecisions)
@@ -1528,36 +1460,6 @@ export async function evaluateStageIntegrity(
         reason: "guard-b:decision-by-return-assignee",
         detail: `stage ${stageId} decided by a self-approval principal (return assignee, delivery author, or creator)`,
       };
-    }
-  }
-
-  // SUP-28683: a re-pushed commit of an earlier delivery by the same agent is
-  // still that agent's delivery, even when `deliveryAuthor` was later
-  // overwritten or cleared. Deliveries record their head and author in the
-  // delivery record itself: `executionState.delivery.headSha` plus the run
-  // that recorded it (`recordedByRunId` -> heartbeatRuns.agentId), and in
-  // board delivery receipts (`headSha` + `sourceRunId`). Use those records,
-  // never git authorship. A completed stage whose latest approving decision
-  // was recorded by the agent that delivered that same head is a
-  // self-approval and must not publish.
-  const deliveryHeadSha = recordedDeliveryHeadSha(state);
-  if (deliveryHeadSha) {
-    const deliveryAgentIds = await deliveryAuthorAgentIdsForHead(db, row.companyId, row.id, state, deliveryHeadSha);
-    if (deliveryAgentIds.size > 0) {
-      for (const stageId of completedStageIds) {
-        const latest = latestByStage.get(stageId)!;
-        if (
-          latest.outcome === "approved" &&
-          latest.actorAgentId &&
-          deliveryAgentIds.has(latest.actorAgentId) &&
-          (!latest.deliveredHeadSha || latest.deliveredHeadSha.toLowerCase() === deliveryHeadSha)
-        ) {
-          return {
-            reason: "guard-b:decision-by-delivery-author",
-            detail: `stage ${stageId} was approved by the agent that recorded the delivery of head ${deliveryHeadSha}`,
-          };
-        }
-      }
     }
   }
 

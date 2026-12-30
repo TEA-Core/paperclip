@@ -1,3 +1,4 @@
+import { deliveryAgentHistory } from "./delivery-agent-history.js";
 import { randomUUID } from "node:crypto";
 import type {
   IssueExecutionDecision,
@@ -1737,10 +1738,11 @@ export function executionStateWithSameRequestSkips(
 function carriedStallFields(
   previous: IssueExecutionState | null,
   stageId: string | null,
-): Pick<IssueExecutionState, "deliveredHeadSha" | "bouncedHeadSha" | "stallHandoff"> {
+): Pick<IssueExecutionState, "deliveredHeadSha" | "bouncedHeadSha" | "stallHandoff" | "deliveredByAgentIds"> {
   if (!previous) return {};
   const sameStage = stageId !== null && previous.currentStageId === stageId;
   return {
+    ...(previous.deliveredByAgentIds ? { deliveredByAgentIds: previous.deliveredByAgentIds } : {}),
     ...(previous.deliveredHeadSha ? { deliveredHeadSha: previous.deliveredHeadSha } : {}),
     ...(sameStage && previous.bouncedHeadSha ? { bouncedHeadSha: previous.bouncedHeadSha } : {}),
     ...(sameStage && previous.stallHandoff ? { stallHandoff: previous.stallHandoff } : {}),
@@ -2427,7 +2429,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // to the same actor, so the card is not stranded by this refusal.
         const selfPrincipals = resolveDeliverySelfApprovalPrincipals(
           input.policy as unknown as Record<string, unknown>,
-          (existingState ?? {}) as Record<string, unknown>,
+          (input.rawExecutionState ?? existingState ?? {}) as Record<string, unknown>,
           input.issue.createdByAgentId ?? null,
         );
         const actorIsSelfApprovalPrincipal =
@@ -3197,6 +3199,18 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
       }
     }
   }
+  if (stageResult.patch.executionState) {
+    const deliveredByAgentIds = [...new Set([
+      ...deliveryAgentHistory(input.issue.executionState),
+      ...deliveryAgentHistory(stageResult.patch.executionState),
+    ])];
+    if (deliveredByAgentIds.length) {
+      stageResult.patch.executionState = {
+        ...(stageResult.patch.executionState as Record<string, unknown>),
+        deliveredByAgentIds,
+      };
+    }
+  }
   return stageResult;
 }
 
@@ -3418,6 +3432,7 @@ export interface BoardStageDecisionInput {
    * stale) is decided afresh by the board approval.
    */
   durableApprovalIds?: ReadonlyMap<string, string>;
+  selfApprovedStageIds?: ReadonlySet<string>;
 }
 
 export interface BoardStageDecisionResult {
@@ -3671,6 +3686,14 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     parseIssueExecutionState(input.issue.executionState),
     input.policy.stages.map((stage) => stage.id),
   ).state;
+  const selfApprovedStageIds = input.selfApprovedStageIds;
+  const replacementStage = input.decision === "approved"
+    ? input.policy.stages.find((stage) => selfApprovedStageIds?.has(stage.id))
+    : undefined;
+  if (previous && selfApprovedStageIds?.size) {
+    previous.completedStageIds = previous.completedStageIds.filter((id) => !selfApprovedStageIds.has(id));
+    previous.skippedStageIds = previous.skippedStageIds?.filter((id) => !selfApprovedStageIds.has(id));
+  }
   const currentAssignee = assigneePrincipal(input.issue);
   // SUP-25518: an approval on a current stage still pending on a durable
   // approval acts on that stage before any later stage is targeted, so a later
@@ -3683,8 +3706,8 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
       ? resolveDurablyApprovedPendingStage(input.policy, previous, input.decidedStageIds, input.durableApprovalIds)
       : null;
   const targetStage =
-    durablyApproved?.stage ?? resolveBoardTargetStage(input.policy, previous, input.decidedStageIds);
-  const reconciledDecisionId = durablyApproved?.decisionId ?? null;
+    replacementStage ?? durablyApproved?.stage ?? resolveBoardTargetStage(input.policy, previous, input.decidedStageIds);
+  const reconciledDecisionId = replacementStage ? null : durablyApproved?.decisionId ?? null;
   if (!targetStage) throw new BoardStageNoUndecidedStageError();
 
   const returnAssignee = resolveReturnAssignee({

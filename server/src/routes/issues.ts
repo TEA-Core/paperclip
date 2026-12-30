@@ -1,3 +1,4 @@
+import { deliveryAgentHistory } from "../services/delivery-agent-history.js";
 import type { IssueDetailParentLinkKind } from "../services/issues.js";
 import { decideQueuedCommentQueueSteering } from "../services/issue-queued-comment-queue.js";
 import { runIsIssueAuthor } from "../services/issue-execution-lease.js";
@@ -444,9 +445,6 @@ import {
 import { readPublicationCloseEligibility } from "../services/publication-close-eligibility.js";
 import { evaluateApprovingLadder, evaluateCertificateProvenance } from "../services/release-ladder.js";
 import {
-  approvalActorRecordBlock,
-  deliveryAuthorAgentIdsForHead,
-  recordedDeliveryHeadSha,
   resolveDeliverySelfApprovalPrincipals,
   evaluateStageIntegrity,
   resolveSelfApprovalPrincipals,
@@ -16955,11 +16953,7 @@ export function issueRoutes(
         // never be reconciled as the board's approval; the board approval is
         // recorded afresh instead, so no paperclip/approved can rest on the
         // self verdict.
-        const deliveryState = lockedIssue.executionState as Record<string, unknown> | null;
-        const deliveryHead = recordedDeliveryHeadSha(deliveryState);
-        const deliveryAgents = deliveryHead && decidedStageIds.length > 0
-          ? await deliveryAuthorAgentIdsForHead(tx as unknown as Db, lockedIssue.companyId, id, deliveryState, deliveryHead)
-          : new Set<string>();
+        const selfApprovedStageIds = new Set<string>();
         const selfPrincipalsForReuse = resolveDeliverySelfApprovalPrincipals(
           lockedPolicy as unknown as Record<string, unknown>,
           (previousState ?? {}) as Record<string, unknown>,
@@ -16968,11 +16962,9 @@ export function issueRoutes(
         for (const stageId of decidedStageIds) {
           const row = latestDecisionByStage.get(stageId)!;
           const rowIsSelfApproval =
-            (row.actorAgentId !== null && (
-              selfPrincipalsForReuse.agentIds.has(row.actorAgentId) ||
-              (deliveryHead === row.deliveredHeadSha?.toLowerCase() && deliveryAgents.has(row.actorAgentId))
-            )) ||
+            (row.actorAgentId !== null && selfPrincipalsForReuse.agentIds.has(row.actorAgentId)) ||
             (row.actorUserId !== null && selfPrincipalsForReuse.userIds.has(row.actorUserId));
+          if (rowIsSelfApproval) selfApprovedStageIds.add(stageId);
           if (!rowIsSelfApproval && executionDecisionBindingMatches(row, stateBinding, certifiedHeadSha)) {
             durableApprovalIds.set(stageId, row.id);
           }
@@ -16985,7 +16977,8 @@ export function issueRoutes(
             policy: lockedPolicy,
             decision,
             commentBody: comment,
-            decidedStageIds,
+            decidedStageIds: decidedStageIds.filter((stageId) => !selfApprovedStageIds.has(stageId)),
+            selfApprovedStageIds,
             durableApprovalIds,
             actorUserId: boardUserId,
           });
@@ -19805,15 +19798,6 @@ export function issueRoutes(
                 outcome: transition.decision.outcome,
                 body: transition.decision.body,
               };
-              if (transition.decision.outcome === "approved") {
-                const recordBlock = await approvalActorRecordBlock(tx as unknown as Db, {
-                  companyId: lockedIssue.companyId,
-                  issueId: lockedIssue.id,
-                  state: (lockedIssue.executionState ?? {}) as Record<string, unknown>,
-                  actorAgentId: actor.agentId ?? null,
-                });
-                if (recordBlock) throw unprocessable(recordBlock.detail, { code: recordBlock.reason });
-              }
               await tx.insert(issueExecutionDecisions).values({
                 id: decisionId,
                 companyId: lockedIssue.companyId,
@@ -27312,15 +27296,10 @@ export function issueRoutes(
       // just the patch) so a patch that omits executionState cannot drop stored
       // fields — same pattern as the execution-state patch paths.
       const currentExecState = (updateFields.executionState ?? existing.executionState ?? {}) as Record<string, unknown>;
-      const previousDeliveryState = existing.executionState as Record<string, unknown> | null;
-      const previousDelivery = previousDeliveryState?.delivery as {
-        firstRecordedByRunId?: string | null;
-        recordedByRunId?: string | null;
-      } | undefined;
-      const firstRecordedByRunId =
-        recordedDeliveryHeadSha(previousDeliveryState) === requestedDeliveryIdentity.headSha.toLowerCase()
-          ? previousDelivery?.firstRecordedByRunId ?? previousDelivery?.recordedByRunId
-          : null;
+      const deliveryAgentId = req.actor.type === "agent" ? req.actor.agentId : null;
+      const deliveryHistory = deliveryAgentId
+        ? { deliveredByAgentIds: [...new Set([...deliveryAgentHistory(existing.executionState), deliveryAgentId])] }
+        : {};
       // SUP-23026 (AS-05 bind-existing-pr): when the client binds a PR (both
       // prNumber and prUrl), `branch` is the PR HEAD branch, which on an
       // isolated-workspace card is never the card's own worktree branch — so the
@@ -27490,6 +27469,7 @@ export function issueRoutes(
         if (carrierClass === "one") {
           updateFields.executionState = {
             ...currentExecState,
+            ...deliveryHistory,
             childCarrierClaim: {
               prNumber: requestedDeliveryIdentity.prNumber,
               prUrl: requestedDeliveryIdentity.prUrl,
@@ -27506,13 +27486,13 @@ export function issueRoutes(
           delete withoutClaim.childCarrierClaim;
           updateFields.executionState = {
             ...withoutClaim,
+            ...deliveryHistory,
             delivery: {
               ...requestedDeliveryIdentity,
               kind: "as05_bound_pr",
               cardBranch: branchOwnership.branch,
               sourceIssueId: existing.id,
               recordedByRunId: actor.runId,
-              ...(firstRecordedByRunId ? { firstRecordedByRunId } : {}),
               recordedAt: new Date().toISOString(),
             },
             ...(nextExecutionPolicy?.stallEscalation
@@ -27561,10 +27541,10 @@ export function issueRoutes(
         delete withoutClaim.childCarrierClaim;
         updateFields.executionState = {
           ...withoutClaim,
+          ...deliveryHistory,
           delivery: {
             ...requestedDeliveryIdentity,
             recordedByRunId: actor.runId,
-            ...(firstRecordedByRunId ? { firstRecordedByRunId } : {}),
             recordedAt: new Date().toISOString(),
           },
           // R20: the structured head of this review round, compared by the
@@ -29650,15 +29630,6 @@ export function issueRoutes(
             }
           }
           if (decision && decisionId) {
-            if (decision.outcome === "approved") {
-              const recordBlock = await approvalActorRecordBlock(tx as unknown as Db, {
-                companyId: updated.companyId,
-                issueId: updated.id,
-                state: (existing.executionState ?? {}) as Record<string, unknown>,
-                actorAgentId: actor.agentId ?? null,
-              });
-              if (recordBlock) throw unprocessable(recordBlock.detail, { code: recordBlock.reason });
-            }
             await tx.insert(issueExecutionDecisions).values({
               id: decisionId,
               companyId: updated.companyId,
@@ -35528,15 +35499,6 @@ export function issueRoutes(
           }
 
           if (transition.decision && decisionId) {
-            if (transition.decision.outcome === "approved") {
-              const recordBlock = await approvalActorRecordBlock(tx as unknown as Db, {
-                companyId: updated.companyId,
-                issueId: updated.id,
-                state: (lockedIssue ?? currentIssue).executionState as Record<string, unknown> | null,
-                actorAgentId: actor.agentId ?? null,
-              });
-              if (recordBlock) throw unprocessable(recordBlock.detail, { code: recordBlock.reason });
-            }
             await tx.insert(issueExecutionDecisions).values({
               id: decisionId,
               companyId: updated.companyId,

@@ -1,3 +1,4 @@
+import { deliveryAgentHistory } from "./delivery-agent-history.js";
 import { issueKvLabelFilterCondition, mergeIssueKvLabelsOrThrow, nonChatAndPassiveChannelCondition, parseScopeFilter, surfaceScopeCondition } from "./issue-visibility.js";
 import { readRecoveryCarrierParkSnapshot, recoveryActionIdentityMatches } from "./recovery-carrier-park-state.js";
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
@@ -16330,6 +16331,15 @@ export function issueService(
         // compares that observed token. Instants inside one millisecond
         // compare equal; a token one millisecond newer or older does not.
         // Absent expectedUpdatedAt leaves the predicate as idPredicate.
+        if (patch.executionState !== undefined) {
+          const deliveredByAgentIds = [...new Set([
+            ...deliveryAgentHistory(receiptExisting.executionState),
+            ...deliveryAgentHistory(patch.executionState),
+          ])];
+          if (deliveredByAgentIds.length > 0) {
+            patch.executionState = { ...patch.executionState, deliveredByAgentIds };
+          }
+        }
         const writePredicate = expectedUpdatedAt === undefined
           ? idPredicate
           : and(
