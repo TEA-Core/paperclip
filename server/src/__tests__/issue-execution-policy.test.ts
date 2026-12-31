@@ -6192,6 +6192,29 @@ describe("review stall escalation (R20)", () => {
     expect(result.patch.executionState).toBeUndefined();
   });
 
+  it("resumes a blocked stall arbiter hold when the arbiter delivered an earlier revision", () => {
+    const policy = stallPolicy();
+    const attemptId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const issue = arbiterHold(policy, {
+      deliveredByAgentIds: [arbiterAgentId, coderAgentId],
+      deliveryAuthor: { type: "agent", agentId: coderAgentId },
+      currentStageAttemptId: attemptId,
+    });
+
+    const result = decide(policy, { ...issue, status: "blocked" }, { agentId: arbiterAgentId }, "in_review");
+
+    expect(result.decision).toBeUndefined();
+    expect(result.patch).toMatchObject({
+      status: "in_review",
+      assigneeAgentId: arbiterAgentId,
+      executionState: {
+        currentStageAttemptId: attemptId,
+        currentParticipant: { type: "agent", agentId: arbiterAgentId },
+        stallHandoff: { arbiterAgentId },
+      },
+    });
+  });
+
   it("does not trigger on approval stages", () => {
     const policy = normalizeIssueExecutionPolicy({
       stages: [{ type: "approval", participants: [{ type: "agent", agentId: qaAgentId }] }],

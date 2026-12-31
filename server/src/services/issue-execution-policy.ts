@@ -2787,7 +2787,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         existingState,
         currentAssignee,
       });
-      const participant = isDeliveryEligible(currentParticipant, deliveredExclusions)
+      const participant = stallArbiterHold || isDeliveryEligible(currentParticipant, deliveredExclusions)
         ? currentParticipant
         : selectStageParticipant(activeStage, {
             exclude: returnAssignee,
