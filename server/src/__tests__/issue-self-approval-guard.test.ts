@@ -78,9 +78,10 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     }
   });
 
+  let companySequence = 0;
   async function seedPending() {
     const [company] = await db.insert(companies).values({
-      name: `Guard ${randomUUID().slice(0, 8)}`, issuePrefix: `G${randomUUID().slice(0, 6).toUpperCase()}`,
+      name: `Guard ${randomUUID().slice(0, 8)}`, issuePrefix: `G${++companySequence}`,
       defaultResponsibleUserId: "board-user",
     }).returning();
     await db.insert(companyMemberships).values({
