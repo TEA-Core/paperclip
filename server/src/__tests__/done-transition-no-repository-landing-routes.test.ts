@@ -1140,8 +1140,29 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       }
     });
 
-    it("atomically hands the pinned artifact to an independent reviewer without closing or approving", async () => {
+    it("refuses conditional first entry for a live pending stage without writing a receipt", async () => {
       const fixture = await reviewFixture();
+      const executionState = {
+        status: "pending",
+        currentStageId: fixture.policy.stages[0]!.id,
+        deliveredByAgentIds: [fixture.closerAgentId],
+      };
+      await db.update(issues).set({ executionState }).where(eq(issues.id, fixture.issueId));
+      fixture.body.reviewEntryPrecondition.expectedExecutionState = executionState;
+
+      const response = await request(app).patch(`/api/issues/${fixture.identifier}`).send(fixture.body);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body).toMatchObject({ code: "review_entry_already_entered" });
+      await noAcceptedEntry(fixture.issueId);
+    });
+
+    it.each([false, true])("atomically hands the pinned artifact to an independent reviewer (delivery history: %s)", async (hasDeliveryHistory) => {
+      const fixture = await reviewFixture();
+      if (hasDeliveryHistory) {
+        const executionState = { deliveredByAgentIds: [fixture.closerAgentId] };
+        await db.update(issues).set({ executionState }).where(eq(issues.id, fixture.issueId));
+        fixture.body.reviewEntryPrecondition.expectedExecutionState = executionState;
+      }
       const response = await request(app).patch(`/api/issues/${fixture.identifier}`).send(fixture.body);
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(response.body).toMatchObject({

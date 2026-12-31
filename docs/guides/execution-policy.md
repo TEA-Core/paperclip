@@ -143,7 +143,7 @@ Each stage decision is also stored as a row in `issue_execution_decisions`. A re
 
 - The row's stage type is the stage's current type.
 - The decider is a current participant of the stage. For a board stage decision, the participant that the board decided for must still be a participant of the stage. This membership compare is exact, as for the other membership compares (see the case-fold boundary below): an agent id that matches a participant only by letter case is not a participant.
-- The decider is not the return assignee, the delivery author, the creator agent, the current assignee, or the user or agent that requests the `done`. For a board stage decision, the participant that the board decided for must not be one of these principals either. This check compares agent ids case-insensitively, so it refuses more.
+- The decider is neither a [delivery principal](../branch-protection.md#delivery-self-approval-and-guard-b), the current assignee, nor the user or agent that requests the `done`. The same exclusions apply to the participant represented by a board stage decision. This check compares agent IDs case-insensitively.
 - No decision row exists for a stage that the policy no longer has. One such row cancels every approval.
 
 A later `changes_requested` row cancels the approval. If a row does not hold, the stage is not decided, and the `done` request arms review again.

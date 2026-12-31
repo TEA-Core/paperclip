@@ -5457,6 +5457,9 @@ describeEmbeddedPostgres("PATCH /issues/:id delivery identity (ADR-091 D1 SUP-14
     expect(delivery!.headSha).toBe(HEAD_SHA);
     expect(delivery!.recordedByRunId).toBe(runId);
     expect(typeof delivery!.recordedAt).toBe("string");
+    // The delivering agent joins the persistent delivery list, so the
+    // self-approval guard still refuses that agent's later approval.
+    expect(row!.executionState).toMatchObject({ deliveredByAgentIds: [agentId] });
     // R20: a card whose policy names no stall arbiter keeps its execution state
     // unchanged: no structured head is stamped.
     expect(row!.executionState).not.toHaveProperty("deliveredHeadSha");
@@ -5745,6 +5748,9 @@ describeEmbeddedPostgres("PATCH /issues/:id delivery identity (ADR-091 D1 SUP-14
       .where(eq(issues.id, issueId));
     const state = (row!.executionState ?? {}) as Record<string, unknown>;
     expect(state.childCarrierClaim).toBeUndefined();
+    // A bound-PR delivery records its agent on the persistent delivery list,
+    // so the self-approval guard still refuses that agent's later approval.
+    expect(state.deliveredByAgentIds).toContain(agentId);
     const delivery = state.delivery as Record<string, unknown> | undefined;
     expect(delivery?.kind).toBe("as05_bound_pr");
     expect(delivery?.prNumber).toBe(PR_NUMBER);

@@ -700,6 +700,8 @@ illustrative empty policy above. The current assignee must submit the request.
 An agent must own the issue's live execution and checkout run. The issue must
 already be `record_only`, with a never-entered ladder, an eligible independent
 reviewer, no linked repository delivery and no outstanding landing debt.
+A [workflow reset that retains only delivery history](../docs/guides/execution-policy.md)
+counts as never entered. A live pending stage fails the first-entry precondition.
 The current `entry-ruling` revision must be substantive and independently authored.
 The current reviewed document revision must be separate from that ruling.
 
