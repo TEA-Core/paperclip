@@ -4596,12 +4596,13 @@ async function readWorkProductPullRequest(
 ): Promise<{ ok: true; live: HeadShaSuccess; token: string } | { ok: false; reason: string }> {
   let candidates: GitHubTokenResolution[];
   try {
-    candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
+    candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo, signal);
   } catch (err) {
     return { ok: false, reason: `GitHub credential resolution failed: ${err instanceof Error ? err.message : String(err)}` };
   }
   if (candidates.length === 0) return { ok: false, reason: `no GitHub credential resolves ${owner}/${repo}` };
   for (let i = 0; i < candidates.length; i++) {
+    if (signal?.aborted) return { ok: false, reason: "the GitHub read timed out" };
     const live = await fetchPullRequestHeadSha(candidates[i]!.token, owner, repo, number, signal);
     if (live.ok) return { ok: true, live, token: candidates[i]!.token };
     if ((live.status === 401 || live.status === 403) && i < candidates.length - 1) continue;
@@ -4918,8 +4919,9 @@ async function readBranchHeadAcrossCandidates(
   branch: string,
   signal?: AbortSignal,
 ): Promise<{ ok: true; headSha: string } | { ok: false; status: number }> {
-  const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
+  const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo, signal);
   for (let i = 0; i < candidates.length; i++) {
+    if (signal?.aborted) return { ok: false, status: 0 };
     const result = await fetchBranchHeadSha(candidates[i]!.token, owner, repo, branch, signal);
     if (result.ok) return result;
     if ((result.status === 401 || result.status === 403) && i < candidates.length - 1) continue;
@@ -5110,16 +5112,16 @@ export const CARD_CLOSING_HEAD_TIMEOUT_MS = 10_000;
 export const closingHeadTiming: { timeoutMs: number } = { timeoutMs: CARD_CLOSING_HEAD_TIMEOUT_MS };
 
 /**
- * Whether another pull request from the same delivery branch merged at a
- * head other than the certified one. `null` when that cannot be proven
- * (unreadable list, malformed or full page): the caller then refuses.
+ * Whether another pull request from the same delivery branch merged later at
+ * a different head. An unreadable, malformed, or incomplete list returns `null`.
  */
-async function otherBranchPullRequestMergedAtUncertifiedHead(
+async function laterBranchPullRequestMergedAtUncertifiedHead(
   token: string,
   branch: CardDeliveryBranch,
   certifiedNumber: number,
   certifiedHeadSha: string,
-  signal?: AbortSignal,
+  certifiedMergedAtMs: number,
+  signal: AbortSignal,
 ): Promise<boolean | null> {
   const query = new URLSearchParams({ state: "closed", head: `${branch.owner}:${branch.branch}`, per_page: "100" });
   const url = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(branch.owner)}/${encodeURIComponent(branch.repo)}/pulls?${query}`;
@@ -5137,20 +5139,24 @@ async function otherBranchPullRequestMergedAtUncertifiedHead(
   } catch {
     return null;
   }
-  if (!response.ok) return null;
+  if (!response.ok || linkHeaderLeavesPagesUnread(response.headers.get("link"), url)) return null;
   const body = await response.json().catch(() => null);
-  if (!Array.isArray(body) || body.length >= 100) return null;
+  if (signal.aborted || !Array.isArray(body)) return null;
   for (const entry of body as Array<Record<string, unknown>>) {
     if (!entry || typeof entry !== "object") return null;
     const number = entry.number;
     if (typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) return null;
     if (number === certifiedNumber) continue;
-    const head = entry.head as Record<string, unknown> | undefined;
-    if (head?.ref !== branch.branch) continue;
-    if (typeof entry.merged_at !== "string" || entry.merged_at.length === 0) continue;
-    const headSha = readFullSha(head?.sha);
+    if (!entry.head || typeof entry.head !== "object") return null;
+    const head = entry.head as Record<string, unknown>;
+    if (typeof head.ref !== "string" || !head.ref.trim()) return null;
+    if (entry.merged_at === null) continue;
+    const mergedAtMs = typeof entry.merged_at === "string" ? Date.parse(entry.merged_at) : Number.NaN;
+    if (!Number.isFinite(mergedAtMs)) return null;
+    if (head.ref !== branch.branch) continue;
+    const headSha = readFullSha(head.sha);
     if (!headSha) return null;
-    if (headSha !== certifiedHeadSha) return true;
+    if (mergedAtMs > certifiedMergedAtMs && headSha !== certifiedHeadSha) return true;
   }
   return false;
 }
@@ -5164,7 +5170,7 @@ async function readCardFinalDeliveryMergedHead(
   db: Db,
   issue: { id: string; companyId: string },
   branch: CardDeliveryBranch,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<CardFinalDeliveryHead | null> {
   const [row] = await db
     .select({ executionState: issues.executionState })
@@ -5190,10 +5196,14 @@ async function readCardFinalDeliveryMergedHead(
   // a card that records no base keeps the previous behaviour.
   const deliveryBase = await resolveCardDeliveryBaseRef(db, issue.companyId, issue.id);
   if (deliveryBase && read.live.baseRef !== deliveryBase) return null;
-  const otherMerged = await otherBranchPullRequestMergedAtUncertifiedHead(read.token, branch, delivery.number, headSha, signal);
-  if (otherMerged !== false) return null;
+  const certifiedMergedAtMs = read.live.mergedAt ? Date.parse(read.live.mergedAt) : Number.NaN;
+  if (signal.aborted || !Number.isFinite(certifiedMergedAtMs)) return null;
   const ref = await fetchBranchHeadShaOnce(read.token, branch.owner, branch.repo, branch.branch, signal);
-  if (ref.ok || ref.status !== 404) return null;
+  if (signal.aborted || ref.ok || ref.status !== 404) return null;
+  const otherMerged = await laterBranchPullRequestMergedAtUncertifiedHead(
+    read.token, branch, delivery.number, headSha, certifiedMergedAtMs, signal,
+  );
+  if (otherMerged !== false) return null;
   return { ok: true, source: "final_delivery", ...branch, headSha, pullRequestNumber: delivery.number };
 }
 
