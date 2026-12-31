@@ -598,7 +598,10 @@ describe("seating a reviewer skips agents on the delivery list", () => {
     expect(result.patch.assigneeAgentId).toBe(secondReviewerAgentId);
   });
 
-  it("seats the next allowed reviewer when a delivery first arms the stage", () => {
+  it.each([
+    { assignee: coderAgentId, history: [deliveredAgentId] },
+    { assignee: deliveredAgentId, history: [] },
+  ])("seats the next allowed reviewer when a delivery first arms the stage ($assignee)", ({ assignee, history }) => {
     const policy = makePolicy(
       [
         {
@@ -614,20 +617,21 @@ describe("seating a reviewer skips agents on the delivery list", () => {
     const result = applyIssueExecutionPolicyTransition({
       issue: {
         status: "in_progress",
-        assigneeAgentId: coderAgentId,
+        assigneeAgentId: assignee,
         assigneeUserId: null,
         executionPolicy: policy,
-        executionState: { deliveredByAgentIds: [deliveredAgentId] },
+        executionState: { deliveredByAgentIds: history },
       },
       policy,
       requestedStatus: "done",
       requestedAssigneePatch: {},
-      actor: { agentId: coderAgentId },
+      actor: { agentId: assignee },
       commentBody: "Delivering for review",
     });
 
     expect(result.patch.assigneeAgentId).toBe(secondReviewerAgentId);
     expect(result.patch.executionState).toMatchObject({
+      deliveryAuthor: { type: "agent", agentId: assignee, userId: null },
       currentParticipant: { type: "agent", agentId: secondReviewerAgentId, userId: null },
     });
   });
@@ -681,51 +685,6 @@ describe("seating a reviewer skips agents on the delivery list", () => {
     });
   });
 
-  it("names the next allowed participant as displaced when a board decision has no seated participant", () => {
-    const policy = makePolicy([
-      {
-        type: "review",
-        participants: [
-          { type: "agent", agentId: deliveredAgentId },
-          { type: "agent", agentId: secondReviewerAgentId },
-        ],
-      },
-    ]);
-    const [stage1] = policy.stages;
-    const result = applyBoardStageDecision({
-      issue: {
-        status: "in_review",
-        assigneeAgentId: secondReviewerAgentId,
-        assigneeUserId: null,
-        executionPolicy: policy,
-        executionState: {
-          status: "pending",
-          currentStageId: stage1!.id,
-          currentStageIndex: 0,
-          currentStageType: "review",
-          currentParticipant: null,
-          returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
-          deliveryAuthor: null,
-          deliveredByAgentIds: [deliveredAgentId],
-          completedStageIds: [],
-          skippedStageIds: [],
-          lastDecisionId: null,
-          lastDecisionOutcome: null,
-          changesRequestedCount: 0,
-        },
-      },
-      policy,
-      decision: "approved",
-      commentBody: "Board: approving the only stage",
-      actorUserId: boardUserId,
-    });
-
-    expect(result.displacedParticipant).toEqual({
-      type: "agent",
-      agentId: secondReviewerAgentId,
-      userId: null,
-    });
-  });
   it("seats the next allowed reviewer when a re-arm re-seats the stage", () => {
     const policy = makePolicy([
       {
@@ -769,21 +728,25 @@ describe("seating a reviewer skips agents on the delivery list", () => {
     });
   });
 
-  it("seats the next allowed reviewer when the seated participant is not a stage participant", () => {
-    const outsiderAgentId = "12121212-1212-4212-8212-121212121212";
+  it.each([
+    { seat: qaAgentId, hasReplacement: true },
+    { seat: qaAgentId, hasReplacement: false },
+    { seat: deliveredAgentId, hasReplacement: true },
+    { seat: deliveredAgentId, hasReplacement: false },
+  ])("repairs a stale seat ($seat, replacement available: $hasReplacement)", ({ seat, hasReplacement }) => {
     const policy = makePolicy([
       {
         type: "review",
         participants: [
           { type: "agent", agentId: deliveredAgentId },
-          { type: "agent", agentId: secondReviewerAgentId },
+          ...(hasReplacement ? [{ type: "agent" as const, agentId: secondReviewerAgentId }] : []),
         ],
       },
     ]);
-    const result = applyIssueExecutionPolicyTransition({
+    const transition = () => applyIssueExecutionPolicyTransition({
       issue: {
         status: "in_review",
-        assigneeAgentId: outsiderAgentId,
+        assigneeAgentId: qaAgentId,
         assigneeUserId: null,
         executionPolicy: policy,
         executionState: {
@@ -791,7 +754,7 @@ describe("seating a reviewer skips agents on the delivery list", () => {
           currentStageId: policy.stages[0]!.id,
           currentStageIndex: 0,
           currentStageType: "review",
-          currentParticipant: { type: "agent", agentId: outsiderAgentId, userId: null },
+          currentParticipant: { type: "agent", agentId: seat, userId: null },
           returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
           deliveryAuthor: null,
           deliveredByAgentIds: [deliveredAgentId],
@@ -806,6 +769,11 @@ describe("seating a reviewer skips agents on the delivery list", () => {
       requestedAssigneePatch: {},
       actor: { userId: boardUserId },
     });
+    if (!hasReplacement) {
+      expect(transition).toThrow(/No eligible review participant.*any agent that delivered/);
+      return;
+    }
+    const result = transition();
     expect(result.patch.assigneeAgentId).toBe(secondReviewerAgentId);
     expect(result.patch.executionState).toMatchObject({
       currentParticipant: { type: "agent", agentId: secondReviewerAgentId, userId: null },

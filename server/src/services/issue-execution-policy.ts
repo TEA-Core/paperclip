@@ -1187,7 +1187,7 @@ export function applyExecutionPolicyReArm(input: {
   });
   if (!participant) {
     throw unprocessable(
-      "Cannot re-arm the execution pointer: the target stage has no eligible participant",
+      `Cannot re-arm the execution pointer: the target stage has no eligible participant; ${participantExclusionReason}`,
       { code: "execution_policy_rearm_no_participant", stageId: stage.id },
     );
   }
@@ -1630,12 +1630,26 @@ function deliveredAgentExclusions(state: unknown): ReadonlySet<string> {
   return new Set(deliveryAgentHistory(state));
 }
 
+const participantExclusionReason =
+  "the return assignee and any agent that delivered on this issue are excluded from participant selection";
+
+function isDeliveryEligible(
+  participant: IssueExecutionStagePrincipal,
+  deliveredAgentIds?: ReadonlySet<string>,
+  deliveryAuthor?: IssueExecutionStagePrincipal | null,
+): boolean {
+  return participant.type !== "agent" || !participant.agentId ||
+    (!deliveredAgentIds?.has(participant.agentId) &&
+      !(deliveryAuthor?.type === "agent" && deliveryAuthor.agentId === participant.agentId));
+}
+
 function selectStageParticipant(
   stage: IssueExecutionStage,
   opts?: {
     preferred?: IssueExecutionStagePrincipal | null;
     exclude?: IssueExecutionStagePrincipal | null;
     excludeAgentIds?: ReadonlySet<string>;
+    deliveryAuthor?: IssueExecutionStagePrincipal | null;
   },
 ): IssueExecutionStagePrincipal | null {
   // The exclusion is ABSOLUTE. SUP-10602 previously added an allowSelfAsFallback
@@ -1652,11 +1666,7 @@ function selectStageParticipant(
   const eligible = stage.participants.filter(
     (participant) =>
       !principalsEqual(participant, exclude) &&
-      !(
-        participant.type === "agent" &&
-        participant.agentId &&
-        opts?.excludeAgentIds?.has(participant.agentId)
-      ),
+      isDeliveryEligible(participant, opts?.excludeAgentIds, opts?.deliveryAuthor),
   );
   if (eligible.length === 0) return null;
   if (opts?.preferred) {
@@ -2273,7 +2283,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       });
     if (!currentParticipant) {
       throw unprocessable(
-        `No eligible ${activeStage.type} participant is configured for this issue (stage ${activeStage.id}); the return assignee and any agent that delivered on this issue are excluded from participant selection`,
+        `No eligible ${activeStage.type} participant is configured for this issue (stage ${activeStage.id}); ${participantExclusionReason}`,
       );
     }
 
@@ -2328,25 +2338,27 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       participant: currentParticipant,
     });
     if (!escalatedHold && !stallArbiterHold && !stageHasParticipant(activeStage, currentParticipant)) {
+      const returnAssignee = resolveReturnAssignee({
+        policy: input.policy,
+        existingState,
+        currentAssignee,
+      });
       const participant = selectStageParticipant(activeStage, {
         preferred: explicitAssignee ?? existingState?.currentParticipant ?? null,
-        exclude: resolveReturnAssignee({
-          policy: input.policy,
-          existingState,
-          currentAssignee,
-        }),
+        exclude: returnAssignee,
         excludeAgentIds: deliveredExclusions,
       });
       if (!participant) {
+        if (selectStageParticipant(activeStage, { exclude: returnAssignee })) {
+          throw unprocessable(
+            `No eligible ${activeStage.type} participant is configured for this issue (stage ${activeStage.id}); ${participantExclusionReason}`,
+          );
+        }
         clearExecutionStatePatch({
           patch,
           issueStatus: input.issue.status,
           requestedStatus,
-          returnAssignee: resolveReturnAssignee({
-            policy: input.policy,
-            existingState,
-            currentAssignee,
-          }),
+          returnAssignee,
         });
         return { patch };
       }
@@ -2357,11 +2369,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         policy: input.policy,
         stage: activeStage,
         participant,
-        returnAssignee: resolveReturnAssignee({
-          policy: input.policy,
-          existingState,
-          currentAssignee,
-        }) ?? actor,
+        returnAssignee: returnAssignee ?? actor,
         reviewRequest: effectiveReviewRequest,
         seatedBy: actor,
       });
@@ -2506,7 +2514,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           excludeAgentIds: deliveredExclusions,
         });
         if (!participant) {
-          throw unprocessable(`No eligible ${nextStage.type} participant is configured for this issue (stage ${nextStage.id}); the return assignee and any agent that delivered on this issue are excluded from participant selection`);
+          throw unprocessable(`No eligible ${nextStage.type} participant is configured for this issue (stage ${nextStage.id}); ${participantExclusionReason}`);
         }
 
         buildPendingStagePatch({
@@ -2690,7 +2698,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         });
         if (!participant) {
           throw unprocessable(
-            `No eligible ${activeStage.type} participant is configured for this issue (stage ${activeStage.id}); the return assignee and any agent that delivered on this issue are excluded from participant selection`,
+            `No eligible ${activeStage.type} participant is configured for this issue (stage ${activeStage.id}); ${participantExclusionReason}`,
           );
         }
         patch.executionState = { ...nextState, currentParticipant: participant };
@@ -2723,6 +2731,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       // silently replaced by the stage-membership repair on the next
       // transition.
       if (explicitAssignee && stageHasParticipant(activeStage, explicitAssignee)) {
+        if (!isDeliveryEligible(explicitAssignee, deliveredExclusions)) {
+          throw unprocessable(
+            `The selected ${activeStage.type} participant is ineligible for this issue (stage ${activeStage.id}); ${participantExclusionReason}`,
+          );
+        }
         buildPendingStagePatch({
           patch,
           previous: existingState,
@@ -2769,17 +2782,29 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     }
 
     if (stageStateDrifted) {
+      const returnAssignee = resolveReturnAssignee({
+        policy: input.policy,
+        existingState,
+        currentAssignee,
+      });
+      const participant = isDeliveryEligible(currentParticipant, deliveredExclusions)
+        ? currentParticipant
+        : selectStageParticipant(activeStage, {
+            exclude: returnAssignee,
+            excludeAgentIds: deliveredExclusions,
+          });
+      if (!participant) {
+        throw unprocessable(
+          `No eligible ${activeStage.type} participant is configured for this issue (stage ${activeStage.id}); ${participantExclusionReason}`,
+        );
+      }
       buildPendingStagePatch({
         patch,
         previous: existingState,
         policy: input.policy,
         stage: activeStage,
-        participant: currentParticipant,
-        returnAssignee: resolveReturnAssignee({
-          policy: input.policy,
-          existingState,
-          currentAssignee,
-        }) ?? actor,
+        participant,
+        returnAssignee: returnAssignee ?? actor,
         reviewRequest: effectiveReviewRequest,
         seatedBy: actor,
         preserveAttemptId: true,
@@ -2860,6 +2885,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         : explicitAssignee,
     exclude: returnAssignee,
     excludeAgentIds: deliveredExclusions,
+    deliveryAuthor: currentAssignee,
   });
   while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus })) {
     skippedStageIds.push(pendingStage.id);
@@ -2889,6 +2915,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           : explicitAssignee,
       exclude: returnAssignee,
       excludeAgentIds: deliveredExclusions,
+      deliveryAuthor: currentAssignee,
     });
   }
   if (!participant) {
@@ -2897,7 +2924,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     // than `done`). Re-selecting without the exclusion is exactly the
     // self-approval the exclusion exists to prevent, so this fails loud.
     throw unprocessable(
-      `No eligible ${pendingStage.type} participant is configured for this issue (stage ${pendingStage.id}); the return assignee and any agent that delivered on this issue are excluded from participant selection`,
+      `No eligible ${pendingStage.type} participant is configured for this issue (stage ${pendingStage.id}); ${participantExclusionReason}`,
     );
   }
 
@@ -3755,7 +3782,6 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
       : previous?.currentParticipant ??
         selectStageParticipant(targetStage, {
           exclude: returnAssignee,
-          excludeAgentIds: deliveredAgentExclusions(input.issue.executionState),
         });
   const body = input.commentBody.trim();
 
@@ -3782,8 +3808,10 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     const completedState = buildCompletedState(previous, targetStage, input.decidedStageIds);
     const nextStage = nextPendingStageAfter(input.policy, targetStage, completedState);
     const patch: Record<string, unknown> = {};
+    const deliveredExclusions = deliveredAgentExclusions(input.issue.executionState);
     if (replacementStage && previous?.status === PENDING_STATUS &&
-      previous.currentStageId !== targetStage.id && nextStage) {
+      previous.currentStageId !== targetStage.id && nextStage &&
+      (!previous.currentParticipant || isDeliveryEligible(previous.currentParticipant, deliveredExclusions))) {
       patch.executionState = {
         ...previous,
         completedStageIds: completedState.completedStageIds,
@@ -3792,11 +3820,11 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     } else if (nextStage) {
       const participant = selectStageParticipant(nextStage, {
         exclude: returnAssignee,
-        excludeAgentIds: deliveredAgentExclusions(input.issue.executionState),
+        excludeAgentIds: deliveredExclusions,
       });
       if (!participant) {
         throw unprocessable(
-          `No eligible ${nextStage.type} participant is configured for this issue (stage ${nextStage.id}); the return assignee and any agent that delivered on this issue are excluded from participant selection`,
+          `No eligible ${nextStage.type} participant is configured for this issue (stage ${nextStage.id}); ${participantExclusionReason}`,
         );
       }
       buildPendingStagePatch({
@@ -3806,6 +3834,7 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
         stage: nextStage,
         participant,
         returnAssignee: returnAssignee ?? null,
+        reviewRequest: previous?.currentStageId === nextStage.id ? previous.reviewRequest : null,
         seatedBy: input.actorUserId ? { type: "user", userId: input.actorUserId, agentId: null } : null,
       });
     } else {
