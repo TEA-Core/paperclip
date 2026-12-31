@@ -2748,9 +2748,9 @@ export async function verifyMergedPullRequestOnBaseBranch(
  * `baseRef` (a null `baseRef` does not fall back to the project default); with
  * no such row `resolveIssueRepoContext` falls through to the project workspace
  * `defaultRef ?? repoRef`. A PR merged onto a side branch must not satisfy such
- * a delivery, because nothing live backs it. Null when the card records no
- * base: the caller then refuses, it never falls back to the live PR base.
- * Ordinary bindings are not pinned.
+ * a delivery, because nothing live backs it. Returns null when the recorded
+ * ref cannot identify a base branch. The merged-only delivery check refuses
+ * in that case. Ordinary bindings are not pinned.
  */
 export async function resolveCardDeliveryBaseRef(
   db: Db,
@@ -4592,16 +4592,18 @@ async function readWorkProductPullRequest(
   owner: string,
   repo: string,
   number: number,
+  signal?: AbortSignal,
 ): Promise<{ ok: true; live: HeadShaSuccess; token: string } | { ok: false; reason: string }> {
   let candidates: GitHubTokenResolution[];
   try {
-    candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
+    candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo, signal);
   } catch (err) {
     return { ok: false, reason: `GitHub credential resolution failed: ${err instanceof Error ? err.message : String(err)}` };
   }
   if (candidates.length === 0) return { ok: false, reason: `no GitHub credential resolves ${owner}/${repo}` };
   for (let i = 0; i < candidates.length; i++) {
-    const live = await fetchPullRequestHeadSha(candidates[i]!.token, owner, repo, number);
+    if (signal?.aborted) return { ok: false, reason: "the GitHub read timed out" };
+    const live = await fetchPullRequestHeadSha(candidates[i]!.token, owner, repo, number, signal);
     if (live.ok) return { ok: true, live, token: candidates[i]!.token };
     if ((live.status === 401 || live.status === 403) && i < candidates.length - 1) continue;
     if (live.status === 0) return { ok: false, reason: "the GitHub read failed with a network error or timeout" };
@@ -4915,10 +4917,12 @@ async function readBranchHeadAcrossCandidates(
   owner: string,
   repo: string,
   branch: string,
+  signal?: AbortSignal,
 ): Promise<{ ok: true; headSha: string } | { ok: false; status: number }> {
-  const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
+  const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo, signal);
   for (let i = 0; i < candidates.length; i++) {
-    const result = await fetchBranchHeadSha(candidates[i]!.token, owner, repo, branch);
+    if (signal?.aborted) return { ok: false, status: 0 };
+    const result = await fetchBranchHeadSha(candidates[i]!.token, owner, repo, branch, signal);
     if (result.ok) return result;
     if ((result.status === 401 || result.status === 403) && i < candidates.length - 1) continue;
     return { ok: false, status: result.status };
@@ -5011,10 +5015,11 @@ export async function readCardDeliveryHead(
 async function readRecordedBranchHead(
   db: Db,
   issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+  signal?: AbortSignal,
 ): Promise<{ branch: CardDeliveryBranch | null; headSha: string | null; branchMissing: boolean }> {
   const branch = await readCardDeliveryBranch(db, issue);
   if (!branch) return { branch: null, headSha: null, branchMissing: false };
-  const read = await readBranchHeadAcrossCandidates(db, issue.companyId, branch.owner, branch.repo, branch.branch)
+  const read = await readBranchHeadAcrossCandidates(db, issue.companyId, branch.owner, branch.repo, branch.branch, signal)
     .catch(() => ({ ok: false as const, status: 0 }));
   return { branch, headSha: read.ok ? readFullSha(read.headSha) : null, branchMissing: !read.ok && read.status === 404 };
 }
@@ -5102,6 +5107,60 @@ async function readCardRecordedMergeHeads(db: Db, issue: { id: string; companyId
   return [...heads];
 }
 
+/** The total deadline for every GitHub read of one closing-head proof (a mutable object so a test can shorten it). */
+export const CARD_CLOSING_HEAD_TIMEOUT_MS = 10_000;
+export const closingHeadTiming: { timeoutMs: number } = { timeoutMs: CARD_CLOSING_HEAD_TIMEOUT_MS };
+
+/**
+ * Whether another pull request from the same delivery branch merged at the same time or later at
+ * a different head. An unreadable, malformed, or incomplete list returns `null`.
+ */
+async function conflictingBranchPullRequestMerge(
+  token: string,
+  branch: CardDeliveryBranch,
+  certifiedNumber: number,
+  certifiedHeadSha: string,
+  certifiedMergedAtMs: number,
+  signal: AbortSignal,
+): Promise<boolean | null> {
+  const query = new URLSearchParams({ state: "closed", head: `${branch.owner}:${branch.branch}`, per_page: "100" });
+  const url = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(branch.owner)}/${encodeURIComponent(branch.repo)}/pulls?${query}`;
+  let response: Response;
+  try {
+    response = await ghFetch(url, {
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": "paperclip-merge-arming",
+        "x-github-api-version": "2022-11-28",
+        authorization: `Bearer ${token}`,
+      },
+      signal,
+    });
+  } catch {
+    return null;
+  }
+  if (!response.ok || linkHeaderLeavesPagesUnread(response.headers.get("link"), url)) return null;
+  const body = await response.json().catch(() => null);
+  if (signal.aborted || !Array.isArray(body)) return null;
+  for (const entry of body as Array<Record<string, unknown>>) {
+    if (!entry || typeof entry !== "object") return null;
+    const number = entry.number;
+    if (typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) return null;
+    if (number === certifiedNumber) continue;
+    if (!entry.head || typeof entry.head !== "object") return null;
+    const head = entry.head as Record<string, unknown>;
+    if (typeof head.ref !== "string" || !head.ref.trim()) return null;
+    if (entry.merged_at === null) continue;
+    const mergedAtMs = typeof entry.merged_at === "string" ? Date.parse(entry.merged_at) : Number.NaN;
+    if (!Number.isFinite(mergedAtMs)) return null;
+    if (head.ref !== branch.branch) continue;
+    const headSha = readFullSha(head.sha);
+    if (!headSha) return null;
+    if (mergedAtMs >= certifiedMergedAtMs && headSha !== certifiedHeadSha) return true;
+  }
+  return false;
+}
+
 /**
  * Stamp cards can lack consumed delivery receipts because review approval
  * handles their delivery. Confirm branch absence with the credential that
@@ -5111,6 +5170,7 @@ async function readCardFinalDeliveryMergedHead(
   db: Db,
   issue: { id: string; companyId: string },
   branch: CardDeliveryBranch,
+  signal: AbortSignal,
 ): Promise<CardFinalDeliveryHead | null> {
   const [row] = await db
     .select({ executionState: issues.executionState })
@@ -5123,7 +5183,7 @@ async function readCardFinalDeliveryMergedHead(
     delivery.owner.toLowerCase() !== branch.owner.toLowerCase() ||
     delivery.repo.toLowerCase() !== branch.repo.toLowerCase()
   ) return null;
-  const read = await readWorkProductPullRequest(db, issue.companyId, delivery.owner, delivery.repo, delivery.number);
+  const read = await readWorkProductPullRequest(db, issue.companyId, delivery.owner, delivery.repo, delivery.number, signal);
   if (
     !read.ok ||
     !read.live.merged ||
@@ -5132,8 +5192,18 @@ async function readCardFinalDeliveryMergedHead(
   ) return null;
   const headSha = readFullSha(delivery.headSha);
   if (!headSha || readFullSha(read.live.headSha) !== headSha) return null;
-  const ref = await fetchBranchHeadShaOnce(read.token, branch.owner, branch.repo, branch.branch);
-  if (ref.ok || ref.status !== 404) return null;
+  const deliveryBase = await resolveCardDeliveryBaseRef(db, issue.companyId, issue.id);
+  if (deliveryBase && read.live.baseRef !== deliveryBase) return null;
+  const certifiedMergedAtMs = read.live.mergedAt ? Date.parse(read.live.mergedAt) : Number.NaN;
+  if (signal.aborted || !Number.isFinite(certifiedMergedAtMs)) return null;
+  const ref = await fetchBranchHeadShaOnce(read.token, branch.owner, branch.repo, branch.branch, signal);
+  if (signal.aborted || ref.ok || ref.status !== 404) return null;
+  const otherMerged = await conflictingBranchPullRequestMerge(
+    read.token, branch, delivery.number, headSha, certifiedMergedAtMs, signal,
+  );
+  if (signal.aborted || otherMerged !== false) return null;
+  const finalRef = await fetchBranchHeadShaOnce(read.token, branch.owner, branch.repo, branch.branch, signal);
+  if (signal.aborted || finalRef.ok || finalRef.status !== 404) return null;
   return { ok: true, source: "final_delivery", ...branch, headSha, pullRequestNumber: delivery.number };
 }
 
@@ -5146,14 +5216,17 @@ export async function readCardClosingHead(
   db: Db,
   issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
 ): Promise<CardClosingHead | { ok: false; reason: CardClosingHeadRefusalReason }> {
-  const read = await readRecordedBranchHead(db, issue);
+  // One deadline for the whole proof: these reads also run under the
+  // caller's issue row lock, so a slow GitHub must not hold it unbounded.
+  const signal = AbortSignal.timeout(closingHeadTiming.timeoutMs);
+  const read = await readRecordedBranchHead(db, issue, signal);
   if (read.branch && read.headSha) return { ok: true, headSha: read.headSha, ...read.branch };
   if (read.branch && !read.branchMissing) return { ok: false, reason: "delivery_head_unreadable" };
   const heads = await readCardRecordedMergeHeads(db, issue);
   if (heads.length === 1) return { ok: true, source: "recorded_merge", headSha: heads[0]! };
   if (heads.length > 1) return { ok: false, reason: "recorded_merge_heads_conflict" };
   if (read.branch) {
-    const finalDeliveryHead = await readCardFinalDeliveryMergedHead(db, issue, read.branch);
+    const finalDeliveryHead = await readCardFinalDeliveryMergedHead(db, issue, read.branch, signal);
     if (finalDeliveryHead) return finalDeliveryHead;
   }
   return { ok: false, reason: read.branch ? "delivery_head_unreadable" : "no_recorded_delivery_branch" };
@@ -5174,8 +5247,9 @@ export async function fetchBranchHeadSha(
   owner: string,
   repo: string,
   branch: string,
+  signal?: AbortSignal,
 ): Promise<{ ok: true; headSha: string; status: number } | { ok: false; status: number }> {
-  return withTransientReadRetry(() => fetchBranchHeadShaOnce(token, owner, repo, branch));
+  return withTransientReadRetry(() => fetchBranchHeadShaOnce(token, owner, repo, branch, signal), { signal });
 }
 
 async function fetchBranchHeadShaOnce(
@@ -5183,6 +5257,7 @@ async function fetchBranchHeadShaOnce(
   owner: string,
   repo: string,
   branch: string,
+  signal?: AbortSignal,
 ): Promise<{ ok: true; headSha: string; status: number } | { ok: false; status: number }> {
   const refPath = branch.split("/").map(encodeURIComponent).join("/");
   const url = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
@@ -5197,7 +5272,7 @@ async function fetchBranchHeadShaOnce(
 
   let response: Response;
   try {
-    response = await ghFetch(url, { headers });
+    response = await ghFetch(url, { headers, signal });
   } catch {
     return { ok: false, status: 0 };
   }

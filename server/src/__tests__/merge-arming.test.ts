@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -19,8 +19,9 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { armMergeOnApproval as armMergeOnApprovalReal, enableAutoMerge, isGitHubTokenResolution, publishApprovalStatus, readCardClosingHead, resolveLinkedPullRequests, shouldPublishApprovalStatus, type MergeArmingDecision } from "../services/merge-arming.js";
+import { armMergeOnApproval as armMergeOnApprovalReal, closingHeadTiming, enableAutoMerge, isGitHubTokenResolution, publishApprovalStatus, readCardClosingHead, resolveLinkedPullRequests, shouldPublishApprovalStatus, type MergeArmingDecision } from "../services/merge-arming.js";
 import { disarmTiming, retryPendingAutoMergeDisarms } from "../services/auto-merge-disarm.js";
+import { GITHUB_APP_PRIVATE_KEY_SECRET_NAME } from "../services/github-credential.js";
 // The arm gate names the head it is written to. These cases do not model a head read, so an arm that names none is given one;
 // the case about an unbound arm passes `{}` itself and models the read.
 const armMergeOnApproval: typeof armMergeOnApprovalReal = (db, companyId, issueId, decision, pr, options) =>
@@ -3203,6 +3204,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     branchSha?: string;
     prStatus?: number;
     prMerged?: boolean;
+    prMergedAt?: string;
     prState?: string;
     prHeadSha?: string;
     prHeadRef?: string;
@@ -3210,11 +3212,31 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     prThrows?: boolean;
     /** When set, only this PR number is served merged; any other number 404s. */
     prServedNumber?: number;
+    prBaseRef?: string;
+    branchListStatus?: number;
+    branchListLink?: string;
+    /** Other closed PRs of the delivery branch served by the pulls list. */
+    otherPullRequests?: Array<{ number: number; headSha: string; merged: boolean; headRef?: string; mergedAt?: string }>;
   };
 
   function serveGitHub(plan: GhPlan) {
     let branchReads = 0;
     mockGhFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/pulls?")) {
+        const status = plan.branchListStatus ?? 200;
+        if (status !== 200) return createMockResponse({ message: "pull request list failed" }, false, status);
+        const query = new URL(url).searchParams;
+        if (query.get("state") !== "closed" || query.get("head") !== `${OWNER}:${BRANCH}`) {
+          return Response.json([]);
+        }
+        return Response.json((plan.otherPullRequests ?? []).map((pr) => ({
+          number: pr.number,
+          state: "closed",
+          merged_at: pr.merged ? pr.mergedAt ?? "2026-01-03T00:00:00Z" : null,
+          head: { sha: pr.headSha, ref: pr.headRef ?? BRANCH, repo: { full_name: `${OWNER}/${REPO}` } },
+          base: { ref: plan.prBaseRef ?? "main" },
+        })), { headers: plan.branchListLink === undefined ? undefined : { link: plan.branchListLink } });
+      }
       if (url.includes("/git/ref/heads/")) {
         branchReads += 1;
         if (branchReads > 1 && plan.confirmationThrows) throw new Error("socket hang up");
@@ -3238,13 +3260,14 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
           state: plan.prState ?? (merged ? "closed" : "open"),
           draft: false,
           merged,
+          merged_at: merged ? plan.prMergedAt ?? "2026-01-02T00:00:00Z" : null,
           head: {
             sha: plan.prHeadSha ?? APPROVED_HEAD,
             ref: plan.prHeadRef ?? BRANCH,
             repo: { full_name: plan.prHeadRepo ?? `${OWNER}/${REPO}` },
           },
           merge_commit_sha: "c".repeat(40),
-          base: { ref: "main" },
+          base: { ref: plan.prBaseRef ?? "main" },
         }, true, 200);
       }
       throw new Error(`unmodelled GitHub read: ${url}`);
@@ -3286,6 +3309,8 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     ])).toEqual([
       [`/repos/${OWNER}/${REPO}/git/ref/heads/${BRANCH}`, "Bearer branch-spelling-token"],
       [`/repos/${OWNER.toLowerCase()}/${REPO.toUpperCase()}/pulls/${PR_NUMBER}`, `Bearer ${GITHUB_TOKEN}`],
+      [`/repos/${OWNER}/${REPO}/git/ref/heads/${BRANCH}`, `Bearer ${GITHUB_TOKEN}`],
+      [`/repos/${OWNER}/${REPO}/pulls`, `Bearer ${GITHUB_TOKEN}`],
       [`/repos/${OWNER}/${REPO}/git/ref/heads/${BRANCH}`, `Bearer ${GITHUB_TOKEN}`],
     ]);
   });
@@ -3502,6 +3527,259 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
       ok: false, reason: "delivery_head_unreadable",
     });
+  });
+
+  it("refuses when the certified PR merged into another base branch than the card's recorded delivery base", async () => {
+    await db.update(executionWorkspaces).set({ baseRef: "main" }).where(eq(executionWorkspaces.id, workspaceId!));
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD, prBaseRef: "release-2026" });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("accepts when the certified PR merged into the card's recorded delivery base", async () => {
+    await db.update(executionWorkspaces).set({ baseRef: "origin/main" }).where(eq(executionWorkspaces.id, workspaceId!));
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD, prBaseRef: "main" });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
+    });
+  });
+
+  it.each([
+    ["earlier", "2026-01-01T00:00:00Z", true],
+    ["at the same time", "2026-01-02T00:00:00Z", false],
+    ["later", "2026-01-03T00:00:00Z", false],
+  ])("checks whether a sibling merge at another head was %s", async (_order, mergedAt, ok) => {
+    serveGitHub({
+      prMergedAt: "2026-01-02T00:00:00Z",
+      otherPullRequests: [{ number: PR_NUMBER + 1, headSha: OTHER_HEAD, merged: true, mergedAt }],
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toMatchObject(
+      ok ? { ok: true, source: "final_delivery", headSha: APPROVED_HEAD } : { ok: false, reason: "delivery_head_unreadable" },
+    );
+  });
+
+  it("refuses when the branch is recreated during the closed PR history read", async () => {
+    serveGitHub({});
+    const serveRead = mockGhFetch.getMockImplementation()!;
+    let recreated = false;
+    mockGhFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/pulls?")) recreated = true;
+      if (recreated && url.includes("/git/ref/heads/")) {
+        return Response.json({ object: { sha: OTHER_HEAD } });
+      }
+      return serveRead(url);
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("refuses a later merge that deletes the branch before its absence is confirmed", async () => {
+    const otherPullRequests: NonNullable<GhPlan["otherPullRequests"]> = [];
+    serveGitHub({ otherPullRequests });
+    const serveRead = mockGhFetch.getMockImplementation()!;
+    let branchReads = 0;
+    mockGhFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/git/ref/heads/") && ++branchReads === 2) {
+        otherPullRequests.push({ number: PR_NUMBER + 1, headSha: OTHER_HEAD, merged: true });
+      }
+      return serveRead(url);
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it.each([
+    { merged_at: "2026-01-03T00:00:00Z" },
+    { head: { ref: "" }, merged_at: null },
+    { head: { ref: BRANCH } },
+    { head: { ref: BRANCH }, merged_at: "invalid" },
+  ])("refuses malformed sibling history (%j)", async (sibling) => {
+    serveGitHub({});
+    const serveRead = mockGhFetch.getMockImplementation()!;
+    mockGhFetch.mockImplementation(async (url: string) =>
+      url.includes("/pulls?") ? Response.json([{ number: PR_NUMBER + 1, ...sibling }]) : serveRead(url),
+    );
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("accepts when another PR from the same branch merged only at the certified head", async () => {
+    serveGitHub({
+      branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD,
+      otherPullRequests: [{ number: PR_NUMBER + 1, headSha: APPROVED_HEAD, merged: true }],
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
+    });
+  });
+
+  it("accepts when another PR from the same branch closed unmerged at another head", async () => {
+    serveGitHub({
+      branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD,
+      otherPullRequests: [{ number: PR_NUMBER + 1, headSha: OTHER_HEAD, merged: false }],
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
+    });
+  });
+
+  it("refuses when the list of other PRs from the same branch cannot be read", async () => {
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD, branchListStatus: 503 });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("accepts when another PR from a different branch merged at another head", async () => {
+    serveGitHub({
+      branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD,
+      otherPullRequests: [{ number: PR_NUMBER + 1, headSha: OTHER_HEAD, merged: true, headRef: "other-branch" }],
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
+    });
+  });
+
+  it.each([
+    ["has no pagination header", undefined, true],
+    ["links to a next page", '<https://api.github.com/repositories/1/pulls?page=2>; rel="next"', false],
+    ["has unreadable pagination metadata", "invalid", false],
+  ])("checks completeness when a full history page %s", async (_label, branchListLink, ok) => {
+    serveGitHub({
+      branchListLink,
+      otherPullRequests: Array.from({ length: 100 }, (_, i) => ({ number: 500 + i, headSha: OTHER_HEAD, merged: false })),
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toMatchObject(
+      ok ? { ok: true, source: "final_delivery", headSha: APPROVED_HEAD } : { ok: false, reason: "delivery_head_unreadable" },
+    );
+  });
+
+  it.each(["installation lookup", "token mint"])("bounds a cold GitHub App %s by the closing-head deadline", async (stage) => {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    mockGetByName.mockImplementation(async (_company: string, name: string) => ({ id: name, name }));
+    mockResolveSecretValue.mockResolvedValue(privateKey.export({ type: "pkcs1", format: "pem" }));
+    const fetchApp = vi.fn(async (url: string, init: RequestInit) => {
+      if (stage === "token mint" && url.endsWith("/installation")) return Response.json({ id: 123 });
+      init.signal?.throwIfAborted();
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      });
+    });
+    vi.stubGlobal("fetch", fetchApp);
+    const previous = closingHeadTiming.timeoutMs;
+    closingHeadTiming.timeoutMs = 100;
+    try {
+      await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+        ok: false, reason: "delivery_head_unreadable",
+      });
+      expect(fetchApp).toHaveBeenCalledTimes(stage === "token mint" ? 2 : 1);
+      expect(fetchApp.mock.lastCall?.[1].signal?.aborted).toBe(true);
+      expect(mockGetByName.mock.calls.map(([, name]) => name)).toEqual([GITHUB_APP_PRIVATE_KEY_SECRET_NAME]);
+    } finally {
+      closingHeadTiming.timeoutMs = previous;
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ["the delivery branch read", "branch", 1],
+    ["the other pull requests list read", "list", 4],
+    ["the certified pull request read", "pr", 2],
+    ["the branch deletion confirmation read", "confirmation", 3],
+    ["the final branch ref read", "final", 5],
+  ])("bounds %s by the closing-head deadline", async (_label, stage, expectedReads) => {
+    const previous = closingHeadTiming.timeoutMs;
+    closingHeadTiming.timeoutMs = 500;
+    try {
+      if (stage === "final") {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+          const controller = new AbortController();
+          setTimeout(() => controller.abort(new DOMException("Deadline expired", "TimeoutError")), ms);
+          return controller.signal;
+        });
+      }
+      let abortedBeforeDeadline: boolean | undefined;
+      let abortedAtDeadline: boolean | undefined;
+      let branchReads = 0;
+      const readSignals: Array<AbortSignal | undefined> = [];
+      let pendingSignal: AbortSignal | undefined;
+      mockGhFetch.mockImplementation(async (url: string, init?: { signal?: AbortSignal }) => {
+        readSignals.push(init?.signal);
+        const hang = async () => {
+          const signal = init?.signal;
+          if (!signal || signal.aborted) throw new Error("expected a live fetch signal");
+          pendingSignal = signal;
+          const pending = new Promise<never>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          });
+          if (stage === "final") {
+            vi.advanceTimersByTime(199);
+            abortedBeforeDeadline = signal.aborted;
+            vi.advanceTimersByTime(1);
+            abortedAtDeadline = signal.aborted;
+            vi.advanceTimersByTime(500);
+          }
+          return pending;
+        };
+        if (url.includes("/git/ref/heads/")) {
+          branchReads += 1;
+          if (stage === "final" && branchReads === 1) vi.advanceTimersByTime(300);
+          if (
+            (stage === "branch" && branchReads === 1) ||
+            (stage === "confirmation" && branchReads === 2) ||
+            (stage === "final" && branchReads === 3)
+          ) return hang();
+          return createMockResponse({ message: "Not Found" }, false, 404);
+        }
+        if (url.includes("/pulls?")) {
+          if (stage === "list") return hang();
+          return Response.json([]);
+        }
+        if (stage === "pr" && url.endsWith(`/pulls/${PR_NUMBER}`)) return hang();
+        return createMockResponse({
+          state: "closed", draft: false, merged: true, merged_at: "2026-01-02T00:00:00Z",
+          head: { sha: APPROVED_HEAD, ref: BRANCH, repo: { full_name: `${OWNER}/${REPO}` } },
+          merge_commit_sha: "c".repeat(40), base: { ref: "main" },
+        }, true, 200);
+      });
+
+      await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+        ok: false, reason: "delivery_head_unreadable",
+      });
+      expect(pendingSignal?.aborted).toBe(true);
+      expect(readSignals).toHaveLength(expectedReads);
+      for (const signal of readSignals) expect(signal).toBe(pendingSignal);
+      if (stage === "final") {
+        expect(abortedBeforeDeadline).toBe(false);
+        expect(abortedAtDeadline).toBe(true);
+      }
+    } finally {
+      if (stage === "final") {
+        vi.mocked(AbortSignal.timeout).mockRestore();
+        vi.useRealTimers();
+      }
+      closingHeadTiming.timeoutMs = previous;
+    }
   });
 
   async function insertCompanyCard(executionState: Record<string, unknown>, identifier: string) {

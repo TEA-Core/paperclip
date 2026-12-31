@@ -729,14 +729,19 @@ export async function resolveGitHubTokenCandidatesForRepo(
   companyId: string,
   owner: string,
   repo: string,
+  signal?: AbortSignal,
 ): Promise<GitHubTokenResolution[]> {
+  signal?.throwIfAborted();
   const secrets = secretService(db);
   const normalizedRepo = normalizeRepoUrl(`${owner}/${repo}`);
 
   const candidates: GitHubTokenResolution[] = [];
   const seenTokens = new Set<string>();
 
-  const appResult = await resolveAppInstallationToken(companyId, secrets, owner, repo);
+  const appResult = await resolveAppInstallationToken(
+    companyId, secrets, owner, repo, undefined, DEFAULT_GITHUB_APP, undefined, signal,
+  );
+  signal?.throwIfAborted();
   if (appResult) {
     candidates.push(appResult);
     seenTokens.add(appResult.token);
@@ -753,6 +758,7 @@ export async function resolveGitHubTokenCandidatesForRepo(
     .innerJoin(projects, eq(projects.id, projectWorkspaces.projectId))
     .where(eq(projectWorkspaces.companyId, companyId));
 
+  signal?.throwIfAborted();
   for (const row of projectRows) {
     if (typeof row.repoUrl !== "string") continue;
     if (normalizeRepoUrl(row.repoUrl) !== normalizedRepo) continue;
@@ -769,7 +775,8 @@ export async function resolveGitHubTokenCandidatesForRepo(
         scope: "project_env",
         secretName: key,
         projectId: row.projectId,
-      });
+      }, signal);
+      signal?.throwIfAborted();
       const trimmed = token?.trim();
       if (!trimmed) continue;
       if (seenTokens.has(trimmed)) continue;
@@ -779,12 +786,14 @@ export async function resolveGitHubTokenCandidatesForRepo(
   }
 
   for (const secretName of GITHUB_TOKEN_SECRET_NAMES) {
-    const secret = await secrets.getByName(companyId, secretName);
+    const secret = await withAbort(secrets.getByName(companyId, secretName), signal);
+    signal?.throwIfAborted();
     if (!secret) continue;
     const token = await resolveTokenSecretFailSoft(secrets, companyId, secret.id, "latest", {
       scope: "company",
       secretName,
-    });
+    }, signal);
+    signal?.throwIfAborted();
     const trimmed = token?.trim();
     if (!trimmed) continue;
     if (seenTokens.has(trimmed)) continue;
