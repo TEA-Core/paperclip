@@ -5112,10 +5112,10 @@ export const CARD_CLOSING_HEAD_TIMEOUT_MS = 10_000;
 export const closingHeadTiming: { timeoutMs: number } = { timeoutMs: CARD_CLOSING_HEAD_TIMEOUT_MS };
 
 /**
- * Whether another pull request from the same delivery branch merged later at
+ * Whether another pull request from the same delivery branch merged at the same time or later at
  * a different head. An unreadable, malformed, or incomplete list returns `null`.
  */
-async function laterBranchPullRequestMergedAtUncertifiedHead(
+async function conflictingBranchPullRequestMerge(
   token: string,
   branch: CardDeliveryBranch,
   certifiedNumber: number,
@@ -5156,7 +5156,7 @@ async function laterBranchPullRequestMergedAtUncertifiedHead(
     if (head.ref !== branch.branch) continue;
     const headSha = readFullSha(head.sha);
     if (!headSha) return null;
-    if (mergedAtMs > certifiedMergedAtMs && headSha !== certifiedHeadSha) return true;
+    if (mergedAtMs >= certifiedMergedAtMs && headSha !== certifiedHeadSha) return true;
   }
   return false;
 }
@@ -5200,7 +5200,7 @@ async function readCardFinalDeliveryMergedHead(
   if (signal.aborted || !Number.isFinite(certifiedMergedAtMs)) return null;
   const ref = await fetchBranchHeadShaOnce(read.token, branch.owner, branch.repo, branch.branch, signal);
   if (signal.aborted || ref.ok || ref.status !== 404) return null;
-  const otherMerged = await laterBranchPullRequestMergedAtUncertifiedHead(
+  const otherMerged = await conflictingBranchPullRequestMerge(
     read.token, branch, delivery.number, headSha, certifiedMergedAtMs, signal,
   );
   if (signal.aborted || otherMerged !== false) return null;

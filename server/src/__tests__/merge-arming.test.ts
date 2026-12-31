@@ -3550,7 +3550,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
 
   it.each([
     ["earlier", "2026-01-01T00:00:00Z", true],
-    ["at the same time", "2026-01-02T00:00:00Z", true],
+    ["at the same time", "2026-01-02T00:00:00Z", false],
     ["later", "2026-01-03T00:00:00Z", false],
   ])("checks whether a sibling merge at another head was %s", async (_order, mergedAt, ok) => {
     serveGitHub({
