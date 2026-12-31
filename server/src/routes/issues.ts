@@ -28153,8 +28153,7 @@ export function issueRoutes(
         ? {
             ...patchState,
             skippedStageIds: trustedSameRequestSkippedIds,
-            ...(finalDeliveryIssue.executionState != null
-              && isEmptyExecutionState(finalDeliveryIssue.executionState)
+            ...(isEmptyExecutionState(finalDeliveryIssue.executionState)
               && "completedStageIds" in patchState
               && Array.isArray(patchState.completedStageIds)
               ? {

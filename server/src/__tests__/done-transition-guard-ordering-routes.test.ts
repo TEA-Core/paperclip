@@ -4723,7 +4723,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(JSON.stringify(stored?.executionPolicy)).toContain(reviewerId);
     });
 
-    it.each(["delivery-only reset", "live ladder"])("checks a record-only close that rewrites a required review on a %s", async (stateKind) => {
+    it.each(["delivery-only reset", "empty state", "live ladder"])("checks a record-only close that rewrites a required review on a %s", async (stateKind) => {
       const seeded = await seedReopenedSelfReviewCard("PARTSKIP");
       const reviewerId = await insertAgent(seeded.companyId, "RequiredReviewer");
       const reassignedAgentId = await insertAgent(seeded.companyId, "ReassignedWorker");
@@ -4740,18 +4740,20 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       const policy = normalizeIssueExecutionPolicy({ stages: [trustedStage, requiredStage] });
       const executionState = stateKind === "delivery-only reset"
         ? { deliveredByAgentIds: [seeded.agentId] }
-        : {
-            status: "idle",
-            currentStageId: null,
-            currentStageIndex: null,
-            currentStageType: null,
-            currentParticipant: null,
-            returnAssignee: { type: "agent", agentId: seeded.agentId, userId: null },
-            completedStageIds: [],
-            skippedStageIds: [],
-            lastDecisionId: null,
-            lastDecisionOutcome: null,
-          };
+        : stateKind === "empty state"
+          ? null
+          : {
+              status: "idle",
+              currentStageId: null,
+              currentStageIndex: null,
+              currentStageType: null,
+              currentParticipant: null,
+              returnAssignee: { type: "agent", agentId: seeded.agentId, userId: null },
+              completedStageIds: [],
+              skippedStageIds: [],
+              lastDecisionId: null,
+              lastDecisionOutcome: null,
+            };
       await db.update(issues).set({
         executionPolicy: policy as unknown as Record<string, unknown>,
         executionState,
