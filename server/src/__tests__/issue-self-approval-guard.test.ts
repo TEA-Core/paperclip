@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
 import {
   agents,
   companies,
@@ -69,16 +69,19 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     db = createDb(tempDb.connectionString);
   }, 20_000);
 
-  afterEach(async () => {
-    await heartbeatService(db).drainActiveRunExecutions();
-    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+  afterAll(async () => {
+    if (!tempDb) return;
+    try {
+      await heartbeatService(db).drainActiveRunExecutions();
+    } finally {
+      await tempDb.cleanup();
+    }
   });
 
-  afterAll(async () => { await tempDb?.cleanup(); });
-
+  let companySequence = 0;
   async function seedPending() {
     const [company] = await db.insert(companies).values({
-      name: `Guard ${randomUUID().slice(0, 8)}`, issuePrefix: `G${randomUUID().slice(0, 6).toUpperCase()}`,
+      name: `Guard ${randomUUID().slice(0, 8)}`, issuePrefix: `G${++companySequence}`,
       defaultResponsibleUserId: "board-user",
     }).returning();
     await db.insert(companyMemberships).values({
@@ -86,7 +89,11 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     });
     const mkAgent = async () => (await db.insert(agents).values({
       companyId: company!.id, name: `A${randomUUID().slice(0, 6)}`, role: "engineer",
-      adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      adapterType: "process", adapterConfig: {},
+      // Isolate the guard assertions from assignment wakes: a wake the route
+      // fires after its response would otherwise dispatch a real run whose
+      // writes can race database shutdown.
+      runtimeConfig: { heartbeat: { wakeOnDemand: false } }, permissions: {},
     }).returning())[0]!;
     const coder = await mkAgent();
     const reviewer = await mkAgent();
@@ -238,10 +245,6 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
 
   it("board reset keeps only the delivery history, and the deliverer is still refused after re-delivery to review", async () => {
     const f = await seedPending();
-    // Keep assignment wakes from racing the board updates for run ownership.
-    await db.update(agents).set({
-      runtimeConfig: { heartbeat: { wakeOnDemand: false } },
-    }).where(eq(agents.companyId, f.company.id));
     await db.update(issues).set({
       executionState: {
         ...(f.issue.executionState as Record<string, unknown>),
@@ -285,6 +288,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
       .post(`/api/issues/${f.issue.id}/merge-arming/approve-head`)
       .send({ approvedHeadSha: HEAD, headSha: OTHER_HEAD, reason: "delta reviewed" });
     expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(JSON.stringify(res.body)).toMatch(/self-approval principal|delivery author/i);
   });
 
 });
