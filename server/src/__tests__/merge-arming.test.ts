@@ -19,7 +19,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { armMergeOnApproval as armMergeOnApprovalReal, enableAutoMerge, isGitHubTokenResolution, publishApprovalStatus, readCardClosingHead, resolveLinkedPullRequests, shouldPublishApprovalStatus, type MergeArmingDecision } from "../services/merge-arming.js";
+import { armMergeOnApproval as armMergeOnApprovalReal, closingHeadTiming, enableAutoMerge, isGitHubTokenResolution, publishApprovalStatus, readCardClosingHead, resolveLinkedPullRequests, shouldPublishApprovalStatus, type MergeArmingDecision } from "../services/merge-arming.js";
 import { disarmTiming, retryPendingAutoMergeDisarms } from "../services/auto-merge-disarm.js";
 // The arm gate names the head it is written to. These cases do not model a head read, so an arm that names none is given one;
 // the case about an unbound arm passes `{}` itself and models the read.
@@ -3210,11 +3210,28 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     prThrows?: boolean;
     /** When set, only this PR number is served merged; any other number 404s. */
     prServedNumber?: number;
+    prBaseRef?: string;
+    branchListStatus?: number;
+    branchListThrows?: boolean;
+    /** Other closed PRs of the delivery branch served by the pulls list. */
+    otherPullRequests?: Array<{ number: number; headSha: string; merged: boolean; headRef?: string }>;
   };
 
   function serveGitHub(plan: GhPlan) {
     let branchReads = 0;
     mockGhFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/pulls?")) {
+        if (plan.branchListThrows) throw new Error("socket hang up");
+        const status = plan.branchListStatus ?? 200;
+        if (status !== 200) return createMockResponse({ message: "pull request list failed" }, false, status);
+        return createMockResponse((plan.otherPullRequests ?? []).map((pr) => ({
+          number: pr.number,
+          state: "closed",
+          merged_at: pr.merged ? "2026-01-01T00:00:00Z" : null,
+          head: { sha: pr.headSha, ref: pr.headRef ?? BRANCH, repo: { full_name: `${OWNER}/${REPO}` } },
+          base: { ref: plan.prBaseRef ?? "main" },
+        })), true, 200);
+      }
       if (url.includes("/git/ref/heads/")) {
         branchReads += 1;
         if (branchReads > 1 && plan.confirmationThrows) throw new Error("socket hang up");
@@ -3244,7 +3261,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
             repo: { full_name: plan.prHeadRepo ?? `${OWNER}/${REPO}` },
           },
           merge_commit_sha: "c".repeat(40),
-          base: { ref: "main" },
+          base: { ref: plan.prBaseRef ?? "main" },
         }, true, 200);
       }
       throw new Error(`unmodelled GitHub read: ${url}`);
@@ -3286,6 +3303,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     ])).toEqual([
       [`/repos/${OWNER}/${REPO}/git/ref/heads/${BRANCH}`, "Bearer branch-spelling-token"],
       [`/repos/${OWNER.toLowerCase()}/${REPO.toUpperCase()}/pulls/${PR_NUMBER}`, `Bearer ${GITHUB_TOKEN}`],
+      [`/repos/${OWNER}/${REPO}/pulls`, `Bearer ${GITHUB_TOKEN}`],
       [`/repos/${OWNER}/${REPO}/git/ref/heads/${BRANCH}`, `Bearer ${GITHUB_TOKEN}`],
     ]);
   });
@@ -3502,6 +3520,88 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
       ok: false, reason: "delivery_head_unreadable",
     });
+  });
+
+  it("refuses when the certified PR merged into another base branch than the card's recorded delivery base", async () => {
+    await db.update(executionWorkspaces).set({ baseRef: "main" }).where(eq(executionWorkspaces.id, workspaceId!));
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD, prBaseRef: "release-2026" });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("accepts when the certified PR merged into the card's recorded delivery base", async () => {
+    await db.update(executionWorkspaces).set({ baseRef: "origin/main" }).where(eq(executionWorkspaces.id, workspaceId!));
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD, prBaseRef: "main" });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
+    });
+  });
+
+  it("refuses when another PR from the same branch merged at an unreviewed head after the certified PR", async () => {
+    serveGitHub({
+      branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD,
+      otherPullRequests: [{ number: PR_NUMBER + 1, headSha: OTHER_HEAD, merged: true }],
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("accepts when another PR from the same branch merged only at the certified head", async () => {
+    serveGitHub({
+      branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD,
+      otherPullRequests: [{ number: PR_NUMBER + 1, headSha: APPROVED_HEAD, merged: true }],
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
+    });
+  });
+
+  it("accepts when another PR from the same branch closed unmerged at another head", async () => {
+    serveGitHub({
+      branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD,
+      otherPullRequests: [{ number: PR_NUMBER + 1, headSha: OTHER_HEAD, merged: false }],
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
+    });
+  });
+
+  it("refuses when the list of other PRs from the same branch cannot be read", async () => {
+    serveGitHub({ branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD, branchListStatus: 503 });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it("bounds the closing-head GitHub reads by a deadline instead of hanging", async () => {
+    const previous = closingHeadTiming.timeoutMs;
+    closingHeadTiming.timeoutMs = 50;
+    try {
+      mockGhFetch.mockImplementation(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.includes("/git/ref/heads/")) return createMockResponse({ message: "Not Found" }, false, 404);
+        const aborted = Promise.withResolvers<never>();
+        init?.signal?.addEventListener("abort", () => aborted.reject(new Error("aborted")), { once: true });
+        await aborted.promise;
+        throw new Error("unreachable");
+      });
+
+      await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+        ok: false, reason: "delivery_head_unreadable",
+      });
+    } finally {
+      closingHeadTiming.timeoutMs = previous;
+    }
   });
 
   async function insertCompanyCard(executionState: Record<string, unknown>, identifier: string) {
