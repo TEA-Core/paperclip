@@ -3701,17 +3701,20 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
   });
 
   it.each([
-    ["the delivery branch read", "branch"],
-    ["the other pull requests list read", "list"],
-    ["the certified pull request read", "pr"],
-    ["the branch deletion confirmation read", "confirmation"],
-  ])("bounds %s by the closing-head deadline", async (_label, stage) => {
+    ["the delivery branch read", "branch", 1],
+    ["the other pull requests list read", "list", 4],
+    ["the certified pull request read", "pr", 2],
+    ["the branch deletion confirmation read", "confirmation", 3],
+    ["the final branch ref read", "final", 5],
+  ])("bounds %s by the closing-head deadline", async (_label, stage, expectedReads) => {
     const previous = closingHeadTiming.timeoutMs;
     closingHeadTiming.timeoutMs = 500;
     try {
       let branchReads = 0;
+      const readSignals: Array<AbortSignal | undefined> = [];
       let pendingSignal: AbortSignal | undefined;
       mockGhFetch.mockImplementation(async (url: string, init?: { signal?: AbortSignal }) => {
+        readSignals.push(init?.signal);
         const hang = async () => {
           const signal = init?.signal;
           if (!signal || signal.aborted) throw new Error("expected a live fetch signal");
@@ -3722,7 +3725,11 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
         };
         if (url.includes("/git/ref/heads/")) {
           branchReads += 1;
-          if (stage === "branch" || (stage === "confirmation" && branchReads > 1)) return hang();
+          if (
+            (stage === "branch" && branchReads === 1) ||
+            (stage === "confirmation" && branchReads === 2) ||
+            (stage === "final" && branchReads === 3)
+          ) return hang();
           return createMockResponse({ message: "Not Found" }, false, 404);
         }
         if (url.includes("/pulls?")) {
@@ -3741,6 +3748,8 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
         ok: false, reason: "delivery_head_unreadable",
       });
       expect(pendingSignal?.aborted).toBe(true);
+      expect(readSignals).toHaveLength(expectedReads);
+      for (const signal of readSignals) expect(signal).toBe(pendingSignal);
     } finally {
       closingHeadTiming.timeoutMs = previous;
     }
