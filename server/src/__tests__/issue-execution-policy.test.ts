@@ -814,11 +814,15 @@ describe("issue execution policy transitions", () => {
     });
   });
 
-  it("refuses to seat the deliverer as sole reviewer from a stale idle state with no return-to", () => {
+  it("arms a sole-participant review from a stale idle state with no return-to instead of auto-skipping it", () => {
+    // The card's assignee is the review stage's only participant, and a
+    // leftover idle state carries returnAssignee null. The return-to fallback
+    // must not exclude that participant or auto-skip the stage, so the card
+    // still goes through review instead of completing with no reviewer.
     const policy = makePolicy([
       { type: "review", participants: [{ type: "agent", agentId: coderAgentId }] },
     ]);
-    expect(() => applyIssueExecutionPolicyTransition({
+    const result = applyIssueExecutionPolicyTransition({
       issue: {
         status: "in_progress",
         assigneeAgentId: coderAgentId,
@@ -844,7 +848,15 @@ describe("issue execution policy transitions", () => {
       requestedAssigneePatch: {},
       actor: { agentId: coderAgentId },
       commentBody: "Implemented the feature",
-    })).toThrow(/No eligible review participant.*any agent that delivered/);
+    });
+
+    expect(result.patch.status).toBe("in_review");
+    expect(result.patch.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: policy.stages[0].id,
+      currentParticipant: { type: "agent", agentId: coderAgentId },
+    });
+    expect(result.decision).toBeUndefined();
   });
 
   describe("happy path: executor → review → approval → done", () => {
@@ -6190,29 +6202,6 @@ describe("review stall escalation (R20)", () => {
 
     expect(result.decision).toBeUndefined();
     expect(result.patch.executionState).toBeUndefined();
-  });
-
-  it("resumes a blocked stall arbiter hold when the arbiter delivered an earlier revision", () => {
-    const policy = stallPolicy();
-    const attemptId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-    const issue = arbiterHold(policy, {
-      deliveredByAgentIds: [arbiterAgentId, coderAgentId],
-      deliveryAuthor: { type: "agent", agentId: coderAgentId },
-      currentStageAttemptId: attemptId,
-    });
-
-    const result = decide(policy, { ...issue, status: "blocked" }, { agentId: arbiterAgentId }, "in_review");
-
-    expect(result.decision).toBeUndefined();
-    expect(result.patch).toMatchObject({
-      status: "in_review",
-      assigneeAgentId: arbiterAgentId,
-      executionState: {
-        currentStageAttemptId: attemptId,
-        currentParticipant: { type: "agent", agentId: arbiterAgentId },
-        stallHandoff: { arbiterAgentId },
-      },
-    });
   });
 
   it("does not trigger on approval stages", () => {

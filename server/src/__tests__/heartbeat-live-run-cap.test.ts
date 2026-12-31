@@ -985,27 +985,17 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
   }
 
   it.each(["review", "approval"] as const)(
-    "(p) a stored %s seat on an agent's own delivery never takes a reserved slot",
+    "(p) an agent's own %s stage on its own delivery never takes a reserved slot",
     async (stageType) => {
       const olderGeneral = await seedReservedSlotsFree();
       const agent = await seedAgent("SelfSeated");
-      const issueId = randomUUID();
-      const state = pendingReviewStage(agent, agent);
-      // Exercise admission on a stored self-seat. Even a board seat cannot
-      // give the delivery author a reserved slot.
-      await db.insert(issues).values({
-        id: issueId,
-        companyId,
-        title: "Stored self-seat",
-        status: "in_review",
-        assigneeAgentId: agent,
-        executionState: {
-          ...state,
-          currentStageType: stageType,
-          participantSeat: {
-            ...state.participantSeat,
-            seatedBy: { type: "user", agentId: null, userId: "board-user" },
-          },
+      const namedReturn = await seedAgent("NamedReturn");
+      const issueId = await deliverThroughEngine({
+        authorAgentId: agent,
+        actorAgentId: agent,
+        policy: {
+          returnAssigneeAgentId: namedReturn,
+          stages: [{ type: stageType, participants: [{ type: "agent", agentId: agent }] }],
         },
       });
 

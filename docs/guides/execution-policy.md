@@ -71,15 +71,6 @@ recognizes them. A state with that sole key is equivalent to absent state for
 review availability and background scheduling and recovery. An empty object
 does not qualify as a reset.
 
-When a transition selects a new reviewer or approver, it excludes the return
-assignee, agents on the delivery list, and the recorded delivery author. The
-transition that records a new delivery also excludes the agent delivering it.
-If those delivery exclusions remove every otherwise eligible participant, the write fails
-with a `422` naming the exclusion. An advisory stall-arbiter hold can resume
-with its existing arbiter. When a board user replaces an earlier
-self-approval while a later stage is pending, the existing seat is preserved
-and the board user can re-seat it.
-
 ### Execution Decisions (table: `issue_execution_decisions`)
 
 An audit trail of every review/approval action:

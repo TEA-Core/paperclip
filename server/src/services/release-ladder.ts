@@ -16,8 +16,8 @@ import {
  * principal it resolves did not decide it. It does not look at the outcome, at attribution, or at the
  * wider set of principals who authored the work, so on top of it this requires, for EVERY stage in the
  * policy, that the LATEST decision is an approval, is attributed to a principal, and is not by anyone
- * who authored the work (the union the board self-approval gate uses: return assignee, delivery
- * author, creator agent).
+ * who authored the work (the return assignee, delivery author, recorded delivery agents, and
+ * creator user, with the creator agent as a fallback when no delivery principal is resolved).
  *
  * `conn` is the caller's connection (the publication lock's transaction), never a second pool borrow.
  */
