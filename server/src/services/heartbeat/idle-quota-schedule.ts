@@ -1,6 +1,6 @@
 import { finishedIdleRun, finishedIdleWake } from "../idle-work-proof.js";
 import { agents, agentWakeupRequests, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME, issueExecutionMonitorPolicySchema, issueExecutionPolicySchema } from "@paperclipai/shared";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME, isEmptyExecutionState, issueExecutionMonitorPolicySchema, issueExecutionPolicySchema } from "@paperclipai/shared";
 import { eq, sql } from "drizzle-orm";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
 import { idleDeadlineRowLimit, isFutureIdleDeadline, type IdleDeadlineSnapshot, type IdleIssueWait } from "../idle-deadline-types.js";
@@ -41,7 +41,7 @@ export async function readIdleQuotaSchedule(tx: Pick<Db, "select">, now: number,
     const execution = parseIssueExecutionState(issue.executionState);
     const participant = execution?.status === "pending" ? execution.currentParticipant : null;
     const parsedPolicy = issueExecutionPolicySchema.safeParse(issue.executionPolicy);
-    if (!parsedPolicy.success || (issue.executionState !== null && !execution)) return blocked();
+    if (!parsedPolicy.success || (!isEmptyExecutionState(issue.executionState) && !execution)) return blocked();
     if (["done", "cancelled"].includes(issue.status)) {
       if (!policy.success || issue.monitorWakeRequestedAt || issue.executionRunId || issue.checkoutRunId || issue.conversationAgentId
         || (execution && (execution.status !== "idle" || execution.currentStageId !== null

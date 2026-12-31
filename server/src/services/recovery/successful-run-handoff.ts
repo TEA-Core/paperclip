@@ -2,6 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, heartbeatRuns, issues } from "@paperclipai/db";
 import {
+  isEmptyExecutionState,
   isUuidLike,
   type IssueCommentMetadata,
   type IssueCommentPresentation,
@@ -607,7 +608,7 @@ export function decideSuccessfulRunHandoff(input: {
   if (issue.assigneeUserId) return { kind: "skip", reason: "issue is human-owned" };
   if (issue.status !== "in_progress") return { kind: "skip", reason: `issue status ${issue.status} is a valid disposition` };
   if (isChatDrivenWake(run, issue)) return { kind: "skip", reason: "chat conversation already owns the next action" };
-  if (issue.executionState) return { kind: "skip", reason: "issue has execution policy state" };
+  if (!isEmptyExecutionState(issue.executionState)) return { kind: "skip", reason: "issue has execution policy state" };
   if (isPluginManagedIssueLifecycle(issue)) {
     return { kind: "skip", reason: "issue lifecycle is owned by a plugin" };
   }

@@ -7213,6 +7213,16 @@ describe("same-request skip merge", () => {
     });
   });
 
+  it("falls back to the patch state when the stored row is a reset holding only the delivery history", () => {
+    const stored = { deliveredByAgentIds: [qaAgentId] };
+    const patch = {
+      status: "pending",
+      currentParticipant: null,
+      skippedStageIds: [stageId],
+    };
+    expect(executionStateWithSameRequestSkips(stored, patch)).toBe(patch);
+  });
+
   it("does not borrow skipped ids from the stored row when the patch has none (M3)", () => {
     const stored = {
       status: "pending",

@@ -236,6 +236,43 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     expect(JSON.stringify(res.body)).toMatch(/self-approval principal|delivery author/i);
   });
 
+  it("board reset keeps only the delivery history, and the deliverer is still refused after re-delivery to review", async () => {
+    const f = await seedPending();
+    // Keep assignment wakes from racing the board updates for run ownership.
+    await db.update(agents).set({
+      runtimeConfig: { heartbeat: { wakeOnDemand: false } },
+    }).where(eq(agents.companyId, f.company.id));
+    await db.update(issues).set({
+      executionState: {
+        ...(f.issue.executionState as Record<string, unknown>),
+        deliveredByAgentIds: [f.reviewer.id],
+      },
+    }).where(eq(issues.id, f.issue.id));
+    const board = createApp(db, boardActor(f.company.id));
+
+    // Board pulls the card out of review: the stored state must collapse to
+    // the delivery history alone (the reset shape the background readers
+    // treat as empty), with the history itself preserved.
+    const reset = await request(board).patch(`/api/issues/${f.issue.id}`).send({ status: "in_progress" });
+    expect(reset.status, JSON.stringify(reset.body)).toBe(200);
+    const [resetRow] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
+    expect(resetRow!.executionState).toEqual({ deliveredByAgentIds: [f.reviewer.id] });
+
+    // Board hands the card back to the implementer, then returns it to
+    // review; the same reviewer is seated again and the preserved history
+    // still refuses their approval.
+    const reassign = await request(board).patch(`/api/issues/${f.issue.id}`).send({ assigneeAgentId: f.coder.id });
+    expect(reassign.status, JSON.stringify(reassign.body)).toBe(200);
+    const back = await request(board).patch(`/api/issues/${f.issue.id}`).send({ status: "in_review" });
+    expect(back.status, JSON.stringify(back.body)).toBe(200);
+    const res = await request(createApp(db, agentActor(f.company.id, f.reviewer.id, f.reviewerRun.id)))
+      .patch(`/api/issues/${f.issue.id}`)
+      .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(JSON.stringify(res.body)).toMatch(/own delivery|another reviewer/i);
+    expect(await decisions(f.issue.id)).toEqual([]);
+  });
+
   it("approve-head route: an already-recorded self verdict cannot publish a new head approval", async () => {
     const f = await seedDoneSelfApproved();
     await db.update(issues).set({

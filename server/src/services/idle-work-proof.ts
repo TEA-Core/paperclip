@@ -128,7 +128,11 @@ export function passiveBoardRecovery(alias: string): string {
         AND recovery_source.checkout_run_id IS NULL AND recovery_source.execution_run_id IS NULL
         AND recovery_source.conversation_agent_id IS NULL
         AND recovery_source.monitor_next_check_at IS NULL AND recovery_source.monitor_wake_requested_at IS NULL
-        AND (recovery_source.execution_state IS NULL OR recovery_source.execution_state->>'status' = 'idle')
+        AND (recovery_source.execution_state IS NULL
+          OR (jsonb_typeof(recovery_source.execution_state) = 'object'
+            AND recovery_source.execution_state ? 'deliveredByAgentIds'
+            AND recovery_source.execution_state - 'deliveredByAgentIds' = '{}'::jsonb)
+          OR recovery_source.execution_state->>'status' = 'idle')
         AND COALESCE(recovery_source.execution_policy->'monitor', 'null'::jsonb) = 'null'::jsonb)`;
 }
 

@@ -16,6 +16,7 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { Link } from "@/lib/router";
 import {
   deriveOriginatingActor,
+  isEmptyExecutionState,
   readProviderRateLimits,
   summarizeProviderRateLimits,
   isArtifactReviewDocumentKey,
@@ -1134,7 +1135,7 @@ export function IssueProperties({
     if (issue.executionState?.status === "changes_requested" && issue.executionState.currentStageType) {
       return issue.executionState.currentStageType;
     }
-    if (issue.executionState) return null;
+    if (!isEmptyExecutionState(issue.executionState)) return null;
     if (reviewerValues.length > 0) return "review";
     if (approverValues.length > 0) return "approval";
     return null;

@@ -14,7 +14,7 @@ import type {
   IssueExecutionState,
   IssueMonitorScheduledBy,
 } from "@paperclipai/shared";
-import { gitCommitShaSchema, issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
+import { gitCommitShaSchema, isEmptyExecutionState, issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
 import { conflict, unprocessable, type HttpError } from "../errors.js";
 import { latestDecisionPerStage, resolveDeliverySelfApprovalPrincipals, resolveSelfApprovalPrincipals } from "./approval-status-reconciler.js";
 import { resolveCallerSeat, seatAuthorityNextAction } from "./seat-authority-refusal.js";
@@ -1719,7 +1719,7 @@ export function executionStateWithSameRequestSkips(
 ): unknown {
   const skipped = skippedStageIdsFromExecutionState(patchState);
   if (skipped.length === 0) return storedState;
-  if (storedState == null || typeof storedState !== "object" || Array.isArray(storedState)) {
+  if (isEmptyExecutionState(storedState) || typeof storedState !== "object" || Array.isArray(storedState)) {
     return patchState;
   }
   return {

@@ -4723,6 +4723,90 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(JSON.stringify(stored?.executionPolicy)).toContain(reviewerId);
     });
 
+    it.each(["delivery-only reset", "live ladder"])("checks a record-only close that rewrites a required review on a %s", async (stateKind) => {
+      const seeded = await seedReopenedSelfReviewCard("PARTSKIP");
+      const reviewerId = await insertAgent(seeded.companyId, "RequiredReviewer");
+      const reassignedAgentId = await insertAgent(seeded.companyId, "ReassignedWorker");
+      const trustedStage = {
+        id: seeded.stageId,
+        type: "review" as const,
+        participants: [{ type: "agent" as const, agentId: seeded.agentId }],
+      };
+      const requiredStage = {
+        id: randomUUID(),
+        type: "review" as const,
+        participants: [{ type: "agent" as const, agentId: reviewerId }],
+      };
+      const policy = normalizeIssueExecutionPolicy({ stages: [trustedStage, requiredStage] });
+      const executionState = stateKind === "delivery-only reset"
+        ? { deliveredByAgentIds: [seeded.agentId] }
+        : {
+            status: "idle",
+            currentStageId: null,
+            currentStageIndex: null,
+            currentStageType: null,
+            currentParticipant: null,
+            returnAssignee: { type: "agent", agentId: seeded.agentId, userId: null },
+            completedStageIds: [],
+            skippedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          };
+      await db.update(issues).set({
+        executionPolicy: policy as unknown as Record<string, unknown>,
+        executionState,
+      }).where(eq(issues.id, seeded.issueId));
+      if (stateKind === "live ladder") {
+        await db.insert(issueExecutionDecisions).values({
+          companyId: seeded.companyId,
+          issueId: seeded.issueId,
+          stageId: requiredStage.id,
+          stageType: requiredStage.type,
+          actorAgentId: reviewerId,
+          actorUserId: null,
+          outcome: "approved",
+          body: "Approved the previous delivery head.",
+          deliveredHeadSha: "a".repeat(40),
+        });
+        mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+        mockResolveSecretValue.mockResolvedValue("test-token");
+        mockGhFetch.mockImplementation(async (url: string) =>
+          url.includes("/git/ref/heads/")
+            ? new Response(JSON.stringify({ object: { sha: "b".repeat(40) } }), { status: 200 })
+            : new Response(JSON.stringify({}), { status: 404 }));
+      }
+      currentActor = agentActor(seeded.companyId, seeded.agentId, seeded.runId);
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          assigneeAgentId: reassignedAgentId,
+          executionPolicy: {
+            stages: [trustedStage, { ...requiredStage, participants: trustedStage.participants }],
+          },
+          comment: "Record-only close after reset.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      if (stateKind === "live ladder") {
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+      } else {
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.code).toBe("done_transition_missing_delivery");
+        expect(res.body.details.mechanism).toBe("C");
+      }
+      const [stored] = await db
+        .select({ status: issues.status, executionState: issues.executionState })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      if (stateKind === "live ladder") {
+        expect(stored?.status).toBe("done");
+      } else {
+        expect(stored).toEqual({ status: "in_progress", executionState });
+      }
+    });
+
     it("refuses a done close that rewrites an approval stage to a self-review", async () => {
       const seeded = await seedIssue("RTYP");
       const approverId = await insertAgent(seeded.companyId, "Approver");

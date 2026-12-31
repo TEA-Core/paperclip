@@ -1034,6 +1034,22 @@ export interface IssueExecutionState {
   childCarrierClaim?: unknown;
 }
 
+/**
+ * True when an execution state carries no live execution information: the
+ * state is absent, or it holds only the persistent delivery history
+ * (`deliveredByAgentIds`). A reset clears the state but preserves that
+ * history, so the stored row is `{ deliveredByAgentIds: [...] }` rather than
+ * NULL; every reader that tests for an empty/reset state must treat that
+ * shape as empty. The delivery history itself stays readable through the
+ * state for the self-approval guard.
+ */
+export function isEmptyExecutionState(state: unknown): boolean {
+  if (state == null) return true;
+  if (typeof state !== "object" || Array.isArray(state)) return false;
+  const keys = Object.keys(state);
+  return keys.length === 1 && keys[0] === "deliveredByAgentIds";
+}
+
 export interface IssueExecutionDecision {
   id: string;
   companyId: string;
