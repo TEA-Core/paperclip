@@ -3224,6 +3224,10 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
         if (plan.branchListThrows) throw new Error("socket hang up");
         const status = plan.branchListStatus ?? 200;
         if (status !== 200) return createMockResponse({ message: "pull request list failed" }, false, status);
+        const query = new URL(url).searchParams;
+        if (query.get("state") !== "closed" || query.get("head") !== `${OWNER}:${BRANCH}`) {
+          return createMockResponse([], true, 200);
+        }
         return createMockResponse((plan.otherPullRequests ?? []).map((pr) => ({
           number: pr.number,
           state: "closed",
@@ -3582,6 +3586,69 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
       ok: false, reason: "delivery_head_unreadable",
     });
+  });
+
+  it("accepts when another PR from a different branch merged at another head", async () => {
+    serveGitHub({
+      branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD,
+      otherPullRequests: [{ number: PR_NUMBER + 1, headSha: OTHER_HEAD, merged: true, headRef: "other-branch" }],
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: true, source: "final_delivery", headSha: APPROVED_HEAD,
+      owner: OWNER, repo: REPO, branch: BRANCH, pullRequestNumber: PR_NUMBER,
+    });
+  });
+
+  it("refuses when the list of other PRs from the same branch fills a whole page", async () => {
+    serveGitHub({
+      branchStatus: 404, prMerged: true, prHeadSha: APPROVED_HEAD,
+      otherPullRequests: Array.from({ length: 100 }, (_, i) => ({ number: 500 + i, headSha: OTHER_HEAD, merged: false })),
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
+  });
+
+  it.each([
+    ["the delivery branch read", "branch"],
+    ["the other pull requests list read", "list"],
+    ["the branch deletion confirmation read", "confirmation"],
+  ])("bounds %s by the closing-head deadline", async (_label, stage) => {
+    const previous = closingHeadTiming.timeoutMs;
+    closingHeadTiming.timeoutMs = 50;
+    try {
+      let branchReads = 0;
+      mockGhFetch.mockImplementation(async (url: string, init?: { signal?: AbortSignal }) => {
+        const hang = async () => {
+          const aborted = Promise.withResolvers<never>();
+          init?.signal?.addEventListener("abort", () => aborted.reject(new Error("aborted")), { once: true });
+          await aborted.promise;
+          throw new Error("unreachable");
+        };
+        if (url.includes("/git/ref/heads/")) {
+          branchReads += 1;
+          if (stage === "branch" || (stage === "confirmation" && branchReads > 1)) return hang();
+          return createMockResponse({ message: "Not Found" }, false, 404);
+        }
+        if (url.includes("/pulls?")) {
+          if (stage === "list") return hang();
+          return createMockResponse([], true, 200);
+        }
+        return createMockResponse({
+          state: "closed", draft: false, merged: true,
+          head: { sha: APPROVED_HEAD, ref: BRANCH, repo: { full_name: `${OWNER}/${REPO}` } },
+          merge_commit_sha: "c".repeat(40), base: { ref: "main" },
+        }, true, 200);
+      });
+
+      await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+        ok: false, reason: "delivery_head_unreadable",
+      });
+    } finally {
+      closingHeadTiming.timeoutMs = previous;
+    }
   });
 
   it("bounds the closing-head GitHub reads by a deadline instead of hanging", async () => {
