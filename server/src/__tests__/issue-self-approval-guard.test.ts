@@ -1,3 +1,4 @@
+import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -35,6 +36,20 @@ vi.mock("../services/github-credential.js", async (original) => {
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
+const routeContext = new AsyncLocalStorage<boolean>();
+const pendingRoutePromises = new Set<number>();
+const routeWork = createHook({
+  init(id, type) {
+    if (type === "PROMISE" && routeContext.getStore()) pendingRoutePromises.add(id);
+  },
+  promiseResolve(id) {
+    pendingRoutePromises.delete(id);
+  },
+  destroy(id) {
+    pendingRoutePromises.delete(id);
+  },
+});
+
 type Db = ReturnType<typeof createDb>;
 const HEAD = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
 const OTHER_HEAD = "a".repeat(40);
@@ -42,7 +57,7 @@ const OTHER_HEAD = "a".repeat(40);
 function createApp(db: Db, actor: Express.Request["actor"]) {
   const app = express();
   app.use(express.json());
-  app.use((req, _res, next) => { req.actor = actor; next(); });
+  app.use((req, _res, next) => { req.actor = actor; routeContext.run(true, next); });
   app.use("/api", issueRoutes(db, {} as never));
   app.use(errorHandler);
   return app;
@@ -67,38 +82,21 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-self-approval-guard-");
     db = createDb(tempDb.connectionString);
+    routeWork.enable();
   }, 20_000);
 
   afterEach(async () => {
-    // The PATCH and comment routes merge their wakes in a fire-and-forget
-    // `void (async () => { ... })()` after the response: its read prologue
-    // (dependency readiness, terminal-issue cleanup, wake merging) runs
-    // before `heartbeat.wakeup` registers anything `drainActiveRunExecutions`
-    // can await, so a drain alone can return while that work still holds or
-    // waits on table locks, and the TRUNCATE below then deadlocks with it or
-    // leaves its later queries writing into truncated tables (unhandled
-    // rejection after every test passed). Wait until the drain is empty and
-    // no other backend on this database has an active query, twice in a row,
-    // before truncating.
-    const activeQueries = async () => {
-      const rows = await db.execute(sql`SELECT count(*)::int AS active FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND pid <> pg_backend_pid()`);
-      return (rows as unknown as Array<{ active: number }>)[0]?.active ?? 0;
-    };
-    const deadline = Date.now() + 15_000;
-    for (;;) {
-      await heartbeatService(db).drainActiveRunExecutions();
-      if (await activeQueries() === 0) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        await heartbeatService(db).drainActiveRunExecutions();
-        if (await activeQueries() === 0) break;
-      }
-      if (Date.now() > deadline) throw new Error("background route work did not settle before cleanup");
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+    await vi.waitFor(() => {
+      expect(pendingRoutePromises.size).toBe(0);
+    }, { timeout: 5_000 });
+    await heartbeatService(db).drainActiveRunExecutions();
     await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
   });
 
-  afterAll(async () => { await tempDb?.cleanup(); });
+  afterAll(async () => {
+    routeWork.disable();
+    await tempDb?.cleanup();
+  });
 
   async function seedPending() {
     const [company] = await db.insert(companies).values({
