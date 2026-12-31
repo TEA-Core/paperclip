@@ -70,7 +70,31 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
   }, 20_000);
 
   afterEach(async () => {
-    await heartbeatService(db).drainActiveRunExecutions();
+    // The PATCH and comment routes merge their wakes in a fire-and-forget
+    // `void (async () => { ... })()` after the response: its read prologue
+    // (dependency readiness, terminal-issue cleanup, wake merging) runs
+    // before `heartbeat.wakeup` registers anything `drainActiveRunExecutions`
+    // can await, so a drain alone can return while that work still holds or
+    // waits on table locks, and the TRUNCATE below then deadlocks with it or
+    // leaves its later queries writing into truncated tables (unhandled
+    // rejection after every test passed). Wait until the drain is empty and
+    // no other backend on this database has an active query, twice in a row,
+    // before truncating.
+    const activeQueries = async () => {
+      const rows = await db.execute(sql`SELECT count(*)::int AS active FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND pid <> pg_backend_pid()`);
+      return (rows as unknown as Array<{ active: number }>)[0]?.active ?? 0;
+    };
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      await heartbeatService(db).drainActiveRunExecutions();
+      if (await activeQueries() === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await heartbeatService(db).drainActiveRunExecutions();
+        if (await activeQueries() === 0) break;
+      }
+      if (Date.now() > deadline) throw new Error("background route work did not settle before cleanup");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
   });
 
@@ -86,7 +110,11 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     });
     const mkAgent = async () => (await db.insert(agents).values({
       companyId: company!.id, name: `A${randomUUID().slice(0, 6)}`, role: "engineer",
-      adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      adapterType: "process", adapterConfig: {},
+      // Isolate the guard assertions from assignment wakes: a wake the route
+      // fires after its response would otherwise dispatch a real run whose
+      // writes race the next test's seed and the afterEach cleanup.
+      runtimeConfig: { heartbeat: { wakeOnDemand: false } }, permissions: {},
     }).returning())[0]!;
     const coder = await mkAgent();
     const reviewer = await mkAgent();
@@ -285,6 +313,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
       .post(`/api/issues/${f.issue.id}/merge-arming/approve-head`)
       .send({ approvedHeadSha: HEAD, headSha: OTHER_HEAD, reason: "delta reviewed" });
     expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(JSON.stringify(res.body)).toMatch(/self-approval principal|delivery author/i);
   });
 
 });
