@@ -1,4 +1,3 @@
-import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -36,20 +35,6 @@ vi.mock("../services/github-credential.js", async (original) => {
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-const routeContext = new AsyncLocalStorage<boolean>();
-const pendingRoutePromises = new Set<number>();
-const routeWork = createHook({
-  init(id, type) {
-    if (type === "PROMISE" && routeContext.getStore()) pendingRoutePromises.add(id);
-  },
-  promiseResolve(id) {
-    pendingRoutePromises.delete(id);
-  },
-  destroy(id) {
-    pendingRoutePromises.delete(id);
-  },
-});
-
 type Db = ReturnType<typeof createDb>;
 const HEAD = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
 const OTHER_HEAD = "a".repeat(40);
@@ -57,7 +42,7 @@ const OTHER_HEAD = "a".repeat(40);
 function createApp(db: Db, actor: Express.Request["actor"]) {
   const app = express();
   app.use(express.json());
-  app.use((req, _res, next) => { req.actor = actor; routeContext.run(true, next); });
+  app.use((req, _res, next) => { req.actor = actor; next(); });
   app.use("/api", issueRoutes(db, {} as never));
   app.use(errorHandler);
   return app;
@@ -82,21 +67,29 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-self-approval-guard-");
     db = createDb(tempDb.connectionString);
-    routeWork.enable();
   }, 20_000);
 
   afterEach(async () => {
-    await vi.waitFor(() => {
-      expect(pendingRoutePromises.size).toBe(0);
+    const quietPeriodMs = 250;
+    const waitStartedAt = Date.now();
+    await vi.waitFor(async () => {
+      const [activity] = await db.execute<{ quiet: boolean }>(sql`
+        SELECT NOT EXISTS (
+          SELECT 1 FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND backend_type = 'client backend'
+            AND pid <> pg_backend_pid()
+            AND (state <> 'idle' OR state_change > clock_timestamp() - ${quietPeriodMs} * interval '1 millisecond')
+        ) AS quiet
+      `);
+      expect(Date.now() - waitStartedAt).toBeGreaterThanOrEqual(quietPeriodMs);
+      expect(activity?.quiet).toBe(true);
     }, { timeout: 5_000 });
     await heartbeatService(db).drainActiveRunExecutions();
     await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
   });
 
-  afterAll(async () => {
-    routeWork.disable();
-    await tempDb?.cleanup();
-  });
+  afterAll(async () => { await tempDb?.cleanup(); });
 
   async function seedPending() {
     const [company] = await db.insert(companies).values({
