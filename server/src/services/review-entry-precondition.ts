@@ -9,7 +9,7 @@ import {
   issueDeliveryReceipts, issueDocuments, issueExecutionDecisions, issueReviewEntryReceipts,
   issues, projects, projectWorkspaces, workspaceOperations, workspaceRuntimeServices, type Db,
 } from "@paperclipai/db";
-import type { UpdateIssue } from "@paperclipai/shared";
+import { isEmptyExecutionState, type UpdateIssue } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { resolveManagedProjectWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { readNoRepositoryReviewEntryRecord, unpaidLandingDebt, type NoRepositoryLandingRecord } from "./done-transition-guard.js";
@@ -78,7 +78,7 @@ export function assertReviewEntryRequest(body: Record<string, unknown>) {
   }
 }
 
-function assertSubject(issue: Subject, expected: ReviewEntryPrecondition, actor: ReviewEntryActor) {
+export function assertSubject(issue: Subject, expected: ReviewEntryPrecondition, actor: ReviewEntryActor) {
   if (issue.statusVersion !== expected.expectedStatusVersion ||
       issue.executionWorkspaceId !== expected.expectedExecutionWorkspaceId ||
       !isDeepStrictEqual(issue.executionPolicy, expected.expectedExecutionPolicy) ||
@@ -95,7 +95,7 @@ function assertSubject(issue: Subject, expected: ReviewEntryPrecondition, actor:
     fail("precondition_failed", "First entry requires an open issue already classified record_only.");
   }
   const state = issue.executionState;
-  if (state !== null && (state.status !== "idle" || Object.entries(state).some(([key, value]) =>
+  if (state !== null && !isEmptyExecutionState(state) && (state.status !== "idle" || Object.entries(state).some(([key, value]) =>
     !["status", "completedStageIds", "skippedStageIds", "changesRequestedCount"].includes(key) && value != null) ||
     (Array.isArray(state.completedStageIds) && state.completedStageIds.length > 0) ||
     (Array.isArray(state.skippedStageIds) && state.skippedStageIds.length > 0) ||

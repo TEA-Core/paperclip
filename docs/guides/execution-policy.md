@@ -71,6 +71,14 @@ recognizes them. A state with that sole key is equivalent to absent state for
 review availability and background scheduling and recovery. An empty object
 does not qualify as a reset.
 
+When a stage seats its reviewer or approver, an agent on that delivery list
+(or recorded as the delivery author) is skipped, like the return assignee: it
+cannot approve its own delivery, so seating it would strand the stage. When
+no configured participant remains, the write fails with a `422` naming the
+exclusion instead of seating a reviewer whose approval would be refused. A
+delivery-history-only state also counts as never entered for conditional
+first review entry.
+
 ### Execution Decisions (table: `issue_execution_decisions`)
 
 An audit trail of every review/approval action:

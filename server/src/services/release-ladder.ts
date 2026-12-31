@@ -99,7 +99,9 @@ function loadDecisions(conn: Db, row: CandidateRow) {
 
 function workAuthors(row: CandidateRow, policy: Record<string, unknown>, state: Record<string, unknown>) {
   const authors = resolveDeliverySelfApprovalPrincipals(policy, state, row.createdByAgentId ?? null);
-  // The card's creator is an author too, whether an agent or a user.
+  // The card's creator user is an author too. A creator agent counts only as
+  // the fallback inside resolveDeliverySelfApprovalPrincipals, when no return
+  // assignee, delivery author, or recorded deliverer is on the card.
   if (row.createdByUserId) authors.userIds.add(row.createdByUserId);
   return authors;
 }
