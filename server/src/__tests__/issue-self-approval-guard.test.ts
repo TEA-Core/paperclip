@@ -243,7 +243,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     expect(JSON.stringify(res.body)).toMatch(/self-approval principal|delivery author/i);
   });
 
-  it("board reset keeps only the delivery history, and the deliverer is still refused after re-delivery to review", async () => {
+  it("board reset keeps only the delivery history and refuses to reseat a prior deliverer", async () => {
     const f = await seedPending();
     await db.update(issues).set({
       executionState: {
@@ -261,18 +261,19 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     const [resetRow] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
     expect(resetRow!.executionState).toEqual({ deliveredByAgentIds: [f.reviewer.id] });
 
-    // Board hands the card back to the implementer, then returns it to
-    // review; the same reviewer is seated again and the preserved history
-    // still refuses their approval.
+    // Board hands the card back to the implementer, then tries to return it
+    // to review with the prior deliverer as the sole configured reviewer.
     const reassign = await request(board).patch(`/api/issues/${f.issue.id}`).send({ assigneeAgentId: f.coder.id });
     expect(reassign.status, JSON.stringify(reassign.body)).toBe(200);
     const back = await request(board).patch(`/api/issues/${f.issue.id}`).send({ status: "in_review" });
-    expect(back.status, JSON.stringify(back.body)).toBe(200);
-    const res = await request(createApp(db, agentActor(f.company.id, f.reviewer.id, f.reviewerRun.id)))
-      .patch(`/api/issues/${f.issue.id}`)
-      .send({ status: "done", comment: "kind: review\ndecision: approved\nShip it." });
-    expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(JSON.stringify(res.body)).toMatch(/own delivery|another reviewer/i);
+    expect(back.status, JSON.stringify(back.body)).toBe(422);
+    expect(back.body.error).toMatch(/no eligible review participant.*agent that delivered/i);
+    const [stored] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
+    expect(stored).toMatchObject({
+      status: "in_progress",
+      assigneeAgentId: f.coder.id,
+    });
+    expect(stored!.executionState).toEqual({ deliveredByAgentIds: [f.reviewer.id] });
     expect(await decisions(f.issue.id)).toEqual([]);
   });
 
