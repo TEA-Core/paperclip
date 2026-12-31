@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
 import {
   agents,
   companies,
@@ -69,27 +69,14 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
     db = createDb(tempDb.connectionString);
   }, 20_000);
 
-  afterEach(async () => {
-    const quietPeriodMs = 250;
-    const waitStartedAt = Date.now();
-    await vi.waitFor(async () => {
-      const [activity] = await db.execute<{ quiet: boolean }>(sql`
-        SELECT NOT EXISTS (
-          SELECT 1 FROM pg_stat_activity
-          WHERE datname = current_database()
-            AND backend_type = 'client backend'
-            AND pid <> pg_backend_pid()
-            AND (state <> 'idle' OR state_change > clock_timestamp() - ${quietPeriodMs} * interval '1 millisecond')
-        ) AS quiet
-      `);
-      expect(Date.now() - waitStartedAt).toBeGreaterThanOrEqual(quietPeriodMs);
-      expect(activity?.quiet).toBe(true);
-    }, { timeout: 5_000 });
-    await heartbeatService(db).drainActiveRunExecutions();
-    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+  afterAll(async () => {
+    if (!tempDb) return;
+    try {
+      await heartbeatService(db).drainActiveRunExecutions();
+    } finally {
+      await tempDb.cleanup();
+    }
   });
-
-  afterAll(async () => { await tempDb?.cleanup(); });
 
   async function seedPending() {
     const [company] = await db.insert(companies).values({
@@ -104,7 +91,7 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
       adapterType: "process", adapterConfig: {},
       // Isolate the guard assertions from assignment wakes: a wake the route
       // fires after its response would otherwise dispatch a real run whose
-      // writes race the next test's seed and the afterEach cleanup.
+      // writes can race database shutdown.
       runtimeConfig: { heartbeat: { wakeOnDemand: false } }, permissions: {},
     }).returning())[0]!;
     const coder = await mkAgent();
