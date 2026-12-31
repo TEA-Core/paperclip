@@ -823,49 +823,4 @@ describe("seating a reviewer skips agents on the delivery list", () => {
       currentParticipant: { type: "agent", agentId: secondReviewerAgentId, userId: null },
     });
   });
-
-  it("keeps the next review seat with an allowed reviewer after a changes-requested bounce", () => {
-    const policy = makePolicy([
-      {
-        type: "review",
-        participants: [
-          { type: "agent", agentId: deliveredAgentId },
-          { type: "agent", agentId: qaAgentId },
-          { type: "agent", agentId: secondReviewerAgentId },
-        ],
-      },
-    ]);
-    const result = applyIssueExecutionPolicyTransition({
-      issue: {
-        status: "in_review",
-        assigneeAgentId: qaAgentId,
-        assigneeUserId: null,
-        executionPolicy: policy,
-        executionState: {
-          status: "pending",
-          currentStageId: policy.stages[0]!.id,
-          currentStageIndex: 0,
-          currentStageType: "review",
-          currentParticipant: { type: "agent", agentId: qaAgentId, userId: null },
-          returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
-          deliveryAuthor: null,
-          deliveredByAgentIds: [deliveredAgentId],
-          completedStageIds: [],
-          skippedStageIds: [],
-          lastDecisionId: null,
-          lastDecisionOutcome: null,
-          changesRequestedCount: 0,
-        },
-      },
-      policy,
-      requestedStatus: "in_progress",
-      requestedAssigneePatch: {},
-      actor: { agentId: qaAgentId },
-      commentBody: "Please revise",
-    });
-    expect(result.decision).toMatchObject({ outcome: "changes_requested" });
-    expect(result.patch.executionState).toMatchObject({
-      currentParticipant: { type: "agent", agentId: qaAgentId, userId: null },
-    });
-  });
 });

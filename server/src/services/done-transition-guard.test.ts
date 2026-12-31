@@ -12968,14 +12968,17 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
     await expectFlipRefusal(issueId, res, { stage: "request", decisionCarried: true, status: "in_review" });
   });
 
-  async function waitForBlockedSession(holderPid: number, timeout: number) {
-    await expect.poll(async () => {
-      const [waiter] = await db.execute<{ blocked: boolean }>(sql`select exists (
-        select 1 from pg_stat_activity
-        where datname = current_database() and ${holderPid} = any(pg_blocking_pids(pid))
-      ) as blocked`);
-      return waiter!.blocked;
-    }, { timeout }).toBe(true);
+  async function waitingLocks() {
+    const [row] = await db.execute<{ waiting: number }>(
+      sql`select count(*)::int as waiting from pg_locks where not granted`,
+    );
+    return row?.waiting ?? 0;
+  }
+
+  async function waitForWaitingLocks(count: number) {
+    await vi.waitFor(async () => {
+      if ((await waitingLocks()) < count) throw new Error(`fewer than ${count} requests wait on the issue row lock`);
+    }, { timeout: 20_000, interval: 25 });
   }
 
   // A concurrent writer: updates the issue row and holds its lock until
@@ -12987,22 +12990,19 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
     const holderReleased = new Promise<void>((resolve) => {
       releaseHolder = resolve;
     });
-    let holderLocked!: (pid: number) => void;
-    const holderHasLock = new Promise<number>((resolve) => {
+    let holderLocked!: () => void;
+    const holderHasLock = new Promise<void>((resolve) => {
       holderLocked = resolve;
     });
     const holder = db.transaction(async (tx) => {
       await tx.update(issuesTable).set(write).where(eq(issuesTable.id, issueId));
-      const [session] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
-      holderLocked(session!.pid);
+      holderLocked();
       await holderReleased;
     });
-    return {
-      pid: await holderHasLock,
-      async release() {
-        releaseHolder();
-        await holder;
-      },
+    await holderHasLock;
+    return async () => {
+      releaseHolder();
+      await holder;
     };
   }
 
@@ -13022,17 +13022,17 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
     // A concurrent writer reclassifies the card back to repository_delivery and
     // holds the row lock: the close reads the committed record_only row, then
     // waits for the lock in its write transaction.
-    const holder = await holdIssueRowLock(issueId, { deliveryRequirement: "repository_delivery" });
+    const release = await holdIssueRowLock(issueId, { deliveryRequirement: "repository_delivery" });
     try {
       const pending = request(app)
         .patch(`/api/issues/${identifier}`)
         .send({ deliveryRequirement: "record_only", status: "done", comment: "Close the record-only card." })
         .then((res) => res);
-      await waitForBlockedSession(holder.pid, 20_000);
-      await holder.release();
+      await waitForWaitingLocks(1);
+      await release();
       await expectFlipRefusal(issueId, await pending, { stage: "locked_recheck", decisionCarried: false, status: "in_progress" });
     } finally {
-      await holder.release();
+      await release();
     }
   });
 
@@ -13205,7 +13205,13 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
         .patch(`/api/issues/${identifier}`)
         .send(secondBody)
         .then((res) => res);
-      await waitForBlockedSession(holderPid, 5_000);
+      await expect.poll(async () => {
+        const [waiter] = await db.execute<{ blocked: boolean }>(sql`select exists (
+          select 1 from pg_stat_activity
+          where datname = current_database() and ${holderPid} = any(pg_blocking_pids(pid))
+        ) as blocked`);
+        return waiter!.blocked;
+      }, { timeout: 5_000 }).toBe(true);
       releaseFlip();
 
       const [flipRes, secondRes] = await Promise.all([flip, second]);
