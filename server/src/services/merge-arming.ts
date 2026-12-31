@@ -2748,9 +2748,9 @@ export async function verifyMergedPullRequestOnBaseBranch(
  * `baseRef` (a null `baseRef` does not fall back to the project default); with
  * no such row `resolveIssueRepoContext` falls through to the project workspace
  * `defaultRef ?? repoRef`. A PR merged onto a side branch must not satisfy such
- * a delivery, because nothing live backs it. Null when the card records no
- * base: the caller then refuses, it never falls back to the live PR base.
- * Ordinary bindings are not pinned.
+ * a delivery, because nothing live backs it. Returns null when the recorded
+ * ref cannot identify a base branch. The merged-only delivery check refuses
+ * in that case. Ordinary bindings are not pinned.
  */
 export async function resolveCardDeliveryBaseRef(
   db: Db,
@@ -5192,8 +5192,6 @@ async function readCardFinalDeliveryMergedHead(
   ) return null;
   const headSha = readFullSha(delivery.headSha);
   if (!headSha || readFullSha(read.live.headSha) !== headSha) return null;
-  // The certified PR must have merged into the card's recorded delivery base;
-  // a card that records no base keeps the previous behaviour.
   const deliveryBase = await resolveCardDeliveryBaseRef(db, issue.companyId, issue.id);
   if (deliveryBase && read.live.baseRef !== deliveryBase) return null;
   const certifiedMergedAtMs = read.live.mergedAt ? Date.parse(read.live.mergedAt) : Number.NaN;
