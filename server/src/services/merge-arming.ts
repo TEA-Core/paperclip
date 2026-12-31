@@ -5203,7 +5203,9 @@ async function readCardFinalDeliveryMergedHead(
   const otherMerged = await laterBranchPullRequestMergedAtUncertifiedHead(
     read.token, branch, delivery.number, headSha, certifiedMergedAtMs, signal,
   );
-  if (otherMerged !== false) return null;
+  if (signal.aborted || otherMerged !== false) return null;
+  const finalRef = await fetchBranchHeadShaOnce(read.token, branch.owner, branch.repo, branch.branch, signal);
+  if (signal.aborted || finalRef.ok || finalRef.status !== 404) return null;
   return { ok: true, source: "final_delivery", ...branch, headSha, pullRequestNumber: delivery.number };
 }
 

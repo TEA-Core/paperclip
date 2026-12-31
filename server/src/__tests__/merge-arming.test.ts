@@ -3214,7 +3214,6 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     prServedNumber?: number;
     prBaseRef?: string;
     branchListStatus?: number;
-    branchListThrows?: boolean;
     branchListLink?: string;
     /** Other closed PRs of the delivery branch served by the pulls list. */
     otherPullRequests?: Array<{ number: number; headSha: string; merged: boolean; headRef?: string; mergedAt?: string }>;
@@ -3224,7 +3223,6 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     let branchReads = 0;
     mockGhFetch.mockImplementation(async (url: string) => {
       if (url.includes("/pulls?")) {
-        if (plan.branchListThrows) throw new Error("socket hang up");
         const status = plan.branchListStatus ?? 200;
         if (status !== 200) return createMockResponse({ message: "pull request list failed" }, false, status);
         const query = new URL(url).searchParams;
@@ -3313,6 +3311,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
       [`/repos/${OWNER.toLowerCase()}/${REPO.toUpperCase()}/pulls/${PR_NUMBER}`, `Bearer ${GITHUB_TOKEN}`],
       [`/repos/${OWNER}/${REPO}/git/ref/heads/${BRANCH}`, `Bearer ${GITHUB_TOKEN}`],
       [`/repos/${OWNER}/${REPO}/pulls`, `Bearer ${GITHUB_TOKEN}`],
+      [`/repos/${OWNER}/${REPO}/git/ref/heads/${BRANCH}`, `Bearer ${GITHUB_TOKEN}`],
     ]);
   });
 
@@ -3562,6 +3561,23 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     await expect(readCardClosingHead(db, issueArg())).resolves.toMatchObject(
       ok ? { ok: true, source: "final_delivery", headSha: APPROVED_HEAD } : { ok: false, reason: "delivery_head_unreadable" },
     );
+  });
+
+  it("refuses when the branch is recreated during the closed PR history read", async () => {
+    serveGitHub({});
+    const serveRead = mockGhFetch.getMockImplementation()!;
+    let recreated = false;
+    mockGhFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/pulls?")) recreated = true;
+      if (recreated && url.includes("/git/ref/heads/")) {
+        return Response.json({ object: { sha: OTHER_HEAD } });
+      }
+      return serveRead(url);
+    });
+
+    await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
+      ok: false, reason: "delivery_head_unreadable",
+    });
   });
 
   it("refuses a later merge that deletes the branch before its absence is confirmed", async () => {
