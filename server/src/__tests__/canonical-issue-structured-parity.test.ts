@@ -6,6 +6,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import {
   activityLog,
   agentApiKeys,
+  agentRuntimeState,
+  agentTaskSessions,
   agentWakeupRequests,
   agents,
   authUsers,
@@ -112,6 +114,7 @@ describeEmbeddedPostgres(
       await db.delete(issueRelations);
       await db.delete(issueLabels);
       await db.delete(issueCreateIdempotencyKeys);
+      await db.delete(agentTaskSessions);
       await db.delete(heartbeatRunEvents);
       await db.delete(heartbeatRuns);
       await db.delete(agentWakeupRequests);
@@ -120,6 +123,7 @@ describeEmbeddedPostgres(
       await db.delete(channels);
       await db.delete(companySchemas);
       await db.delete(agentApiKeys);
+      await db.delete(agentRuntimeState);
       await db.delete(agents);
       await db.delete(companyMemberships);
       await db.delete(companies);
@@ -568,7 +572,10 @@ describeEmbeddedPostgres(
       ]);
 
       // 3. Board human actor remains allowed to manually close a task without the result schema block,
-      // and follow-up agent edits (comments / kvLabels) on the already-closed task keep working
+      // and follow-up agent edits (comments / kvLabels) on the already-closed task keep working.
+      // Create wakes the assignee (default status is todo, not backlog). That claim
+      // changes issue status under the close and the lock re-check returns 409
+      // review_stall_policy_changed. Finish the wake before the board close.
       const boardCloseTask = await request(app)
         .post(`/api/companies/${companyId}/issues`)
         .set("x-test-user-id", ownerUserId)
@@ -578,6 +585,8 @@ describeEmbeddedPostgres(
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);
+      await heartbeatService(db).drainActiveRunExecutions();
+      expect(getTaskDrainStatus()).toMatchObject({ activeRuns: 0, pendingWakes: 0, quiescent: true });
       const boardClosed = await request(app)
         .patch(`/api/issues/${boardCloseTask.body.id}`)
         .set("x-test-user-id", ownerUserId)
