@@ -814,15 +814,11 @@ describe("issue execution policy transitions", () => {
     });
   });
 
-  it("arms a sole-participant review from a stale idle state with no return-to instead of auto-skipping it", () => {
-    // The card's assignee is the review stage's only participant, and a
-    // leftover idle state carries returnAssignee null. The return-to fallback
-    // must not exclude that participant or auto-skip the stage, so the card
-    // still goes through review instead of completing with no reviewer.
+  it("refuses to seat the deliverer as sole reviewer from a stale idle state with no return-to", () => {
     const policy = makePolicy([
       { type: "review", participants: [{ type: "agent", agentId: coderAgentId }] },
     ]);
-    const result = applyIssueExecutionPolicyTransition({
+    expect(() => applyIssueExecutionPolicyTransition({
       issue: {
         status: "in_progress",
         assigneeAgentId: coderAgentId,
@@ -848,15 +844,7 @@ describe("issue execution policy transitions", () => {
       requestedAssigneePatch: {},
       actor: { agentId: coderAgentId },
       commentBody: "Implemented the feature",
-    });
-
-    expect(result.patch.status).toBe("in_review");
-    expect(result.patch.executionState).toMatchObject({
-      status: "pending",
-      currentStageId: policy.stages[0].id,
-      currentParticipant: { type: "agent", agentId: coderAgentId },
-    });
-    expect(result.decision).toBeUndefined();
+    })).toThrow(/No eligible review participant.*any agent that delivered/);
   });
 
   describe("happy path: executor → review → approval → done", () => {

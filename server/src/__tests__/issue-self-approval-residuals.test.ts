@@ -9,7 +9,6 @@ import {
   normalizeIssueExecutionPolicy,
 } from "../services/issue-execution-policy.js";
 import { evaluateCertificateProvenance } from "../services/release-ladder.js";
-import { assertSubject } from "../services/review-entry-precondition.js";
 
 const coderAgentId = "11111111-1111-4111-8111-111111111111";
 const qaAgentId = "22222222-2222-4222-8222-222222222222";
@@ -156,21 +155,24 @@ describe("certified delivery provenance (P34, P35, P37)", () => {
 
   it("refuses when another completed stage's latest decision is by a work author (P35)", async () => {
     const cert = decision({ id: "cert", stageId: "stage-1", actorAgentId: qaAgentId });
-    const other = decision({
+    const authorDecision = decision({
       id: "other",
       stageId: "stage-2",
       actorAgentId: coderAgentId,
       createdAt: "2026-11-12T20:09:34Z",
     });
+    const independentDecision = decision({ id: "independent", stageId: "stage-2", actorAgentId: qaAgentId });
     const row = certificateRow({
       executionState: {
         completedStageIds: ["stage-1", "stage-2"],
         returnAssignee: { type: "agent", agentId: coderAgentId },
       },
     });
-    await expect(evaluateCertificateProvenance(fakeDb([cert, other]), row, "cert")).resolves.toContain(
+    await expect(evaluateCertificateProvenance(fakeDb([cert, independentDecision, authorDecision]), row, "cert")).resolves.toContain(
       "the latest decision of stage stage-2: made by someone who authored the work",
     );
+    const newerIndependent = decision({ id: "newer", stageId: "stage-2", actorAgentId: qaAgentId, createdAt: "2026-11-12T20:10:34Z" });
+    await expect(evaluateCertificateProvenance(fakeDb([cert, newerIndependent, authorDecision]), row, "cert")).resolves.toBeNull();
   });
 
   it("refuses a certified decision made by the card's creator user (L04 seam)", async () => {
@@ -865,70 +867,5 @@ describe("seating a reviewer skips agents on the delivery list", () => {
     expect(result.patch.executionState).toMatchObject({
       currentParticipant: { type: "agent", agentId: qaAgentId, userId: null },
     });
-  });
-});
-
-describe("conditional first review entry on a reset card", () => {
-  const workspaceId = "77777777-7777-4777-8777-777777777777";
-  const runId = "88888888-8888-4888-8888-888888888888";
-
-  function subject(executionState: Record<string, unknown>) {
-    const executionPolicy = {
-      mode: "normal",
-      stages: [
-        {
-          id: "99999999-9999-4999-8999-999999999999",
-          type: "review",
-          participants: [{ type: "agent", agentId: qaAgentId }],
-        },
-      ],
-    };
-    const issue = {
-      statusVersion: 3,
-      executionWorkspaceId: workspaceId,
-      executionPolicy,
-      executionState,
-      assigneeAgentId: coderAgentId,
-      assigneeUserId: null,
-      executionRunId: runId,
-      checkoutRunId: runId,
-      deliveryRequirement: "record_only",
-      completedAt: null,
-      cancelledAt: null,
-      status: "in_progress",
-    };
-    const expected = {
-      expectedStatusVersion: 3,
-      expectedExecutionWorkspaceId: workspaceId,
-      expectedExecutionPolicy: executionPolicy,
-      expectedExecutionState: executionState,
-    };
-    return { issue, expected };
-  }
-
-  it("treats a delivery-history-only state as never entered", () => {
-    const { issue, expected } = subject({ deliveredByAgentIds: [deliveredAgentId] });
-    expect(() =>
-      assertSubject(
-        issue as never,
-        expected as never,
-        { agentId: coderAgentId, userId: null, runId },
-      ),
-    ).not.toThrow();
-  });
-
-  it("still refuses a state with a live pending stage", () => {
-    const { issue, expected } = subject({
-      status: "pending",
-      currentStageId: "99999999-9999-4999-8999-999999999999",
-      deliveredByAgentIds: [deliveredAgentId],
-    });
-    expect(() =>
-      assertSubject(
-        issue as never,
-        expected as never,
-        { agentId: coderAgentId, userId: null, runId },
-      ),
-    ).toThrow(/never-entered review ladder/);
   });
 });

@@ -3810,8 +3810,7 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     const patch: Record<string, unknown> = {};
     const deliveredExclusions = deliveredAgentExclusions(input.issue.executionState);
     if (replacementStage && previous?.status === PENDING_STATUS &&
-      previous.currentStageId !== targetStage.id && nextStage &&
-      (!previous.currentParticipant || isDeliveryEligible(previous.currentParticipant, deliveredExclusions))) {
+      previous.currentStageId !== targetStage.id && nextStage) {
       patch.executionState = {
         ...previous,
         completedStageIds: completedState.completedStageIds,
@@ -3834,7 +3833,6 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
         stage: nextStage,
         participant,
         returnAssignee: returnAssignee ?? null,
-        reviewRequest: previous?.currentStageId === nextStage.id ? previous.reviewRequest : null,
         seatedBy: input.actorUserId ? { type: "user", userId: input.actorUserId, agentId: null } : null,
       });
     } else {

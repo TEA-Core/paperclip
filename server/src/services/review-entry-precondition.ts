@@ -78,7 +78,7 @@ export function assertReviewEntryRequest(body: Record<string, unknown>) {
   }
 }
 
-export function assertSubject(issue: Subject, expected: ReviewEntryPrecondition, actor: ReviewEntryActor) {
+function assertSubject(issue: Subject, expected: ReviewEntryPrecondition, actor: ReviewEntryActor) {
   if (issue.statusVersion !== expected.expectedStatusVersion ||
       issue.executionWorkspaceId !== expected.expectedExecutionWorkspaceId ||
       !isDeepStrictEqual(issue.executionPolicy, expected.expectedExecutionPolicy) ||
