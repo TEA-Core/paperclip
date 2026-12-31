@@ -3703,18 +3703,22 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
   it.each([
     ["the delivery branch read", "branch"],
     ["the other pull requests list read", "list"],
+    ["the certified pull request read", "pr"],
     ["the branch deletion confirmation read", "confirmation"],
   ])("bounds %s by the closing-head deadline", async (_label, stage) => {
     const previous = closingHeadTiming.timeoutMs;
-    closingHeadTiming.timeoutMs = 50;
+    closingHeadTiming.timeoutMs = 500;
     try {
       let branchReads = 0;
+      let pendingSignal: AbortSignal | undefined;
       mockGhFetch.mockImplementation(async (url: string, init?: { signal?: AbortSignal }) => {
         const hang = async () => {
-          const aborted = Promise.withResolvers<never>();
-          init?.signal?.addEventListener("abort", () => aborted.reject(new Error("aborted")), { once: true });
-          await aborted.promise;
-          throw new Error("unreachable");
+          const signal = init?.signal;
+          if (!signal || signal.aborted) throw new Error("expected a live fetch signal");
+          pendingSignal = signal;
+          return new Promise<never>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          });
         };
         if (url.includes("/git/ref/heads/")) {
           branchReads += 1;
@@ -3725,6 +3729,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
           if (stage === "list") return hang();
           return Response.json([]);
         }
+        if (stage === "pr" && url.endsWith(`/pulls/${PR_NUMBER}`)) return hang();
         return createMockResponse({
           state: "closed", draft: false, merged: true, merged_at: "2026-01-02T00:00:00Z",
           head: { sha: APPROVED_HEAD, ref: BRANCH, repo: { full_name: `${OWNER}/${REPO}` } },
@@ -3735,26 +3740,7 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
       await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
         ok: false, reason: "delivery_head_unreadable",
       });
-    } finally {
-      closingHeadTiming.timeoutMs = previous;
-    }
-  });
-
-  it("bounds the closing-head GitHub reads by a deadline instead of hanging", async () => {
-    const previous = closingHeadTiming.timeoutMs;
-    closingHeadTiming.timeoutMs = 50;
-    try {
-      mockGhFetch.mockImplementation(async (url: string, init?: { signal?: AbortSignal }) => {
-        if (url.includes("/git/ref/heads/")) return createMockResponse({ message: "Not Found" }, false, 404);
-        const aborted = Promise.withResolvers<never>();
-        init?.signal?.addEventListener("abort", () => aborted.reject(new Error("aborted")), { once: true });
-        await aborted.promise;
-        throw new Error("unreachable");
-      });
-
-      await expect(readCardClosingHead(db, issueArg())).resolves.toEqual({
-        ok: false, reason: "delivery_head_unreadable",
-      });
+      expect(pendingSignal?.aborted).toBe(true);
     } finally {
       closingHeadTiming.timeoutMs = previous;
     }
