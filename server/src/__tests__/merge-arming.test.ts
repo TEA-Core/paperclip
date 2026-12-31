@@ -3710,6 +3710,16 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
     const previous = closingHeadTiming.timeoutMs;
     closingHeadTiming.timeoutMs = 500;
     try {
+      if (stage === "final") {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+          const controller = new AbortController();
+          setTimeout(() => controller.abort(new DOMException("Deadline expired", "TimeoutError")), ms);
+          return controller.signal;
+        });
+      }
+      let abortedBeforeDeadline: boolean | undefined;
+      let abortedAtDeadline: boolean | undefined;
       let branchReads = 0;
       const readSignals: Array<AbortSignal | undefined> = [];
       let pendingSignal: AbortSignal | undefined;
@@ -3719,12 +3729,21 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
           const signal = init?.signal;
           if (!signal || signal.aborted) throw new Error("expected a live fetch signal");
           pendingSignal = signal;
-          return new Promise<never>((_resolve, reject) => {
+          const pending = new Promise<never>((_resolve, reject) => {
             signal.addEventListener("abort", () => reject(signal.reason), { once: true });
           });
+          if (stage === "final") {
+            vi.advanceTimersByTime(199);
+            abortedBeforeDeadline = signal.aborted;
+            vi.advanceTimersByTime(1);
+            abortedAtDeadline = signal.aborted;
+            vi.advanceTimersByTime(500);
+          }
+          return pending;
         };
         if (url.includes("/git/ref/heads/")) {
           branchReads += 1;
+          if (stage === "final" && branchReads === 1) vi.advanceTimersByTime(300);
           if (
             (stage === "branch" && branchReads === 1) ||
             (stage === "confirmation" && branchReads === 2) ||
@@ -3750,7 +3769,15 @@ describeEmbeddedPostgres("readCardClosingHead finalDelivery fallback", () => {
       expect(pendingSignal?.aborted).toBe(true);
       expect(readSignals).toHaveLength(expectedReads);
       for (const signal of readSignals) expect(signal).toBe(pendingSignal);
+      if (stage === "final") {
+        expect(abortedBeforeDeadline).toBe(false);
+        expect(abortedAtDeadline).toBe(true);
+      }
     } finally {
+      if (stage === "final") {
+        vi.mocked(AbortSignal.timeout).mockRestore();
+        vi.useRealTimers();
+      }
       closingHeadTiming.timeoutMs = previous;
     }
   });
