@@ -266,10 +266,6 @@ describeEmbeddedPostgres("self-approval guard on every approval route (SUP-28683
 
   it("board reset keeps only the delivery history, and the deliverer is still refused after re-delivery to review", async () => {
     const f = await seedPending();
-    // Keep assignment wakes from racing the board updates for run ownership.
-    await db.update(agents).set({
-      runtimeConfig: { heartbeat: { wakeOnDemand: false } },
-    }).where(eq(agents.companyId, f.company.id));
     await db.update(issues).set({
       executionState: {
         ...(f.issue.executionState as Record<string, unknown>),
