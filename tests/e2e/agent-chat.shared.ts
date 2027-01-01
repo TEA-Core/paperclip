@@ -150,17 +150,23 @@ export async function setup(
   };
 }
 export async function send(page: Page, value: unknown) {
-  await page
-    .getByTestId("task-chat-composer-input")
-    .last()
-    .locator('[contenteditable="true"],textarea')
-    .first()
-    .fill(
-      typeof value === "string"
-        ? value
-        : `fixture:${Buffer.from(JSON.stringify(value)).toString("base64url")}`,
-    );
-  await page.getByTestId("task-chat-composer-send").last().click();
+  const main = page.locator("#main-content");
+  const input = main.getByTestId("task-chat-composer-input").last();
+  const editor = input.locator('[contenteditable="true"]');
+  // The composer paints a textarea shell, then swaps in MarkdownEditor.
+  // Filling the shell reports success and the swap drops the text, so Send
+  // stays disabled until the test timeout and teardown sees a closed context.
+  // Clicking the shell starts that deferred load without waiting for idle.
+  if (!(await editor.isVisible())) {
+    await input.click();
+  }
+  await editor.waitFor({ state: "visible" });
+  await editor.fill(
+    typeof value === "string"
+      ? value
+      : `fixture:${Buffer.from(JSON.stringify(value)).toString("base64url")}`,
+  );
+  await main.getByTestId("task-chat-composer-send").last().click();
 }
 export async function idle(
   request: APIRequestContext,
