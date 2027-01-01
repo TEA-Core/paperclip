@@ -1568,6 +1568,9 @@ describeEmbeddedPostgres("status card routes", () => {
     const reopened = await request(boardApp).post(`/api/status-cards/${created.body.id}/recompile`);
     expect(reopened.status).toBe(202);
     expect(reopened.body.generatingIssue).toMatchObject({ id: generationIssueId, status: "todo" });
+    await issueService(db).update(generationIssueId, {
+      description: reopened.body.generatingIssue.description.replace('"operation": "compile"', '"operation": "update"'),
+    });
     const reopenedRun = await seedRun(company.id, summarizer.id);
     await db.update(issues).set({ checkoutRunId: reopenedRun.id }).where(eq(issues.id, generationIssueId));
     const reopenedActor = agentActor(company.id, summarizer.id, reopenedRun.id);
@@ -1611,6 +1614,39 @@ describeEmbeddedPostgres("status card routes", () => {
       generationIssueId: nextIssueId,
     });
     expect(nextSummary.status).toBe(409);
+    const [approver] = await db.insert(agents).values({
+      companyId: company.id,
+      name: "Status card approver",
+      role: "general",
+      status: "idle",
+      adapterType: "codex_local",
+    }).returning();
+    await issueService(db).update(nextIssueId, {
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: randomUUID(),
+          type: "approval",
+          approvalsNeeded: 1,
+          participants: [{ type: "agent", agentId: approver!.id }],
+        }],
+      },
+    });
+    const nextQuery = await nextWriter.put(`/api/status-cards/${created.body.id}/query`).send({
+      queries: [{ scope: "issues", status: ["blocked"], updatedWithin: "7d", sort: "updated", limit: 20, offset: 0 }],
+      title: "Recent launch blockers",
+      changeSummary: "Recompiled the blocker query.",
+      generationIssueId: nextIssueId,
+    });
+    expect(nextQuery.status).toBe(200);
+    const stagedSummary = await nextWriter.put(`/api/status-cards/${created.body.id}/summary`).send({
+      ...summary,
+      generationIssueId: nextIssueId,
+    });
+    expect(stagedSummary.status).toBe(200);
+    expect(stagedSummary.body.card.generatingIssueId).toBeNull();
+    expect(stagedSummary.body.document.latestBody).toBe(summary.markdown);
     expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, nextIssueId))).toEqual([{ status: "todo" }]);
     expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, unrelated.id))).toEqual([{ status: "todo" }]);
   });

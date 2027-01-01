@@ -838,16 +838,34 @@ export function statusCardService(
     const priorGenerationPredicate = card.generatingIssueId
       ? eq(statusCards.generatingIssueId, card.generatingIssueId)
       : isNull(statusCards.generatingIssueId);
-    const [next] = await mutate(card.companyId, tx => tx.update(statusCards).set({
-      generatingIssueId: generationIssue!.id,
-      pendingChangeCount: changes.length,
-      pendingChangeHash,
-      lastChangeAt,
-      state: "active",
-      nextEvalAt,
-      nextEvalReason: nextEvalAt ? card.refreshPolicy.mode === "reactive" ? "membership" : "refresh" : null,
-      failureReason: null,
-    }).where(and(eq(statusCards.id, card.id), isNull(statusCards.archivedAt), currentRevision, or(isNull(statusCards.generatingIssueId), priorGenerationPredicate))).returning());
+    const next = await mutate(card.companyId, async (tx) => {
+      const [task] = await tx.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.id, generationIssue!.id),
+        eq(issues.companyId, card.companyId),
+      )).for("key share");
+      if (!task) return undefined;
+      const [claimed] = await tx.update(statusCards).set({
+        generatingIssueId: generationIssue!.id,
+        pendingChangeCount: changes.length,
+        pendingChangeHash,
+        lastChangeAt,
+        state: "active",
+        nextEvalAt,
+        nextEvalReason: nextEvalAt ? card.refreshPolicy.mode === "reactive" ? "membership" : "refresh" : null,
+        failureReason: null,
+      }).where(and(eq(statusCards.id, card.id), isNull(statusCards.archivedAt), currentRevision, or(isNull(statusCards.generatingIssueId), priorGenerationPredicate))).returning();
+      if (!claimed) return undefined;
+      await tx.insert(statusCardUpdates).values({
+        cardId: card.id,
+        kind,
+        trigger,
+        generationIssueId: task.id,
+        changes: changes.map(({ issueId, identifier, from, to, changeKind }) => ({ issueId, identifier, from, to, changeKind })),
+        queryVersion: card.queryVersion,
+        status: "running",
+      });
+      return claimed;
+    });
     if (!next) {
       const winner = await getById(card.id);
       if (!winner?.generatingIssueId) {
@@ -863,17 +881,6 @@ export function statusCardService(
       }
       const winnerIssue = await db.select().from(issues).where(eq(issues.id, winner.generatingIssueId)).then((rows) => rows[0] ?? null);
       return { card: winner, generatingIssue: winnerIssue, alreadyGenerating: true, enqueued: false, kind, changes };
-    }
-    if (!deduplicated || TERMINAL_ISSUE_STATUSES.has(created.status)) {
-      await db.insert(statusCardUpdates).values({
-        cardId: card.id,
-        kind,
-        trigger,
-        generationIssueId: generationIssue!.id,
-        changes: changes.map(({ issueId, identifier, from, to, changeKind }) => ({ issueId, identifier, from, to, changeKind })),
-        queryVersion: card.queryVersion,
-        status: "running",
-      });
     }
     return { card: next, generatingIssue: generationIssue!, alreadyGenerating: deduplicated, enqueued: true, kind, changes };
   }
@@ -972,22 +979,23 @@ export function statusCardService(
       }
       const payload = parseGenerationPayload(generationIssue.description);
       if (current.queries.length === 0) throw conflict("Compile the status-card query before writing its summary");
-      if (payload?.operation === "compile") {
-        const [queryWrite] = await tx.select({ id: statusCardUpdates.id }).from(statusCardUpdates).where(and(
-          eq(statusCardUpdates.cardId, current.id),
-          eq(statusCardUpdates.generationIssueId, generationIssue.id),
-          eq(statusCardUpdates.runId, actor.runId),
-          eq(statusCardUpdates.kind, "compile"),
-          eq(statusCardUpdates.status, "ok"),
-          eq(statusCardUpdates.queryVersion, current.queryVersion),
-        )).limit(1);
-        if (!queryWrite) throw conflict("Compile the status-card query before writing its summary");
+      const attempts = await tx.select().from(statusCardUpdates).where(and(
+        eq(statusCardUpdates.cardId, current.id),
+        eq(statusCardUpdates.generationIssueId, generationIssue.id),
+      ));
+      const compileWrites = attempts.filter((row) => row.kind === "compile");
+      const pendingSummary = attempts.find((row) =>
+        row.kind !== "compile" && row.status === "running" && row.queryVersion === current.queryVersion,
+      );
+      const refresh = compileWrites.length === 0 && pendingSummary?.runId === null ? pendingSummary : undefined;
+      if (!refresh && !compileWrites.some((row) =>
+        row.status === "ok" && row.runId === actor.runId && row.queryVersion === current.queryVersion,
+      )) {
+        throw conflict("Compile the status-card query before writing its summary");
       }
-      const updateKind = payload?.operation === "update" && (payload.kind === "full" || payload.kind === "incremental") ? payload.kind : "full";
-      const trigger = payload?.operation === "update" && ["manual", "interval", "reactive", "restore"].includes(String(payload.trigger))
-        ? payload.trigger as "manual" | "interval" | "reactive" | "restore"
-        : "manual";
-      const payloadFingerprint = payload?.operation === "update" && payload.fingerprint && typeof payload.fingerprint === "object"
+      const updateKind = refresh?.kind === "incremental" ? "incremental" : "full";
+      const trigger = refresh?.trigger ?? "manual";
+      const payloadFingerprint = refresh && payload?.fingerprint && typeof payload.fingerprint === "object"
         ? payload.fingerprint as StatusCardFingerprint
         : null;
       const mentionedIssueIds = await resolveMentionedIssueIds(current.companyId, input.markdown);
@@ -1083,9 +1091,7 @@ export function statusCardService(
           eq(costEvents.heartbeatRunId, actor.runId),
         ))
         : [];
-      const existingUpdate = await tx.select().from(statusCardUpdates)
-        .where(eq(statusCardUpdates.generationIssueId, input.generationIssueId))
-        .then((rows) => rows.find((row) => row.kind !== "compile") ?? null);
+      const existingUpdate = pendingSummary ?? attempts.find((row) => row.kind !== "compile");
       const observedInputTokens = Number(usage[0]?.inputTokens ?? 0);
       const observedOutputTokens = Number(usage[0]?.outputTokens ?? 0);
       const inputTokens = Math.min(observedInputTokens, STATUS_CARD_UPDATE_MAX_TOKENS);
@@ -1121,12 +1127,15 @@ export function statusCardService(
       // The claim is already cleared and the summary row is finished, so the
       // ordinary done transition's stalled-card finalization does not mark this
       // card failed. Notices stay queued until this transaction commits.
-      await issueService(tx as unknown as Db).update(input.generationIssueId, {
-        status: "done",
-        actorAgentId: actor.agentId,
-        actorRunId: actor.runId,
-        companyGuard: current.companyId,
-      }, tx, publications, postCommitActions);
+      const stages = generationIssue.executionPolicy?.stages;
+      if (stages === undefined || (Array.isArray(stages) && stages.length === 0)) {
+        await issueService(tx as unknown as Db).update(input.generationIssueId, {
+          status: "done",
+          actorAgentId: actor.agentId,
+          actorRunId: actor.runId,
+          companyGuard: current.companyId,
+        }, tx, publications, postCommitActions);
+      }
       return { card: next, document, revision };
     });
     for (const publication of publications) publishActivity(publication);
