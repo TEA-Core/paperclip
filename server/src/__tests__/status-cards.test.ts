@@ -29,6 +29,7 @@ import {
   LOW_TRUST_REVIEW_PRESET,
   STATUS_CARD_AGENT_MAX_CARDS,
   STATUS_CARD_AGENT_MAX_INTEREST_PROMPT_LENGTH,
+  writeStatusCardQuerySchema,
 } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
 import { logger } from "../middleware/logger.js";
@@ -1176,12 +1177,12 @@ describeEmbeddedPostgres("status card routes", () => {
     const actor = { agentId: summarizer.id, runId: run.id };
     const service = statusCardService(db);
     await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
-    await service.writeQuery(cardId, {
+    await service.writeQuery(cardId, writeStatusCardQuerySchema.parse({
       queries: [{ scope: "issues", status: ["blocked"], sort: "updated", limit: 20, offset: 0 }],
       title: "Launch blockers",
       changeSummary: "Compiled the launch query.",
       generationIssueId,
-    }, actor);
+    }), actor);
 
     // The setup run gets stuck and blocks the task instead of writing a summary.
     await issueService(db).update(generationIssueId, { status: "blocked" });
