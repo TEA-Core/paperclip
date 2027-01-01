@@ -888,7 +888,7 @@ describeEmbeddedPostgres("status card routes", () => {
       if (outcome !== "active") await realIssues.update(reached[0]!, { status: outcome });
       expect(await service.getById(card.id)).toMatchObject({ generatingIssueId: null });
       const completed = await realIssues.getById(reached[0]!);
-      expect(completed).toMatchObject({ status: outcome === "active" ? "todo" : outcome });
+      expect(completed).toMatchObject({ status: outcome === "active" ? "done" : outcome });
 
       gates[1 - winnerIndex]!.resolve();
       const loser = await (winnerIndex === 0 ? deduplicated : creator);
@@ -1517,6 +1517,7 @@ describeEmbeddedPostgres("status card routes", () => {
     });
     expect(summaryWrite.status).toBe(200);
     expect(summaryWrite.body.card).toMatchObject({ state: "active", generatingIssueId: null });
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, generationIssueId))).toEqual([{ status: "done" }]);
     expect(summaryWrite.body.document.latestBody).toContain("**Decide:**");
     expect(await db.select().from(statusCardUpdates).then((rows) => rows.find((row) => row.kind === "full"))).toMatchObject({
       status: "ok",
@@ -1524,6 +1525,60 @@ describeEmbeddedPostgres("status card routes", () => {
       outputTokens: 2_147_483_647,
       costCents: 4,
     });
+  });
+
+  it("completes the current generation task on summary write and leaves a superseded task and an ordinary task open", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    const summarizer = await seedSummarizer(company.id);
+    const boardApp = createApp(db, localBoardActor());
+    const created = await request(boardApp)
+      .post(`/api/companies/${company.id}/status-cards`)
+      .send({ interestPrompt: "Blocked launch tasks updated this week" });
+    const generationIssueId = created.body.generatingIssueId as string;
+    const unrelated = await db.insert(issues).values({
+      companyId: company.id, title: "Ordinary repository task", status: "todo", priority: "medium",
+    }).returning().then((rows) => rows[0]!);
+    const run = await seedRun(company.id, summarizer.id);
+    await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
+    const writerApp = createApp(db, agentActor(company.id, summarizer.id, run.id));
+    const queryWrite = await request(writerApp).put(`/api/status-cards/${created.body.id}/query`).send({
+      queries: [{ scope: "issues", status: ["blocked"], updatedWithin: "7d", sort: "updated", limit: 20, offset: 0 }],
+      title: "Recent launch blockers",
+      changeSummary: "Compiled one blocker query.",
+      generationIssueId,
+    });
+    expect(queryWrite.status).toBe(200);
+    const summaryWrite = await request(writerApp).put(`/api/status-cards/${created.body.id}/summary`).send({
+      markdown: "Launch is blocked.",
+      title: "Recent launch blockers",
+      changeSummary: "Wrote the first summary.",
+      generationIssueId,
+      model: "test",
+    });
+    expect(summaryWrite.status).toBe(200);
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, generationIssueId))).toEqual([{ status: "done" }]);
+    expect(await db.select().from(statusCardUpdates).then((rows) => rows.find((row) => row.kind === "full"))).toMatchObject({
+      generationIssueId,
+      status: "ok",
+    });
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, unrelated.id))).toEqual([{ status: "todo" }]);
+
+    const recompiled = await request(boardApp).patch(`/api/status-cards/${created.body.id}`).send({
+      interestPrompt: "Blocked launch tasks, a different prompt",
+    });
+    expect(recompiled.status).toBe(200);
+    const nextIssueId = recompiled.body.generatingIssueId as string;
+    expect(nextIssueId).not.toBe(generationIssueId);
+    const staleWrite = await request(writerApp).put(`/api/status-cards/${created.body.id}/summary`).send({
+      markdown: "This attempt was superseded.",
+      changeSummary: "Tried to write after the claim moved.",
+      generationIssueId,
+      model: "test",
+    });
+    expect(staleWrite.status).toBeGreaterThanOrEqual(400);
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, nextIssueId))).toEqual([{ status: "todo" }]);
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, unrelated.id))).toEqual([{ status: "todo" }]);
   });
 
   it("writes a compiled query and first summary, dry-runs live rows, and bumps the version after recompile", async () => {

@@ -34,7 +34,6 @@ import {
   externalObjects,
 } from "@paperclipai/db";
 import { conflict } from "../errors.js";
-import { statusCardGenerationDeliverableWritten } from "./status-card-generation-close.js";
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { readBuildCommit } from "../build-commit.js";
 import {
@@ -5894,19 +5893,6 @@ export async function evaluateDoneTierDeclaration(
     };
   };
   const tier1Forms = `${TIER1_FORM}${noRepositoryTier1FormSuffix(issue)}`;
-
-  // Status-card compile and rebuild/update tasks are created as
-  // repository_delivery, but their deliverable is the card write, not a
-  // repository landing. The exemption reads only server-written rows. A title
-  // or a close-request field cannot select it, and a task whose summary has
-  // not been written falls through to the declaration requirement below.
-  if (await statusCardGenerationDeliverableWritten(db, issue)) {
-    return fallback(
-      "Status-card generation deliverable is already recorded; a repository tier declaration is not required",
-      true,
-      "status_card_generation_deliverable_written",
-    );
-  }
 
   if (accompanyingComment && accompanyingComment.trim().length > 0) {
     if (options.allowTier0DecisionOnly) {

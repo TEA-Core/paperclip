@@ -948,14 +948,27 @@ export function statusCardService(
     await assertSummarizerWriter(card, input.generationIssueId, actor);
     if (card.queries.length === 0) throw conflict("Compile the status-card query before writing its summary");
     const now = new Date();
-    return mutate(card.companyId, async (tx) => {
+    const publications: ActivityPublication[] = [];
+    const postCommitActions: IssuePostCommitAction[] = [];
+    const result = await mutate(card.companyId, async (tx) => {
+      // Issue first, then the card. A cancelled refresh locks the task and then
+      // the card; the other order deadlocks.
+      const generationIssue = await tx.select().from(issues).where(and(
+        eq(issues.id, input.generationIssueId),
+        eq(issues.companyId, card.companyId),
+      )).for("update").then((rows) => rows[0] ?? null);
+      if (!generationIssue || TERMINAL_ISSUE_STATUSES.has(generationIssue.status)) {
+        throw forbidden("Generation task is no longer active");
+      }
+      if (
+        generationIssue.assigneeAgentId !== actor.agentId
+        || (generationIssue.checkoutRunId !== actor.runId && generationIssue.executionRunId !== actor.runId)
+      ) {
+        throw forbidden("Generation task is not assigned to this run");
+      }
       const current = await tx.select().from(statusCards).where(eq(statusCards.id, card.id)).then((rows) => rows[0] ?? null);
       if (!current || current.archivedAt || current.generatingIssueId !== input.generationIssueId) {
         throw conflict("Status-card generation was superseded by a newer task");
-      }
-      const generationIssue = await tx.select().from(issues).where(eq(issues.id, input.generationIssueId)).then((rows) => rows[0] ?? null);
-      if (!generationIssue || TERMINAL_ISSUE_STATUSES.has(generationIssue.status)) {
-        throw forbidden("Generation task is no longer active");
       }
       const payload = parseGenerationPayload(generationIssue.description);
       const updateKind = payload?.operation === "update" && (payload.kind === "full" || payload.kind === "incremental") ? payload.kind : "full";
@@ -1093,8 +1106,20 @@ export function statusCardService(
           ...updateValues,
         });
       }
+      // The claim is already cleared and the summary row is finished, so the
+      // ordinary done transition's stalled-card finalization does not mark this
+      // card failed. Notices stay queued until this transaction commits.
+      await issueService(tx as unknown as Db).update(input.generationIssueId, {
+        status: "done",
+        actorAgentId: actor.agentId,
+        actorRunId: actor.runId,
+        companyGuard: current.companyId,
+      }, tx, publications, postCommitActions);
       return { card: next, document, revision };
     });
+    for (const publication of publications) publishActivity(publication);
+    await executeIssuePostCommitActions(db, postCommitActions);
+    return result;
   }
 
   async function dryRun(card: StatusCardRow, options: StatusCardReadOptions = {}) {
