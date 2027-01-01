@@ -3,6 +3,7 @@ import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { createHash } from "node:crypto";
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   companies,
   costEvents,
@@ -201,6 +202,19 @@ export function statusCardService(
     return db.transaction(async tx => {
       await notifyStatusCardEvaluation(tx, companyId);
       return write(tx);
+    });
+  }
+
+  async function recordGenerationClaim(tx: Transaction, card: StatusCardRow) {
+    await tx.insert(activityLog).values({
+      companyId: card.companyId,
+      actorType: "system",
+      actorId: "status_cards",
+      action: "status_card.generation_claimed",
+      entityType: "status_card",
+      entityId: card.id,
+      details: { generationIssueId: card.generatingIssueId },
+      createdAt: sql`clock_timestamp()`,
     });
   }
 
@@ -468,11 +482,14 @@ export function statusCardService(
     const generationIssue = await issuesSvc().update(reopened!.id, {
       description: compileDescription(card, reopened!.id, hash),
     });
-    const [nextCard] = await mutate(card.companyId, tx => tx
-      .update(statusCards)
-      .set({ generatingIssueId: generationIssue!.id, state: "compiling", failureReason: null, updatedAt: createdAt })
-      .where(eq(statusCards.id, card.id))
-      .returning());
+    const nextCard = await mutate(card.companyId, async (tx) => {
+      const [claimed] = await tx.update(statusCards)
+        .set({ generatingIssueId: generationIssue!.id, state: "compiling", failureReason: null, updatedAt: createdAt })
+        .where(eq(statusCards.id, card.id))
+        .returning();
+      if (claimed) await recordGenerationClaim(tx, claimed);
+      return claimed;
+    });
     return {
       card: nextCard!,
       generatingIssue: generationIssue!,
@@ -550,7 +567,7 @@ export function statusCardService(
         generationIssueId: input.generationIssueId,
         runId: actor.runId,
         status: "ok",
-        finishedAt: now,
+        finishedAt: sql`transaction_timestamp()`,
         queryVersion,
         changeSummary: input.changeSummary,
       });
@@ -855,6 +872,7 @@ export function statusCardService(
         failureReason: null,
       }).where(and(eq(statusCards.id, card.id), isNull(statusCards.archivedAt), currentRevision, or(isNull(statusCards.generatingIssueId), priorGenerationPredicate))).returning();
       if (!claimed) return undefined;
+      await recordGenerationClaim(tx, claimed);
       await tx.insert(statusCardUpdates).values({
         cardId: card.id,
         kind,
@@ -979,17 +997,35 @@ export function statusCardService(
       }
       const payload = parseGenerationPayload(generationIssue.description);
       if (current.queries.length === 0) throw conflict("Compile the status-card query before writing its summary");
-      const attempts = await tx.select().from(statusCardUpdates).where(and(
-        eq(statusCardUpdates.cardId, current.id),
-        eq(statusCardUpdates.generationIssueId, generationIssue.id),
-      ));
+      const latestClaim = tx.select({ startedAt: activityLog.createdAt }).from(activityLog).where(and(
+        eq(activityLog.companyId, current.companyId),
+        eq(activityLog.entityType, "status_card"),
+        eq(activityLog.entityId, current.id),
+        eq(activityLog.action, "status_card.generation_claimed"),
+        sql`${activityLog.details}->>'generationIssueId' = ${generationIssue.id}`,
+      )).orderBy(desc(activityLog.createdAt)).limit(1);
+      const attempts = await tx.select({
+        id: statusCardUpdates.id,
+        kind: statusCardUpdates.kind,
+        status: statusCardUpdates.status,
+        runId: statusCardUpdates.runId,
+        queryVersion: statusCardUpdates.queryVersion,
+        trigger: statusCardUpdates.trigger,
+        writtenAfterClaim: sql<boolean>`${statusCardUpdates.finishedAt} > (${latestClaim})`,
+      }).from(statusCardUpdates)
+        .innerJoin(statusCards, eq(statusCards.id, statusCardUpdates.cardId))
+        .where(and(
+          eq(statusCards.id, current.id),
+          eq(statusCards.generatingIssueId, generationIssue.id),
+          eq(statusCardUpdates.generationIssueId, generationIssue.id),
+        ));
       const compileWrites = attempts.filter((row) => row.kind === "compile");
       const pendingSummary = attempts.find((row) =>
         row.kind !== "compile" && row.status === "running" && row.queryVersion === current.queryVersion,
       );
       const refresh = compileWrites.length === 0 && pendingSummary?.runId === null ? pendingSummary : undefined;
       if (!refresh && !compileWrites.some((row) =>
-        row.status === "ok" && row.runId === actor.runId && row.queryVersion === current.queryVersion,
+        row.writtenAfterClaim && row.status === "ok" && row.runId === actor.runId && row.queryVersion === current.queryVersion,
       )) {
         throw conflict("Compile the status-card query before writing its summary");
       }

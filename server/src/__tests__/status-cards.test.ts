@@ -1571,9 +1571,8 @@ describeEmbeddedPostgres("status card routes", () => {
     await issueService(db).update(generationIssueId, {
       description: reopened.body.generatingIssue.description.replace('"operation": "compile"', '"operation": "update"'),
     });
-    const reopenedRun = await seedRun(company.id, summarizer.id);
-    await db.update(issues).set({ checkoutRunId: reopenedRun.id }).where(eq(issues.id, generationIssueId));
-    const reopenedActor = agentActor(company.id, summarizer.id, reopenedRun.id);
+    await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
+    const reopenedActor = agentActor(company.id, summarizer.id, run.id);
     const summary = {
       markdown: "Launch is still blocked.",
       changeSummary: "Summarized launch blockers.",
