@@ -437,6 +437,18 @@ export function statusCardService(
     return builtIn.agentId;
   }
 
+  function generationOrigin(card: StatusCardRow) {
+    return {
+      originKind: "status_card_generation",
+      originId: card.id,
+      assertCanReuseIssue: async (issue: typeof issues.$inferSelect) => {
+        if (issue.originKind !== "status_card_generation" || issue.originId !== card.id) {
+          throw conflict("Status-card generation key belongs to another task");
+        }
+      },
+    };
+  }
+
   async function requestCompile(cardId: string, actor: StatusCardActor) {
     const card = await getById(cardId);
     if (!card) throw notFound("Status card not found");
@@ -459,6 +471,7 @@ export function statusCardService(
     let deduplicated = false;
     const createdAt = new Date();
     const created = await issuesSvc().create(card.companyId, {
+      ...generationOrigin(card),
       title: `Compile status card: ${card.title ?? card.interestPrompt.slice(0, 80)}`,
       description: compileDescription(card, null, hash),
       status: "todo",
@@ -473,31 +486,44 @@ export function statusCardService(
         deduplicated = reason === "idempotency_key";
       },
     });
-    // Re-open a superseded setup task so the Summarizer picks it back up. This
-    // covers idempotency-key hits that resolve to a terminal task (done/cancelled)
-    // as well as a `blocked` one that a manual re-kick is reviving.
-    const reopened = deduplicated && (TERMINAL_ISSUE_STATUSES.has(created.status) || created.status === "blocked")
-      ? await issuesSvc().update(created.id, { status: "todo", assigneeAgentId: summarizerAgentId })
-      : created;
-    const generationIssue = await issuesSvc().update(reopened!.id, {
-      description: compileDescription(card, reopened!.id, hash),
-    });
-    const nextCard = await mutate(card.companyId, async (tx) => {
+    const publications: ActivityPublication[] = [];
+    const postCommitActions: IssuePostCommitAction[] = [];
+    const result = await mutate(card.companyId, async (tx) => {
+      const [task] = await tx.select().from(issues).where(and(
+        eq(issues.id, created.id),
+        eq(issues.companyId, card.companyId),
+      )).for("update");
+      if (!task) throw notFound("Generation task not found");
+      const [current] = await tx.select().from(statusCards).where(and(
+        eq(statusCards.id, card.id),
+        eq(statusCards.companyId, card.companyId),
+      )).for("update");
+      if (!current || current.archivedAt || current.interestPrompt !== card.interestPrompt) {
+        throw conflict("Status-card compilation was superseded");
+      }
+      if (TERMINAL_ISSUE_STATUSES.has(task.status) && !TERMINAL_ISSUE_STATUSES.has(created.status)) {
+        return { card: current, generatingIssue: task, alreadyGenerating: true };
+      }
+      const reopen = deduplicated && (TERMINAL_ISSUE_STATUSES.has(task.status) || task.status === "blocked");
+      if (!reopen && current.generatingIssueId === task.id) {
+        return { card: current, generatingIssue: task, alreadyGenerating: true };
+      }
+      const generationIssue = await issueService(tx as unknown as Db).update(task.id, {
+        ...(reopen ? { status: "todo" as const, assigneeAgentId: summarizerAgentId } : {}),
+        description: compileDescription(current, task.id, hash),
+        companyGuard: card.companyId,
+      }, tx, publications, postCommitActions);
+      if (!generationIssue) throw notFound("Generation task not found");
       const [claimed] = await tx.update(statusCards)
-        .set({ generatingIssueId: generationIssue!.id, state: "compiling", failureReason: null, updatedAt: createdAt })
+        .set({ generatingIssueId: task.id, state: "compiling", failureReason: null, updatedAt: createdAt })
         .where(eq(statusCards.id, card.id))
         .returning();
-      if (claimed) await recordGenerationClaim(tx, claimed);
-      return claimed;
+      await recordGenerationClaim(tx, claimed!);
+      return { card: claimed!, generatingIssue, alreadyGenerating: false };
     });
-    return {
-      card: nextCard!,
-      generatingIssue: generationIssue!,
-      // Only "already generating" when we joined a genuinely in-flight task. A
-      // deduplicated `blocked` task was just revived (reopened to todo) above, so
-      // that is a fresh re-kick, not a no-op.
-      alreadyGenerating: deduplicated && !TERMINAL_ISSUE_STATUSES.has(created.status) && created.status !== "blocked",
-    };
+    for (const publication of publications) publishActivity(publication);
+    await executeIssuePostCommitActions(db, postCommitActions);
+    return result;
   }
 
   async function assertSummarizerWriter(card: StatusCardRow, generationIssueId: string, actor: StatusCardWriter) {
@@ -830,6 +856,7 @@ export function statusCardService(
     const fingerprintHash = statusCardFingerprintHash(fingerprint);
     let deduplicated = false;
     const created = await issuesSvc().create(card.companyId, {
+      ...generationOrigin(card),
       title: `${kind === "full" ? "Rebuild" : "Update"} status card: ${card.title ?? card.interestPrompt.slice(0, 80)}`,
       description: updateDescription({ card, generationIssueId: null, fingerprint, changes, kind, trigger, previousSummary, snapshot }),
       status: "todo",

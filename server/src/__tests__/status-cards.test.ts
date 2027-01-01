@@ -1,5 +1,5 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,7 @@ import {
   heartbeatRuns,
   instanceSettings,
   issueComments,
+  issueCreateIdempotencyKeys,
   issues,
   statusCards,
   statusCardUpdates,
@@ -1131,6 +1132,26 @@ describeEmbeddedPostgres("status card routes", () => {
     expect(await db.select().from(issues)).toHaveLength(1);
   });
 
+  it("rejects a compile key reserved by an ordinary issue", async () => {
+    const company = await seedCompany();
+    const summarizer = await seedSummarizer(company.id);
+    const service = statusCardService(db);
+    const actor = { agentId: null, userId: "board-user" };
+    const interestPrompt = "Blocked launch tasks";
+    const card = await service.create(company.id, { interestPrompt, titlePinned: false }, actor);
+    const hash = createHash("sha256").update(interestPrompt).digest("hex");
+    const idempotencyKey = `status-card-compile:${card.id}:${hash}`;
+    const ordinaryTask = { title: "Repository task", assigneeAgentId: summarizer.id };
+    const realIssues = issueService(db);
+    await expect(realIssues.create(company.id, { ...ordinaryTask, idempotencyKey }))
+      .rejects.toMatchObject({ status: 403 });
+    const ordinary = await realIssues.create(company.id, ordinaryTask);
+    await db.insert(issueCreateIdempotencyKeys).values({ companyId: company.id, idempotencyKey, issueId: ordinary.id });
+    await expect(service.requestCompile(card.id, actor)).rejects.toMatchObject({ status: 409 });
+    expect(await service.getById(card.id)).toMatchObject({ generatingIssueId: null });
+    expect(await realIssues.getById(ordinary.id)).toMatchObject({ title: ordinaryTask.title, status: ordinary.status });
+  });
+
   it("re-offers and re-kicks Run now when a setup task stalls as blocked", async () => {
     // Regression: a compile task that the Summarizer *blocks* (stuck awaiting a
     // human, e.g. after the refresh 500 it never finished) left the card wedged —
@@ -1138,7 +1159,7 @@ describeEmbeddedPostgres("status card routes", () => {
     // was suppressed, and recompile no-opped as "already generating".
     const company = await seedCompany();
     await enableStatusCards();
-    await seedSummarizer(company.id);
+    const summarizer = await seedSummarizer(company.id);
     const app = createApp(db, localBoardActor());
     const created = await request(app)
       .post(`/api/companies/${company.id}/status-cards`)
@@ -1147,12 +1168,22 @@ describeEmbeddedPostgres("status card routes", () => {
     const generationIssueId = created.body.generatingIssueId as string;
     expect(generationIssueId).toBeTruthy();
 
+    const run = await seedRun(company.id, summarizer.id);
+    const actor = { agentId: summarizer.id, runId: run.id };
+    const service = statusCardService(db);
+    await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
+    await service.writeQuery(cardId, {
+      queries: [{ scope: "issues", status: ["blocked"], sort: "updated", limit: 20, offset: 0 }],
+      title: "Launch blockers",
+      changeSummary: "Compiled the launch query.",
+      generationIssueId,
+    }, actor);
+
     // The setup run gets stuck and blocks the task instead of writing a summary.
     await issueService(db).update(generationIssueId, { status: "blocked" });
 
     // The card releases its generation claim, so the tile stops spinning and the
     // board offers "Run now" again (generatingIssueId null → not "setup running").
-    const service = statusCardService(db);
     expect(await service.getById(cardId)).toMatchObject({
       generatingIssueId: null,
       failureReason: expect.stringContaining("blocked"),
@@ -1160,12 +1191,38 @@ describeEmbeddedPostgres("status card routes", () => {
 
     // Run now must actually re-kick: supersede the blocked task by reviving it
     // (reopened to todo), not silently no-op, and without spawning a duplicate.
-    const rerun = await request(app).post(`/api/status-cards/${cardId}/recompile`);
-    expect(rerun.status).toBe(202);
-    expect(rerun.body.alreadyGenerating).toBe(false);
-    expect(rerun.body.generatingIssue.status).toBe("todo");
+    await db.update(statusCards).set({ generatingIssueId }).where(eq(statusCards.id, cardId));
+    const reopened = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const realIssues = issueService(db);
+    const recompiling = statusCardService(db, { issuesSvc: {
+      ...realIssues,
+      update: async (...args: Parameters<typeof realIssues.update>) => {
+        const result = await realIssues.update(...args);
+        if (args[1].status === "todo" && !args[2]) {
+          reopened.resolve();
+          await resume.promise;
+        }
+        return result;
+      },
+    } }).requestCompile(cardId, { agentId: null, userId: "board-user" });
+    try {
+      await Promise.race([reopened.promise, recompiling]);
+      await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
+      await expect(service.writeSummary(cardId, {
+        markdown: "Launch is still blocked.",
+        changeSummary: "Summarized launch blockers.",
+        generationIssueId,
+      }, actor)).rejects.toMatchObject({ status: 409 });
+    } finally {
+      resume.resolve();
+      await recompiling;
+    }
+    const rerun = await recompiling;
+    expect(rerun.alreadyGenerating).toBe(false);
+    expect(rerun.generatingIssue).toMatchObject({ id: generationIssueId, status: "todo" });
     expect(await service.getById(cardId)).toMatchObject({
-      generatingIssueId: rerun.body.generatingIssue.id,
+      generatingIssueId: rerun.generatingIssue.id,
       state: "compiling",
     });
     expect(await db.select().from(issues)).toHaveLength(1);
