@@ -11,6 +11,7 @@ const ISSUE_ID = "11111111-1111-4111-8111-111111111111";
 const COMPANY_ID = "22222222-2222-4222-8222-222222222222";
 const OTHER_COMPANY_ID = "33333333-3333-4333-8333-333333333333";
 const CARD_ID = "44444444-4444-4444-8444-444444444444";
+const OTHER_CARD_ID = "66666666-6666-4666-8666-666666666666";
 const RUN_ID = "55555555-5555-4555-8555-555555555555";
 
 const issue = {
@@ -35,22 +36,36 @@ type CardRow = {
 
 function dbFor(updates: UpdateRow[], cards: CardRow[]) {
   return {
-    select: () => ({
+    select: (columns?: Record<string, { name?: string }>) => ({
       from: (table: unknown) => ({
         where: (condition: unknown) => {
-          if (table === statusCardUpdates) return Promise.resolve(updates);
+          const params = boundParams(condition);
+          const sql = sqlText(condition);
+          if (table === statusCardUpdates) {
+            if (!sql.includes("generation_issue_id") || !params.has(ISSUE_ID)) return Promise.resolve([]);
+            if (projectionMismatch(columns, statusCardUpdates)) return Promise.resolve(updates.map((row) => ({ ...row, status: "projected-wrong" as const })));
+            return Promise.resolve(updates);
+          }
           if (table === statusCards) {
-            const params = boundParams(condition);
-            const companyScoped = params.has(COMPANY_ID)
-              ? cards.filter((card) => card.companyId === COMPANY_ID)
-              : cards;
-            return Promise.resolve(companyScoped);
+            if (!sql.includes("company_id") || !params.has(COMPANY_ID) || !/(^|\s)id(\s|$)/.test(sql)) return Promise.resolve([]);
+            return Promise.resolve(cards.filter((card) => card.companyId === COMPANY_ID && params.has(card.id)));
           }
           return Promise.resolve([]);
         },
       }),
     }),
   };
+}
+
+function projectionMismatch(
+  columns: Record<string, { name?: string }> | undefined,
+  table: typeof statusCardUpdates,
+): boolean {
+  if (!columns) return false;
+  return (columns.kind !== undefined && columns.kind !== table.kind)
+    || (columns.status !== undefined && columns.status !== table.status)
+    || (columns.finishedAt !== undefined && columns.finishedAt !== table.finishedAt)
+    || (columns.cardId !== undefined && columns.cardId !== table.cardId);
 }
 
 function boundParams(condition: unknown): Set<string> {
@@ -60,11 +75,9 @@ function boundParams(condition: unknown): Set<string> {
     const record = node as { queryChunks?: unknown[]; value?: unknown };
     if (Array.isArray(record.queryChunks)) {
       for (const chunk of record.queryChunks) visit(chunk);
-      return;
     }
     if (Array.isArray(node)) {
       for (const item of node) visit(item);
-      return;
     }
     if (record.constructor?.name === "Param" && typeof record.value === "string") {
       values.add(record.value);
@@ -72,6 +85,23 @@ function boundParams(condition: unknown): Set<string> {
   };
   visit(condition);
   return values;
+}
+
+function sqlText(condition: unknown): string {
+  const parts: string[] = [];
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    const record = node as { queryChunks?: unknown[]; value?: unknown; name?: unknown };
+    if (typeof record.name === "string") parts.push(record.name);
+    if (Array.isArray(record.value)) {
+      for (const part of record.value) if (typeof part === "string") parts.push(part);
+    }
+    if (Array.isArray(record.queryChunks)) {
+      for (const chunk of record.queryChunks) visit(chunk);
+    }
+  };
+  visit(condition);
+  return parts.join(" ");
 }
 
 const writtenAt = new Date("2027-01-01T00:00:00.000Z");
@@ -193,5 +223,77 @@ describe("status-card generation close", () => {
       issue,
     );
     expect(written).toBe(true);
+  });
+
+  it("names the recorded deliverable in the skip reason", async () => {
+    const result = await evaluateDoneTierDeclaration(
+      dbFor([okUpdate()], [card(null)]) as never,
+      issue,
+      null,
+      RUN_ID,
+      async () => {
+        throw new Error("comments must not be consulted after the deliverable is recorded");
+      },
+    );
+    expect(result.reason).toBe(
+      "Status-card generation deliverable is already recorded; a repository tier declaration is not required",
+    );
+  });
+
+  it("does not treat an unfinished ok row as a summary write", async () => {
+    const written = await statusCardGenerationDeliverableWritten(
+      dbFor([{ ...okUpdate(), finishedAt: null }], [card(null)]) as never,
+      issue,
+    );
+    expect(written).toBe(false);
+  });
+
+  it("does not treat a failed summary row as a summary write", async () => {
+    const written = await statusCardGenerationDeliverableWritten(
+      dbFor([{ cardId: CARD_ID, kind: "full", status: "failed", finishedAt: writtenAt }], [card(null)]) as never,
+      issue,
+    );
+    expect(written).toBe(false);
+  });
+
+  it("does not treat a compile-only write as the summary deliverable after the claim is released", async () => {
+    const written = await statusCardGenerationDeliverableWritten(
+      dbFor([okUpdate("compile")], [card(null)]) as never,
+      issue,
+    );
+    expect(written).toBe(false);
+  });
+
+  it("allows the close when this company recorded the summary even if another company has a row for the same task id", async () => {
+    const written = await statusCardGenerationDeliverableWritten(
+      dbFor(
+        [{ ...okUpdate(), cardId: OTHER_CARD_ID }, okUpdate()],
+        [card(null), card(null, OTHER_COMPANY_ID)],
+      ) as never,
+      issue,
+    );
+    expect(written).toBe(true);
+  });
+
+  it("refuses while a later card in the company still claims the task", async () => {
+    const written = await statusCardGenerationDeliverableWritten(
+      dbFor(
+        [okUpdate(), { ...okUpdate(), cardId: OTHER_CARD_ID }],
+        [card(null), { id: OTHER_CARD_ID, companyId: COMPANY_ID, generatingIssueId: ISSUE_ID }],
+      ) as never,
+      issue,
+    );
+    expect(written).toBe(false);
+  });
+
+  it("refuses while the first card in the company still claims the task", async () => {
+    const written = await statusCardGenerationDeliverableWritten(
+      dbFor(
+        [{ ...okUpdate(), cardId: OTHER_CARD_ID }, okUpdate()],
+        [{ id: OTHER_CARD_ID, companyId: COMPANY_ID, generatingIssueId: ISSUE_ID }, card(null)],
+      ) as never,
+      issue,
+    );
+    expect(written).toBe(false);
   });
 });
