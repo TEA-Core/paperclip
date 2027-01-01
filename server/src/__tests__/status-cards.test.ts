@@ -1138,7 +1138,11 @@ describeEmbeddedPostgres("status card routes", () => {
     const service = statusCardService(db);
     const actor = { agentId: null, userId: "board-user" };
     const interestPrompt = "Blocked launch tasks";
-    const card = await service.create(company.id, { interestPrompt, titlePinned: false }, actor);
+    const card = await service.create(company.id, {
+      interestPrompt,
+      titlePinned: false,
+      refreshPolicy: defaultStatusCardRefreshPolicy,
+    }, actor);
     const hash = createHash("sha256").update(interestPrompt).digest("hex");
     const idempotencyKey = `status-card-compile:${card.id}:${hash}`;
     const ordinaryTask = { title: "Repository task", assigneeAgentId: summarizer.id };

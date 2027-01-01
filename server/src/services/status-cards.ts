@@ -519,7 +519,7 @@ export function statusCardService(
         .where(eq(statusCards.id, card.id))
         .returning();
       await recordGenerationClaim(tx, claimed!);
-      return { card: claimed!, generatingIssue, alreadyGenerating: false };
+      return { card: claimed!, generatingIssue: generationIssue, alreadyGenerating: false };
     });
     for (const publication of publications) publishActivity(publication);
     await executeIssuePostCommitActions(db, postCommitActions);
