@@ -32,6 +32,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { logger } from "../middleware/logger.js";
 import { statusCardRoutes } from "../routes/status-cards.js";
+import { issueRoutes } from "../routes/issues.js";
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
@@ -1527,7 +1528,7 @@ describeEmbeddedPostgres("status card routes", () => {
     });
   });
 
-  it("completes the current generation task on summary write and leaves a superseded task and an ordinary task open", async () => {
+  it("requires a fresh query for recompiles and leaves a reopened, superseded task open", async () => {
     const company = await seedCompany();
     await enableStatusCards();
     const summarizer = await seedSummarizer(company.id);
@@ -1564,19 +1565,52 @@ describeEmbeddedPostgres("status card routes", () => {
     });
     expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, unrelated.id))).toEqual([{ status: "todo" }]);
 
+    const reopened = await request(boardApp).post(`/api/status-cards/${created.body.id}/recompile`);
+    expect(reopened.status).toBe(202);
+    expect(reopened.body.generatingIssue).toMatchObject({ id: generationIssueId, status: "todo" });
+    const reopenedRun = await seedRun(company.id, summarizer.id);
+    await db.update(issues).set({ checkoutRunId: reopenedRun.id }).where(eq(issues.id, generationIssueId));
+    const reopenedActor = agentActor(company.id, summarizer.id, reopenedRun.id);
+    const summary = {
+      markdown: "Launch is still blocked.",
+      changeSummary: "Summarized launch blockers.",
+      generationIssueId,
+      model: "test",
+    };
+    const reopenedWriter = request(createApp(db, reopenedActor));
+    const prematureSummary = await reopenedWriter.put(`/api/status-cards/${created.body.id}/summary`).send(summary);
+    expect(prematureSummary.status).toBe(409);
+
     const recompiled = await request(boardApp).patch(`/api/status-cards/${created.body.id}`).send({
       interestPrompt: "Blocked launch tasks, a different prompt",
     });
     expect(recompiled.status).toBe(200);
     const nextIssueId = recompiled.body.generatingIssueId as string;
     expect(nextIssueId).not.toBe(generationIssueId);
-    const staleWrite = await request(writerApp).put(`/api/status-cards/${created.body.id}/summary`).send({
-      markdown: "This attempt was superseded.",
-      changeSummary: "Tried to write after the claim moved.",
-      generationIssueId,
-      model: "test",
+    const staleWrite = await reopenedWriter.put(`/api/status-cards/${created.body.id}/summary`).send(summary);
+    expect(staleWrite.status).toBe(403);
+
+    const issueApp = express();
+    issueApp.use(express.json());
+    issueApp.use((req, _res, next) => {
+      req.actor = reopenedActor;
+      next();
     });
-    expect(staleWrite.status).toBeGreaterThanOrEqual(400);
+    issueApp.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    issueApp.use(errorHandler);
+    const close = await request(issueApp).patch(`/api/issues/${generationIssueId}`).send({ status: "done" });
+    expect(close.status, JSON.stringify(close.body)).toBe(422);
+    expect(close.body.code).toBe("done_transition_missing_tier_declaration");
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, generationIssueId))).toEqual([{ status: "todo" }]);
+
+    const nextRun = await seedRun(company.id, summarizer.id);
+    await db.update(issues).set({ checkoutRunId: nextRun.id }).where(eq(issues.id, nextIssueId));
+    const nextWriter = request(createApp(db, agentActor(company.id, summarizer.id, nextRun.id)));
+    const nextSummary = await nextWriter.put(`/api/status-cards/${created.body.id}/summary`).send({
+      ...summary,
+      generationIssueId: nextIssueId,
+    });
+    expect(nextSummary.status).toBe(409);
     expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, nextIssueId))).toEqual([{ status: "todo" }]);
     expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, unrelated.id))).toEqual([{ status: "todo" }]);
   });

@@ -946,7 +946,6 @@ export function statusCardService(
     if (!card) throw notFound("Status card not found");
     if (card.archivedAt) throw unprocessable("Archived status cards cannot accept summaries");
     await assertSummarizerWriter(card, input.generationIssueId, actor);
-    if (card.queries.length === 0) throw conflict("Compile the status-card query before writing its summary");
     const now = new Date();
     const publications: ActivityPublication[] = [];
     const postCommitActions: IssuePostCommitAction[] = [];
@@ -961,7 +960,8 @@ export function statusCardService(
         throw forbidden("Generation task is no longer active");
       }
       if (
-        generationIssue.assigneeAgentId !== actor.agentId
+        !actor.runId
+        || generationIssue.assigneeAgentId !== actor.agentId
         || (generationIssue.checkoutRunId !== actor.runId && generationIssue.executionRunId !== actor.runId)
       ) {
         throw forbidden("Generation task is not assigned to this run");
@@ -971,6 +971,18 @@ export function statusCardService(
         throw conflict("Status-card generation was superseded by a newer task");
       }
       const payload = parseGenerationPayload(generationIssue.description);
+      if (current.queries.length === 0) throw conflict("Compile the status-card query before writing its summary");
+      if (payload?.operation === "compile") {
+        const [queryWrite] = await tx.select({ id: statusCardUpdates.id }).from(statusCardUpdates).where(and(
+          eq(statusCardUpdates.cardId, current.id),
+          eq(statusCardUpdates.generationIssueId, generationIssue.id),
+          eq(statusCardUpdates.runId, actor.runId),
+          eq(statusCardUpdates.kind, "compile"),
+          eq(statusCardUpdates.status, "ok"),
+          eq(statusCardUpdates.queryVersion, current.queryVersion),
+        )).limit(1);
+        if (!queryWrite) throw conflict("Compile the status-card query before writing its summary");
+      }
       const updateKind = payload?.operation === "update" && (payload.kind === "full" || payload.kind === "incremental") ? payload.kind : "full";
       const trigger = payload?.operation === "update" && ["manual", "interval", "reactive", "restore"].includes(String(payload.trigger))
         ? payload.trigger as "manual" | "interval" | "reactive" | "restore"
