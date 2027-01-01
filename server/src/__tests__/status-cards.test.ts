@@ -1195,7 +1195,7 @@ describeEmbeddedPostgres("status card routes", () => {
 
     // Run now must actually re-kick: supersede the blocked task by reviving it
     // (reopened to todo), not silently no-op, and without spawning a duplicate.
-    await db.update(statusCards).set({ generatingIssueId }).where(eq(statusCards.id, cardId));
+    await db.update(statusCards).set({ generatingIssueId: generationIssueId }).where(eq(statusCards.id, cardId));
     const reopened = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
     const realIssues = issueService(db);
