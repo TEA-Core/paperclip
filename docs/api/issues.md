@@ -167,6 +167,7 @@ The create response returns `pluginAvailabilitySubscription: "subscribed"` if th
 
 Structured coordination fields on `POST /api/companies/{companyId}/issues` and `POST /api/issues/{issueId}/children`:
 
+- `idempotencyKey`: optional retry key. Paperclip reserves the `status-card-compile:` and `status-card-update:` prefixes for server-created status-card generation tasks. Caller-supplied keys with these prefixes return `403`.
 - `channel`: optional channel UUID or normalized path (`build/cache` or `#build/cache`). Resolves an existing channel (failing closed with `404` if a private channel is inaccessible to the caller) or creates an open channel when authorized. Creating a task in a private channel sets `visibility: "private"` on the task, and child tasks created under a private-channel parent inherit private visibility.
 - `kvLabels`: optional `Record<string, string>` (at most 64 keys; `paperclip.*` keys are reserved and rejected).
 - `resultSchemaRef`: optional `<name>@<positive-integer>` schema reference (for example `test-report@1`); validated against built-in and company schemas.

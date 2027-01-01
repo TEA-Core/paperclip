@@ -19,6 +19,8 @@ Status cards use SQL change detection before spending model tokens. Paperclip re
 
 Incremental updates receive the previous summary and only the changed tasks. Paperclip uses a full rebuild after prompt or agent changes, large deltas, periodic drift guards, restore from archive, or an explicit full refresh. Archived cards are disarmed; restoring one leaves it stale and schedules a full refresh rather than silently resuming the old schedule.
 
+The assigned generation run delivers its work by saving the card summary. A compile or recompile requires the same run to save the query during the current attempt before saving the summary. Rebuild and update tasks use the saved query. When the generation task has no configured execution stages, a successful summary write also marks the task done without a separate issue update or repository tier declaration. For tasks with configured stages, saving the summary leaves the task at its current status.
+
 ## Cost model
 
 The following planning estimates use the v1 Summarizer's haiku-class default model. Provider pricing and the selected model can change the actual cost.

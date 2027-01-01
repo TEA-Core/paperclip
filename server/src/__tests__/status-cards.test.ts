@@ -1,5 +1,5 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,7 @@ import {
   heartbeatRuns,
   instanceSettings,
   issueComments,
+  issueCreateIdempotencyKeys,
   issues,
   statusCards,
   statusCardUpdates,
@@ -28,10 +29,12 @@ import {
   LOW_TRUST_REVIEW_PRESET,
   STATUS_CARD_AGENT_MAX_CARDS,
   STATUS_CARD_AGENT_MAX_INTEREST_PROMPT_LENGTH,
+  writeStatusCardQuerySchema,
 } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
 import { logger } from "../middleware/logger.js";
 import { statusCardRoutes } from "../routes/status-cards.js";
+import { issueRoutes } from "../routes/issues.js";
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
@@ -888,7 +891,7 @@ describeEmbeddedPostgres("status card routes", () => {
       if (outcome !== "active") await realIssues.update(reached[0]!, { status: outcome });
       expect(await service.getById(card.id)).toMatchObject({ generatingIssueId: null });
       const completed = await realIssues.getById(reached[0]!);
-      expect(completed).toMatchObject({ status: outcome === "active" ? "todo" : outcome });
+      expect(completed).toMatchObject({ status: outcome === "active" ? "done" : outcome });
 
       gates[1 - winnerIndex]!.resolve();
       const loser = await (winnerIndex === 0 ? deduplicated : creator);
@@ -1130,6 +1133,30 @@ describeEmbeddedPostgres("status card routes", () => {
     expect(await db.select().from(issues)).toHaveLength(1);
   });
 
+  it("rejects a compile key reserved by an ordinary issue", async () => {
+    const company = await seedCompany();
+    const summarizer = await seedSummarizer(company.id);
+    const service = statusCardService(db);
+    const actor = { agentId: null, userId: "board-user" };
+    const interestPrompt = "Blocked launch tasks";
+    const card = await service.create(company.id, {
+      interestPrompt,
+      titlePinned: false,
+      refreshPolicy: defaultStatusCardRefreshPolicy,
+    }, actor);
+    const hash = createHash("sha256").update(interestPrompt).digest("hex");
+    const idempotencyKey = `status-card-compile:${card.id}:${hash}`;
+    const ordinaryTask = { title: "Repository task", assigneeAgentId: summarizer.id };
+    const realIssues = issueService(db);
+    await expect(realIssues.create(company.id, { ...ordinaryTask, idempotencyKey }))
+      .rejects.toMatchObject({ status: 403 });
+    const ordinary = await realIssues.create(company.id, ordinaryTask);
+    await db.insert(issueCreateIdempotencyKeys).values({ companyId: company.id, idempotencyKey, issueId: ordinary.id });
+    await expect(service.requestCompile(card.id, actor)).rejects.toMatchObject({ status: 409 });
+    expect(await service.getById(card.id)).toMatchObject({ generatingIssueId: null });
+    expect(await realIssues.getById(ordinary.id)).toMatchObject({ title: ordinaryTask.title, status: ordinary.status });
+  });
+
   it("re-offers and re-kicks Run now when a setup task stalls as blocked", async () => {
     // Regression: a compile task that the Summarizer *blocks* (stuck awaiting a
     // human, e.g. after the refresh 500 it never finished) left the card wedged —
@@ -1137,7 +1164,7 @@ describeEmbeddedPostgres("status card routes", () => {
     // was suppressed, and recompile no-opped as "already generating".
     const company = await seedCompany();
     await enableStatusCards();
-    await seedSummarizer(company.id);
+    const summarizer = await seedSummarizer(company.id);
     const app = createApp(db, localBoardActor());
     const created = await request(app)
       .post(`/api/companies/${company.id}/status-cards`)
@@ -1146,12 +1173,22 @@ describeEmbeddedPostgres("status card routes", () => {
     const generationIssueId = created.body.generatingIssueId as string;
     expect(generationIssueId).toBeTruthy();
 
+    const run = await seedRun(company.id, summarizer.id);
+    const actor = { agentId: summarizer.id, runId: run.id };
+    const service = statusCardService(db);
+    await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
+    await service.writeQuery(cardId, writeStatusCardQuerySchema.parse({
+      queries: [{ scope: "issues", status: ["blocked"], sort: "updated", limit: 20, offset: 0 }],
+      title: "Launch blockers",
+      changeSummary: "Compiled the launch query.",
+      generationIssueId,
+    }), actor);
+
     // The setup run gets stuck and blocks the task instead of writing a summary.
     await issueService(db).update(generationIssueId, { status: "blocked" });
 
     // The card releases its generation claim, so the tile stops spinning and the
     // board offers "Run now" again (generatingIssueId null → not "setup running").
-    const service = statusCardService(db);
     expect(await service.getById(cardId)).toMatchObject({
       generatingIssueId: null,
       failureReason: expect.stringContaining("blocked"),
@@ -1159,12 +1196,38 @@ describeEmbeddedPostgres("status card routes", () => {
 
     // Run now must actually re-kick: supersede the blocked task by reviving it
     // (reopened to todo), not silently no-op, and without spawning a duplicate.
-    const rerun = await request(app).post(`/api/status-cards/${cardId}/recompile`);
-    expect(rerun.status).toBe(202);
-    expect(rerun.body.alreadyGenerating).toBe(false);
-    expect(rerun.body.generatingIssue.status).toBe("todo");
+    await db.update(statusCards).set({ generatingIssueId: generationIssueId }).where(eq(statusCards.id, cardId));
+    const reopened = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const realIssues = issueService(db);
+    const recompiling = statusCardService(db, { issuesSvc: {
+      ...realIssues,
+      update: async (...args: Parameters<typeof realIssues.update>) => {
+        const result = await realIssues.update(...args);
+        if (args[1].status === "todo" && !args[2]) {
+          reopened.resolve();
+          await resume.promise;
+        }
+        return result;
+      },
+    } }).requestCompile(cardId, { agentId: null, userId: "board-user" });
+    try {
+      await Promise.race([reopened.promise, recompiling]);
+      await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
+      await expect(service.writeSummary(cardId, {
+        markdown: "Launch is still blocked.",
+        changeSummary: "Summarized launch blockers.",
+        generationIssueId,
+      }, actor)).rejects.toMatchObject({ status: 409 });
+    } finally {
+      resume.resolve();
+      await recompiling;
+    }
+    const rerun = await recompiling;
+    expect(rerun.alreadyGenerating).toBe(false);
+    expect(rerun.generatingIssue).toMatchObject({ id: generationIssueId, status: "todo" });
     expect(await service.getById(cardId)).toMatchObject({
-      generatingIssueId: rerun.body.generatingIssue.id,
+      generatingIssueId: rerun.generatingIssue.id,
       state: "compiling",
     });
     expect(await db.select().from(issues)).toHaveLength(1);
@@ -1517,6 +1580,7 @@ describeEmbeddedPostgres("status card routes", () => {
     });
     expect(summaryWrite.status).toBe(200);
     expect(summaryWrite.body.card).toMatchObject({ state: "active", generatingIssueId: null });
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, generationIssueId))).toEqual([{ status: "done" }]);
     expect(summaryWrite.body.document.latestBody).toContain("**Decide:**");
     expect(await db.select().from(statusCardUpdates).then((rows) => rows.find((row) => row.kind === "full"))).toMatchObject({
       status: "ok",
@@ -1524,6 +1588,128 @@ describeEmbeddedPostgres("status card routes", () => {
       outputTokens: 2_147_483_647,
       costCents: 4,
     });
+  });
+
+  it("requires a fresh query for recompiles and leaves a reopened, superseded task open", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    const summarizer = await seedSummarizer(company.id);
+    const boardApp = createApp(db, localBoardActor());
+    const created = await request(boardApp)
+      .post(`/api/companies/${company.id}/status-cards`)
+      .send({ interestPrompt: "Blocked launch tasks updated this week" });
+    const generationIssueId = created.body.generatingIssueId as string;
+    const unrelated = await db.insert(issues).values({
+      companyId: company.id, title: "Ordinary repository task", status: "todo", priority: "medium",
+    }).returning().then((rows) => rows[0]!);
+    const run = await seedRun(company.id, summarizer.id);
+    await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
+    const writerApp = createApp(db, agentActor(company.id, summarizer.id, run.id));
+    const queryWrite = await request(writerApp).put(`/api/status-cards/${created.body.id}/query`).send({
+      queries: [{ scope: "issues", status: ["blocked"], updatedWithin: "7d", sort: "updated", limit: 20, offset: 0 }],
+      title: "Recent launch blockers",
+      changeSummary: "Compiled one blocker query.",
+      generationIssueId,
+    });
+    expect(queryWrite.status).toBe(200);
+    const summaryWrite = await request(writerApp).put(`/api/status-cards/${created.body.id}/summary`).send({
+      markdown: "Launch is blocked.",
+      title: "Recent launch blockers",
+      changeSummary: "Wrote the first summary.",
+      generationIssueId,
+      model: "test",
+    });
+    expect(summaryWrite.status).toBe(200);
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, generationIssueId))).toEqual([{ status: "done" }]);
+    expect(await db.select().from(statusCardUpdates).then((rows) => rows.find((row) => row.kind === "full"))).toMatchObject({
+      generationIssueId,
+      status: "ok",
+    });
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, unrelated.id))).toEqual([{ status: "todo" }]);
+
+    const reopened = await request(boardApp).post(`/api/status-cards/${created.body.id}/recompile`);
+    expect(reopened.status).toBe(202);
+    expect(reopened.body.generatingIssue).toMatchObject({ id: generationIssueId, status: "todo" });
+    await issueService(db).update(generationIssueId, {
+      description: reopened.body.generatingIssue.description.replace('"operation": "compile"', '"operation": "update"'),
+    });
+    await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
+    const reopenedActor = agentActor(company.id, summarizer.id, run.id);
+    const summary = {
+      markdown: "Launch is still blocked.",
+      changeSummary: "Summarized launch blockers.",
+      generationIssueId,
+      model: "test",
+    };
+    const reopenedWriter = request(createApp(db, reopenedActor));
+    const prematureSummary = await reopenedWriter.put(`/api/status-cards/${created.body.id}/summary`).send(summary);
+    expect(prematureSummary.status).toBe(409);
+
+    const recompiled = await request(boardApp).patch(`/api/status-cards/${created.body.id}`).send({
+      interestPrompt: "Blocked launch tasks, a different prompt",
+    });
+    expect(recompiled.status).toBe(200);
+    const nextIssueId = recompiled.body.generatingIssueId as string;
+    expect(nextIssueId).not.toBe(generationIssueId);
+    const staleWrite = await reopenedWriter.put(`/api/status-cards/${created.body.id}/summary`).send(summary);
+    expect(staleWrite.status).toBe(403);
+
+    const issueApp = express();
+    issueApp.use(express.json());
+    issueApp.use((req, _res, next) => {
+      req.actor = reopenedActor;
+      next();
+    });
+    issueApp.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    issueApp.use(errorHandler);
+    const close = await request(issueApp).patch(`/api/issues/${generationIssueId}`).send({ status: "done" });
+    expect(close.status, JSON.stringify(close.body)).toBe(422);
+    expect(close.body.code).toBe("done_transition_missing_tier_declaration");
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, generationIssueId))).toEqual([{ status: "todo" }]);
+
+    const nextRun = await seedRun(company.id, summarizer.id);
+    await db.update(issues).set({ checkoutRunId: nextRun.id }).where(eq(issues.id, nextIssueId));
+    const nextWriter = request(createApp(db, agentActor(company.id, summarizer.id, nextRun.id)));
+    const nextSummary = await nextWriter.put(`/api/status-cards/${created.body.id}/summary`).send({
+      ...summary,
+      generationIssueId: nextIssueId,
+    });
+    expect(nextSummary.status).toBe(409);
+    const [approver] = await db.insert(agents).values({
+      companyId: company.id,
+      name: "Status card approver",
+      role: "general",
+      status: "idle",
+      adapterType: "codex_local",
+    }).returning();
+    await issueService(db).update(nextIssueId, {
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: randomUUID(),
+          type: "approval",
+          approvalsNeeded: 1,
+          participants: [{ type: "agent", agentId: approver!.id }],
+        }],
+      },
+    });
+    const nextQuery = await nextWriter.put(`/api/status-cards/${created.body.id}/query`).send({
+      queries: [{ scope: "issues", status: ["blocked"], updatedWithin: "7d", sort: "updated", limit: 20, offset: 0 }],
+      title: "Recent launch blockers",
+      changeSummary: "Recompiled the blocker query.",
+      generationIssueId: nextIssueId,
+    });
+    expect(nextQuery.status).toBe(200);
+    const stagedSummary = await nextWriter.put(`/api/status-cards/${created.body.id}/summary`).send({
+      ...summary,
+      generationIssueId: nextIssueId,
+    });
+    expect(stagedSummary.status).toBe(200);
+    expect(stagedSummary.body.card.generatingIssueId).toBeNull();
+    expect(stagedSummary.body.document.latestBody).toBe(summary.markdown);
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, nextIssueId))).toEqual([{ status: "todo" }]);
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, unrelated.id))).toEqual([{ status: "todo" }]);
   });
 
   it("writes a compiled query and first summary, dry-runs live rows, and bumps the version after recompile", async () => {

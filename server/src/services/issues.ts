@@ -9301,6 +9301,10 @@ const issueParentIdStatement = preparedStatement((db: Db) =>
     .prepare("issue_parent_id_by_id"),
 );
 
+function isStatusCardGenerationKey(key: string | null | undefined) {
+  return key?.startsWith("status-card-compile:") || key?.startsWith("status-card-update:");
+}
+
 export function issueService(
   db: Db,
   opts: {
@@ -12777,6 +12781,7 @@ export function issueService(
       await assertExecutionTaskParent(childDb, parent.companyId, parent.id);
 
       const idempotencyKey = data.idempotencyKey?.trim();
+      if (isStatusCardGenerationKey(idempotencyKey)) throw forbidden("Reserved status-card generation key");
       if (idempotencyKey) {
         const existingChild = await childDb
           .select({ issue: issues })
@@ -13562,6 +13567,9 @@ export function issueService(
           }
         }
         const idempotencyKey = rawIdempotencyKey?.trim() || null;
+        if (isStatusCardGenerationKey(idempotencyKey) && issueData.originKind !== "status_card_generation") {
+          throw forbidden("Reserved status-card generation key");
+        }
         const normalizedTitle = normalizeCreateIssueTitle(resolvedTitle);
         if (deduplicateByTitle) {
           // A task placed beside its requester dedupes within that requester's

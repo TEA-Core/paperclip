@@ -3,6 +3,7 @@ import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { createHash } from "node:crypto";
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   companies,
   costEvents,
@@ -201,6 +202,19 @@ export function statusCardService(
     return db.transaction(async tx => {
       await notifyStatusCardEvaluation(tx, companyId);
       return write(tx);
+    });
+  }
+
+  async function recordGenerationClaim(tx: Transaction, card: StatusCardRow) {
+    await tx.insert(activityLog).values({
+      companyId: card.companyId,
+      actorType: "system",
+      actorId: "status_cards",
+      action: "status_card.generation_claimed",
+      entityType: "status_card",
+      entityId: card.id,
+      details: { generationIssueId: card.generatingIssueId },
+      createdAt: sql`clock_timestamp()`,
     });
   }
 
@@ -423,6 +437,18 @@ export function statusCardService(
     return builtIn.agentId;
   }
 
+  function generationOrigin(card: StatusCardRow) {
+    return {
+      originKind: "status_card_generation",
+      originId: card.id,
+      assertCanReuseIssue: async (issue: typeof issues.$inferSelect) => {
+        if (issue.originKind !== "status_card_generation" || issue.originId !== card.id) {
+          throw conflict("Status-card generation key belongs to another task");
+        }
+      },
+    };
+  }
+
   async function requestCompile(cardId: string, actor: StatusCardActor) {
     const card = await getById(cardId);
     if (!card) throw notFound("Status card not found");
@@ -445,6 +471,7 @@ export function statusCardService(
     let deduplicated = false;
     const createdAt = new Date();
     const created = await issuesSvc().create(card.companyId, {
+      ...generationOrigin(card),
       title: `Compile status card: ${card.title ?? card.interestPrompt.slice(0, 80)}`,
       description: compileDescription(card, null, hash),
       status: "todo",
@@ -459,28 +486,44 @@ export function statusCardService(
         deduplicated = reason === "idempotency_key";
       },
     });
-    // Re-open a superseded setup task so the Summarizer picks it back up. This
-    // covers idempotency-key hits that resolve to a terminal task (done/cancelled)
-    // as well as a `blocked` one that a manual re-kick is reviving.
-    const reopened = deduplicated && (TERMINAL_ISSUE_STATUSES.has(created.status) || created.status === "blocked")
-      ? await issuesSvc().update(created.id, { status: "todo", assigneeAgentId: summarizerAgentId })
-      : created;
-    const generationIssue = await issuesSvc().update(reopened!.id, {
-      description: compileDescription(card, reopened!.id, hash),
+    const publications: ActivityPublication[] = [];
+    const postCommitActions: IssuePostCommitAction[] = [];
+    const result = await mutate(card.companyId, async (tx) => {
+      const [task] = await tx.select().from(issues).where(and(
+        eq(issues.id, created.id),
+        eq(issues.companyId, card.companyId),
+      )).for("update");
+      if (!task) throw notFound("Generation task not found");
+      const [current] = await tx.select().from(statusCards).where(and(
+        eq(statusCards.id, card.id),
+        eq(statusCards.companyId, card.companyId),
+      )).for("update");
+      if (!current || current.archivedAt || current.interestPrompt !== card.interestPrompt) {
+        throw conflict("Status-card compilation was superseded");
+      }
+      if (TERMINAL_ISSUE_STATUSES.has(task.status) && !TERMINAL_ISSUE_STATUSES.has(created.status)) {
+        return { card: current, generatingIssue: task, alreadyGenerating: true };
+      }
+      const reopen = deduplicated && (TERMINAL_ISSUE_STATUSES.has(task.status) || task.status === "blocked");
+      if (!reopen && current.generatingIssueId === task.id) {
+        return { card: current, generatingIssue: task, alreadyGenerating: true };
+      }
+      const generationIssue = await issueService(tx as unknown as Db).update(task.id, {
+        ...(reopen ? { status: "todo" as const, assigneeAgentId: summarizerAgentId } : {}),
+        description: compileDescription(current, task.id, hash),
+        companyGuard: card.companyId,
+      }, tx, publications, postCommitActions);
+      if (!generationIssue) throw notFound("Generation task not found");
+      const [claimed] = await tx.update(statusCards)
+        .set({ generatingIssueId: task.id, state: "compiling", failureReason: null, updatedAt: createdAt })
+        .where(eq(statusCards.id, card.id))
+        .returning();
+      await recordGenerationClaim(tx, claimed!);
+      return { card: claimed!, generatingIssue: generationIssue, alreadyGenerating: false };
     });
-    const [nextCard] = await mutate(card.companyId, tx => tx
-      .update(statusCards)
-      .set({ generatingIssueId: generationIssue!.id, state: "compiling", failureReason: null, updatedAt: createdAt })
-      .where(eq(statusCards.id, card.id))
-      .returning());
-    return {
-      card: nextCard!,
-      generatingIssue: generationIssue!,
-      // Only "already generating" when we joined a genuinely in-flight task. A
-      // deduplicated `blocked` task was just revived (reopened to todo) above, so
-      // that is a fresh re-kick, not a no-op.
-      alreadyGenerating: deduplicated && !TERMINAL_ISSUE_STATUSES.has(created.status) && created.status !== "blocked",
-    };
+    for (const publication of publications) publishActivity(publication);
+    await executeIssuePostCommitActions(db, postCommitActions);
+    return result;
   }
 
   async function assertSummarizerWriter(card: StatusCardRow, generationIssueId: string, actor: StatusCardWriter) {
@@ -519,13 +562,19 @@ export function statusCardService(
     await assertSummarizerWriter(card, input.generationIssueId, actor);
     const now = new Date();
     return mutate(card.companyId, async (tx) => {
+      // Same order as the summary write: the issue lock, then the card. The
+      // receipt insert also takes the issue foreign-key lock, so locking the
+      // card first deadlocks with a summary that already holds the issue.
+      const generationIssue = await tx.select().from(issues).where(and(
+        eq(issues.id, input.generationIssueId),
+        eq(issues.companyId, card.companyId),
+      )).for("update").then((rows) => rows[0] ?? null);
+      if (!generationIssue || TERMINAL_ISSUE_STATUSES.has(generationIssue.status)) {
+        throw forbidden("Generation task is no longer active");
+      }
       const current = await tx.select().from(statusCards).where(eq(statusCards.id, card.id)).then((rows) => rows[0] ?? null);
       if (!current || current.archivedAt || current.generatingIssueId !== input.generationIssueId) {
         throw conflict("Status-card compilation was superseded by a newer task");
-      }
-      const generationIssue = await tx.select().from(issues).where(eq(issues.id, input.generationIssueId)).then((rows) => rows[0] ?? null);
-      if (!generationIssue || TERMINAL_ISSUE_STATUSES.has(generationIssue.status)) {
-        throw forbidden("Generation task is no longer active");
       }
       const queryVersion = current.queryVersion + 1;
       const [next] = await tx
@@ -550,7 +599,7 @@ export function statusCardService(
         generationIssueId: input.generationIssueId,
         runId: actor.runId,
         status: "ok",
-        finishedAt: now,
+        finishedAt: sql`transaction_timestamp()`,
         queryVersion,
         changeSummary: input.changeSummary,
       });
@@ -813,6 +862,7 @@ export function statusCardService(
     const fingerprintHash = statusCardFingerprintHash(fingerprint);
     let deduplicated = false;
     const created = await issuesSvc().create(card.companyId, {
+      ...generationOrigin(card),
       title: `${kind === "full" ? "Rebuild" : "Update"} status card: ${card.title ?? card.interestPrompt.slice(0, 80)}`,
       description: updateDescription({ card, generationIssueId: null, fingerprint, changes, kind, trigger, previousSummary, snapshot }),
       status: "todo",
@@ -838,16 +888,35 @@ export function statusCardService(
     const priorGenerationPredicate = card.generatingIssueId
       ? eq(statusCards.generatingIssueId, card.generatingIssueId)
       : isNull(statusCards.generatingIssueId);
-    const [next] = await mutate(card.companyId, tx => tx.update(statusCards).set({
-      generatingIssueId: generationIssue!.id,
-      pendingChangeCount: changes.length,
-      pendingChangeHash,
-      lastChangeAt,
-      state: "active",
-      nextEvalAt,
-      nextEvalReason: nextEvalAt ? card.refreshPolicy.mode === "reactive" ? "membership" : "refresh" : null,
-      failureReason: null,
-    }).where(and(eq(statusCards.id, card.id), isNull(statusCards.archivedAt), currentRevision, or(isNull(statusCards.generatingIssueId), priorGenerationPredicate))).returning());
+    const next = await mutate(card.companyId, async (tx) => {
+      const [task] = await tx.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.id, generationIssue!.id),
+        eq(issues.companyId, card.companyId),
+      )).for("key share");
+      if (!task) return undefined;
+      const [claimed] = await tx.update(statusCards).set({
+        generatingIssueId: generationIssue!.id,
+        pendingChangeCount: changes.length,
+        pendingChangeHash,
+        lastChangeAt,
+        state: "active",
+        nextEvalAt,
+        nextEvalReason: nextEvalAt ? card.refreshPolicy.mode === "reactive" ? "membership" : "refresh" : null,
+        failureReason: null,
+      }).where(and(eq(statusCards.id, card.id), isNull(statusCards.archivedAt), currentRevision, or(isNull(statusCards.generatingIssueId), priorGenerationPredicate))).returning();
+      if (!claimed) return undefined;
+      await recordGenerationClaim(tx, claimed);
+      await tx.insert(statusCardUpdates).values({
+        cardId: card.id,
+        kind,
+        trigger,
+        generationIssueId: task.id,
+        changes: changes.map(({ issueId, identifier, from, to, changeKind }) => ({ issueId, identifier, from, to, changeKind })),
+        queryVersion: card.queryVersion,
+        status: "running",
+      });
+      return claimed;
+    });
     if (!next) {
       const winner = await getById(card.id);
       if (!winner?.generatingIssueId) {
@@ -863,17 +932,6 @@ export function statusCardService(
       }
       const winnerIssue = await db.select().from(issues).where(eq(issues.id, winner.generatingIssueId)).then((rows) => rows[0] ?? null);
       return { card: winner, generatingIssue: winnerIssue, alreadyGenerating: true, enqueued: false, kind, changes };
-    }
-    if (!deduplicated || TERMINAL_ISSUE_STATUSES.has(created.status)) {
-      await db.insert(statusCardUpdates).values({
-        cardId: card.id,
-        kind,
-        trigger,
-        generationIssueId: generationIssue!.id,
-        changes: changes.map(({ issueId, identifier, from, to, changeKind }) => ({ issueId, identifier, from, to, changeKind })),
-        queryVersion: card.queryVersion,
-        status: "running",
-      });
     }
     return { card: next, generatingIssue: generationIssue!, alreadyGenerating: deduplicated, enqueued: true, kind, changes };
   }
@@ -946,23 +1004,67 @@ export function statusCardService(
     if (!card) throw notFound("Status card not found");
     if (card.archivedAt) throw unprocessable("Archived status cards cannot accept summaries");
     await assertSummarizerWriter(card, input.generationIssueId, actor);
-    if (card.queries.length === 0) throw conflict("Compile the status-card query before writing its summary");
     const now = new Date();
-    return mutate(card.companyId, async (tx) => {
+    const publications: ActivityPublication[] = [];
+    const postCommitActions: IssuePostCommitAction[] = [];
+    const result = await mutate(card.companyId, async (tx) => {
+      // Issue first, then the card. A cancelled refresh locks the task and then
+      // the card; the other order deadlocks.
+      const generationIssue = await tx.select().from(issues).where(and(
+        eq(issues.id, input.generationIssueId),
+        eq(issues.companyId, card.companyId),
+      )).for("update").then((rows) => rows[0] ?? null);
+      if (!generationIssue || TERMINAL_ISSUE_STATUSES.has(generationIssue.status)) {
+        throw forbidden("Generation task is no longer active");
+      }
+      if (
+        !actor.runId
+        || generationIssue.assigneeAgentId !== actor.agentId
+        || (generationIssue.checkoutRunId !== actor.runId && generationIssue.executionRunId !== actor.runId)
+      ) {
+        throw forbidden("Generation task is not assigned to this run");
+      }
       const current = await tx.select().from(statusCards).where(eq(statusCards.id, card.id)).then((rows) => rows[0] ?? null);
       if (!current || current.archivedAt || current.generatingIssueId !== input.generationIssueId) {
         throw conflict("Status-card generation was superseded by a newer task");
       }
-      const generationIssue = await tx.select().from(issues).where(eq(issues.id, input.generationIssueId)).then((rows) => rows[0] ?? null);
-      if (!generationIssue || TERMINAL_ISSUE_STATUSES.has(generationIssue.status)) {
-        throw forbidden("Generation task is no longer active");
-      }
       const payload = parseGenerationPayload(generationIssue.description);
-      const updateKind = payload?.operation === "update" && (payload.kind === "full" || payload.kind === "incremental") ? payload.kind : "full";
-      const trigger = payload?.operation === "update" && ["manual", "interval", "reactive", "restore"].includes(String(payload.trigger))
-        ? payload.trigger as "manual" | "interval" | "reactive" | "restore"
-        : "manual";
-      const payloadFingerprint = payload?.operation === "update" && payload.fingerprint && typeof payload.fingerprint === "object"
+      if (current.queries.length === 0) throw conflict("Compile the status-card query before writing its summary");
+      const latestClaim = tx.select({ startedAt: activityLog.createdAt }).from(activityLog).where(and(
+        eq(activityLog.companyId, current.companyId),
+        eq(activityLog.entityType, "status_card"),
+        eq(activityLog.entityId, current.id),
+        eq(activityLog.action, "status_card.generation_claimed"),
+        sql`${activityLog.details}->>'generationIssueId' = ${generationIssue.id}`,
+      )).orderBy(desc(activityLog.createdAt)).limit(1);
+      const attempts = await tx.select({
+        id: statusCardUpdates.id,
+        kind: statusCardUpdates.kind,
+        status: statusCardUpdates.status,
+        runId: statusCardUpdates.runId,
+        queryVersion: statusCardUpdates.queryVersion,
+        trigger: statusCardUpdates.trigger,
+        writtenAfterClaim: sql<boolean>`${statusCardUpdates.finishedAt} > (${latestClaim})`,
+      }).from(statusCardUpdates)
+        .innerJoin(statusCards, eq(statusCards.id, statusCardUpdates.cardId))
+        .where(and(
+          eq(statusCards.id, current.id),
+          eq(statusCards.generatingIssueId, generationIssue.id),
+          eq(statusCardUpdates.generationIssueId, generationIssue.id),
+        ));
+      const compileWrites = attempts.filter((row) => row.kind === "compile");
+      const pendingSummary = attempts.find((row) =>
+        row.kind !== "compile" && row.status === "running" && row.queryVersion === current.queryVersion,
+      );
+      const refresh = compileWrites.length === 0 && pendingSummary?.runId === null ? pendingSummary : undefined;
+      if (!refresh && !compileWrites.some((row) =>
+        row.writtenAfterClaim && row.status === "ok" && row.runId === actor.runId && row.queryVersion === current.queryVersion,
+      )) {
+        throw conflict("Compile the status-card query before writing its summary");
+      }
+      const updateKind = refresh?.kind === "incremental" ? "incremental" : "full";
+      const trigger = refresh?.trigger ?? "manual";
+      const payloadFingerprint = refresh && payload?.fingerprint && typeof payload.fingerprint === "object"
         ? payload.fingerprint as StatusCardFingerprint
         : null;
       const mentionedIssueIds = await resolveMentionedIssueIds(current.companyId, input.markdown);
@@ -1058,9 +1160,7 @@ export function statusCardService(
           eq(costEvents.heartbeatRunId, actor.runId),
         ))
         : [];
-      const existingUpdate = await tx.select().from(statusCardUpdates)
-        .where(eq(statusCardUpdates.generationIssueId, input.generationIssueId))
-        .then((rows) => rows.find((row) => row.kind !== "compile") ?? null);
+      const existingUpdate = pendingSummary ?? attempts.find((row) => row.kind !== "compile");
       const observedInputTokens = Number(usage[0]?.inputTokens ?? 0);
       const observedOutputTokens = Number(usage[0]?.outputTokens ?? 0);
       const inputTokens = Math.min(observedInputTokens, STATUS_CARD_UPDATE_MAX_TOKENS);
@@ -1093,8 +1193,23 @@ export function statusCardService(
           ...updateValues,
         });
       }
+      // The claim is already cleared and the summary row is finished, so the
+      // ordinary done transition's stalled-card finalization does not mark this
+      // card failed. Notices stay queued until this transaction commits.
+      const stages = generationIssue.executionPolicy?.stages;
+      if (stages === undefined || (Array.isArray(stages) && stages.length === 0)) {
+        await issueService(tx as unknown as Db).update(input.generationIssueId, {
+          status: "done",
+          actorAgentId: actor.agentId,
+          actorRunId: actor.runId,
+          companyGuard: current.companyId,
+        }, tx, publications, postCommitActions);
+      }
       return { card: next, document, revision };
     });
+    for (const publication of publications) publishActivity(publication);
+    await executeIssuePostCommitActions(db, postCommitActions);
+    return result;
   }
 
   async function dryRun(card: StatusCardRow, options: StatusCardReadOptions = {}) {
