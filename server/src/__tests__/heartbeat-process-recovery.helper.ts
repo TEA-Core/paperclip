@@ -13187,10 +13187,28 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     ).not.toHaveProperty("modelProfile");
   });
 
-  it("escalates an execution-review participant whose interrupted run has spent its transient retry budget", async () => {
+  it("retries a gate-waiting review without demanding a verdict", async () => {
+    const { agentId, issueId, runId, wakeupRequestId } = await seedInReviewParticipantRunFixture();
+    const finishedAt = new Date("2026-03-19T00:05:00.000Z");
+    await db.update(issues).set({ kvLabels: { "grade-required": "true" } }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date("2026-03-19T00:00:00.000Z"), finishedAt, updatedAt: finishedAt }).where(eq(heartbeatRuns.id, runId));
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt, updatedAt: finishedAt }).where(eq(agentWakeupRequests.id, wakeupRequestId));
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.reviewParticipantRequeued).toBe(1);
+    const runs = await selectRecoveryRunsByAgent(agentId);
+    const retryRun = runs.find((row) => row.id !== runId);
+    const instruction = (retryRun?.contextSnapshot as Record<string, unknown> | null)?.reviewRecoveryInstruction;
+    expect(instruction).toContain("waits on an external gate");
+    expect(instruction).toContain("An approval is never the answer to a wait");
+    expect(instruction).not.toContain("Submit the review decision now");
+  });
+
+  it("uses the gate-waiting notice when an interrupted review exhausts its retry budget", async () => {
     const { companyId, agentId, issueId, runId, wakeupRequestId } =
       await seedInReviewParticipantRunFixture();
     const finishedAt = new Date("2026-03-19T00:05:00.000Z");
+    await db.update(issues).set({ kvLabels: { "merge-hold": "true" } }).where(eq(issues.id, issueId));
     await db
       .update(heartbeatRuns)
       .set({
@@ -13239,6 +13257,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       cause: "execution_review_participant_recovery",
       previousOwnerAgentId: agentId,
     });
+    const comments = await selectRecoveryCommentsForIssue(issueId);
+    expect(comments).toEqual(expect.arrayContaining([
+      expect.objectContaining({ body: expect.stringContaining("waiting on an external gate") }),
+    ]));
+    expect(comments.some((comment) => comment.body.includes("did not finish the review"))).toBe(false);
     const again = await heartbeat.reconcileStrandedAssignedIssues();
     expect(again.escalated).toBe(0);
   });
@@ -13949,6 +13972,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.retryOfRunId, runId)),
     ).toHaveLength(0);
+    const comments = await selectRecoveryCommentsForIssue(issueId);
+    expect(comments.some((comment) => comment.body.includes("did not finish the review"))).toBe(false);
+    expect(comments.some((comment) => comment.body.includes("Submit the review decision"))).toBe(false);
   });
 
   it.each([

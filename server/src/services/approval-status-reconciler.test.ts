@@ -34,7 +34,7 @@ import {
   type ApprovalStatusReconcilerTickSummary,
   type CandidateRow,
 } from "./approval-status-reconciler.js";
-import { clearAutoMergeDisarmRecord, recordPendingAutoMergeDisarm } from "./merge-arming.js";
+import { clearAutoMergeDisarmRecord, recordPendingAutoMergeDisarm, undoMergeArm } from "./merge-arming.js";
 import { disarmTiming } from "./auto-merge-disarm.js";
 
 // SUP-15851 C1: `latestDecisionPerStage` is a pure helper (rows in, one Map by
@@ -96,7 +96,13 @@ vi.mock("./github-fetch.js", () => ({
     if (typeof url === "string" && /\/statuses\//.test(url) && init?.method === "POST" && String(init.body ?? "").includes('"paperclip/arm-gate"')) {
       return Promise.resolve({ ok: true, status: 201, json: async () => ({ id: 9000 }) } as unknown as Response);
     }
-    return mockGhFetch(url, init);
+    // A fake that does not model the RA marker read serves an empty comment list.
+    return Promise.resolve(mockGhFetch(url, init)).catch((error: unknown) => {
+      if (typeof url === "string" && /\/issues\/\d+\/comments/.test(url) && /unmocked|unexpected/i.test(String((error as Error)?.message))) {
+        return { ok: true, status: 200, json: async () => [], headers: new Headers() } as unknown as Response;
+      }
+      throw error;
+    });
   },
   gitHubApiBase: (hostname: string) =>
     hostname === "github.com" ? "https://api.github.com" : `https://${hostname}/api/v3`,
@@ -889,6 +895,49 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
       if (!receipt) expect(summary.skippedDetails.some((detail) => detail.includes("delivery-receipt-missing"))).toBe(true);
     });
 
+    it("an operator undo still disarms a reconciler arm whose record is spelled in lower case", async () => {
+      const issueId = await insertIssue({
+        executionState: approvedState({
+          lastDecisionId: "decision-42",
+          approvalStatus: {
+            approvedHeadSha: NEW_HEAD,
+            approvedAt: APPROVED_AT,
+            finalDelivery: {
+              owner: "TEA-Core", repo: "paperclip", number: 42, headSha: NEW_HEAD,
+              displayName: "TEA-Core/paperclip#42", decisionId: "decision-42",
+            },
+          },
+        }),
+      });
+      await insertDecision(issueId);
+      await insertMention(issueId);
+      await seedDeliveryIdentity(issueId, "some-branch-name", "https://github.com/TEA-Core/paperclip");
+      // The enable answers 502: it may have applied, so the arm record stays.
+      installRoutes([
+        { url: PR_URL, body: { ...OPEN_PR_BODY, head: { ref: "some-branch-name", sha: NEW_HEAD } } },
+        { url: COMBINED_STATUS_URL, body: { state: "pending", statuses: [] } },
+        { url: POST_STATUS_URL, body: { id: 12345 } },
+        { url: GRAPHQL_URL, body: { errors: [{ message: "boom" }] }, status: 502 },
+      ]);
+      await runApprovalStatusReconcilerTick(db);
+      const [armed] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      const armedApproval = (armed?.executionState as Record<string, unknown>)?.approvalStatus as Record<string, unknown>;
+      const armedRecord = armedApproval?.autoMergeDisarm as Record<string, unknown> | undefined;
+      expect(armedRecord).toBeTruthy();
+      // In production the detector-spelled record is what the arm leaves:
+      // the same record with the owner in lower case.
+      await recordPendingAutoMergeDisarm(db, companyId, issueId, {
+        ...(armedRecord as Record<string, unknown>),
+        owner: "tea-core",
+      } as never);
+      installRoutes([
+        { url: PR_URL, body: { ...OPEN_PR_BODY, node_id: "PR_node_id_12345", head: { ref: "some-branch-name", sha: NEW_HEAD } } },
+        { url: GRAPHQL_URL, body: { data: { disablePullRequestAutoMerge: { clientMutationId: "d" }, dequeuePullRequest: { clientMutationId: "q" } } } },
+      ]);
+      const outcome = await undoMergeArm(db, companyId, issueId);
+      expect(outcome.kind).toBe("disarmed");
+    });
+
     it("publishes and re-arms the decision-bound PR when the certified head is unchanged", async () => {
       const issueId = await insertIssue({
         executionState: approvedState({
@@ -918,6 +967,36 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
       expect(summary.rearmed).toBe(1);
       expect(postStatusCalls()).toHaveLength(1);
       expect(postStatusCalls()[0]![0]).toBe(POST_STATUS_URL);
+    });
+
+    it("does not re-arm when an operator undo is recorded on the card", async () => {
+      const issueId = await insertIssue({
+        executionState: approvedState({
+          lastDecisionId: "decision-42",
+          approvalStatus: {
+            approvedHeadSha: NEW_HEAD,
+            approvedAt: APPROVED_AT,
+            mergeArmDisarmedAt: "2026-12-24T00:00:00.000Z",
+            finalDelivery: {
+              owner: "TEA-Core", repo: "paperclip", number: 42, headSha: NEW_HEAD,
+              displayName: "TEA-Core/paperclip#42", decisionId: "decision-42",
+            },
+          },
+        }),
+      });
+      await insertDecision(issueId);
+      await insertMention(issueId);
+      await seedDeliveryIdentity(issueId, "some-branch-name", "https://github.com/TEA-Core/paperclip");
+      installRoutes([
+        { url: PR_URL, body: { ...OPEN_PR_BODY, head: { ref: "some-branch-name", sha: NEW_HEAD } } },
+        { url: COMBINED_STATUS_URL, body: { state: "pending", statuses: [] } },
+        { url: POST_STATUS_URL, body: { id: 12345 } },
+        { url: GRAPHQL_URL, body: GRAPHQL_ARM_OK_BODY },
+      ]);
+
+      const summary = await runApprovalStatusReconcilerTick(db);
+      expect(summary.rearmed).toBe(0);
+      expect(mockGhFetch.mock.calls.map((call) => String(call[0]))).not.toContain(GRAPHQL_URL);
     });
 
     it.each([false, true])("accepts a same-PR new head only after Guard A (already stamped=%s)", async (alreadyStamped) => {
@@ -996,7 +1075,11 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
         .filter((call) => (call[1] as RequestInit | undefined)?.method !== "POST")
         .map((call) => String(call[0]));
       const distinct = [...new Set(getUrls)];
-      expect(distinct).toEqual([PR_URL, COMBINED_STATUS_URL]);
+      expect(distinct).toEqual([
+        PR_URL,
+        COMBINED_STATUS_URL,
+        "https://api.github.com/repos/TEA-Core/paperclip/issues/42/comments?per_page=100&page=1",
+      ]);
       expect(getUrls.slice(0, 2)).toEqual([PR_URL, COMBINED_STATUS_URL]);
 
       // The live head still matches publishedHeadSha — nothing is voided,
@@ -3610,7 +3693,12 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
           if (url === COMBINED_STATUS_URL) return respond({ state: "success", statuses: [RELEASE_STATUS] });
           if (url === GRAPHQL_URL) {
             const query = String(JSON.parse(String(init?.body)).query);
-            if (query.includes("disablePullRequestAutoMerge")) return respond({ data: {} });
+            if (query.includes("disablePullRequestAutoMerge")) {
+              return respond({ data: { disablePullRequestAutoMerge: { clientMutationId: "m" } } });
+            }
+            if (query.includes("dequeuePullRequest")) {
+              return respond({ data: { dequeuePullRequest: { clientMutationId: "m" } } });
+            }
             enables += 1;
             await revoke();
             return opts.revokeOn === "first-attempt-502" ? respond({}, false, 502) : respond(GRAPHQL_ARM_OK_BODY);
@@ -3685,7 +3773,12 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
               if (url === COMBINED_STATUS_URL) return respond({ state: "success", statuses: [RELEASE_STATUS] });
               if (url === GRAPHQL_URL) {
                 const query = String(JSON.parse(String(init?.body)).query);
-                if (query.includes("disablePullRequestAutoMerge")) return respond({ data: {} });
+                if (query.includes("disablePullRequestAutoMerge")) {
+                  return respond({ data: { disablePullRequestAutoMerge: { clientMutationId: "m" } } });
+                }
+                if (query.includes("dequeuePullRequest")) {
+                  return respond({ data: { dequeuePullRequest: { clientMutationId: "m" } } });
+                }
                 if (query.includes("mergePullRequest")) { directMerges += 1; return respond({ data: {} }); }
                 enables += 1;
                 await revoke({ issueId, agentId });

@@ -190,6 +190,7 @@ import { RECOVERY_ORIGIN_KINDS, readContinuationAttempt } from "../recovery/inde
 import {
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
+  buildGateWaitingReviewRecoveryNoticeSeed,
   buildImmediateExecutionPathRecoveryNoticeSeed,
   buildWorkspaceValidationRecoveryNoticeSeed,
   type StrandedRecoveryNoticeSeed,
@@ -233,6 +234,7 @@ import {
   shouldBlockReviewParticipantRecovery,
 } from "./fork-helpers.js";
 import { isUuidLike } from "@paperclipai/shared";
+import { isGateWaitingCard, reviewRecoveryInstruction } from "../merge-gate-labels.js";
 import {
   type ProviderResourceDisposition,
 } from "../environment-runtime.js";
@@ -1673,6 +1675,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     latestRun: Pick<typeof heartbeatRuns.$inferSelect, "error" | "errorCode" | "status"> | null | undefined;
     deferralRetriesExhausted?: boolean;
     preLaunchRetriesExhausted?: boolean;
+    gateWaiting?: boolean;
   }): StrandedRecoveryNoticeSeed {
     // SUP-16813: the pre-launch allocation retry cap fired. Say so explicitly - the
     // reviewer is not the fault, the workspace/allocation kept failing before the adapter
@@ -1691,6 +1694,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       };
     }
     if (input.deferralRetriesExhausted) {
+      // A card held for an external gate (merge-hold / grade-required label) is
+      // waiting, not stalled: an approval is not the answer to a wait, and the
+      // arm refusal makes a demanded approval harmless. Name the wait instead
+      // of demanding a verdict.
+      if (input.gateWaiting) {
+        return buildGateWaitingReviewRecoveryNoticeSeed(EXECUTION_REVIEW_PARTICIPANT_DEFERRAL_RETRY_LIMIT);
+      }
       return {
         body:
           "Paperclip re-armed the pending execution-review participant up to the deferral limit " +
@@ -3389,6 +3399,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               latestRun: run,
               deferralRetriesExhausted: reviewDeferralRetriesExhausted,
               preLaunchRetriesExhausted: reviewPreLaunchRetriesExhausted,
+              gateWaiting: isGateWaitingCard(issue.kvLabels as Record<string, string> | null),
             }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
           };
@@ -3442,8 +3453,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 retryOfRunId: run.id,
                 currentStageId: executionState?.currentStageId ?? null,
                 currentStageType: executionState?.currentStageType ?? null,
-                reviewRecoveryInstruction:
-                  "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
+                reviewRecoveryInstruction: reviewRecoveryInstruction(issue.kvLabels as Record<string, string> | null),
               },
               "normal_model",
             ),

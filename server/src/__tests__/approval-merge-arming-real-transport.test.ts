@@ -75,6 +75,7 @@ const NODE_ID = "PR_node_676";
 const DELIVERY_BRANCH = "SUP-676-branch";
 const HEAD_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PR_URL = `https://api.github.com/repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}`;
+const PR_COMMENTS_URL = `https://api.github.com/repos/${OWNER}/${REPO}/issues/${PR_NUMBER}/comments?per_page=100&page=1`;
 const GRAPHQL_URL = "https://api.github.com/graphql";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -134,6 +135,9 @@ describeEmbeddedPostgres("approval arming fires the real actuator through transp
             head: { ref: DELIVERY_BRANCH, sha: HEAD_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
           }),
         } as unknown as Response;
+      }
+      if (url === PR_COMMENTS_URL) {
+        return { ok: true, status: 200, json: async () => [] } as unknown as Response;
       }
       if (url === `https://api.github.com/repos/${OWNER}/${REPO}/statuses/${HEAD_SHA}`) {
         return { ok: true, status: 201, json: async () => ({}) } as unknown as Response;

@@ -6,11 +6,23 @@ import {
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
+  buildGateWaitingReviewRecoveryNoticeSeed,
   buildImmediateExecutionPathRecoveryNoticeSeed,
   buildNoRunningExecutionNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
   buildWorkspaceValidationRecoveryNoticeSeed,
 } from "./stranded-notice.js";
+
+describe("gate-waiting review recovery notice", () => {
+  it("names the external gate wait instead of demanding a verdict", () => {
+    const seed = buildGateWaitingReviewRecoveryNoticeSeed(3);
+    expect(seed.title).toBe("Review waiting on an external gate");
+    expect(seed.body).toContain("waiting on an external gate");
+    expect(seed.body).toContain("an approval is not the answer to a wait");
+    expect(seed.body).toContain("(3 attempts)");
+    expect(seed.body).not.toContain("record the decision");
+  });
+});
 
 function allRows(metadata: { sections: Array<{ rows: unknown[] }> }) {
   return metadata.sections.flatMap((section) => section.rows) as Array<Record<string, unknown>>;

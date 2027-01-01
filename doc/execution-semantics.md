@@ -260,6 +260,11 @@ be completed and the last recorded decision to be approved; a pending post-merge
 stage does not delay that stamp. The review workflow follows stage order and
 waits for post-merge stages before closing `done`.
 
+Review recovery treats a `merge-hold` or `grade-required` label set to `true`
+as a declared external-gate wait and does not demand a verdict when deferrals
+are exhausted. See [Delivery identity](../docs/delivery-identity.md#merge-constraints-require-explicit-labels)
+for the merge-arming policy those labels enforce.
+
 An issue's creator and its assignee never hold a reviewer or approver seat.
 Every caller-driven create and update path refuses a write that breaks this
 rule; the platform producers listed below warn or are exempt by design. A write

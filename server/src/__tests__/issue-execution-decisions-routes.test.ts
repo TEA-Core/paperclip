@@ -567,6 +567,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         }
         return Response.json(mentionState ? [] : missing ? [] : [pr]);
       }
+      if (url.includes("/issues/42/comments?")) return Response.json([]);
       if (url.includes("/compare/")) {
         return Response.json(mergedMention ? { status: "behind", ahead_by: 0 } : { ahead_by: 1 });
       }
