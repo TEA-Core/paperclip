@@ -562,13 +562,19 @@ export function statusCardService(
     await assertSummarizerWriter(card, input.generationIssueId, actor);
     const now = new Date();
     return mutate(card.companyId, async (tx) => {
+      // Same order as the summary write: the issue lock, then the card. The
+      // receipt insert also takes the issue foreign-key lock, so locking the
+      // card first deadlocks with a summary that already holds the issue.
+      const generationIssue = await tx.select().from(issues).where(and(
+        eq(issues.id, input.generationIssueId),
+        eq(issues.companyId, card.companyId),
+      )).for("update").then((rows) => rows[0] ?? null);
+      if (!generationIssue || TERMINAL_ISSUE_STATUSES.has(generationIssue.status)) {
+        throw forbidden("Generation task is no longer active");
+      }
       const current = await tx.select().from(statusCards).where(eq(statusCards.id, card.id)).then((rows) => rows[0] ?? null);
       if (!current || current.archivedAt || current.generatingIssueId !== input.generationIssueId) {
         throw conflict("Status-card compilation was superseded by a newer task");
-      }
-      const generationIssue = await tx.select().from(issues).where(eq(issues.id, input.generationIssueId)).then((rows) => rows[0] ?? null);
-      if (!generationIssue || TERMINAL_ISSUE_STATUSES.has(generationIssue.status)) {
-        throw forbidden("Generation task is no longer active");
       }
       const queryVersion = current.queryVersion + 1;
       const [next] = await tx
