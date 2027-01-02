@@ -3774,8 +3774,8 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(await statusOf(issueId)).toBe("in_review");
     });
 
-    it("recovery-action close: an accepted close stamps the closing run into the tier2 audit record (SUP-23490)", async () => {
-      const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D23490S", { deliveryRequirement: "record_only" });
+    it.each(["pass", "fail"])("recovery-action close: result %s records evidence and puts failures before the board", async (result) => {
+      const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview(result === "fail" ? "D23490F" : "D23490S", { deliveryRequirement: "record_only" });
       const runId = randomUUID();
       await db.insert(heartbeatRuns).values({
         id: runId,
@@ -3791,11 +3791,14 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       currentActor = agentActor(companyId, reviewerAgentId, runId);
       mockNoOpenPulls();
 
+      const probeEvidence = result === "fail"
+        ? RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, "result: fail scan exit 2 scanned=0 failed=4")
+        : RECORD_ONLY_EVIDENCE;
       const res = await request(app)
         .post(`/api/issues/${issueId}/recovery-actions/resolve`)
         .send({
           ...closeBody,
-          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+          doneTier: { tier: "tier2", probeEvidence },
         });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
@@ -3815,6 +3818,17 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         closingRunId: runId,
         closingRunStartedAt: "2026-11-04T09:00:00.000Z",
       });
+      const notices = await db.select({
+        status: issueThreadInteractions.status,
+        title: issueThreadInteractions.title,
+      }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+      if (result === "fail") {
+        expect(tier2Rows[0]?.details).toMatchObject({ probeOutcome: "fail" });
+        expect(notices).toContainEqual({ status: "pending", title: "Record-only probe failed" });
+      } else {
+        expect(tier2Rows[0]?.details).not.toHaveProperty("probeOutcome");
+        expect(notices).not.toContainEqual({ status: "pending", title: "Record-only probe failed" });
+      }
     });
 
     it("recovery-action close: the SUP-23944 dual-source shape is refused with the typed conflict before any write (SUP-25336)", async () => {

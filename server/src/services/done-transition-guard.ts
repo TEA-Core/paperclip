@@ -775,13 +775,7 @@ interface DoneTier2CloseAuditDetails {
   observed: string | null;
   observedRangeEnd: string | null;
   tierForm: "live" | "record-only";
-  /**
-   * Server-written from the parsed verdict. A historical row with no value is a
-   * pass. A fail close is never a pass, so a census that counts this action
-   * must exclude probeOutcome "fail".
-   */
-  probeOutcome?: "pass" | "fail";
-  /** Server-written counter that proved a fail. Absent on a pass. */
+  probeOutcome?: "fail";
   failureMarker?: string;
   failureCounter?: string;
   probeHead: string | null;
@@ -3703,7 +3697,6 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
     observed: observedAt!,
     observedRangeEnd: observedRangeEnd ?? null,
     tierForm: "record-only",
-    probeOutcome: "pass",
     probeHead: null,
     mergeCommit: null,
   });
