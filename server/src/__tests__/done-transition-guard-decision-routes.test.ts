@@ -35,6 +35,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { collectDispositionRepairSourceState } from "../services/recovery/disposition-repair.js";
 import { activityService } from "../services/activity.js";
 import { activeIssueInteractionCondition } from "../services/issue-question-context.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -2584,6 +2585,9 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
           activeIssueInteractionCondition(),
         ));
       expect(executionInputs).toEqual([]);
+      const [reopenedIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const repairBeforeAnswer = await collectDispositionRepairSourceState(db, { issue: reopenedIssue! });
+      expect(repairBeforeAnswer.hasDurableWaitingPath).toBe(false);
 
       currentActor = {
         type: "board",
@@ -2606,6 +2610,8 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         .send({ answers: [{ questionId: "acknowledge", optionIds: ["acknowledge"] }] });
       expect(acknowledgement.status, JSON.stringify(acknowledgement.body)).toBe(200);
       expect(acknowledgement.body.status).toBe("answered");
+      const repairAfterAnswer = await collectDispositionRepairSourceState(db, { issue: reopenedIssue! });
+      expect(repairAfterAnswer.fingerprint).toBe(repairBeforeAnswer.fingerprint);
       expect(await statusOf(issueId)).toBe("in_progress");
       const [wakeAfterAnswer] = await db.select({
         status: agentWakeupRequests.status,

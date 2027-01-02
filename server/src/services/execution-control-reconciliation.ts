@@ -1,3 +1,4 @@
+import { recordOnlyFailNoticeCondition } from "./issue-question-context.js";
 import { settledHeartbeat } from "./heartbeat/agent-status.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
@@ -517,6 +518,7 @@ export async function reapStrandedSummaryGenerationIssues(
             where ${issueThreadInteractions.companyId} = ${issues.companyId}
               and ${issueThreadInteractions.issueId} = ${issues.id}
               and ${issueThreadInteractions.status} = 'pending'
+              and not ${recordOnlyFailNoticeCondition()}
           )`,
           sql`not exists (
             select 1
@@ -637,6 +639,7 @@ export async function reapStrandedSummaryGenerationIssues(
                   eq(issueThreadInteractions.companyId, issue.companyId),
                   eq(issueThreadInteractions.issueId, issue.id),
                   eq(issueThreadInteractions.status, "pending"),
+                  sql`not ${recordOnlyFailNoticeCondition()}`,
                 ),
               )
               .limit(1);

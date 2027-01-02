@@ -80,7 +80,7 @@ import {
   loadRunBoundIssue,
   resolveIssueCreationSource,
 } from "../services/issue-creation-source.js";
-import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
+import { activeIssueInteractionCondition, isRecordOnlyFailNotice, readTaskQuestionContext, recordOnlyFailNoticeCondition } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import { recordOnlyDisposition } from "../services/record-only-disposition.js";
 import { recordOnlyDispositionSchema } from "@paperclipai/shared";
@@ -9017,7 +9017,7 @@ export function issueRoutes(
         issue.id,
       );
       if (
-        interactions.some((interaction) => interaction.status === "pending")
+        interactions.some((interaction) => interaction.status === "pending" && !isRecordOnlyFailNotice(interaction))
       ) {
         return "Recovery action became stale because the source issue now has a pending issue interaction.";
       }
@@ -9449,7 +9449,7 @@ export function issueRoutes(
       input.existing.id,
     );
     const pendingInteractions = interactions.filter(
-      (interaction) => interaction.status === "pending",
+      (interaction) => interaction.status === "pending" && !isRecordOnlyFailNotice(interaction),
     );
     // Acceptance can commit just before its continuation wake is persisted.
     // The source run may still be finishing its original review handoff. The
@@ -18323,6 +18323,7 @@ export function issueRoutes(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.status, "pending"),
+            sql`not ${recordOnlyFailNoticeCondition()}`,
           )).limit(1);
         if (interaction) throw conflict("Issue has a pending interaction");
         const [recovery] = await tx.select({ id: issueRecoveryActions.id })

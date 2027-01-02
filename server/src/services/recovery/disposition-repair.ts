@@ -1,3 +1,4 @@
+import { recordOnlyFailNoticeCondition } from "../issue-question-context.js";
 import { createHash } from "node:crypto";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -187,6 +188,7 @@ export async function readActiveRecoveryReadinessBatch(
       where ${issueThreadInteractions.companyId} = target.company_id
         and ${issueThreadInteractions.issueId} = target.issue_id
         and ${issueThreadInteractions.status} = 'pending'
+        and not ${recordOnlyFailNoticeCondition()}
     ) as "hasPendingInteraction",
     exists (
       select 1 from ${issueApprovals}
@@ -286,6 +288,7 @@ export async function collectDispositionRepairSourceState(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             inArray(issueThreadInteractions.status, ["pending", "accepted", "answered"]),
+            sql`not ${recordOnlyFailNoticeCondition()}`,
           ),
         ),
       db
