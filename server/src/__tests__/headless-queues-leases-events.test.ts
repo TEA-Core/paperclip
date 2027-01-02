@@ -733,6 +733,18 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     const agentApproveErr = (await agentApprove.json()) as { code: string };
     expect(agentApproveErr.code).toBe("human_resolver_required");
 
+    const [failureNotice] = await db.insert(issueThreadInteractions).values({
+      companyId: company.id,
+      issueId: task.id,
+      kind: "ask_user_questions",
+      status: "pending",
+      continuationPolicy: "none",
+      idempotencyKey: "record-only-probe-fail:no-run",
+      createdAt: new Date(0),
+      payload: { version: 1, questions: [{ id: "acknowledge", prompt: "Probe failed", selectionMode: "single",
+        required: true, options: [{ id: "acknowledge", label: "Acknowledge" }] }] },
+    }).returning({ id: issueThreadInteractions.id });
+
     // Human approve -> resolves interaction, requeues task to todo, emits task.ready
     const waitReady = fetch(
       `${baseUrl}/api/companies/${company.id}/events/wait?issueId=${task.id}&event=task.ready&after=${interaction.cursor}&timeoutMs=3000`,
@@ -758,6 +770,9 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       .from(issues)
       .where(eq(issues.id, task.id));
     expect(requeuedRow!.status).toBe("todo");
+    const [noticeAfterRequeue] = await db.select({ status: issueThreadInteractions.status })
+      .from(issueThreadInteractions).where(eq(issueThreadInteractions.id, failureNotice!.id));
+    expect(noticeAfterRequeue?.status).toBe("pending");
 
     const readyRes = await waitReady;
     expect(readyRes.status).toBe(200);
