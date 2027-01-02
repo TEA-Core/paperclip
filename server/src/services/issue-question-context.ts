@@ -63,8 +63,8 @@ const RECORD_ONLY_FAIL_NOTICE_PREFIX = "record-only-probe-fail:";
 export function isRecordOnlyFailNotice(interaction: {
   kind: string;
   idempotencyKey?: string | null;
-  createdByAgentId: string | null;
-  createdByUserId: string | null;
+  createdByAgentId?: string | null;
+  createdByUserId?: string | null;
   payload: unknown;
 }): boolean {
   return interaction.kind === "ask_user_questions"
