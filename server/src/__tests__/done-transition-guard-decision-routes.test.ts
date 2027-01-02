@@ -3926,7 +3926,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     });
 
     it.each(["pass", "fail"])("recovery-action close: result %s records evidence and puts failures before the board", async (result) => {
-      const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview(result === "fail" ? "D23490F" : "D23490S", { deliveryRequirement: "record_only" });
+      const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview(result === "fail" ? "D23490T" : "D23490S", { deliveryRequirement: "record_only" });
       const runId = randomUUID();
       await db.insert(heartbeatRuns).values({
         id: runId,
