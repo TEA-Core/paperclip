@@ -17,7 +17,7 @@ import { projectGitHubInteractionErrors } from "./tool-access/github-action-erro
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { decisionPrioritizationService } from "./decision-prioritization.js";
-import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
+import { hasGovernedPayload, historicalQuestionCondition, recordOnlyFailNoticeCondition } from "./issue-question-context.js";
 import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
@@ -3757,6 +3757,7 @@ export function issueThreadInteractionService(
           eq(issueThreadInteractions.companyId, args.companyId),
           eq(issueThreadInteractions.issueId, args.issueId),
           eq(issueThreadInteractions.status, "pending"),
+          sql`not ${recordOnlyFailNoticeCondition()}`,
         ),
       )
       .limit(1);
@@ -4107,6 +4108,7 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.companyId, issueContext.companyId),
             eq(issueThreadInteractions.issueId, issueContext.id),
             ne(issueThreadInteractions.id, lockedCurrent.id),
+            sql`not ${recordOnlyFailNoticeCondition()}`,
             or(
               eq(issueThreadInteractions.status, "pending"),
               and(
@@ -8771,16 +8773,14 @@ export function issueThreadInteractionService(
         }).from(issues)
           .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
         if (!issueRow) throw interactionNotFoundError();
-        let historicalAnswer = false;
-        if (isTerminalIssueStatus(issueRow.status)) {
-          if (issueRow.status === "done" && actor.userId && !actor.agentId && !actor.runId && !actor.systemId) {
-            historicalAnswer = (await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
-              .where(and(eq(issueThreadInteractions.id, interactionId),
-                eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
-                historicalQuestionCondition())).limit(1)).length > 0;
-          }
-          if (!historicalAnswer) throw interactionIssueClosedError();
-        }
+        const terminal = isTerminalIssueStatus(issueRow.status);
+        const historicalAnswer = (!terminal || issueRow.status === "done")
+          && !!actor.userId && !actor.agentId && !actor.runId && !actor.systemId
+          && (await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+            .where(and(eq(issueThreadInteractions.id, interactionId),
+              eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+              terminal ? historicalQuestionCondition() : recordOnlyFailNoticeCondition())).limit(1)).length > 0;
+        if (terminal && !historicalAnswer) throw interactionIssueClosedError();
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(input)]);
         await notifyChatRunMilestones(tx, current);
         await releaseDecisionHeldExecution(tx, current);

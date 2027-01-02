@@ -79,7 +79,7 @@ import {
   readStrandedSucceededMaxPerSweep,
   STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE,
 } from "./stranded-succeeded-in-progress.js";
-import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { activeIssueInteractionCondition, recordOnlyFailNoticeCondition } from "../issue-question-context.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
 // `instanceSettingsService` is NOT re-imported here: the fork already imports it
 // further down this same import block (upstream's copy would duplicate it).
@@ -3118,6 +3118,7 @@ export function recoveryService(
             eq(issueThreadInteractions.companyId, binding.companyId),
             eq(issueThreadInteractions.issueId, binding.issueId),
             eq(issueThreadInteractions.status, "pending"),
+            sql`not ${recordOnlyFailNoticeCondition()}`,
           ),
         )
         .limit(1),

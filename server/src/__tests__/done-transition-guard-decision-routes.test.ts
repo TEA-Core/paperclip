@@ -19,6 +19,7 @@ import {
   issueLabels,
   issueExecutionDecisions,
   issueRecoveryActions,
+  issueQuestionResponseDeliveries,
   issueThreadInteractions,
   issueWorkProducts,
   issues,
@@ -2582,7 +2583,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
           activeIssueInteractionCondition(),
         ));
       expect(executionInputs).toEqual([]);
-      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+
       currentActor = {
         type: "board",
         userId: "cloud-user-1",
@@ -2596,7 +2597,9 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         .send({ answers: [{ questionId: "acknowledge", optionIds: ["acknowledge"] }] });
       expect(acknowledgement.status, JSON.stringify(acknowledgement.body)).toBe(200);
       expect(acknowledgement.body.status).toBe("answered");
-      expect(await statusOf(issueId)).toBe("done");
+      expect(await statusOf(issueId)).toBe("in_progress");
+      expect(await db.select().from(issueQuestionResponseDeliveries)
+        .where(eq(issueQuestionResponseDeliveries.interactionId, notices[0]!.id))).toEqual([]);
     });
 
     it("PATCH refuses result: fail that keeps a passing exit", async () => {
