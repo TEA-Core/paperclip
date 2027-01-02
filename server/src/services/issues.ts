@@ -1,3 +1,4 @@
+import { recordOnlyFailNoticeCondition } from "./issue-question-context.js";
 import { deliveryAgentHistory } from "./delivery-agent-history.js";
 import { issueKvLabelFilterCondition, mergeIssueKvLabelsOrThrow, nonChatAndPassiveChannelCondition, parseScopeFilter, surfaceScopeCondition } from "./issue-visibility.js";
 import { readRecoveryCarrierParkSnapshot, recoveryActionIdentityMatches } from "./recovery-carrier-park-state.js";
@@ -15374,6 +15375,7 @@ export function issueService(
             eq(issueThreadInteractions.issueId, existing.id),
             inArray(issueThreadInteractions.kind, [...USER_COMMENT_SUPERSEDABLE_INTERACTION_KINDS]),
             eq(issueThreadInteractions.status, "pending"),
+            sql`not ${recordOnlyFailNoticeCondition()}`,
           ))
           .then((rows: { count: number }[]) => Number(rows[0]?.count ?? 0));
         if (pendingGateCount > 0) {

@@ -8783,7 +8783,7 @@ export function issueThreadInteractionService(
         if (terminal && !historicalAnswer) throw interactionIssueClosedError();
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(input)]);
         await notifyChatRunMilestones(tx, current);
-        await releaseDecisionHeldExecution(tx, current);
+        if (!historicalAnswer) await releaseDecisionHeldExecution(tx, current);
         await mutationOptions.beforeResolveInTransaction?.(tx);
         const resolvedAt = new Date();
         const [row] = await tx

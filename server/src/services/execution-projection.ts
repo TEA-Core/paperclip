@@ -1,3 +1,4 @@
+import { recordOnlyFailNoticeCondition } from "./issue-question-context.js";
 import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
@@ -268,6 +269,7 @@ export async function executionProjectionsForRuns(
             eq(issueThreadInteractions.companyId, companyId),
             inUuidArray(issueThreadInteractions.issueId, succeededIssueIds),
             eq(issueThreadInteractions.status, "pending"),
+            sql`not ${recordOnlyFailNoticeCondition()}`,
           ),
         ))
       : Promise.resolve([]),

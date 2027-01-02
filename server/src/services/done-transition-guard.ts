@@ -226,7 +226,7 @@ export const DONE_TIER_TIER2_RECORD_ONLY_JSON =
 // Structured probeEvidence carries the grammar WITHOUT the Tier 2 prefix: the guard
 // composes the prefix itself (SUP-24079).
 export const DONE_TIER_RECORD_ONLY_PROBE_EVIDENCE_NOTE =
-  'probeEvidence excludes the "Closed at Tier 2 (live): " prefix because the guard composes that prefix; for a single instant, write "observed <UTC ISO-8601 timestamp>" in place of the range; the predicate must state the observed probe result: an explicit exit 0 and, for a scan, scanned=<count above 0> and failed=0 (overrides and armed are decision counters, not probe-run counters)';
+  'probeEvidence excludes the "Closed at Tier 2 (live): " prefix because the guard composes that prefix; for a single instant, write "observed <UTC ISO-8601 timestamp>" in place of the range; for result: pass, the predicate must state an explicit exit 0 and, for a scan, scanned=<count above 0> and failed=0 (overrides and armed are decision counters, not probe-run counters); for result: fail, the predicate must state the observed nonzero exit outside a sanctioned --vet exit 1 entry';
 export const DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS =
   `${DONE_TIER_TIER2_RECORD_ONLY_JSON} (${DONE_TIER_RECORD_ONLY_PROBE_EVIDENCE_NOTE}); ${DONE_TIER_TIER1_LANDED_JSON}; ${DONE_TIER_TIER1_DELEGATED_JSON}`;
 // SUP-22570: the record_only close form. Advertised only on record_only issues,

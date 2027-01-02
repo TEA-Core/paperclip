@@ -1,3 +1,4 @@
+import { recordOnlyFailNoticeCondition } from "../issue-question-context.js";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -239,6 +240,7 @@ export async function collectStrandSkipFacts(
           eq(issueThreadInteractions.companyId, companyId),
           eq(issueThreadInteractions.issueId, issueId),
           eq(issueThreadInteractions.status, "pending"),
+          sql`not ${recordOnlyFailNoticeCondition()}`,
         ),
       )
       .limit(1)

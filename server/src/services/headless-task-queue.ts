@@ -1,3 +1,4 @@
+import { recordOnlyFailNoticeCondition } from "./issue-question-context.js";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, gte, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -416,6 +417,7 @@ export async function claimTask(
                 eq(issueThreadInteractions.companyId, companyId),
                 eq(issueThreadInteractions.issueId, fresh.id),
                 eq(issueThreadInteractions.status, "pending"),
+                sql`not ${recordOnlyFailNoticeCondition()}`,
               ),
             )
             .limit(1);
@@ -605,6 +607,7 @@ export async function claimTask(
               WHERE iti.company_id = i.company_id
                 AND iti.issue_id = i.id
                 AND iti.status = 'pending'
+                AND NOT ${recordOnlyFailNoticeCondition("iti")}
             ))`,
           );
         }

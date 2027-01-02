@@ -63,8 +63,8 @@ function recordOnlyFailNoticeExpr(alias: string): string {
   return `(${ordinaryQuestionExpr(a)} and coalesce(${a}.idempotency_key, '') like 'record-only-probe-fail:%')`;
 }
 
-export function recordOnlyFailNoticeCondition() {
-  return sql<boolean>`${sql.raw(recordOnlyFailNoticeExpr("issue_thread_interactions"))}`;
+export function recordOnlyFailNoticeCondition(alias = "issue_thread_interactions") {
+  return sql<boolean>`${sql.raw(recordOnlyFailNoticeExpr(alias))}`;
 }
 
 function historicalQuestionExpr(alias: string): string {

@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   companyMemberships,
@@ -2592,12 +2593,25 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         source: "cloud_tenant",
         isInstanceAdmin: false,
       };
+      const heldPayload = { issueId, executionWait: { reason: "decision_pending" } };
+      const [heldWake] = await db.insert(agentWakeupRequests).values({
+        companyId,
+        agentId: reviewerAgentId,
+        source: "test",
+        status: "deferred_issue_execution",
+        payload: heldPayload,
+      }).returning({ id: agentWakeupRequests.id });
       const acknowledgement = await request(app)
         .post(`/api/issues/${identifier}/interactions/${notices[0]!.id}/respond`)
         .send({ answers: [{ questionId: "acknowledge", optionIds: ["acknowledge"] }] });
       expect(acknowledgement.status, JSON.stringify(acknowledgement.body)).toBe(200);
       expect(acknowledgement.body.status).toBe("answered");
       expect(await statusOf(issueId)).toBe("in_progress");
+      const [wakeAfterAnswer] = await db.select({
+        status: agentWakeupRequests.status,
+        payload: agentWakeupRequests.payload,
+      }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, heldWake!.id));
+      expect(wakeAfterAnswer).toEqual({ status: "deferred_issue_execution", payload: heldPayload });
       expect(await db.select().from(issueQuestionResponseDeliveries)
         .where(eq(issueQuestionResponseDeliveries.interactionId, notices[0]!.id))).toEqual([]);
     });
