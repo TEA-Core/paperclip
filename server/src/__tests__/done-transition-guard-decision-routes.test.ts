@@ -34,6 +34,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { activityService } from "../services/activity.js";
+import { activeIssueInteractionCondition } from "../services/issue-question-context.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createAuthorityGuard, ladderIsTerminallyApproved } from "../services/merge-arming.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
@@ -2561,6 +2562,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         closingRunId: runId,
       });
       const notices = await db.select({
+        id: issueThreadInteractions.id,
         kind: issueThreadInteractions.kind,
         status: issueThreadInteractions.status,
         continuationPolicy: issueThreadInteractions.continuationPolicy,
@@ -2572,6 +2574,29 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         continuationPolicy: "none",
         summary: expect.stringContaining("exit_nonzero"),
       })]);
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+      const executionInputs = await db.select({ id: issueThreadInteractions.id })
+        .from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.issueId, issueId),
+          eq(issueThreadInteractions.status, "pending"),
+          activeIssueInteractionCondition(),
+        ));
+      expect(executionInputs).toEqual([]);
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+      currentActor = {
+        type: "board",
+        userId: "cloud-user-1",
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+        source: "cloud_tenant",
+        isInstanceAdmin: false,
+      };
+      const acknowledgement = await request(app)
+        .post(`/api/issues/${identifier}/interactions/${notices[0]!.id}/respond`)
+        .send({ answers: [{ questionId: "acknowledge", optionIds: ["acknowledge"] }] });
+      expect(acknowledgement.status, JSON.stringify(acknowledgement.body)).toBe(200);
+      expect(acknowledgement.body.status).toBe("answered");
+      expect(await statusOf(issueId)).toBe("done");
     });
 
     it("PATCH refuses result: fail that keeps a passing exit", async () => {

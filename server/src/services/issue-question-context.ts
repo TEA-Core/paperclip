@@ -58,10 +58,18 @@ function deferredInteractionExpr(alias: string): string {
   return `(${a}.dismissed_at is not null and ${deferrableInteractionExpr(a)})`;
 }
 
+function recordOnlyFailNoticeExpr(alias: string): string {
+  const a = assertSqlAlias(alias);
+  return `(${ordinaryQuestionExpr(a)} and coalesce(${a}.idempotency_key, '') like 'record-only-probe-fail:%')`;
+}
+
+export function recordOnlyFailNoticeCondition() {
+  return sql<boolean>`${sql.raw(recordOnlyFailNoticeExpr("issue_thread_interactions"))}`;
+}
+
 function historicalQuestionExpr(alias: string): string {
   const a = assertSqlAlias(alias);
-  return `(${ordinaryQuestionExpr(a)}
-    and coalesce(${a}.idempotency_key, '') not like 'record-only-probe-fail:%'
+  return `(${recordOnlyFailNoticeExpr(a)} or (${ordinaryQuestionExpr(a)}
     and (${deferredInteractionExpr(a)} or exists (
     select 1 from issue_comments historical_comment
     where historical_comment.company_id = ${a}.company_id
@@ -77,7 +85,7 @@ function historicalQuestionExpr(alias: string): string {
       and historical_comment.source_trust is null
       and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
       and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
-  )))`;
+  ))))`;
 }
 
 /**
