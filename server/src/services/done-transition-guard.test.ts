@@ -8516,7 +8516,7 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.code).toBe("done_transition_record_only_probe_contradiction");
         expect(result.reason).toContain(marker);
         expect(result.reason).toContain(TIER2_RECORD_ONLY_FORM);
-        expect(result.remedy).toContain("Report the non-clean cycle and do not close");
+        expect(result.remedy).toContain("Close with result: fail and the observed nonzero exit");
       });
 
       it.each(["exit -2", "exited +02", "failed=001", "scanned=00", "EXIT 2", "FAILED=3"])(
@@ -8565,7 +8565,7 @@ describe("evaluateDoneTierDeclaration", () => {
         );
         expect(result.allowed).toBe(false);
         expect(result.code).toBe("done_transition_record_only_probe_contradiction");
-        expect(result.remedy).toContain("Report the non-clean cycle and do not close");
+        expect(result.remedy).toContain("Close with result: fail and the observed nonzero exit");
         expect(result.remedy).toContain(TIER2_RECORD_ONLY_FORM);
       });
 
@@ -8733,6 +8733,20 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.allowed).toBe(false);
         expect(result.code).toBe("done_transition_record_only_probe_contradiction");
         expect(result.reason).toContain(marker);
+        expect(result.tier2Audit).toBeUndefined();
+      });
+
+      it.each([
+        ["PASS", "exit 2", "done_transition_record_only_probe_contradiction"],
+        ["PASS", "exit 0", undefined],
+        ["FAIL", "exit 2", undefined],
+      ])("refuses result: %s with %s", async (verdict, predicate, code) => {
+        const evidence = RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, `result: ${verdict} ${predicate}`);
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(), tier2Line(evidence), null, () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(false);
+        if (code) expect(result.code).toBe(code);
         expect(result.tier2Audit).toBeUndefined();
       });
 

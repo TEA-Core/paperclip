@@ -371,7 +371,7 @@ function tier2EvidenceFields(evidence: string): Record<string, string> | null {
       target: recordOnly[2],
       observedStart: recordOnly[3],
       observedEnd: recordOnly[4] ?? "",
-      result: recordOnly[5].toLowerCase(),
+      result: recordOnly[5],
       predicate: recordOnly[6],
     };
   }
@@ -3445,8 +3445,8 @@ function checkRecordOnlyProbeCounters(target: string, predicateResult: string): 
         : counter === "exit" ? "exit_nonzero"
         : counter === "scanned" ? "scanned_zero" : `${counter}_positive`;
       const remedy =
-        "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
-        `predicate genuinely passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+        "Close with result: fail and the observed nonzero exit, or re-probe before claiming a genuine pass. " +
+        `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
       return {
         ...refuseTier2(
           `record-only close Tier 2 result: pass contradicts probe-run counter ${counter}=${value} (${marker}) ` +
@@ -3670,7 +3670,7 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
   // judged like `exit 0` instead of drawing a false missing-counter refusal.
   const normalizedPredicate = predicateResult!.replace(/\s+/g, " ");
   const normalizedTarget = observedTarget!.replace(/\s+/g, " ");
-  if (verdict !== "pass") {
+  if (verdict === "fail") {
     const failProof = recordOnlyFailProof(normalizedTarget, normalizedPredicate);
     if (!failProof.ok) return failProof.refusal;
     return acceptTier2(evidence.trim(), sameRun, {
@@ -3686,8 +3686,15 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
       mergeCommit: null,
     });
   }
-  const counterRefusal = checkRecordOnlyProbeCounters(normalizedTarget, normalizedPredicate);
-  if (counterRefusal) return counterRefusal;
+  if (verdict?.toLowerCase() === "pass") {
+    const counterRefusal = checkRecordOnlyProbeCounters(normalizedTarget, normalizedPredicate);
+    if (counterRefusal) return counterRefusal;
+  }
+  if (verdict !== "pass") {
+    return refuseTier2(
+      `record-only close Tier 2 verdict must be lowercase pass or fail. Accepted form: ${TIER2_RECORD_ONLY_FORM}`,
+    );
+  }
   // Every accepting door persists this audit as issue.done_transition_tier2_close
   // in the terminal write's transaction. tierForm=record-only counts this class;
   // contradictions above never mint a green row or an accepted-failure event.

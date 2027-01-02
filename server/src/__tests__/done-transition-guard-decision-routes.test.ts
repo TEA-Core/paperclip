@@ -2504,7 +2504,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         code: "done_transition_record_only_probe_contradiction",
         httpStatus: 422,
       });
-      expect(res.body.details?.remedy).toContain("Report the non-clean cycle and do not close");
+      expect(res.body.details?.remedy).toContain("Close with result: fail and the observed nonzero exit");
       expect(await statusOf(issueId)).toBe("in_review");
       expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(0);
     });
