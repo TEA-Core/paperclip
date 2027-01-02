@@ -2612,6 +2612,19 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(acknowledgement.body.status).toBe("answered");
       const repairAfterAnswer = await collectDispositionRepairSourceState(db, { issue: reopenedIssue! });
       expect(repairAfterAnswer.fingerprint).toBe(repairBeforeAnswer.fingerprint);
+      await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        createdByAgentId: reviewerAgentId,
+        idempotencyKey: "record-only-probe-fail:caller-key",
+        payload: { version: 1, questions: [{ id: "input", prompt: "What should I use?", selectionMode: "single",
+          required: true, options: [{ id: "first", label: "First" }] }] },
+      });
+      const repairWithCallerQuestion = await collectDispositionRepairSourceState(db, { issue: reopenedIssue! });
+      expect(repairWithCallerQuestion.hasDurableWaitingPath).toBe(true);
+      expect(repairWithCallerQuestion.fingerprint).not.toBe(repairBeforeAnswer.fingerprint);
       expect(await statusOf(issueId)).toBe("in_progress");
       const [wakeAfterAnswer] = await db.select({
         status: agentWakeupRequests.status,

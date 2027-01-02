@@ -63,16 +63,22 @@ const RECORD_ONLY_FAIL_NOTICE_PREFIX = "record-only-probe-fail:";
 export function isRecordOnlyFailNotice(interaction: {
   kind: string;
   idempotencyKey?: string | null;
+  createdByAgentId: string | null;
+  createdByUserId: string | null;
   payload: unknown;
 }): boolean {
   return interaction.kind === "ask_user_questions"
+    && interaction.createdByAgentId === null
+    && interaction.createdByUserId === null
     && interaction.idempotencyKey?.startsWith(RECORD_ONLY_FAIL_NOTICE_PREFIX) === true
     && !hasGovernedPayload(interaction.payload, GOVERNED_ACTION_PAYLOAD_KEYS);
 }
 
 function recordOnlyFailNoticeExpr(alias: string): string {
   const a = assertSqlAlias(alias);
-  return `(${ordinaryQuestionExpr(a)} and coalesce(${a}.idempotency_key, '') like '${RECORD_ONLY_FAIL_NOTICE_PREFIX}%')`;
+  return `(${ordinaryQuestionExpr(a)} and ${a}.created_by_agent_id is null
+    and ${a}.created_by_user_id is null
+    and coalesce(${a}.idempotency_key, '') like '${RECORD_ONLY_FAIL_NOTICE_PREFIX}%')`;
 }
 
 export function recordOnlyFailNoticeCondition(alias = "issue_thread_interactions") {
