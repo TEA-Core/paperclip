@@ -37,6 +37,7 @@ import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { collectDispositionRepairSourceState } from "../services/recovery/disposition-repair.js";
 import { activityService } from "../services/activity.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { activeIssueInteractionCondition } from "../services/issue-question-context.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createAuthorityGuard, ladderIsTerminallyApproved } from "../services/merge-arming.js";
@@ -2577,6 +2578,24 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         continuationPolicy: "none",
         summary: expect.stringContaining("exit_nonzero"),
       })]);
+      const [doneIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const interactionService = issueThreadInteractionService(db);
+      const noticeId = notices[0]!.id;
+      const [singleIssue, multiIssue, byId] = await Promise.all([
+        interactionService.listForIssue(issueId),
+        interactionService.listForIssues(companyId, [doneIssue!]),
+        interactionService.listByIds(companyId, [noticeId]),
+      ]);
+      for (const notice of [
+        singleIssue.find((interaction) => interaction.id === noticeId),
+        multiIssue.get(issueId)?.find((interaction) => interaction.id === noticeId),
+        byId.get(noticeId),
+      ]) {
+        expect(notice).toMatchObject({
+          status: "pending",
+          payload: { submitLabel: "Acknowledge" },
+        });
+      }
       await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
       const executionInputs = await db.select({ id: issueThreadInteractions.id })
         .from(issueThreadInteractions).where(and(

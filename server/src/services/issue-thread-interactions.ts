@@ -17,7 +17,7 @@ import { projectGitHubInteractionErrors } from "./tool-access/github-action-erro
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { decisionPrioritizationService } from "./decision-prioritization.js";
-import { hasGovernedPayload, historicalQuestionCondition, recordOnlyFailNoticeCondition } from "./issue-question-context.js";
+import { hasGovernedPayload, historicalQuestionCondition, isRecordOnlyFailNotice, recordOnlyFailNoticeCondition } from "./issue-question-context.js";
 import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
@@ -1811,8 +1811,9 @@ function isDashboardChangesOpenOnIssue(row: Pick<IssueThreadInteractionRow, "kin
 }
 
 /** Cards that stay pending on a finished task instead of reading as expired. */
-function staysOpenOnTerminalIssue(row: Pick<IssueThreadInteractionRow, "kind">, issueStatus: string) {
-  return isRoutineSuggestionOpenOnIssue(row, issueStatus) || isBarProposalOpenOnIssue(row, issueStatus)
+function staysOpenOnTerminalIssue(row: IssueThreadInteractionRow, issueStatus: string) {
+  return (issueStatus === "done" && isRecordOnlyFailNotice(row))
+    || isRoutineSuggestionOpenOnIssue(row, issueStatus) || isBarProposalOpenOnIssue(row, issueStatus)
     || isAutomationProposalOpenOnIssue(row, issueStatus) || isDashboardChangesOpenOnIssue(row, issueStatus);
 }
 
