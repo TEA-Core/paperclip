@@ -1012,7 +1012,8 @@ async function resolveInteractionOnIssue(
         await tx
           .update(issues)
           .set({
-            status: "todo",
+            // A continuation for previously started work must be active at dispatch.
+            status: policyAllowsAssigneeResume && issue.startedAt ? "in_progress" : "todo",
             updatedAt: now,
           })
           .where(eq(issues.id, issue.id));

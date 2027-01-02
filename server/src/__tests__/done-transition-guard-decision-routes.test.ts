@@ -39,6 +39,7 @@ import { collectDispositionRepairSourceState } from "../services/recovery/dispos
 import { activityService } from "../services/activity.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { activeIssueInteractionCondition } from "../services/issue-question-context.js";
+import { approveOnIssue, rejectOnIssue } from "../services/headless-events-schedules-interactions.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createAuthorityGuard, ladderIsTerminallyApproved } from "../services/merge-arming.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
@@ -2538,6 +2539,76 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         });
       },
     );
+
+    it.each([
+      ["approve", approveOnIssue, "answered"],
+      ["reject", rejectOnIssue, "rejected"],
+    ] as const)("headless %s resumes a started issue with a pending failed-probe notice", async (decision, resolve, resolution) => {
+      const companyPrefix = `D25007${decision.toUpperCase()}`;
+      const { companyId, reviewerAgentId, issueId, identifier } =
+        await seedIssueAwaitingReview(companyPrefix, { deliveryRequirement: "record_only" });
+      await db.update(issues).set({
+        executionPolicy: null,
+        executionState: null,
+        startedAt: new Date("2026-11-04T09:00:00Z"),
+      }).where(eq(issues.id, issueId));
+      const runId = await seedRun(companyId, reviewerAgentId, issueId);
+      currentActor = agentActor(companyId, reviewerAgentId, runId);
+      mockNoOpenPulls();
+      const probeEvidence = RECORD_ONLY_EVIDENCE.replace(
+        /result: pass .+$/,
+        "result: fail scan exit 2 scanned=0 failed=4 token unavailable",
+      );
+      const close = await request(app).patch(`/api/issues/${identifier}`).send({
+        status: "done", doneTier: { tier: "tier2", probeEvidence },
+      });
+      expect(close.status, JSON.stringify(close.body)).toBe(200);
+
+      await db.update(issues).set({ status: "blocked", completedAt: null }).where(eq(issues.id, issueId));
+      const [question] = await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        createdByAgentId: reviewerAgentId,
+        payload: { version: 1, questions: [{ id: "input", prompt: "Continue?", selectionMode: "single",
+          required: true, options: [{ id: "yes", label: "Yes" }] }] },
+      }).returning({ id: issueThreadInteractions.id });
+      let statusAtWake: string | undefined;
+      const onWakeAssignee = vi.fn(async (wake: { issueId: string }) => {
+        statusAtWake = await statusOf(wake.issueId);
+      });
+      const result = await resolve(db, issueId, {
+        companyId,
+        companyName: "Test",
+        companyPrefix,
+        agentIdentityPolicy: "open_local_profiles",
+        principalType: "local_trusted",
+        userId: null,
+        agentId: null,
+        agentName: null,
+        agentRole: null,
+        actorProfile: null,
+        scopes: null,
+        isInstanceAdmin: true,
+        responsibleUserId: null,
+      }, { interactionId: question!.id }, { onWakeAssignee });
+
+      expect(result.status).toBe(resolution);
+      expect(onWakeAssignee).toHaveBeenCalledWith(expect.objectContaining({
+        issueId,
+        assigneeAgentId: reviewerAgentId,
+        interactionStatus: resolution,
+      }));
+      expect(statusAtWake).toBe("in_progress");
+      const pending = await db.select({
+        continuationPolicy: issueThreadInteractions.continuationPolicy,
+      }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.status, "pending"),
+      ));
+      expect(pending).toEqual([{ continuationPolicy: "none" }]);
+    });
 
     it("PATCH accepts result: fail with a nonzero exit and writes a board acknowledge card", async () => {
       const { companyId, reviewerAgentId, issueId, identifier } =
