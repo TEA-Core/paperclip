@@ -1,6 +1,6 @@
 {
   "inputSha256": "a64d5d8aa73797a1e1b3241b7e265648cb5c160b9dbf603fa7854dfb869fab57",
-  "outputSha256": "a64d5d8aa73797a1e1b3241b7e265648cb5c160b9dbf603fa7854dfb869fab57",
-  "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "basis": "Admitted after the captain's 2026-12-26 vouch for this exact fold lockfile hash. No correction is needed."
+  "outputSha256": "f72ac14ef24615e92af1e134225f8d937f79195a64bbd85d2ecd6f20b80b6af7",
+  "patchSha256": "3bbd257bb49de1898db7d4d12441085a0f16ba609b7c4c7471e0159074800055",
+  "basis": "Generated with the trusted master lockfile refresh. Review this offline correction and its hashes with the dependency changes."
 }

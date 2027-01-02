@@ -13,6 +13,9 @@ importers:
 
   ../../packages/plugins/sandbox-providers/azure-foundry:
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
@@ -29,6 +32,9 @@ importers:
         specifier: ^0.3.8
         version: 0.3.9
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
@@ -41,6 +47,9 @@ importers:
 
   ../../packages/plugins/sandbox-providers/cloudflare:
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
@@ -76,6 +85,9 @@ importers:
         specifier: 8.1.10
         version: 8.1.10
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
@@ -92,6 +104,9 @@ importers:
         specifier: ^2.64.0
         version: 2.68.0
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
@@ -104,6 +119,9 @@ importers:
 
   ../../packages/plugins/sandbox-providers/exe-dev:
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
@@ -123,6 +141,9 @@ importers:
         specifier: ^4.6.6
         version: 4.6.7
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
@@ -139,6 +160,9 @@ importers:
         specifier: ^0.12.0
         version: 0.12.0
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
@@ -155,6 +179,9 @@ importers:
         specifier: ^2.1.5
         version: 2.1.6
     devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: link:../../sdk
+        version: link:../../sdk
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
