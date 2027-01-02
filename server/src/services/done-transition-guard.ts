@@ -192,7 +192,8 @@ export const TIER2_FORM =
 // repository_delivery card keeps the merge-head form above unchanged.
 export const TIER2_RECORD_ONLY_FORM =
   '"Closed at Tier 2 (live): record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp>-<UTC ISO-8601 timestamp> result: pass exit <exit code> <pass predicate and observed result>"' +
-  ' or, for a single instant, "Closed at Tier 2 (live): record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp> result: pass exit <exit code> <pass predicate and observed result>"';
+  ' or, for a single instant, "Closed at Tier 2 (live): record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp> result: pass exit <exit code> <pass predicate and observed result>"' +
+  ' or, when the probe did not pass, the same shape with "result: fail exit <nonzero exit code> <failed predicate and observed result>"';
 export const TIER1_FORM =
   '"Closed at Tier 1 (landed, not liveness-probed): landed-at-tip <sha> — <why Tier 2 was not probed>. Liveness unverified."' +
   ' or "Closed at Tier 1 (landed, not liveness-probed): landing-delegated PR #<N>; ' +
@@ -220,11 +221,12 @@ export const DONE_TIER_STRUCTURED_FORMS =
 // set by noRepositoryStructuredFormSuffix, never listed in it, so a
 // repository_delivery remedy stays byte-identical.
 export const DONE_TIER_TIER2_RECORD_ONLY_JSON =
-  '"doneTier": { "tier": "tier2", "probeEvidence": "record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp>-<UTC ISO-8601 timestamp> result: pass exit <exit code> <pass predicate and observed result>" }';
+  '"doneTier": { "tier": "tier2", "probeEvidence": "record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp>-<UTC ISO-8601 timestamp> result: pass exit <exit code> <pass predicate and observed result>" }' +
+  ' or "doneTier": { "tier": "tier2", "probeEvidence": "record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp>-<UTC ISO-8601 timestamp> result: fail exit <nonzero exit code> <failed predicate and observed result>" }';
 // Structured probeEvidence carries the grammar WITHOUT the Tier 2 prefix: the guard
 // composes the prefix itself (SUP-24079).
 export const DONE_TIER_RECORD_ONLY_PROBE_EVIDENCE_NOTE =
-  'probeEvidence excludes the "Closed at Tier 2 (live): " prefix because the guard composes that prefix; for a single instant, write "observed <UTC ISO-8601 timestamp>" in place of the range; the predicate must state the observed probe result: an explicit exit 0 and, for a scan, scanned=<count above 0> and failed=0 (overrides and armed are decision counters, not probe-run counters)';
+  'probeEvidence excludes the "Closed at Tier 2 (live): " prefix because the guard composes that prefix; for a single instant, write "observed <UTC ISO-8601 timestamp>" in place of the range; for result: pass, the predicate must state an explicit exit 0 and, for a scan, scanned=<count above 0> and failed=0 (overrides and armed are decision counters, not probe-run counters); for result: fail, the predicate must state the observed nonzero exit outside a sanctioned --vet exit 1 entry';
 export const DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS =
   `${DONE_TIER_TIER2_RECORD_ONLY_JSON} (${DONE_TIER_RECORD_ONLY_PROBE_EVIDENCE_NOTE}); ${DONE_TIER_TIER1_LANDED_JSON}; ${DONE_TIER_TIER1_DELEGATED_JSON}`;
 // SUP-22570: the record_only close form. Advertised only on record_only issues,
@@ -369,7 +371,7 @@ function tier2EvidenceFields(evidence: string): Record<string, string> | null {
       target: recordOnly[2],
       observedStart: recordOnly[3],
       observedEnd: recordOnly[4] ?? "",
-      result: recordOnly[5].toLowerCase(),
+      result: recordOnly[5],
       predicate: recordOnly[6],
     };
   }
@@ -773,6 +775,9 @@ interface DoneTier2CloseAuditDetails {
   observed: string | null;
   observedRangeEnd: string | null;
   tierForm: "live" | "record-only";
+  probeOutcome?: "fail";
+  failureMarker?: string;
+  failureCounter?: string;
   probeHead: string | null;
   mergeCommit: string | null;
   /**
@@ -3324,6 +3329,103 @@ function recordOnlyProbeCounters(text: string): RecordOnlyProbeCounter[] {
   }));
 }
 
+function recordOnlyProbeWouldPass(counters: RecordOnlyProbeCounter[]): boolean {
+  const asserts = (name: RecordOnlyProbeCounter["name"]) => counters.some((counter) => counter.name === name);
+  if (!asserts("exit") || counters.some((counter) => counter.name === "exit" && !isZeroDecimal(counter.value))) {
+    return false;
+  }
+  if (asserts("scanned") || asserts("failed") || asserts("unevaluated")) {
+    const scanned = counters.find((counter) => counter.name === "scanned");
+    const failed = counters.find((counter) => counter.name === "failed");
+    if (!scanned || !isPositiveDecimal(scanned.value) || !NON_NEGATIVE_INTEGER_RE.test(scanned.value)) return false;
+    if (!failed || !isZeroDecimal(failed.value) || !NON_NEGATIVE_INTEGER_RE.test(failed.value)) return false;
+    if (counters.some((counter) => counter.name === "unevaluated" && isPositiveDecimal(counter.value))) return false;
+  }
+  return true;
+}
+
+function recordOnlyFailProof(
+  target: string,
+  predicateResult: string,
+): { ok: true; marker: string; counter: string } | { ok: false; refusal: DoneTierDeclarationResult } {
+  const targetCounters = recordOnlyProbeCounters(target);
+  const predicateCounters = recordOnlyProbeCounters(predicateResult);
+  const invalidCount = (counter: RecordOnlyProbeCounter) =>
+    counter.name !== "exit" && !NON_NEGATIVE_INTEGER_RE.test(counter.value);
+  for (const [field, counters] of [
+    ["target", targetCounters],
+    ["predicate", predicateCounters],
+  ] as const) {
+    for (const counter of counters) {
+      if (!invalidCount(counter)) continue;
+      const marker = `${counter.name}_invalid_count`;
+      const remedy =
+        "A fail close cannot also claim a passing probe. Report the counters the probe actually " +
+        "printed, or re-probe and close with result: pass only when it passes. " +
+        `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+      return {
+        ok: false,
+        refusal: {
+          ...refuseTier2(
+            `record-only close Tier 2 result: fail contradicts probe-run counter ${counter.name}=${counter.value} ` +
+            `(${marker}) in the declaration ${field}; ${remedy}`,
+          ),
+          code: "done_transition_record_only_probe_contradiction",
+          remedy,
+        },
+      };
+    }
+  }
+  const disguisedPass = [
+    ["target", targetCounters],
+    ["predicate", predicateCounters],
+  ] as const;
+  for (const [field, counters] of disguisedPass) {
+    if (!recordOnlyProbeWouldPass(counters)) continue;
+    const remedy =
+      "A fail close cannot also claim a passing probe. Report the counters the probe actually " +
+      "printed, or re-probe and close with result: pass only when it passes. " +
+      `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+    return {
+      ok: false,
+      refusal: {
+        ...refuseTier2(
+          `record-only close Tier 2 result: fail contradicts a passing probe in the declaration ${field} ` +
+          `(exit_zero); ${remedy}`,
+        ),
+        code: "done_transition_record_only_probe_contradiction",
+        remedy,
+      },
+    };
+  }
+  const nonzeroExit = predicateCounters.find(
+    (counter) => counter.name === "exit" && isPositiveDecimal(counter.value),
+  );
+  if (!nonzeroExit) {
+    const remedy =
+      "Add the observed probe result to the result: fail predicate: exit <nonzero>. A fail is proven " +
+      "only by a nonzero exit outside a sanctioned --vet exit 1. armed=0 and a REFUSED verdict do not " +
+      "show that the probe failed. Re-probe and close with result: pass only when the predicate genuinely " +
+      `passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+    const reason =
+      "record-only close Tier 2 result: fail is undetermined: the predicate does not assert a nonzero " +
+      `exit outside a sanctioned --vet exit 1. ${remedy}`;
+    return {
+      ok: false,
+      refusal: {
+        ...refuseTier2(reason),
+        code: "done_transition_record_only_probe_missing_counter",
+        remedy,
+      },
+    };
+  }
+  return {
+    ok: true,
+    marker: "exit_nonzero",
+    counter: `exit=${nonzeroExit.value}`,
+  };
+}
+
 function checkRecordOnlyProbeCounters(target: string, predicateResult: string): DoneTierDeclarationResult | null {
   const predicateCounters = recordOnlyProbeCounters(predicateResult);
   for (const [field, counters] of [
@@ -3343,8 +3445,8 @@ function checkRecordOnlyProbeCounters(target: string, predicateResult: string): 
         : counter === "exit" ? "exit_nonzero"
         : counter === "scanned" ? "scanned_zero" : `${counter}_positive`;
       const remedy =
-        "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
-        `predicate genuinely passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+        "Close with result: fail and the observed nonzero exit, or re-probe before claiming a genuine pass. " +
+        `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
       return {
         ...refuseTier2(
           `record-only close Tier 2 result: pass contradicts probe-run counter ${counter}=${value} (${marker}) ` +
@@ -3563,19 +3665,36 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
         `Accepted form: ${TIER2_RECORD_ONLY_FORM}`,
     );
   }
-  if (verdict !== "pass") {
-    return refuseTier2(
-      "record-only close Tier 2 probe evidence reports a failing predicate (result: fail); a failing " +
-        "probe is not live proof. Re-probe until the predicate passes, or do not close. " +
-        `Accepted form: ${TIER2_RECORD_ONLY_FORM}`,
-    );
-  }
   // Collapse whitespace runs (tabs, double spaces, and non-breaking spaces or form
   // feeds, which the `[ \t]+` counter separators do not match) so `exit<NBSP>0` is
   // judged like `exit 0` instead of drawing a false missing-counter refusal.
   const normalizedPredicate = predicateResult!.replace(/\s+/g, " ");
-  const counterRefusal = checkRecordOnlyProbeCounters(observedTarget!.replace(/\s+/g, " "), normalizedPredicate);
-  if (counterRefusal) return counterRefusal;
+  const normalizedTarget = observedTarget!.replace(/\s+/g, " ");
+  if (verdict === "fail") {
+    const failProof = recordOnlyFailProof(normalizedTarget, normalizedPredicate);
+    if (!failProof.ok) return failProof.refusal;
+    return acceptTier2(evidence.trim(), sameRun, {
+      probeCommand: probeCommand!.trim(),
+      probeTarget: observedTarget!.trim(),
+      observed: observedAt!,
+      observedRangeEnd: observedRangeEnd ?? null,
+      tierForm: "record-only",
+      probeOutcome: "fail",
+      failureMarker: failProof.marker,
+      failureCounter: failProof.counter,
+      probeHead: null,
+      mergeCommit: null,
+    });
+  }
+  if (verdict?.toLowerCase() === "pass") {
+    const counterRefusal = checkRecordOnlyProbeCounters(normalizedTarget, normalizedPredicate);
+    if (counterRefusal) return counterRefusal;
+  }
+  if (verdict !== "pass") {
+    return refuseTier2(
+      `record-only close Tier 2 verdict must be lowercase pass or fail. Accepted form: ${TIER2_RECORD_ONLY_FORM}`,
+    );
+  }
   // Every accepting door persists this audit as issue.done_transition_tier2_close
   // in the terminal write's transaction. tierForm=record-only counts this class;
   // contradictions above never mint a green row or an accepted-failure event.

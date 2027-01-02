@@ -58,9 +58,37 @@ function deferredInteractionExpr(alias: string): string {
   return `(${a}.dismissed_at is not null and ${deferrableInteractionExpr(a)})`;
 }
 
+const RECORD_ONLY_FAIL_NOTICE_PREFIX = "record-only-probe-fail:";
+
+export function isRecordOnlyFailNotice(interaction: {
+  kind: string;
+  idempotencyKey?: string | null;
+  createdByAgentId?: string | null;
+  createdByUserId?: string | null;
+  payload: unknown;
+}): boolean {
+  return interaction.kind === "ask_user_questions"
+    && interaction.createdByAgentId === null
+    && interaction.createdByUserId === null
+    && interaction.idempotencyKey?.startsWith(RECORD_ONLY_FAIL_NOTICE_PREFIX) === true
+    && !hasGovernedPayload(interaction.payload, GOVERNED_ACTION_PAYLOAD_KEYS);
+}
+
+function recordOnlyFailNoticeExpr(alias: string): string {
+  const a = assertSqlAlias(alias);
+  return `(${ordinaryQuestionExpr(a)} and ${a}.created_by_agent_id is null
+    and ${a}.created_by_user_id is null
+    and coalesce(${a}.idempotency_key, '') like '${RECORD_ONLY_FAIL_NOTICE_PREFIX}%')`;
+}
+
+export function recordOnlyFailNoticeCondition(alias = "issue_thread_interactions") {
+  return sql<boolean>`${sql.raw(recordOnlyFailNoticeExpr(alias))}`;
+}
+
 function historicalQuestionExpr(alias: string): string {
   const a = assertSqlAlias(alias);
-  return `(${ordinaryQuestionExpr(a)} and (${deferredInteractionExpr(a)} or exists (
+  return `(${recordOnlyFailNoticeExpr(a)} or (${ordinaryQuestionExpr(a)}
+    and (${deferredInteractionExpr(a)} or exists (
     select 1 from issue_comments historical_comment
     where historical_comment.company_id = ${a}.company_id
       and historical_comment.issue_id = ${a}.issue_id
@@ -75,7 +103,7 @@ function historicalQuestionExpr(alias: string): string {
       and historical_comment.source_trust is null
       and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
       and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
-  )))`;
+  ))))`;
 }
 
 /**

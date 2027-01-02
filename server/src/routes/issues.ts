@@ -80,7 +80,7 @@ import {
   loadRunBoundIssue,
   resolveIssueCreationSource,
 } from "../services/issue-creation-source.js";
-import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
+import { activeIssueInteractionCondition, isRecordOnlyFailNotice, readTaskQuestionContext, recordOnlyFailNoticeCondition } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import { recordOnlyDisposition } from "../services/record-only-disposition.js";
 import { recordOnlyDispositionSchema } from "@paperclipai/shared";
@@ -6472,7 +6472,56 @@ export function issueRoutes(
       await logActivityInTransaction(tx, audit, postCommitPublications);
       return;
     }
-    await logActivityInTransactionBestEffort(tx, audit, postCommitPublications);
+    const details = audit.details;
+    if (
+      audit.action !== "issue.done_transition_tier2_close"
+      || details == null
+      || typeof details !== "object"
+      || !("probeOutcome" in details)
+      || details.probeOutcome !== "fail"
+    ) {
+      await logActivityInTransactionBestEffort(tx, audit, postCommitPublications);
+      return;
+    }
+    const marker = "failureMarker" in details && typeof details.failureMarker === "string"
+      ? details.failureMarker
+      : "exit_nonzero";
+    const counter = "failureCounter" in details && typeof details.failureCounter === "string"
+      ? details.failureCounter
+      : "exit";
+    const closingRunId = "closingRunId" in details && typeof details.closingRunId === "string"
+      ? details.closingRunId
+      : null;
+    const prompt = `Record-only probe failed (${marker}, ${counter}). Evidence is on the close. This close is not a pass.`;
+    await tx.insert(issueThreadInteractions).values({
+      companyId: audit.companyId,
+      issueId: audit.entityId,
+      kind: "ask_user_questions",
+      status: "pending",
+      continuationPolicy: "none",
+      requestedResolverPolicy: "human_only",
+      effectiveResolverPolicy: "human_only",
+      resolverPolicyProvenance: "explicit",
+      effectiveResolverPolicySource: "requested",
+      idempotencyKey: `record-only-probe-fail:${closingRunId ?? "no-run"}`,
+      title: "Record-only probe failed",
+      summary: prompt,
+      sourceRunId: closingRunId,
+      payload: {
+        version: 1,
+        title: "Record-only probe failed",
+        submitLabel: "Acknowledge",
+        supersedeOnUserComment: false,
+        questions: [{
+          id: "acknowledge",
+          prompt,
+          selectionMode: "single",
+          required: true,
+          options: [{ id: "acknowledge", label: "Acknowledge" }],
+        }],
+      },
+    });
+    await logActivityInTransaction(tx, audit, postCommitPublications);
   }
 
   // SUP-25336: every door that accepts a structured doneTier resolves the comment
@@ -8968,7 +9017,7 @@ export function issueRoutes(
         issue.id,
       );
       if (
-        interactions.some((interaction) => interaction.status === "pending")
+        interactions.some((interaction) => interaction.status === "pending" && !isRecordOnlyFailNotice(interaction))
       ) {
         return "Recovery action became stale because the source issue now has a pending issue interaction.";
       }
@@ -9400,7 +9449,7 @@ export function issueRoutes(
       input.existing.id,
     );
     const pendingInteractions = interactions.filter(
-      (interaction) => interaction.status === "pending",
+      (interaction) => interaction.status === "pending" && !isRecordOnlyFailNotice(interaction),
     );
     // Acceptance can commit just before its continuation wake is persisted.
     // The source run may still be finishing its original review handoff. The
@@ -18274,6 +18323,7 @@ export function issueRoutes(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.status, "pending"),
+            sql`not ${recordOnlyFailNoticeCondition()}`,
           )).limit(1);
         if (interaction) throw conflict("Issue has a pending interaction");
         const [recovery] = await tx.select({ id: issueRecoveryActions.id })

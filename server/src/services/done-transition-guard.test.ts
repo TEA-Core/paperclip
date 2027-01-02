@@ -8516,7 +8516,7 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.code).toBe("done_transition_record_only_probe_contradiction");
         expect(result.reason).toContain(marker);
         expect(result.reason).toContain(TIER2_RECORD_ONLY_FORM);
-        expect(result.remedy).toContain("Report the non-clean cycle and do not close");
+        expect(result.remedy).toContain("Close with result: fail and the observed nonzero exit");
       });
 
       it.each(["exit -2", "exited +02", "failed=001", "scanned=00", "EXIT 2", "FAILED=3"])(
@@ -8565,7 +8565,7 @@ describe("evaluateDoneTierDeclaration", () => {
         );
         expect(result.allowed).toBe(false);
         expect(result.code).toBe("done_transition_record_only_probe_contradiction");
-        expect(result.remedy).toContain("Report the non-clean cycle and do not close");
+        expect(result.remedy).toContain("Close with result: fail and the observed nonzero exit");
         expect(result.remedy).toContain(TIER2_RECORD_ONLY_FORM);
       });
 
@@ -8736,14 +8736,78 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.tier2Audit).toBeUndefined();
       });
 
-      it("still refuses result: fail even with a clean scan counter and REFUSED hand-vets", async () => {
+      it.each([
+        ["PASS", "exit 2", "done_transition_record_only_probe_contradiction"],
+        ["PASS", "exit 0", undefined],
+        ["FAIL", "exit 2", undefined],
+      ])("refuses result: %s with %s", async (verdict, predicate, code) => {
+        const evidence = RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, `result: ${verdict} ${predicate}`);
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(), tier2Line(evidence), null, () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(false);
+        if (code) expect(result.code).toBe(code);
+        expect(result.tier2Audit).toBeUndefined();
+      });
+
+      it("accepts result: fail when the predicate asserts a nonzero exit", async () => {
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(),
+          tier2Line(RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, "result: fail scan exit 2 scanned=0 failed=4 token unavailable")),
+          null, () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(true);
+        expect(result.tier).toBe("tier2");
+        expect(result.tier2Audit).toMatchObject({
+          tierForm: "record-only",
+          probeOutcome: "fail",
+          failureMarker: "exit_nonzero",
+          failureCounter: "exit=2",
+        });
+      });
+
+      it("refuses result: fail that restates a clean pass", async () => {
         const result = await evaluateDoneTierDeclaration(
           mockDb, recordOnlyTierIssue(),
           tier2Line(RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, `result: fail ${PRIMARY_SCAN}; ${VET_ENTRIES}`)),
           null, () => Promise.resolve([]),
         );
         expect(result.allowed).toBe(false);
-        expect(result.reason).toContain("result: fail");
+        expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+        expect(result.reason).toContain("exit_zero");
+        expect(result.tier2Audit).toBeUndefined();
+      });
+
+      it("refuses result: fail whose only nonzero exit is a sanctioned vet", async () => {
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(),
+          tier2Line(RECORD_ONLY_EVIDENCE.replace(
+            /result: pass .+$/,
+            "result: fail armed=0 REFUSED; --vet=1 --repo=acme/app exit 1",
+          )),
+          null, () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
+        expect(result.tier2Audit).toBeUndefined();
+      });
+
+      it("refuses result: fail with no exit token even when the prose says the scan failed", async () => {
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(),
+          tier2Line(RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, "result: fail scan failed closed and REFUSED every candidate")),
+          null, () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
+        expect(result.tier2Audit).toBeUndefined();
+      });
+
+      it("refuses a pass whose predicate asserts a nonzero exit", async () => {
+        const result = await sweepDeclaration("scan exit 2 scanned=4 failed=0");
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+        expect(result.tier2Audit).toBeUndefined();
       });
 
       // SUP-25199: the declaration's target is judged on the same counters as its predicate.
@@ -9020,7 +9084,7 @@ describe("evaluateDoneTierDeclaration", () => {
         ["record-only probe `curl -fsS https://ops.example.com/healthz` target https://ops.example.com observed 2026-02-31T09:15:00Z result: pass endpoint healthy", "not a real UTC calendar instant"],
         ["record-only probe `curl -fsS https://ops.example.com/healthz` target https://ops.example.com observed 2026-02-29T09:15:00Z result: pass endpoint healthy", "not a real UTC calendar instant"],
         ["record-only probe `curl -fsS https://ops.example.com/healthz` target https://ops.example.com observed 2026-11-04T24:00:00Z result: pass endpoint healthy", "not a real UTC calendar instant"],
-        ["record-only probe `curl -fsS https://ops.example.com/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: fail endpoint returned 500", "failing predicate"],
+        ["record-only probe `curl -fsS https://ops.example.com/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: fail endpoint returned 500", "does not assert a nonzero exit"],
         ["record-only probe ` ` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass endpoint healthy", "blank probe command"],
       ] as const) {
         const result = await evaluateDoneTierDeclaration(
@@ -9047,7 +9111,7 @@ describe("evaluateDoneTierDeclaration", () => {
         ["2026-11-06T21:02:39.503559Z-2026-11-04T24:00:00Z", "pass", "not a real UTC calendar instant"],
         ["2026-11-06T21:04:24.162190Z-2026-11-06T21:02:39.503559Z", "pass", "range end must not be before its start"],
         ["2026-11-06T21:02:39.503559Z-2026-11-06T21:02:39.503558Z", "pass", "range end must not be before its start"],
-        ["2026-11-06T21:02:39.503559Z-2026-11-06T21:04:24.162190Z", "fail", "failing predicate"],
+        ["2026-11-06T21:02:39.503559Z-2026-11-06T21:04:24.162190Z", "fail", "exit_zero"],
       ] as const) {
         const result = await evaluateObservation(observation, verdict);
         expect(result.allowed, observation).toBe(false);

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentRuntimeState,
@@ -45,7 +45,7 @@ import {
 } from "./attention-summary-enrichment.js";
 import { budgetService } from "./budgets.js";
 import { isTerminalRecoveryAction } from "./issue-continuation-path.js";
-import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
+import { activeIssueInteractionCondition, deferrableInteractionCondition, recordOnlyFailNoticeCondition } from "./issue-question-context.js";
 import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-review-attention-queries.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { listActiveChatEndpoints, listExternalReviewWaits, type ExternalWaitActiveEndpointRow } from "./native-runtime/external-review-wait.js";
@@ -216,6 +216,7 @@ export async function loadInteractionLane(
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
         active: sql<boolean>`coalesce(${activeIssueInteractionCondition()}, false)`,
+        recordOnlyFailNotice: recordOnlyFailNoticeCondition(),
         required: sql<boolean>`coalesce(not (${deferrableInteractionCondition()}), true)`,
         isDashboardIssue: sql<boolean>`exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
       })
@@ -225,17 +226,17 @@ export async function loadInteractionLane(
         sql`${issueThreadInteractions.status} = 'pending'`,
         questionIssueIds ? inUuidArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
         questionIssueIds ? eq(issueThreadInteractions.kind, "ask_user_questions") : undefined,
-        questionIssueIds ? activeIssueInteractionCondition() : undefined,
+        questionIssueIds ? or(activeIssueInteractionCondition(), recordOnlyFailNoticeCondition()) : undefined,
       ))
       .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id)),
   );
   const feedInteractionRows = rows.filter(
     (row) =>
       !EXCLUDED_FEED_INTERACTION_KINDS.has(row.kind) &&
-      (row.kind === "request_confirmation" || row.active) &&
+      (row.kind === "request_confirmation" || row.active || row.recordOnlyFailNotice) &&
       !row.isDashboardIssue,
   );
-  const pendingInteractionFacts: InteractionFact[] = rows.map((row) => ({
+  const pendingInteractionFacts: InteractionFact[] = rows.filter((row) => !row.recordOnlyFailNotice).map((row) => ({
     id: row.id,
     companyId,
     issueId: row.issueId,
@@ -649,7 +650,7 @@ async function loadReviewAndInteractionPreLane(
     const visibleInteractionRows = collapsePendingConfirmationsToNewest(
       boardInteractionRows,
       newestSettledConfirmationAt,
-    ).filter((row) => row.active);
+    ).filter((row) => row.active || row.recordOnlyFailNotice);
 
     // Keep the oldest pending approval per task so each review joins the same
     // approval card deterministically on every read. Both `pending` and

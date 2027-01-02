@@ -3,6 +3,7 @@ import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { recordOnlyFailNoticeCondition } from "./issue-question-context.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
@@ -993,6 +994,7 @@ async function resolveInteractionOnIssue(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.status, "pending"),
+            sql`not ${recordOnlyFailNoticeCondition()}`,
           ),
         )
         .limit(1);
@@ -1010,7 +1012,8 @@ async function resolveInteractionOnIssue(
         await tx
           .update(issues)
           .set({
-            status: "todo",
+            // A continuation for previously started work must be active at dispatch.
+            status: policyAllowsAssigneeResume && issue.startedAt ? "in_progress" : "todo",
             updatedAt: now,
           })
           .where(eq(issues.id, issue.id));

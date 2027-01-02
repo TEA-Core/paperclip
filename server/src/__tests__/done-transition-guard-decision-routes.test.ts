@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   companyMemberships,
@@ -19,6 +20,8 @@ import {
   issueLabels,
   issueExecutionDecisions,
   issueRecoveryActions,
+  issueQuestionResponseDeliveries,
+  issueThreadInteractions,
   issueWorkProducts,
   issues,
   labels,
@@ -32,7 +35,11 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { collectDispositionRepairSourceState } from "../services/recovery/disposition-repair.js";
 import { activityService } from "../services/activity.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { activeIssueInteractionCondition } from "../services/issue-question-context.js";
+import { approveOnIssue, rejectOnIssue } from "../services/headless-events-schedules-interactions.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createAuthorityGuard, ladderIsTerminallyApproved } from "../services/merge-arming.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
@@ -2503,7 +2510,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         code: "done_transition_record_only_probe_contradiction",
         httpStatus: 422,
       });
-      expect(res.body.details?.remedy).toContain("Report the non-clean cycle and do not close");
+      expect(res.body.details?.remedy).toContain("Close with result: fail and the observed nonzero exit");
       expect(await statusOf(issueId)).toBe("in_review");
       expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(0);
     });
@@ -2533,9 +2540,194 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       },
     );
 
-    it("PATCH still refuses result: fail", async () => {
+    it.each([
+      ["approve", approveOnIssue, "answered"],
+      ["reject", rejectOnIssue, "rejected"],
+    ] as const)("headless %s resumes a started issue with a pending failed-probe notice", async (decision, resolve, resolution) => {
+      const companyPrefix = `D25007${decision.toUpperCase()}`;
+      const { companyId, reviewerAgentId, issueId, identifier } =
+        await seedIssueAwaitingReview(companyPrefix, { deliveryRequirement: "record_only" });
+      await db.update(issues).set({
+        executionPolicy: null,
+        executionState: null,
+        startedAt: new Date("2026-11-04T09:00:00Z"),
+      }).where(eq(issues.id, issueId));
+      const runId = await seedRun(companyId, reviewerAgentId, issueId);
+      currentActor = agentActor(companyId, reviewerAgentId, runId);
+      mockNoOpenPulls();
+      const probeEvidence = RECORD_ONLY_EVIDENCE.replace(
+        /result: pass .+$/,
+        "result: fail scan exit 2 scanned=0 failed=4 token unavailable",
+      );
+      const close = await request(app).patch(`/api/issues/${identifier}`).send({
+        status: "done", doneTier: { tier: "tier2", probeEvidence },
+      });
+      expect(close.status, JSON.stringify(close.body)).toBe(200);
+
+      await db.update(issues).set({ status: "blocked", completedAt: null }).where(eq(issues.id, issueId));
+      const [question] = await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        createdByAgentId: reviewerAgentId,
+        payload: { version: 1, questions: [{ id: "input", prompt: "Continue?", selectionMode: "single",
+          required: true, options: [{ id: "yes", label: "Yes" }] }] },
+      }).returning({ id: issueThreadInteractions.id });
+      let statusAtWake: string | undefined;
+      const onWakeAssignee = vi.fn(async (wake: { issueId: string }) => {
+        statusAtWake = await statusOf(wake.issueId);
+      });
+      const result = await resolve(db, issueId, {
+        companyId,
+        companyName: "Test",
+        companyPrefix,
+        agentIdentityPolicy: "open_local_profiles",
+        principalType: "local_trusted",
+        userId: null,
+        agentId: null,
+        agentName: null,
+        agentRole: null,
+        actorProfile: null,
+        scopes: null,
+        isInstanceAdmin: true,
+        responsibleUserId: null,
+      }, { interactionId: question!.id }, { onWakeAssignee });
+
+      expect(result.status).toBe(resolution);
+      expect(onWakeAssignee).toHaveBeenCalledWith(expect.objectContaining({
+        issueId,
+        assigneeAgentId: reviewerAgentId,
+        interactionStatus: resolution,
+      }));
+      expect(statusAtWake).toBe("in_progress");
+      const pending = await db.select({
+        continuationPolicy: issueThreadInteractions.continuationPolicy,
+      }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.status, "pending"),
+      ));
+      expect(pending).toEqual([{ continuationPolicy: "none" }]);
+    });
+
+    it("PATCH accepts result: fail with a nonzero exit and writes a board acknowledge card", async () => {
       const { companyId, reviewerAgentId, issueId, identifier } =
         await seedIssueAwaitingReview("D25007F", { deliveryRequirement: "record_only" });
+      await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
+      const runId = await seedRun(companyId, reviewerAgentId, issueId);
+      currentActor = agentActor(companyId, reviewerAgentId, runId);
+      mockNoOpenPulls();
+      const probeEvidence = RECORD_ONLY_EVIDENCE.replace(
+        /result: pass .+$/,
+        "result: fail scan exit 2 scanned=0 failed=4 token unavailable",
+      );
+
+      const res = await request(app).patch(`/api/issues/${identifier}`).send({
+        status: "done", doneTier: { tier: "tier2", probeEvidence },
+      });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(await statusOf(issueId)).toBe("done");
+      const rows = await auditRows(companyId, issueId, "issue.done_transition_tier2_close");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.details).toMatchObject({
+        tierForm: "record-only",
+        probeOutcome: "fail",
+        failureMarker: "exit_nonzero",
+        closingRunId: runId,
+      });
+      const notices = await db.select({
+        id: issueThreadInteractions.id,
+        kind: issueThreadInteractions.kind,
+        status: issueThreadInteractions.status,
+        continuationPolicy: issueThreadInteractions.continuationPolicy,
+        summary: issueThreadInteractions.summary,
+      }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+      expect(notices).toEqual([expect.objectContaining({
+        kind: "ask_user_questions",
+        status: "pending",
+        continuationPolicy: "none",
+        summary: expect.stringContaining("exit_nonzero"),
+      })]);
+      const [doneIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const interactionService = issueThreadInteractionService(db);
+      const noticeId = notices[0]!.id;
+      const [singleIssue, multiIssue, byId] = await Promise.all([
+        interactionService.listForIssue(issueId),
+        interactionService.listForIssues(companyId, [doneIssue!]),
+        interactionService.listByIds(companyId, [noticeId]),
+      ]);
+      for (const notice of [
+        singleIssue.find((interaction) => interaction.id === noticeId),
+        multiIssue.get(issueId)?.find((interaction) => interaction.id === noticeId),
+        byId.get(noticeId),
+      ]) {
+        expect(notice).toMatchObject({
+          status: "pending",
+          payload: { submitLabel: "Acknowledge" },
+        });
+      }
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+      const executionInputs = await db.select({ id: issueThreadInteractions.id })
+        .from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.issueId, issueId),
+          eq(issueThreadInteractions.status, "pending"),
+          activeIssueInteractionCondition(),
+        ));
+      expect(executionInputs).toEqual([]);
+      const [reopenedIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const repairBeforeAnswer = await collectDispositionRepairSourceState(db, { issue: reopenedIssue! });
+      expect(repairBeforeAnswer.hasDurableWaitingPath).toBe(false);
+
+      currentActor = {
+        type: "board",
+        userId: "cloud-user-1",
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+        source: "cloud_tenant",
+        isInstanceAdmin: false,
+      };
+      const heldPayload = { issueId, executionWait: { reason: "decision_pending" } };
+      const [heldWake] = await db.insert(agentWakeupRequests).values({
+        companyId,
+        agentId: reviewerAgentId,
+        source: "test",
+        status: "deferred_issue_execution",
+        payload: heldPayload,
+      }).returning({ id: agentWakeupRequests.id });
+      const acknowledgement = await request(app)
+        .post(`/api/issues/${identifier}/interactions/${notices[0]!.id}/respond`)
+        .send({ answers: [{ questionId: "acknowledge", optionIds: ["acknowledge"] }] });
+      expect(acknowledgement.status, JSON.stringify(acknowledgement.body)).toBe(200);
+      expect(acknowledgement.body.status).toBe("answered");
+      const repairAfterAnswer = await collectDispositionRepairSourceState(db, { issue: reopenedIssue! });
+      expect(repairAfterAnswer.fingerprint).toBe(repairBeforeAnswer.fingerprint);
+      await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        createdByAgentId: reviewerAgentId,
+        idempotencyKey: "record-only-probe-fail:caller-key",
+        payload: { version: 1, questions: [{ id: "input", prompt: "What should I use?", selectionMode: "single",
+          required: true, options: [{ id: "first", label: "First" }] }] },
+      });
+      const repairWithCallerQuestion = await collectDispositionRepairSourceState(db, { issue: reopenedIssue! });
+      expect(repairWithCallerQuestion.hasDurableWaitingPath).toBe(true);
+      expect(repairWithCallerQuestion.fingerprint).not.toBe(repairBeforeAnswer.fingerprint);
+      expect(await statusOf(issueId)).toBe("in_progress");
+      const [wakeAfterAnswer] = await db.select({
+        status: agentWakeupRequests.status,
+        payload: agentWakeupRequests.payload,
+      }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, heldWake!.id));
+      expect(wakeAfterAnswer).toEqual({ status: "deferred_issue_execution", payload: heldPayload });
+      expect(await db.select().from(issueQuestionResponseDeliveries)
+        .where(eq(issueQuestionResponseDeliveries.interactionId, notices[0]!.id))).toEqual([]);
+    });
+
+    it("PATCH refuses result: fail that keeps a passing exit", async () => {
+      const { companyId, reviewerAgentId, issueId, identifier } =
+        await seedIssueAwaitingReview("D25007G", { deliveryRequirement: "record_only" });
       await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
       currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
       mockNoOpenPulls();
@@ -2545,9 +2737,11 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       });
 
       expect(res.status, JSON.stringify(res.body)).toBe(422);
-      expect(res.body.error).toContain("failing predicate (result: fail)");
+      expect(res.body.code).toBe("done_transition_record_only_probe_contradiction");
       expect(await statusOf(issueId)).toBe("in_review");
       expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(0);
+      expect(await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.issueId, issueId))).toHaveLength(0);
     });
 
     it.each([
@@ -3731,8 +3925,8 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(await statusOf(issueId)).toBe("in_review");
     });
 
-    it("recovery-action close: an accepted close stamps the closing run into the tier2 audit record (SUP-23490)", async () => {
-      const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview("D23490S", { deliveryRequirement: "record_only" });
+    it.each(["pass", "fail"])("recovery-action close: result %s records evidence and puts failures before the board", async (result) => {
+      const { companyId, reviewerAgentId, issueId } = await seedIssueAwaitingReview(result === "fail" ? "D23490T" : "D23490S", { deliveryRequirement: "record_only" });
       const runId = randomUUID();
       await db.insert(heartbeatRuns).values({
         id: runId,
@@ -3748,11 +3942,14 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       currentActor = agentActor(companyId, reviewerAgentId, runId);
       mockNoOpenPulls();
 
+      const probeEvidence = result === "fail"
+        ? RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, "result: fail scan exit 2 scanned=0 failed=4")
+        : RECORD_ONLY_EVIDENCE;
       const res = await request(app)
         .post(`/api/issues/${issueId}/recovery-actions/resolve`)
         .send({
           ...closeBody,
-          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+          doneTier: { tier: "tier2", probeEvidence },
         });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
@@ -3772,6 +3969,17 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         closingRunId: runId,
         closingRunStartedAt: "2026-11-04T09:00:00.000Z",
       });
+      const notices = await db.select({
+        status: issueThreadInteractions.status,
+        title: issueThreadInteractions.title,
+      }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+      if (result === "fail") {
+        expect(tier2Rows[0]?.details).toMatchObject({ probeOutcome: "fail" });
+        expect(notices).toContainEqual({ status: "pending", title: "Record-only probe failed" });
+      } else {
+        expect(tier2Rows[0]?.details).not.toHaveProperty("probeOutcome");
+        expect(notices).not.toContainEqual({ status: "pending", title: "Record-only probe failed" });
+      }
     });
 
     it("recovery-action close: the SUP-23944 dual-source shape is refused with the typed conflict before any write (SUP-25336)", async () => {

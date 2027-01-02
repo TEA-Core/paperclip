@@ -1,3 +1,4 @@
+import { recordOnlyFailNoticeCondition } from "./issue-question-context.js";
 import type { DeadlineReconciliationSnapshot } from "./deadline-reconciliation.js";
 import { idleDeadlineRowLimit, type IdleDeadlineSnapshot } from "./idle-deadline-types.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -1276,6 +1277,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           inArray(issueThreadInteractions.companyId, companyIds),
           inArray(issueThreadInteractions.issueId, subtreeIssueIds),
           eq(issueThreadInteractions.status, "pending"),
+          sql`not ${recordOnlyFailNoticeCondition()}`,
         )),
       reader
         .select({
@@ -1502,6 +1504,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           eq(issueThreadInteractions.companyId, companyId),
           eq(issueThreadInteractions.issueId, issueId),
           eq(issueThreadInteractions.status, "pending"),
+          sql`not ${recordOnlyFailNoticeCondition()}`,
         ))
         .limit(1)
         .then((rows) => rows[0] ?? null),
