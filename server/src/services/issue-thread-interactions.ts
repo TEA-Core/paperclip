@@ -8484,6 +8484,9 @@ export function issueThreadInteractionService(
             // Completed work retains ordinary historical questions for later
             // human answers. Cancellation and governed requests still expire.
             issue.status === "done" ? sql`not ${historicalQuestionCondition()}` : undefined,
+            issue.status === "done"
+              ? sql`coalesce(${issueThreadInteractions.idempotencyKey}, '') not like 'record-only-probe-fail:%'`
+              : undefined,
             // A routine offer is made after the task is done and stays open;
             // cancelling the task still withdraws it.
             issue.status === "done" ? ne(issueThreadInteractions.kind, "suggest_routine") : undefined,

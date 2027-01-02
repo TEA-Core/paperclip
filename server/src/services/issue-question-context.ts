@@ -60,7 +60,9 @@ function deferredInteractionExpr(alias: string): string {
 
 function historicalQuestionExpr(alias: string): string {
   const a = assertSqlAlias(alias);
-  return `(${ordinaryQuestionExpr(a)} and (${deferredInteractionExpr(a)} or exists (
+  return `(${ordinaryQuestionExpr(a)}
+    and coalesce(${a}.idempotency_key, '') not like 'record-only-probe-fail:%'
+    and (${deferredInteractionExpr(a)} or exists (
     select 1 from issue_comments historical_comment
     where historical_comment.company_id = ${a}.company_id
       and historical_comment.issue_id = ${a}.issue_id

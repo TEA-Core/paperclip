@@ -19,6 +19,7 @@ import {
   issueLabels,
   issueExecutionDecisions,
   issueRecoveryActions,
+  issueThreadInteractions,
   issueWorkProducts,
   issues,
   labels,
@@ -2533,9 +2534,49 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       },
     );
 
-    it("PATCH still refuses result: fail", async () => {
+    it("PATCH accepts result: fail with a nonzero exit and writes a board acknowledge card", async () => {
       const { companyId, reviewerAgentId, issueId, identifier } =
         await seedIssueAwaitingReview("D25007F", { deliveryRequirement: "record_only" });
+      await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
+      const runId = await seedRun(companyId, reviewerAgentId, issueId);
+      currentActor = agentActor(companyId, reviewerAgentId, runId);
+      mockNoOpenPulls();
+      const probeEvidence = RECORD_ONLY_EVIDENCE.replace(
+        /result: pass .+$/,
+        "result: fail scan exit 2 scanned=0 failed=4 token unavailable",
+      );
+
+      const res = await request(app).patch(`/api/issues/${identifier}`).send({
+        status: "done", doneTier: { tier: "tier2", probeEvidence },
+      });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(await statusOf(issueId)).toBe("done");
+      const rows = await auditRows(companyId, issueId, "issue.done_transition_tier2_close");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.details).toMatchObject({
+        tierForm: "record-only",
+        probeOutcome: "fail",
+        failureMarker: "exit_nonzero",
+        closingRunId: runId,
+      });
+      const notices = await db.select({
+        kind: issueThreadInteractions.kind,
+        status: issueThreadInteractions.status,
+        continuationPolicy: issueThreadInteractions.continuationPolicy,
+        summary: issueThreadInteractions.summary,
+      }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+      expect(notices).toEqual([expect.objectContaining({
+        kind: "ask_user_questions",
+        status: "pending",
+        continuationPolicy: "none",
+        summary: expect.stringContaining("exit_nonzero"),
+      })]);
+    });
+
+    it("PATCH refuses result: fail that keeps a passing exit", async () => {
+      const { companyId, reviewerAgentId, issueId, identifier } =
+        await seedIssueAwaitingReview("D25007G", { deliveryRequirement: "record_only" });
       await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
       currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
       mockNoOpenPulls();
@@ -2545,9 +2586,11 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       });
 
       expect(res.status, JSON.stringify(res.body)).toBe(422);
-      expect(res.body.error).toContain("failing predicate (result: fail)");
+      expect(res.body.code).toBe("done_transition_record_only_probe_contradiction");
       expect(await statusOf(issueId)).toBe("in_review");
       expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(0);
+      expect(await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.issueId, issueId))).toHaveLength(0);
     });
 
     it.each([

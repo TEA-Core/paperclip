@@ -6475,6 +6475,64 @@ export function issueRoutes(
     await logActivityInTransactionBestEffort(tx, audit, postCommitPublications);
   }
 
+  // A record-only fail close is a terminal record, not a pass. The notice is
+  // written in the close transaction before status becomes done: the interaction
+  // service refuses a new pending card on a closed issue. Acknowledge does not
+  // change status and does not wake the assignee.
+  async function persistRecordOnlyFailAttention(
+    tx: Db,
+    issue: { id: string; companyId: string },
+    audits: Array<Parameters<typeof logActivity>[1]>,
+  ) {
+    const failAudit = audits.find((audit) => {
+      const details = audit.details;
+      return audit.action === "issue.done_transition_tier2_close"
+        && details != null
+        && typeof details === "object"
+        && "probeOutcome" in details
+        && details.probeOutcome === "fail";
+    });
+    if (!failAudit?.details || typeof failAudit.details !== "object") return;
+    const marker = "failureMarker" in failAudit.details && typeof failAudit.details.failureMarker === "string"
+      ? failAudit.details.failureMarker
+      : "exit_nonzero";
+    const counter = "failureCounter" in failAudit.details && typeof failAudit.details.failureCounter === "string"
+      ? failAudit.details.failureCounter
+      : "exit";
+    const closingRunId = "closingRunId" in failAudit.details && typeof failAudit.details.closingRunId === "string"
+      ? failAudit.details.closingRunId
+      : null;
+    const prompt = `Record-only probe failed (${marker}, ${counter}). Evidence is on the close. This close is not a pass.`;
+    await tx.insert(issueThreadInteractions).values({
+      companyId: issue.companyId,
+      issueId: issue.id,
+      kind: "ask_user_questions",
+      status: "pending",
+      continuationPolicy: "none",
+      requestedResolverPolicy: "human_only",
+      effectiveResolverPolicy: "human_only",
+      resolverPolicyProvenance: "explicit",
+      effectiveResolverPolicySource: "requested",
+      idempotencyKey: `record-only-probe-fail:${closingRunId ?? "no-run"}`,
+      title: "Record-only probe failed",
+      summary: prompt,
+      sourceRunId: closingRunId,
+      payload: {
+        version: 1,
+        title: "Record-only probe failed",
+        submitLabel: "Acknowledge",
+        supersedeOnUserComment: false,
+        questions: [{
+          id: "acknowledge",
+          prompt,
+          selectionMode: "single",
+          required: true,
+          options: [{ id: "acknowledge", label: "Acknowledge" }],
+        }],
+      },
+    });
+  }
+
   // SUP-25336: every door that accepts a structured doneTier resolves the comment
   // and structured sources here, BEFORE any rendering, status write or comment
   // write. A dual-source conflict leaves one refusal row and throws a typed 422
@@ -29517,6 +29575,11 @@ export function issueRoutes(
             if (!verdict.ok) throw zeroDeltaTransitionRefusal(verdict.reason);
           }
 
+          await persistRecordOnlyFailAttention(
+            tx as unknown as Db,
+            { id, companyId: existing.companyId },
+            pendingCloseRowAudits,
+          );
           const updated = await updateIssue(tx);
           if (!updated) return null;
           if (entryProof && reviewEntryPrecondition && preparedReviewEntry) {
